@@ -17,6 +17,7 @@ import html
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +31,8 @@ sys.path.insert(0, str(ROOT))
 from studio_sources import editor_sources, prepare_toolkit, release_sources, verify_sources, verify_compiled_views
 RESOURCES = ROOT / 'crates/zed/resources/windows'
 TARGET = 'x86_64-pc-windows-msvc'
+CANDIDATE_KIND = 'bkpt-studio-windows-local-candidate-v1'
+STABLE_KIND = 'bkpt-studio-windows-stable-v1'
 CONPTY_URL = 'https://github.com/microsoft/terminal/releases/download/v1.25.1912.0/Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.nupkg'
 CONPTY_SHA256 = '05fe9b571ea4fb198f5012405cb39a132cf23eee50feaa496524c149b2502692'
 
@@ -156,16 +159,22 @@ def validate_directories(output, target_dir):
         raise ValueError('Build and package output directories must not overlap')
 
 
-def release_environment(target_dir, revision, version, fxc):
+def release_environment(target_dir, revision, version, fxc, *, stable=False):
     if any('RUSTFLAGS' in key.upper() and value for key, value in os.environ.items()):
         raise ValueError('Unset environment RUSTFLAGS overrides before packaging; use the checked-in Cargo configuration')
-    return dict(os.environ, CARGO_TARGET_DIR=str(target_dir), RELEASE_CHANNEL='dev',
-                ZED_RELEASE_CHANNEL='dev', GPUI_FXC_PATH=str(Path(fxc).resolve()),
-                BKPT_LOCAL_CANDIDATE='1', ZED_COMMIT_SHA=revision, RELEASE_VERSION=version,
-                ZED_UPDATE_EXPLANATION='Install a newer BKPT local candidate manually; automatic updates are disabled.')
+    channel = 'stable' if stable else 'dev'
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir), RELEASE_CHANNEL=channel,
+               ZED_RELEASE_CHANNEL=channel, GPUI_FXC_PATH=str(Path(fxc).resolve()),
+               ZED_COMMIT_SHA=revision, RELEASE_VERSION=version,
+               ZED_UPDATE_EXPLANATION='Automatic updates are disabled. Install BKPT Studio updates manually.')
+    env.pop('BKPT_LOCAL_CANDIDATE' if stable else 'BKPT_STABLE', None)
+    env['BKPT_STABLE' if stable else 'BKPT_LOCAL_CANDIDATE'] = '1'
+    return env
 
 
-def verify_build_stamp(stamp, revision, profile, notices, binaries):
+def verify_build_stamp(stamp, revision, profile, notices, binaries, *, stable=False):
+    if stamp.get('stable', False) is not stable:
+        raise ValueError('Existing editor has a different installation identity')
     if stamp.get('profile') != profile or stamp.get('debug_assertions') is not False:
         raise ValueError('Existing build is not a matching release profile without debug diagnostics')
     if stamp['revision'] != revision or stamp['licenses_sha256'] != digest(notices):
@@ -192,7 +201,7 @@ def verify_previous_candidate(directory):
     if not directory.exists() or not any(directory.iterdir()):
         return
     info = json.loads((directory / 'BUILD-INFO.json').read_bytes())
-    if info.get('kind') != 'bkpt-studio-windows-local-candidate-v1':
+    if info.get('kind') not in (CANDIDATE_KIND, STABLE_KIND):
         raise ValueError(f'{directory} contains unrelated output')
     actual = {}
     for path in directory.iterdir():
@@ -315,6 +324,17 @@ def verify_package_sources(snapshot, archive):
         verify_sources(ROOT, snapshot)
 
 
+def toolkit_manifest(files):
+    """Record only the installed Toolkit files for later component changes."""
+    entries = []
+    for name, metadata in sorted(files.items()):
+        if not re.fullmatch(r'(?:licenses/)?[A-Za-z0-9_][A-Za-z0-9_.-]*', name):
+            raise ValueError(f'Unsafe Toolkit installer path: {name}')
+        relative = name.replace('/', '\\')
+        entries.append(f'{metadata["sha256"]}  {relative}')
+    return '\n'.join(entries) + '\n'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
@@ -325,6 +345,7 @@ def main():
     parser.add_argument('--windows-signer', type=Path)
     parser.add_argument('--inno-compiler', type=Path, required=True)
     parser.add_argument('--unsigned', action='store_true')
+    parser.add_argument('--stable', action='store_true')
     parser.add_argument('--skip-build', action='store_true')
     parser.add_argument('--profile', choices=['release', 'release-fast'], default='release')
     args = parser.parse_args()
@@ -340,7 +361,7 @@ def main():
     snapshot = package_sources(args)
     with candidate_output(output) as working:
         assemble(args, working, target_dir, snapshot)
-    print(f'Local candidate created in {output}')
+    print(f'Windows package created in {output}')
 
 
 def assemble(args, output, target_dir, snapshot):
@@ -375,20 +396,21 @@ def assemble(args, output, target_dir, snapshot):
         if stamp.get('depfile_sha256') != digest(depfile):
             raise ValueError('Existing editor dependency list differs from the release build stamp')
         verify_build_stamp(stamp, revision, args.profile, ROOT / 'assets/licenses.md',
-                           {name: binaries / name for name in runtime_names})
+                           {name: binaries / name for name in runtime_names}, stable=args.stable)
     else:
         fxc = os.environ.get('GPUI_FXC_PATH') or shutil.which('fxc.exe')
         if not fxc or not Path(fxc).is_file():
             raise ValueError('Install the Windows SDK shader compiler or set GPUI_FXC_PATH to fxc.exe')
         notices = generate_notices(cargo)
         # Upstream's where.exe fallback joins multiple SDK matches into one invalid path.
-        env = release_environment(target_dir, revision, version, fxc)
+        env = release_environment(target_dir, revision, version, fxc, stable=args.stable)
         run([*cargo, 'build', '--locked', '--profile', args.profile,
              '--config', 'profile.release.debug-assertions=false',
              '--config', 'profile.release-fast.debug-assertions=false',
              '-p', 'zed', '--bin', 'bkpt-analyzed-studio',
              '-p', 'cli', '--bin', 'cli'], env=env)
-        stamp = {'revision': revision, 'release_sources': snapshot['sources'], 'profile': args.profile, 'debug_assertions': False,
+        stamp = {'revision': revision, 'release_sources': snapshot['sources'], 'profile': args.profile,
+                 'stable': args.stable, 'debug_assertions': False,
                  'licenses_sha256': digest(notices), 'depfile_sha256': digest(depfile),
                  'fxc_sha256': digest(Path(fxc)),
                  'rustc': run(['rustc', f'+{channel}', '--version'], capture=True),
@@ -450,16 +472,21 @@ def assemble(args, output, target_dir, snapshot):
                 raise ValueError('Toolkit package changed while building the editor')
         if not args.unsigned:
             verify_signatures(payload)
-        info = {'kind': 'bkpt-studio-windows-local-candidate-v1', 'version': version,
+        info = {'kind': STABLE_KIND if args.stable else CANDIDATE_KIND, 'version': version,
                 'editor': stamp, 'toolkit': toolkit_info, 'signed': not args.unsigned,
                 'conpty': {'url': CONPTY_URL, 'archive_sha256': digest(conpty_zip)},
                 'source_archive': source_name, 'source_sha256': source_hash,
                 'files': inventory(payload)}
         (payload / 'BUILD-INFO.json').write_text(json.dumps(info, indent=2) + '\n', encoding='utf-8')
-        suffix = '-unsigned' if args.unsigned else ''
+        suffix = ('-stable' if args.stable else '') + ('-unsigned' if args.unsigned else '')
         definitions = {'Version': version, 'OutputDir': output, 'Payload': payload,
-                       'SourceRoot': ROOT, 'SigningSuffix': suffix,
+                       'SourceRoot': ROOT, 'PackageSuffix': suffix,
+                       'Stable': '1' if args.stable else '0', 'SignedBuild': '0' if args.unsigned else '1',
                        'IncludeToolkit': '1' if args.toolkit_dir else '0'}
+        if toolkit_info:
+            manifest = temporary / 'TOOLKIT-SHA256SUMS'
+            manifest.write_text(toolkit_manifest(inventory(payload / 'resources/bins')), encoding='ascii')
+            definitions['ToolkitManifest'] = manifest
         command = [args.inno_compiler.resolve(), *[f'/D{key}={value}' for key, value in definitions.items()]]
         if not args.unsigned:
             # Inno substitutes $f with its quoted setup/uninstaller filename.

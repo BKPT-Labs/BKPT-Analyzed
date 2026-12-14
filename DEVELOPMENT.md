@@ -87,6 +87,15 @@ From a clean Git checkout, including a detached release commit, run
 first. Neither standalone route needs private repositories, signing
 credentials or a GitHub remote.
 
+Windows packages default to a local candidate with its own settings.
+To rebuild the stable edition, add `--stable` to either command. This
+uses the same install location and profile as the distributed stable app.
+Installing an unsigned rebuild there can replace a signed installation.
+Use the default candidate for side-by-side testing. The stable installation
+uses `%LOCALAPPDATA%\Programs\BKPT-Analyzed-Studio`, with settings in
+`%APPDATA%\BKPT-Analyzed-Studio` and local data and logs in
+`%LOCALAPPDATA%\BKPT-Analyzed-Studio`. Uninstalling preserves these profiles.
+
 Both routes default to the release profile. Add `--profile release-fast`
 to reduce optimization time. Look under `dist/win/current` for the unsigned
 installer, portable ZIP, matching source archive, BUILD-INFO.json and

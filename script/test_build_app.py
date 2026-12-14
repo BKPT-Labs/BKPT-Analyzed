@@ -61,6 +61,41 @@ class RecipientNoticeTests(unittest.TestCase):
 
 
 class BuildTests(unittest.TestCase):
+    def test_stable_identity_requires_explicit_selection(self):
+        with patch.dict(os.environ, {'BKPT_LOCAL_CANDIDATE': '1', 'BKPT_STABLE': '1'}, clear=True):
+            for stable in (False, True):
+                env = packager.release_environment(Path('target'), 'revision', '1.0.0',
+                                                   Path('fxc.exe'), stable=stable)
+                self.assertEqual('BKPT_LOCAL_CANDIDATE' in env, not stable)
+                self.assertEqual('BKPT_STABLE' in env, stable)
+                self.assertEqual(env['RELEASE_CHANNEL'], 'stable' if stable else 'dev')
+                self.assertEqual(env['ZED_RELEASE_CHANNEL'], env['RELEASE_CHANNEL'])
+                self.assertIn('disabled', env['ZED_UPDATE_EXPLANATION'])
+                with self.assertRaisesRegex(ValueError, 'installation identity'):
+                    packager.verify_build_stamp({'stable': not stable}, 'revision', 'release',
+                                                Path('notices'), {}, stable=stable)
+
+    def test_stable_install_is_independent_of_signature_and_optimization(self):
+        with patch.object(build_app, 'HOST', 'win'), patch.object(build_app.platform, 'machine', return_value='AMD64'), \
+                patch.object(build_app, 'find_inno', return_value='iscc'), patch.object(build_app, 'run') as run:
+            for flags in ([], ['--stable'], ['--profile', 'release-fast', '--stable']):
+                build_app.dist(['--editor-only', *flags], {}, {'CARGO_TARGET_DIR': 'target'})
+                command = run.call_args.args[0]
+                self.assertIn('--unsigned', command)
+                self.assertEqual('--stable' in command, '--stable' in flags)
+
+    def test_toolkit_removal_is_limited_to_package_files(self):
+        files = {'bkpt.exe': {'sha256': 'a'*64}, 'licenses/ETM-NOTICE.txt': {'sha256': 'b'*64},
+                 'BUILD-INFO.json': {'sha256': 'c'*64}}
+        entries = packager.toolkit_manifest(files).splitlines()
+        self.assertEqual(len(entries), 3)
+        for name, digest in [('BUILD-INFO.json', 'c'), ('bkpt.exe', 'a'), (r'licenses\ETM-NOTICE.txt', 'b')]:
+            self.assertIn(digest*64 + '  ' + name, entries)
+        for name in ('../settings.json', '*', 'bad"file', r'..\file', '/absolute', '{userappdata}', 'x\ny',
+                     'licenses/../x', 'unowned/file'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                packager.toolkit_manifest({name: {'sha256': 'a'*64}})
+
     def test_only_unsigned_editor_packages_can_use_recipient_sources(self):
         archive = Path('download.tar.gz')
         with patch.object(packager, 'release_sources') as release, patch.object(packager, 'editor_sources') as editor:

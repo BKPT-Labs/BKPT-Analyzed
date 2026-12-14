@@ -89,6 +89,7 @@ The output folder contains the installer (.exe), portable app (.zip),
 matching editor source (.tar.gz), BUILD-INFO.json and SHA256SUMS.
 Use --editor-only for a standalone unsigned build. From the extracted
 source download also pass --source-archive PATH to the original tar.gz.
+Use --stable for the installed Studio identity instead of a local candidate.
 Signed or bundled packages require the clean main release workspace.
 Studio's Toolkit package: {toolkit_package(config, env)}
 Use --windows-signer SCRIPT to supply a signing hook.
@@ -167,6 +168,7 @@ def argument_parser():
             command.add_argument('--target-dir', type=Path, metavar='DIR', help='Cargo build cache; default CARGO_TARGET_DIR, local target_dir setting, then target/<os>-<machine>.')
             command.add_argument('--toolkit-package', '--toolkit-dir', type=Path, metavar='DIR', help='Override automatic lookup with a complete built Toolkit package, including BUILD-INFO.json.')
             command.add_argument('--editor-only', action='store_true', help='Explicitly omit Toolkit and its backend tools from the installer.')
+            command.add_argument('--stable', action='store_true', help='Use the stable Studio installation and profile. The default is a separate local candidate.')
             command.add_argument('--source-archive', type=Path, metavar='PATH', help='Original Studio source tar.gz for an unsigned --editor-only rebuild without Git history.')
             command.add_argument('--windows-signer', type=Path, metavar='SCRIPT', help='Optional Windows signing script. The default build is unsigned.')
             command.add_argument('--skip-build', action='store_true', help='Repackage only if an existing build stamp matches this exact source/profile/binary; otherwise fail. Not a general incremental-build switch.')
@@ -567,6 +569,8 @@ def dist(arguments, config, env):
                '--out', output.expanduser().resolve(), '--target-dir',
                args.target_dir.expanduser().resolve() if args.target_dir else env['CARGO_TARGET_DIR'],
                '--inno-compiler', find_inno(config, env)]
+    if args.stable:
+        command.append('--stable')
     if args.source_archive:
         command += ['--source-archive', args.source_archive.expanduser().resolve()]
     if toolkit:

@@ -46,6 +46,9 @@ pub fn app_identifier() -> &'static str {
     if option_env!("BKPT_LOCAL_CANDIDATE").is_some() {
         return "BKPT-Studio-Zed-Candidate";
     }
+    if option_env!("BKPT_STABLE").is_some() {
+        return "BKPT-Analyzed-Studio";
+    }
     match *RELEASE_CHANNEL {
         ReleaseChannel::Dev => "BKPT-Studio-Zed-Dev",
         ReleaseChannel::Nightly => "BKPT-Studio-Zed-Nightly",
@@ -234,6 +237,9 @@ impl ReleaseChannel {
     pub fn app_id(&self) -> &'static str {
         if option_env!("BKPT_LOCAL_CANDIDATE").is_some() {
             return "com.bkptlabs.StudioZed.Candidate";
+        }
+        if option_env!("BKPT_STABLE").is_some() {
+            return "com.bkptlabs.AnalyzedStudio";
         }
         match self {
             ReleaseChannel::Dev => "com.bkptlabs.StudioZed-Dev",

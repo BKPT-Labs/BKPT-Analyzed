@@ -17,6 +17,8 @@ pub const EDITORCONFIG_NAME: &str = ".editorconfig";
 /// Forks should change this to avoid colliding with Zed's user data.
 pub const APP_NAME: &str = if option_env!("BKPT_LOCAL_CANDIDATE").is_some() {
     "BKPT-Studio-Zed-Candidate"
+} else if option_env!("BKPT_STABLE").is_some() {
+    "BKPT-Analyzed-Studio"
 } else {
     "BKPT-Studio-Zed"
 };

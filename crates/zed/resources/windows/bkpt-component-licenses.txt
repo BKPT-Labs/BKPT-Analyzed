@@ -1,4 +1,4 @@
-BKPT-Analyzed-Studio: local development candidate
+BKPT-Analyzed-Studio
 
 BKPT, Inc. maintains this independent fork of the Zed editor. Zed Industries
 does not publish or endorse this release.
@@ -49,7 +49,7 @@ services are separate services subject to their providers' terms; inclusion of
 open-source client code does not grant a service subscription or endorsement.
 
 This informational notice does not require agreement to additional editor terms.
-Automatic application updates are disabled for this local candidate.
+Automatic application updates are disabled. Install updates manually.
 
 ADDITIONAL LICENSE FOR THE ORIGINAL BKPT INSPECTION MESSAGE DEFINITIONS
 This grant applies to the definitions identified in
