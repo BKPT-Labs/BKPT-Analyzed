@@ -10,6 +10,10 @@ Install Git, Python 3.11 or newer, rustup and the platform dependencies for
 [Windows](docs/src/development/windows.md), [macOS](docs/src/development/macos.md)
 or [Linux](docs/src/development/linux.md). Use a checkout that preserves
 symbolic links. On Windows, enable symbolic link support before checkout.
+Use short paths for the source, build directory and Cargo home. A Git
+dependency includes deep test fixtures that can exceed Windows path limits.
+If necessary, set `$env:CARGO_HOME = 'C:\cargo'` before fetching dependencies.
+Keep rustup and the installed build tools on PATH.
 
 The [toolchain file](rust-toolchain.toml) pins Rust and its components.
 On Windows the tested configuration uses Visual Studio 2022 with MSVC 14.44,
@@ -52,8 +56,40 @@ The editor and CLI build does not include the separate Toolkit or ViewAlyzer
 services. Configure installed tools in **Setup > Tools**. Some debugging and
 recording features require those services.
 
-The [Windows packaging script](script/package-bkpt-windows.py) builds an
-installer and portable ZIP. Run `python build_app.py dist --help` for options.
-Packaging currently requires Windows x64, Inno Setup 6.5 or newer and
-additional release inputs checked by [studio_sources.py](studio_sources.py).
-A standalone source checkout is sufficient for the editor build above.
+### Unsigned Windows x64 installer and portable ZIP
+
+Install Inno Setup 6.5 or newer and run
+`cargo install cargo-about --version 0.8.2 --locked`. The first build
+downloads public Cargo dependencies and the pinned Microsoft Console package.
+Use `python build_app.py doctor` to check the compiler, SDK, CMake, license
+generator and installer compiler.
+
+For a source download, compare its SHA-256 with the published digest
+before building. Keep the original archive beside the extracted directory.
+For example, in PowerShell, starting in the download folder:
+
+```powershell
+$archive = (Get-Item .\BKPT-Analyzed-Studio-*-source.tar.gz).FullName
+Get-FileHash -Algorithm SHA256 -LiteralPath $archive
+tar -xzf $archive
+Set-Location BKPT-Analyzed-Studio
+python build_app.py dist --editor-only --source-archive $archive
+```
+
+Use the exact filename if you have multiple downloads. If Windows cannot
+create the license links, enable Developer Mode and extract into a fresh
+directory. Full copies of the referenced license texts also work. The
+packager checks the extracted files against the archive, reads the commit
+ID from its Git archive header and preserves the original archive.
+
+From a clean Git checkout, including a detached release commit, run
+`python build_app.py dist --editor-only`. Commit any local modifications
+first. Neither standalone route needs private repositories, signing
+credentials or a GitHub remote.
+
+Both routes default to the release profile. Add `--profile release-fast`
+to reduce optimization time. Look under `dist/win/current` for the unsigned
+installer, portable ZIP, matching source archive, BUILD-INFO.json and
+SHA256SUMS. The ZIP contains SOURCE.txt with the revision and archive digest.
+Run `python build_app.py dist --help` for more options. Signed packages
+and builds that include Toolkit use the separate release workspace.

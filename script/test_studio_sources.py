@@ -6,12 +6,78 @@ import hashlib
 import json
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import studio_sources as policy
+
+
+class EditorSources(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo = self.root / 'standalone'
+        subprocess.run(['git', 'init', '-q', '-b', 'feature', self.repo], check=True)
+        for name in ('Cargo.lock', 'build_app.py'):
+            (self.repo / name).write_bytes(name.encode())
+        policy.git(self.repo, 'add', '.')
+        ReleaseWorkspace.commit(self.repo, 'source')
+        self.revision = policy.git(self.repo, 'rev-parse', 'HEAD')
+
+    def test_local_editor_uses_detached_commit_without_a_remote(self):
+        policy.git(self.repo, 'checkout', '-q', '--detach')
+        self.assertEqual(policy.editor_sources(self.repo)['sources'], {'studio_ref': {'sha': self.revision}})
+        (self.repo / 'change').touch()
+        with self.assertRaisesRegex(ValueError, 'Commit'):
+            policy.editor_sources(self.repo)
+
+    def test_windows_license_copy_must_contain_the_full_target(self):
+        studio = self.root / 'BKPT-Analyzed-Studio'
+        studio.mkdir()
+        archive = self.root / 'source.tar.gz'
+        license_copy = studio / 'crates/example/LICENSE-GPL'
+        license_copy.parent.mkdir(parents=True)
+        with tarfile.open(archive, 'w:gz', pax_headers={'comment': self.revision}) as source:
+            for name in ('Cargo.lock', 'build_app.py', 'LICENSE-GPL'):
+                (studio / name).write_bytes(name.encode())
+                source.add(studio / name, arcname=f'{studio.name}/{name}')
+            link = tarfile.TarInfo(f'{studio.name}/crates/example/LICENSE-GPL')
+            link.type = tarfile.SYMTYPE
+            link.linkname = '../../LICENSE-GPL'
+            source.addfile(link)
+        license_copy.write_bytes((studio / 'LICENSE-GPL').read_bytes())
+        self.assertEqual(policy.editor_sources(studio, archive)['sources']['studio_ref']['sha'], self.revision)
+        license_copy.write_text('../../LICENSE-GPL')
+        with self.assertRaisesRegex(ValueError, 'symbolic links'):
+            policy.editor_sources(studio, archive)
+
+    def test_unpacked_source_needs_no_git_and_detects_drift(self):
+        archive = self.root / 'source.tar.gz'
+        policy.git(self.repo, 'archive', '--format=tar.gz', '--prefix=BKPT-Analyzed-Studio/',
+                   f'--output={archive}', 'HEAD')
+        with tarfile.open(archive) as source:
+            source.extractall(self.root, filter='data')
+        studio = self.root / 'BKPT-Analyzed-Studio'
+        with patch.object(policy, 'git', side_effect=AssertionError('unexpected Git access')):
+            with self.assertRaisesRegex(ValueError, '--source-archive'):
+                policy.editor_sources(studio)
+            expected = {'sha': self.revision, 'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest()}
+            self.assertEqual(policy.editor_sources(studio, archive)['sources']['studio_ref'], expected)
+            (studio / 'assets').mkdir()
+            (studio / 'assets/licenses.md').touch()
+            self.assertEqual(policy.editor_sources(studio, archive)['sources']['studio_ref'], expected)
+            extra = studio / 'assets/extra.svg'
+            extra.touch()
+            with self.assertRaisesRegex(ValueError, 'Unexpected file'):
+                policy.editor_sources(studio, archive)
+            extra.unlink()
+            (studio / 'Cargo.lock').write_bytes(b'modified')
+            with self.assertRaisesRegex(ValueError, 'differs'):
+                policy.editor_sources(studio, archive)
 
 
 class ReleaseWorkspace(unittest.TestCase):

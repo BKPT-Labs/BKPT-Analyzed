@@ -27,7 +27,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from studio_sources import prepare_toolkit, release_sources, verify_sources, verify_compiled_views
+from studio_sources import editor_sources, prepare_toolkit, release_sources, verify_sources, verify_compiled_views
 RESOURCES = ROOT / 'crates/zed/resources/windows'
 TARGET = 'x86_64-pc-windows-msvc'
 CONPTY_URL = 'https://github.com/microsoft/terminal/releases/download/v1.25.1912.0/Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.nupkg'
@@ -117,9 +117,11 @@ foreach ($file in $files) {
 
 
 def generate_notices(cargo):
+    output = ROOT / 'assets/licenses.md'
+    if output.is_symlink() or output.resolve() != output:
+        raise ValueError('Expected a regular assets/licenses.md file inside the source tree')
     if run([*cargo, 'about', '--version'], capture=True) != 'cargo-about 0.8.2':
         raise ValueError('Use cargo-about 0.8.2, matching script/generate-licenses.ps1')
-    output = ROOT / 'assets/licenses.md'
     run([*cargo, 'about', 'generate', '--locked', '--fail', '--target', TARGET,
          '-c', 'script/licenses/zed-licenses.toml', 'script/licenses/template.md.hbs',
          '-o', output])
@@ -297,11 +299,28 @@ def replace_candidate(directory):
             shutil.rmtree(incoming)
 
 
+def package_sources(args):
+    if args.unsigned and not args.toolkit_dir and not args.windows_signer:
+        return editor_sources(ROOT, args.source_archive)
+    if args.source_archive:
+        raise ValueError('Source archives are for unsigned editor-only builds')
+    return release_sources(ROOT)
+
+
+def verify_package_sources(snapshot, archive):
+    if set(snapshot['sources']) == {'studio_ref'}:
+        if editor_sources(ROOT, archive) != snapshot:
+            raise ValueError('Editor sources changed during packaging')
+    else:
+        verify_sources(ROOT, snapshot)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--target-dir', type=Path, required=True)
     parser.add_argument('--toolkit-dir', type=Path)
+    parser.add_argument('--source-archive', type=Path)
     parser.add_argument('--auto-toolkit', action='store_true', help='refresh a package from the release sources when needed')
     parser.add_argument('--windows-signer', type=Path)
     parser.add_argument('--inno-compiler', type=Path, required=True)
@@ -316,7 +335,9 @@ def main():
     output = args.out.resolve()
     target_dir = args.target_dir.resolve()
     validate_directories(output, target_dir)
-    snapshot = release_sources(ROOT)
+    if args.source_archive:
+        args.source_archive = args.source_archive.resolve()
+    snapshot = package_sources(args)
     with candidate_output(output) as working:
         assemble(args, working, target_dir, snapshot)
     print(f'Local candidate created in {output}')
@@ -328,9 +349,9 @@ def assemble(args, output, target_dir, snapshot):
                                            explicit=not args.auto_toolkit, signer=args.windows_signer,
                                            check_signatures=verify_signatures if args.windows_signer else None)
     toolkit_info = verify_toolkit(args.toolkit_dir) if args.toolkit_dir else None
-    if run(['git', 'status', '--porcelain', '--untracked-files=normal'], capture=True):
-        raise ValueError('Commit the exact editor sources before building a candidate')
-    revision = run(['git', 'rev-parse', 'HEAD'], capture=True)
+    if args.toolkit_dir:
+        verify_sources(ROOT, snapshot)
+    revision = snapshot['sources']['studio_ref']['sha']
     version = tomllib.loads((ROOT / 'crates/zed/Cargo.toml').read_text(encoding='utf-8'))['package']['version']
     channel = tomllib.loads((ROOT / 'rust-toolchain.toml').read_text(encoding='utf-8'))['toolchain']['channel']
     cargo = ['cargo', f'+{channel}']
@@ -350,7 +371,7 @@ def assemble(args, output, target_dir, snapshot):
                 raise ValueError(f'Missing runtime file: {binaries / name}')
         stamp = json.loads(stamp_path.read_text(encoding='utf-8'))
         if stamp.get('release_sources') != snapshot['sources']:
-            raise ValueError('Existing editor build does not match all four release inputs')
+            raise ValueError('Existing editor build does not match the selected package sources')
         if stamp.get('depfile_sha256') != digest(depfile):
             raise ValueError('Existing editor dependency list differs from the release build stamp')
         verify_build_stamp(stamp, revision, args.profile, ROOT / 'assets/licenses.md',
@@ -373,19 +394,23 @@ def assemble(args, output, target_dir, snapshot):
                  'rustc': run(['rustc', f'+{channel}', '--version'], capture=True),
                  'cargo_about': run([*cargo, 'about', '--version'], capture=True),
                  'binaries': {name: digest(binaries / name) for name in runtime_names}}
-        verify_compiled_views(ROOT, depfile)
-        verify_sources(ROOT, snapshot)
+    verify_compiled_views(ROOT, depfile)
+    verify_package_sources(snapshot, args.source_archive)
+    if not args.skip_build:
         stamp_path.write_text(json.dumps(stamp, indent=2) + '\n', encoding='utf-8')
-    if revision != run(['git', 'rev-parse', 'HEAD'], capture=True) or run(
-            ['git', 'status', '--porcelain', '--untracked-files=normal'], capture=True):
-        raise ValueError('Source changed during the build; rebuild from a clean committed checkout')
     for name in runtime_names:
         if not (binaries / name).is_file():
             raise ValueError(f'Missing runtime file: {binaries / name}')
     verify_release_actions(binaries / 'bkpt-analyzed-studio.exe')
     source_name = f'BKPT-Analyzed-Studio-{version}-{revision[:12]}-source.tar.gz'
-    run(['git', 'archive', '--format=tar.gz', '--prefix=BKPT-Analyzed-Studio/',
-         f'--output={output / source_name}', revision])
+    if args.source_archive:
+        copy_file(args.source_archive, output / source_name)
+        if digest(output / source_name) != snapshot['sources']['studio_ref']['archive_sha256']:
+            raise ValueError('Source archive changed during packaging')
+    else:
+        run(['git', 'archive', '--format=tar.gz', '--prefix=BKPT-Analyzed-Studio/',
+             f'--output={output / source_name}', revision])
+    source_hash = digest(output / source_name)
     with payload_workspace(output) as temporary:
         payload = temporary / 'payload'
         payload.mkdir()
@@ -404,7 +429,8 @@ def assemble(args, output, target_dir, snapshot):
         copy_file(RESOURCES / 'bkpt-component-licenses.txt', payload / 'COMPONENT-LICENSES.txt')
         (payload / 'SOURCE.txt').write_text(
             f'Editor source revision: {revision}\nMatching source archive: {source_name}\n'
-            'The archive is supplied alongside this installer. See DEVELOPMENT.md and\n'
+            f'Source SHA-256: {source_hash}\n'
+            'The archive is supplied alongside this distribution. See DEVELOPMENT.md and\n'
             'build_app.py for build instructions. The compiled ViewAlyzer view sources\n'
             'and their embedded SVGs are included under vendor/viewalyzer/.\n'
             'The source archive contains the editor, not separately licensed Toolkit implementations.\n',
@@ -427,7 +453,7 @@ def assemble(args, output, target_dir, snapshot):
         info = {'kind': 'bkpt-studio-windows-local-candidate-v1', 'version': version,
                 'editor': stamp, 'toolkit': toolkit_info, 'signed': not args.unsigned,
                 'conpty': {'url': CONPTY_URL, 'archive_sha256': digest(conpty_zip)},
-                'source_archive': source_name, 'source_sha256': digest(output / source_name),
+                'source_archive': source_name, 'source_sha256': source_hash,
                 'files': inventory(payload)}
         (payload / 'BUILD-INFO.json').write_text(json.dumps(info, indent=2) + '\n', encoding='utf-8')
         suffix = '-unsigned' if args.unsigned else ''
@@ -440,7 +466,7 @@ def assemble(args, output, target_dir, snapshot):
             signer = f'$q{sys.executable}$q $q{args.windows_signer.resolve()}$q sign $f'
             command.append('/Sbkpt=' + signer)
         command.append(RESOURCES / 'bkpt.iss')
-        verify_sources(ROOT, snapshot)
+        verify_package_sources(snapshot, args.source_archive)
         run(command)
         installer = output / f'BKPT-Analyzed-Studio-{version}-windows-x64{suffix}.exe'
         if not args.unsigned:
@@ -451,7 +477,7 @@ def assemble(args, output, target_dir, snapshot):
                 archive.write(payload / name, name)
     files = sorted(path for path in output.iterdir() if path.is_file() and path.name != 'SHA256SUMS')
     (output / 'SHA256SUMS').write_text(''.join(f'{digest(path)}  {path.name}\n' for path in files), encoding='utf-8')
-    verify_sources(ROOT, snapshot)
+    verify_package_sources(snapshot, args.source_archive)
 
 
 if __name__ == '__main__':

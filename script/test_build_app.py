@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +61,24 @@ class RecipientNoticeTests(unittest.TestCase):
 
 
 class BuildTests(unittest.TestCase):
+    def test_only_unsigned_editor_packages_can_use_recipient_sources(self):
+        archive = Path('download.tar.gz')
+        with patch.object(packager, 'release_sources') as release, patch.object(packager, 'editor_sources') as editor:
+            for signed in (True, False):
+                for toolkit in (True, False):
+                    args = SimpleNamespace(unsigned=not signed, windows_signer='sign.py' if signed else None,
+                                           toolkit_dir=Path('tools') if toolkit else None, source_archive=None)
+                    if signed or toolkit:
+                        self.assertIs(packager.package_sources(args), release.return_value)
+                        args.source_archive = archive
+                        with self.assertRaisesRegex(ValueError, 'unsigned editor-only'):
+                            packager.package_sources(args)
+                    else:
+                        args.source_archive = archive
+                        self.assertIs(packager.package_sources(args), editor.return_value)
+            editor.assert_called_once_with(packager.ROOT, archive)
+            self.assertEqual(release.call_count, 3)
+
     def test_default_candidate_preserves_previous_on_failure_and_refuses_foreign_files(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(packager, 'ROOT', Path(tmp)):
             output = Path(tmp) / 'dist/win/current'

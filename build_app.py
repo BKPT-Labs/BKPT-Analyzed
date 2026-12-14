@@ -87,7 +87,9 @@ Current paths use your environment and build.local.{HOST}.json, if present.'''
 
 The output folder contains the installer (.exe), portable app (.zip),
 matching editor source (.tar.gz), BUILD-INFO.json and SHA256SUMS.
-Packaging verifies or builds Toolkit from clean main sources.
+Use --editor-only for a standalone unsigned build. From the extracted
+source download also pass --source-archive PATH to the original tar.gz.
+Signed or bundled packages require the clean main release workspace.
 Studio's Toolkit package: {toolkit_package(config, env)}
 Use --windows-signer SCRIPT to supply a signing hook.
 --out DIR overrides the installer output folder. Packaging supports Windows x64
@@ -134,7 +136,7 @@ def argument_parser():
         'dist': packages + '\n\nOther examples:\npython build_app.py dist\n'
                 'python build_app.py dist --profile release-fast\n'
                 'python build_app.py dist --editor-only\n\n'
-                'Requires a clean, committed checkout. Never installs or launches.\n'
+                'Use a clean checkout or an unmodified source archive. Never installs or launches.\n'
                 'Reuses a verified current Toolkit or builds it in its existing host cache.\n'
                 'Toolkit default: .build/toolkit/<os>-<arch>, then\n'
                 '  ../BKPT-Toolkit/dist/<os>-<arch>, relative to this script.\n'
@@ -165,6 +167,7 @@ def argument_parser():
             command.add_argument('--target-dir', type=Path, metavar='DIR', help='Cargo build cache; default CARGO_TARGET_DIR, local target_dir setting, then target/<os>-<machine>.')
             command.add_argument('--toolkit-package', '--toolkit-dir', type=Path, metavar='DIR', help='Override automatic lookup with a complete built Toolkit package, including BUILD-INFO.json.')
             command.add_argument('--editor-only', action='store_true', help='Explicitly omit Toolkit and its backend tools from the installer.')
+            command.add_argument('--source-archive', type=Path, metavar='PATH', help='Original Studio source tar.gz for an unsigned --editor-only rebuild without Git history.')
             command.add_argument('--windows-signer', type=Path, metavar='SCRIPT', help='Optional Windows signing script. The default build is unsigned.')
             command.add_argument('--skip-build', action='store_true', help='Repackage only if an existing build stamp matches this exact source/profile/binary; otherwise fail. Not a general incremental-build switch.')
             command.epilog += '\nRelative path options resolve from your current directory; ~ is supported.'
@@ -552,6 +555,8 @@ def dist(arguments, config, env):
         parser.error('Installer packaging currently supports Windows x64; build/check/test/run work on all host platforms')
     if args.editor_only and args.toolkit_package:
         parser.error('--editor-only cannot be combined with --toolkit-package')
+    if args.source_archive and (not args.editor_only or args.windows_signer):
+        parser.error('--source-archive requires an unsigned --editor-only build')
     toolkit = None if args.editor_only else toolkit_package(config, env, args.toolkit_package)
     if toolkit and not (toolkit / 'BUILD-INFO.json').is_file() and (
             args.toolkit_package or not (ROOT.parent / 'BKPT-Toolkit/tools/build.py').is_file()):
@@ -562,6 +567,8 @@ def dist(arguments, config, env):
                '--out', output.expanduser().resolve(), '--target-dir',
                args.target_dir.expanduser().resolve() if args.target_dir else env['CARGO_TARGET_DIR'],
                '--inno-compiler', find_inno(config, env)]
+    if args.source_archive:
+        command += ['--source-archive', args.source_archive.expanduser().resolve()]
     if toolkit:
         command += ['--toolkit-dir', local_path(toolkit)]
         if not args.toolkit_package:

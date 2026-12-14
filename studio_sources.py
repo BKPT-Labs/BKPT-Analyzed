@@ -5,10 +5,12 @@ from pathlib import Path
 import argparse
 import hashlib
 import json
+import os
 import platform
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 
@@ -80,6 +82,70 @@ def release_sources(studio):
         revision = fetch_clean_main(repo, name)
         sources[key] = {'repository': 'BKPT-Labs/' + name, 'sha': revision}
     return {'sources': sources}
+
+
+def archive_sources(studio, archive):
+    """Compare an extracted source download to its Git archive without extracting it again."""
+    if archive.is_relative_to(studio):
+        raise ValueError('Keep the original source archive outside the extracted tree')
+    with archive.open('rb') as stream:
+        checksum = hashlib.file_digest(stream, 'sha256').hexdigest()
+    expected = set()
+    with tarfile.open(archive, 'r:gz') as source:
+        revision = source.pax_headers.get('comment', '')
+        if not re.fullmatch('[a-f0-9]{40}', revision):
+            raise ValueError('Expected a Studio git archive with an embedded commit ID')
+        for entry in source:
+            if entry.isdir():
+                continue
+            prefix, _, name = entry.name.partition('/')
+            path = studio / name
+            if (prefix != 'BKPT-Analyzed-Studio' or not name or path in expected
+                    or not path.resolve().is_relative_to(studio) or path.parent.resolve() != path.parent):
+                raise ValueError(f'Unexpected source archive member: {entry.name}')
+            expected.add(path)
+            if entry.issym():
+                target = (path.parent / entry.linkname).resolve()
+                if target not in (studio / 'LICENSE-GPL', studio / 'LICENSE-APACHE'):
+                    raise ValueError(f'Unexpected source archive link: {name}')
+                if path.is_symlink() and path.readlink() == Path(entry.linkname):
+                    continue
+                # Some Windows extractors materialize a full copy of each license.
+                if not path.is_file() or path.is_symlink() or path.read_bytes() != target.read_bytes():
+                    raise ValueError(f'Extract the archive with symbolic links enabled: {name}')
+            elif (not entry.isfile() or path.is_symlink() or not path.is_file()
+                  or path.read_bytes() != source.extractfile(entry).read()):
+                raise ValueError(f'Source differs from the archive: {name}')
+
+    # Cargo, Python and the packager write these files during a rebuild.
+    for directory, dirs, files in os.walk(studio):
+        parent = Path(directory)
+        for name in dirs.copy():
+            path = parent / name
+            if path.is_symlink():
+                raise ValueError(f'Unexpected directory link: {path}')
+            if name == '__pycache__' or (parent == studio and name in ('target', '.build', 'dist')):
+                dirs.remove(name)
+        for name in files:
+            path = parent / name
+            if path in expected:
+                continue
+            if path.is_symlink() or path not in (studio / 'assets/licenses.md', studio / 'build.local.win.json'):
+                raise ValueError(f'Unexpected file in extracted sources: {path}')
+    if studio / 'Cargo.lock' not in expected or studio / 'build_app.py' not in expected:
+        raise ValueError('Incomplete Studio source archive')
+    return {'sources': {'studio_ref': {'sha': revision, 'archive_sha256': checksum}}}
+
+
+def editor_sources(studio, archive=None):
+    """Unsigned editor builds need only the recipient's source tree."""
+    if archive:
+        return archive_sources(studio, archive)
+    if not (studio / '.git').exists():
+        raise ValueError('Pass --source-archive PATH to the original Studio source tar.gz')
+    if git(studio, 'status', '--porcelain', '--untracked-files=normal'):
+        raise ValueError('Commit the exact editor sources before building a candidate')
+    return {'sources': {'studio_ref': {'sha': git(studio, 'rev-parse', 'HEAD')}}}
 
 
 def verify_sources(studio, snapshot):
