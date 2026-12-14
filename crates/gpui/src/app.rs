@@ -1,3 +1,4 @@
+// BKPT modification (2026-12-04): test cached view dependencies and notifications.
 use scheduler::Instant;
 use std::{
     any::{TypeId, type_name},

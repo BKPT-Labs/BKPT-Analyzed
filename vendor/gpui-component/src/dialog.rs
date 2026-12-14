@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): adapt shadows to the GPUI inset field.
 use std::{rc::Rc, time::Duration};
 
 use gpui::{

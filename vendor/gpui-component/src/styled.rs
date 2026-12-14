@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): adapt shadows to the GPUI inset field.
 use crate::{ActiveTheme, PixelsExt as _};
 use gpui::{
     App, BoxShadow, Corners, DefiniteLength, Div, Edges, FocusHandle, Hsla, ParentElement, Pixels,

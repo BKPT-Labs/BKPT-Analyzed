@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): adapt menu and popover anchoring to GPUI.
 use std::sync::Arc;
 
 use gpui::{

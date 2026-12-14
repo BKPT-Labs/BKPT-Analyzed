@@ -1,3 +1,4 @@
+// BKPT modification (2026-11-10): adapt text rendering and timers to GPUI.
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;

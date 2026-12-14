@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): adapt shadows to the GPUI inset field.
 // From:
 // https://github.com/zed-industries/zed/blob/a8afc63a91f6b75528540dcffe73dc8ce0c92ad8/crates/gpui/examples/window_shadow.rs
 use gpui::{

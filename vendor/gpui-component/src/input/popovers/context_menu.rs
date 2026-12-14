@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): adapt menu and popover anchoring to GPUI.
 use gpui::{
     App, AppContext as _, Context, Anchor, DismissEvent, Entity, IntoElement, MouseDownEvent,
     ParentElement as _, Pixels, Point, Render, Styled, Subscription, Window, anchored, deferred,

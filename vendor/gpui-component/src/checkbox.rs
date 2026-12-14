@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-25): add debug selectors for UI tests.
 use std::{rc::Rc, time::Duration};
 
 use crate::{

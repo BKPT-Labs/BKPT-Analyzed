@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): adapt menu focus and anchoring to GPUI.
 use crate::actions::{Cancel, Confirm, SelectDown, SelectUp};
 use crate::actions::{SelectLeft, SelectRight};
 use crate::menu::menu_item::MenuItemElement;

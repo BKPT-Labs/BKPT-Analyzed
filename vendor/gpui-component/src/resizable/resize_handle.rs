@@ -1,3 +1,4 @@
+// BKPT modification (2026-11-10): use the GPUI blanket IntoElement implementation.
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{

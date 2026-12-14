@@ -1,3 +1,4 @@
+// BKPT modification (2026-11-10): use the GPUI blanket IntoElement implementation.
 //! Virtual List for render a large number of differently sized rows/columns.
 //!
 //! > NOTE: This must ensure each column width or row height.

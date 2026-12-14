@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-29): resolve shortcuts using the host OS.
 use anyhow::Result;
 use gpui::{
     App, Context, HighlightStyle, Hitbox, MouseDownEvent, Task, UnderlineStyle, Window, px,

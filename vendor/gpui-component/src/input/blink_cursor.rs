@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): use GPUI executor timers.
 use std::time::Duration;
 
 use gpui::{px, Context, Pixels, Task, };

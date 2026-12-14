@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): adapt layout to GPUI.
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use gpui::{

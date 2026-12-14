@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): load icons from the dedicated bkpt-component directory.
 use crate::{ActiveTheme, Sizable, Size};
 use gpui::{
     prelude::FluentBuilder as _, svg, AnyElement, App, AppContext, Context, Entity, Hsla,

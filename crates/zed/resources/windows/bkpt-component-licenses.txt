@@ -3,9 +3,14 @@ BKPT-Analyzed-Studio: local development candidate
 This is an independent BKPT Labs fork based on the Zed editor. It is not an
 official Zed Industries release and is not endorsed by Zed Industries.
 Copyright Zed Industries, Inc. and contributors; see retained source notices.
-BKPT modifications and artwork: Copyright 2026 BKPT Labs.
-BKPT modifications were made in 2026. Exact source revisions and build tools
-are recorded in BUILD-INFO.json. SOURCE.txt identifies the matching editor
+Original BKPT modifications and artwork: Copyright 2026 BKPT Labs.
+
+Studio is based on Zed v1.31.0 (d62d34e7670e83f6972ce583a54530bab66e8d9e).
+BKPT's 2026 changes include project setup and tasks, embedded debugging,
+trace and recording views, GPUI integration, branding and Windows packaging.
+On December 13, 2026, BKPT adapted the ViewAlyzer sources for distribution
+with Studio. BUILD-INFO.json records source revisions and build tools.
+SOURCE.txt identifies the matching editor
 source archive supplied alongside this installer.
 
 EDITOR
@@ -16,6 +21,17 @@ license texts are supplied in licenses/ and THIRD-PARTY.md. You may copy,
 modify and redistribute the GPL-covered editor under that license.
 The editor is supplied WITHOUT ANY WARRANTY, including the implied warranties
 of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE, as stated in the GPL.
+
+COMPONENTS AND ASSETS
+GPUI, Copyright 2022 - 2025 Zed Industries, Inc., and gpui-component and
+gpui-component-assets 0.5.1, Copyright 2024 - 2025 Longbridge
+<https://longbridge.com>, are covered by Apache-2.0 (licenses/LICENSE-APACHE).
+BKPT modified GPUI and gpui-component and included a subset of the icons.
+THIRD-PARTY.md includes the Lucide (ISC) and Feather (MIT) icon notices,
+the IBM Plex Sans and Lilex font licenses (SIL Open Font License 1.1),
+theme credits and dependency licenses. For Microsoft Windows Console
+ConPTY, see licenses/windows-console-LICENSE.txt and
+licenses/windows-console-NOTICE.txt.
 
 OPTIONAL BKPT TOOLKIT
 The programs under resources/bins are separate BKPT Toolkit/backend programs,
@@ -34,3 +50,29 @@ open-source client code does not grant a service subscription or endorsement.
 
 This informational notice does not require agreement to additional editor terms.
 Automatic application updates are disabled for this local candidate.
+
+ADDITIONAL LICENSE FOR THE ORIGINAL BKPT INSPECTION MESSAGE DEFINITIONS
+This grant applies to the definitions identified in
+vendor/viewalyzer/va-view-data/src/wire.rs.
+
+MIT License
+
+Copyright (c) 2026 BKPT, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

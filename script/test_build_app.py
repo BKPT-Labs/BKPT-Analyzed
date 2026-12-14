@@ -24,6 +24,41 @@ packager = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(packager)
 
 
+class RecipientNoticeTests(unittest.TestCase):
+    def test_windows_credits_retain_non_cargo_notices(self):
+        assets = ('themes/LICENSES', 'icons/LICENSES',
+                  'fonts/ibm-plex-sans/license.txt', 'fonts/lilex/OFL.txt')
+
+        def cargo_about(command, **kwargs):
+            if command[-1] == '--version':
+                return 'cargo-about 0.8.2'
+            Path(command[-1]).write_text('Dependency credits', encoding='utf-8')
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(packager, 'ROOT', Path(tmp)):
+            resources = Path(tmp) / 'crates/zed/resources/windows'
+            resources.mkdir(parents=True)
+            notice = 'bkpt-component-licenses.txt'
+            (resources / notice).write_bytes((packager.RESOURCES / notice).read_bytes())
+            for name in assets:
+                target = Path(tmp) / 'assets' / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((ROOT / 'assets' / name).read_bytes())
+            with patch.object(packager, 'RESOURCES', resources), patch.object(packager, 'run', side_effect=cargo_about):
+                credits = packager.generate_notices(['cargo']).read_text(encoding='utf-8')
+            self.assertIn((resources / notice).read_text(encoding='utf-8'), credits)
+
+        self.assertIn('Dependency credits', credits)
+        for name in assets:
+            self.assertIn((ROOT / 'assets' / name).read_text(encoding='utf-8'), credits)
+        for text in ('Longbridge', 'Lucide Icons and Contributors', 'Cole Bemis', 'The MIT License (MIT)'):
+            self.assertIn(text, credits)
+        wire = (ROOT / 'vendor/viewalyzer/va-view-data/src/wire.rs').read_text(encoding='utf-8')
+        start = wire.index('// MIT License')
+        grant = wire[start:wire.index('//!', start)]
+        self.assertIn('Permission is hereby granted', grant)
+        self.assertIn('\n'.join(line.removeprefix('//').lstrip() for line in grant.splitlines()), credits)
+
+
 class BuildTests(unittest.TestCase):
     def test_default_candidate_preserves_previous_on_failure_and_refuses_foreign_files(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(packager, 'ROOT', Path(tmp)):

@@ -1,3 +1,4 @@
+// BKPT modification (2026-11-18): adapt scrollbar rendering to GPUI.
 use std::{
     cell::Cell,
     ops::Deref,

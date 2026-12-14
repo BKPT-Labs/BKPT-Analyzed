@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): pass application context when focusing controls.
 use aho_corasick::AhoCorasick;
 use rust_i18n::t;
 use std::{ops::Range, rc::Rc};

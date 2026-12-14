@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): add debug selectors for UI tests.
 use crate::{h_flex, ActiveTheme, Disableable, StyledExt};
 use gpui::{
     prelude::FluentBuilder as _, AnyElement, App, ClickEvent, ElementId, InteractiveElement,

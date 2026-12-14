@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-29): adapt query capture iteration.
 use crate::highlighter::{HighlightTheme, LanguageRegistry};
 use crate::input::RopeExt;
 

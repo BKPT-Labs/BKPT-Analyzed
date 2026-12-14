@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): use GPUI executor timers.
 use anyhow::Result;
 use gpui::{Context, EntityInputHandler, Task, Window};
 use lsp_types::{

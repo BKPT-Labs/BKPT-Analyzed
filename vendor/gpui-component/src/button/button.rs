@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-25): adapt button styling and placement to GPUI.
 use std::rc::Rc;
 
 use crate::{

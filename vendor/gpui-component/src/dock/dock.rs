@@ -1,3 +1,4 @@
+// BKPT modification (2026-11-10): use the GPUI blanket IntoElement implementation.
 //! Dock is a fixed container that places at left, bottom, right of the Windows.
 
 use std::{ops::Deref, sync::Arc};

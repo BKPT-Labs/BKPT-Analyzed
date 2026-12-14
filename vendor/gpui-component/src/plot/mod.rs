@@ -1,3 +1,4 @@
+// BKPT modification (2026-11-18): implement GPUI elements for plots locally.
 mod axis;
 mod grid;
 pub mod label;

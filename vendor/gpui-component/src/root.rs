@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): scope component overlays to the host window.
 use crate::{
     ActiveTheme, Placement,
     dialog::Dialog,

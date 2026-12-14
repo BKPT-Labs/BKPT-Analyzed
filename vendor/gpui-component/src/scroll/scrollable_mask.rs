@@ -1,3 +1,4 @@
+// BKPT modification (2026-11-10): use the GPUI blanket IntoElement implementation.
 use gpui::{
     px, relative, App, Axis, BorderStyle, Bounds, ContentMask, Corners, Edges, Element, ElementId,
     GlobalElementId, Hitbox, Hsla, IntoElement, IsZero as _, LayoutId, PaintQuad, Pixels, Point,

@@ -302,11 +302,13 @@ impl DebugWorkspace {
                             PanelKind::PcSampling,
                             PanelKind::HardwareTrace,
                             PanelKind::Traces,
-                            PanelKind::Instruments,
                             PanelKind::Events,
                         ],
                     ),
-                    ("experimental", "Experimental", vec![PanelKind::CodeImpact, PanelKind::CapabilityGraph]),
+                    (
+                        "experimental", "Experimental",
+                        vec![PanelKind::CodeImpact, PanelKind::CapabilityGraph, PanelKind::Instruments],
+                    ),
                 ] {
                     let viewalyzer = name == "ViewAlyzer";
                     if viewalyzer && !owner.upgrade().is_some_and(|w| w.read(cx).transport_tools.is_some()) { continue; }
@@ -516,6 +518,46 @@ mod tests {
                 .child(div().flex_1().min_w_0().h_full().child(self.0.clone()))
                 .child(div().w(px(200.)).h_full().child(dock))
         }
+    }
+
+    #[gpui::test]
+    fn instruments_follows_the_experimental_section(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let workspace = cx.new(|_| DebugWorkspace::new());
+        let window = cx.add_window({
+            let workspace = workspace.clone();
+            move |_, _| LayoutToolbar(workspace)
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let bounds = |visual: &mut gpui::VisualTestContext, selector| {
+            visual.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                window.debug_element_bounds(selector)
+            })
+        };
+        let views = bounds(&mut visual, "debug-layout-trigger").unwrap();
+        visual.simulate_click(views.center(), Default::default());
+        assert!(bounds(&mut visual, "views-section-experimental").is_some());
+        assert!(bounds(&mut visual, "view-choice-Instruments").is_none());
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_host_view_factory(PanelKind::Instruments, |_, _| unreachable!(), cx);
+        });
+        let trace = bounds(&mut visual, "views-section-trace").unwrap();
+        visual.simulate_click(trace.center(), Default::default());
+        let experimental = bounds(&mut visual, "views-section-experimental").unwrap();
+        let instruments = bounds(&mut visual, "view-choice-Instruments").unwrap();
+        assert!(instruments.origin.y > experimental.origin.y);
+        visual.simulate_click(experimental.center(), Default::default());
+        assert!(bounds(&mut visual, "views-section-experimental").is_some());
+        assert!(bounds(&mut visual, "view-choice-Instruments").is_none());
+        let trace = bounds(&mut visual, "views-section-trace").unwrap();
+        visual.simulate_click(trace.center(), Default::default());
+        visual.update(|_, cx| {
+            assert!(!DebugWorkspace::section_collapsed("trace", cx));
+            assert!(DebugWorkspace::section_collapsed("experimental", cx));
+        });
+        assert!(bounds(&mut visual, "view-choice-Instruments").is_none());
     }
 
     #[gpui::test]

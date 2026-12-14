@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): read color from the current text style.
 use std::ops::Range;
 
 use crate::{h_flex, ActiveTheme, AxisExt, StyledExt};

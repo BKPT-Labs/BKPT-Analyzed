@@ -1,3 +1,4 @@
+// BKPT modification (2026-11-18): adapt drawing paths to GPUI.
 // @reference: https://d3js.org/d3-shape/arc
 
 use std::{f32::consts::PI, fmt::Debug};

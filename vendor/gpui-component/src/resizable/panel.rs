@@ -1,3 +1,4 @@
+// BKPT modification (2026-11-10): adapt layout to GPUI.
 use std::{
     ops::{Deref, Range},
     rc::Rc,

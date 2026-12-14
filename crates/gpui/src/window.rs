@@ -1,3 +1,4 @@
+// BKPT modification (2026-12-04): expose window-local test input and element bounds.
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]

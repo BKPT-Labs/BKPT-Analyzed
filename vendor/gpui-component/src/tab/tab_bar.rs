@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): adapt menu and popover anchoring to GPUI.
 use gpui::{
     div, prelude::FluentBuilder as _, px, AnyElement, App, Anchor, Div, Edges, ElementId,
     InteractiveElement, IntoElement, ParentElement, Pixels, RenderOnce, ScrollHandle, Stateful,

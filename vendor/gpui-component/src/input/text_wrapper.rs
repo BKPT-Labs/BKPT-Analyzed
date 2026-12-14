@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): adapt line wrapping to GPUI.
 use std::ops::Range;
 
 use gpui::{App, Font, LineFragment, Pixels, Point, ShapedLine, Size, Window, point, px, size};

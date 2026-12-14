@@ -1,3 +1,4 @@
+// BKPT modification (2026-11-10): adapt menu and popover anchoring to GPUI.
 use std::{cell::RefCell, rc::Rc};
 
 use gpui::{

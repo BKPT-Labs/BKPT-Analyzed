@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): pass application context when focusing controls.
 use std::rc::Rc;
 
 use chrono::NaiveDate;

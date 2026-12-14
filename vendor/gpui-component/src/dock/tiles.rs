@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): update resize handle terminology in a comment.
 use std::{
     any::Any,
     fmt::{Debug, Formatter},

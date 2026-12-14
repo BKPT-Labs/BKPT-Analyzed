@@ -1,3 +1,4 @@
+// BKPT modification (2026-11-18): adapt drawing paths to GPUI.
 use gpui::{
     Bounds, Context, EntityInputHandler as _, Hsla, Path, PathBuilder, Pixels, SharedString,
     TextRun, TextStyle, Window, point, px,

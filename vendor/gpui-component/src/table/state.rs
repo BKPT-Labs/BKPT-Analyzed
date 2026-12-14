@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): adapt layout to GPUI.
 use std::{ops::Range, rc::Rc, time::Duration};
 
 use crate::{

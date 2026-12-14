@@ -1,3 +1,4 @@
+// BKPT modification (2026-11-10): use the GPUI blanket IntoElement implementation.
 use std::{ops::Range, rc::Rc};
 
 use gpui::{

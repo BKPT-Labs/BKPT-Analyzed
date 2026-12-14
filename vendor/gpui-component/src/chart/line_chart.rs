@@ -1,3 +1,4 @@
+// BKPT modification (2026-11-10): use the local plot element implementation.
 use std::rc::Rc;
 
 use gpui::{px, App, Bounds, Hsla, Pixels, SharedString, TextAlign, Window};

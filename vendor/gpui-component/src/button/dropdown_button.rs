@@ -1,3 +1,4 @@
+// BKPT modification (2026-10-20): adapt button styling and placement to GPUI.
 use gpui::{
     div, prelude::FluentBuilder, App, Context, Anchor, Corners, Edges, ElementId,
     InteractiveElement as _, IntoElement, ParentElement, RenderOnce, StyleRefinement, Styled,
