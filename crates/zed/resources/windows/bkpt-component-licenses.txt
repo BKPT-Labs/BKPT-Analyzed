@@ -1,17 +1,17 @@
 BKPT-Analyzed-Studio: local development candidate
 
-This is an independent BKPT Labs fork based on the Zed editor. It is not an
-official Zed Industries release and is not endorsed by Zed Industries.
-Copyright Zed Industries, Inc. and contributors; see retained source notices.
-Original BKPT modifications and artwork: Copyright 2026 BKPT Labs.
+BKPT, Inc. maintains this independent fork of the Zed editor. Zed Industries
+does not publish or endorse this release.
+Copyright Zed Industries, Inc. and contributors. See retained source notices.
+Original BKPT modifications and artwork are copyright 2026 BKPT, Inc.
 
 Studio is based on Zed v1.31.0 (d62d34e7670e83f6972ce583a54530bab66e8d9e).
 BKPT's 2026 changes include project setup and tasks, embedded debugging,
 trace and recording views, GPUI integration, branding and Windows packaging.
 On December 13, 2026, BKPT adapted the ViewAlyzer sources for distribution
 with Studio. BUILD-INFO.json records source revisions and build tools.
-SOURCE.txt identifies the matching editor
-source archive supplied alongside this installer.
+SOURCE.txt identifies the matching editor source archive supplied alongside
+this distribution.
 
 EDITOR
 The editor and BKPT frontend/client additions are licensed under

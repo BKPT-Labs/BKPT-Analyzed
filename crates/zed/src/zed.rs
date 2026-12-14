@@ -1624,12 +1624,12 @@ fn open_about_window(cx: &mut App) {
                             .child(img(self.app_icon.clone()).size_16().flex_none())
                             .child(Headline::new(self.message.clone()))
                             .child(
-                                Label::new("Independent fork of Zed by BKPT Labs")
+                                Label::new("Independent fork of Zed by BKPT, Inc.")
                                     .size(LabelSize::Small),
                             )
                             .child(
                                 Label::new(
-                                    "GPLv3; no warranty. See Help > View Dependency Licenses.",
+                                    "GPLv3 or later. No warranty. See Help > View Dependency Licenses.",
                                 )
                                 .size(LabelSize::Small),
                             )

@@ -4,7 +4,9 @@
 AppId={{7119D1A8-CB27-438F-907D-9BE2E1BD1819}
 AppName=BKPT-Analyzed-Studio Local Candidate
 AppVersion={#Version}
-AppPublisher=BKPT Labs
+AppPublisher=BKPT, Inc.
+VersionInfoCompany=BKPT, Inc.
+VersionInfoCopyright=Copyright 2022-2025 Zed Industries, Inc. and contributors. BKPT changes copyright 2026 BKPT, Inc.
 AppPublisherURL=https://bkptlabs.com/
 DefaultDirName={localappdata}\Programs\BKPT-Analyzed-Studio-Candidate
 DefaultGroupName=BKPT-Analyzed-Studio Local Candidate
