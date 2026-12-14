@@ -1828,6 +1828,7 @@ impl Thread {
         let settings = AgentSettings::get_global(cx);
         let profile_id = db_thread
             .profile
+            .map(|profile| profile.current(&settings.profiles))
             .unwrap_or_else(|| settings.default_profile.clone());
 
         let saved_selection = db_thread.model.map(|model| SelectedModel {
@@ -2536,6 +2537,11 @@ impl Thread {
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        // Starting a new turn also calls cancel to flush idle state. That is not
+        // an interruption and must not revoke capabilities retained between turns.
+        if self.running_turn.is_some() {
+            cx.emit(CancellationStarted);
+        }
         for subagent in self.running_subagents.drain(..) {
             if let Some(subagent) = subagent.upgrade() {
                 subagent
@@ -2563,7 +2569,7 @@ impl Thread {
         })
     }
 
-    pub(crate) fn request_cancel(&mut self, cx: &mut Context<Self>) -> Task<()> {
+    pub fn request_cancel(&mut self, cx: &mut Context<Self>) -> Task<()> {
         // A native session can own work before there is a model turn to cancel.
         cx.emit(CancellationRequested);
         self.cancel(cx)
@@ -5517,6 +5523,10 @@ impl EventEmitter<TokenUsageUpdated> for Thread {}
 
 pub(crate) struct CancellationRequested;
 
+pub struct CancellationStarted;
+
+impl EventEmitter<CancellationStarted> for Thread {}
+
 impl EventEmitter<CancellationRequested> for Thread {}
 
 pub struct TitleUpdated;
@@ -6157,6 +6167,30 @@ impl ToolCallEventStream {
             ToolCallEventStreamReceiver(events_rx),
             cancellation_tx,
         )
+    }
+
+    /// A stream for running a tool outside a native [`Thread`]: the caller
+    /// consumes the returned events and sends `true` to cancel the call.
+    pub fn detached(
+        tool_call_id: acp_v2::ToolCallId,
+        fs: Option<Arc<dyn Fs>>,
+    ) -> (
+        Self,
+        mpsc::UnboundedReceiver<Result<ThreadEvent>>,
+        watch::Sender<bool>,
+    ) {
+        let (events_tx, events_rx) = mpsc::unbounded::<Result<ThreadEvent>>();
+        let (cancellation_tx, cancellation_rx) = watch::channel(false);
+        let stream = ToolCallEventStream::new(
+            tool_call_id.0.clone().into(),
+            tool_call_id,
+            ThreadEventStream::new(events_tx),
+            fs,
+            cancellation_rx,
+            Rc::new(RefCell::new(ThreadSandboxGrants::default())),
+            None,
+        );
+        (stream, events_rx, cancellation_tx)
     }
 
     /// Signal cancellation for this event stream. Only available in tests.
@@ -8529,6 +8563,52 @@ mod tests {
                 assert!(matches!(&*thread.messages[1], Message::Agent(_)));
             });
         });
+    }
+
+    #[gpui::test]
+    async fn test_idle_turn_setup_does_not_emit_cancellation(cx: &mut TestAppContext) {
+        let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
+        let cancellations = Rc::new(std::cell::Cell::new(0));
+        let _subscription = cx.update(|cx| {
+            thread.update(cx, |thread, cx| {
+                thread.set_model(fake.model("fake"), cx);
+                thread
+                    .messages
+                    .push(user_text_message(ClientUserMessageId::new(), "hello"));
+            });
+            let cancellations = cancellations.clone();
+            cx.subscribe(&thread, move |_, _: &CancellationStarted, _| {
+                cancellations.set(cancellations.get() + 1);
+            })
+        });
+
+        thread.update(cx, |thread, cx| thread.cancel(cx)).await;
+        cx.run_until_parked();
+        assert_eq!(cancellations.get(), 0);
+
+        let _events = thread
+            .update(cx, |thread, cx| thread.run_turn(cx))
+            .expect("new turn starts");
+        cx.run_until_parked();
+        assert_eq!(fake.pending_completions().len(), 1);
+        assert_eq!(
+            cancellations.get(), 0,
+            "a new prompt retains its debugger grant"
+        );
+
+        thread.update(cx, |thread, cx| thread.cancel(cx)).await;
+        cx.run_until_parked();
+        assert_eq!(
+            cancellations.get(), 1,
+            "an active turn cancellation revokes its grant"
+        );
+
+        thread.update(cx, |thread, cx| thread.cancel(cx)).await;
+        cx.run_until_parked();
+        assert_eq!(
+            cancellations.get(), 1,
+            "idle cleanup is not another interruption"
+        );
     }
 
     /// Cancelling an in-flight manual compaction must not leave the zero-content

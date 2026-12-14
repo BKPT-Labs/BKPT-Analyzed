@@ -346,7 +346,7 @@ jobs:
         GITHUB_APP_KEY: ${{ secrets.ZED_ZIPPY_APP_PRIVATE_KEY }}
       continue-on-error: true
     - name: run_bundling::upload_artifact
-      if: always()
+      if: ${{ false }}
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: compliance-report-${{ github.ref_name }}.md
@@ -357,10 +357,10 @@ jobs:
       run: |
         if [ "$COMPLIANCE_OUTCOME" == "success" ]; then
             STATUS="✅ Compliance check passed for $COMPLIANCE_TAG"
-            MESSAGE=$(printf "%s\n\nReport: %s" "$STATUS" "$ARTIFACT_URL")
+            MESSAGE=$(printf "%s\n\nRun: %s" "$STATUS" "$RUN_URL")
         else
             STATUS="❌ Preliminary compliance check failed (but this can still be fixed while the builds are running!) for $COMPLIANCE_TAG"
-            MESSAGE=$(printf "%s\n\nReport: %s\nPRs needing review: %s" "$STATUS" "$ARTIFACT_URL" "https://github.com/zed-industries/zed/pulls?q=is%3Apr+is%3Aclosed+label%3A%22PR+state%3Aneeds+review%22")
+            MESSAGE=$(printf "%s\n\nRun: %s\nPRs needing review: %s" "$STATUS" "$RUN_URL" "https://github.com/zed-industries/zed/pulls?q=is%3Apr+is%3Aclosed+label%3A%22PR+state%3Aneeds+review%22")
         fi
 
         curl -X POST -H 'Content-type: application/json' \
@@ -370,7 +370,7 @@ jobs:
         SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_WORKFLOW_FAILURES }}
         COMPLIANCE_OUTCOME: ${{ steps.run-compliance-check.outcome }}
         COMPLIANCE_TAG: ${{ github.ref_name }}
-        ARTIFACT_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     outputs:
       outcome: ${{ steps.run-compliance-check.outputs.outcome }}
     timeout-minutes: 60
@@ -408,12 +408,14 @@ jobs:
     - name: ./script/bundle-linux --require-sentry
       run: ./script/bundle-linux --require-sentry
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: zed-linux-aarch64.tar.gz
         path: target/release/zed-linux-aarch64.tar.gz
         if-no-files-found: error
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: zed-remote-server-linux-aarch64.gz
@@ -454,12 +456,14 @@ jobs:
     - name: ./script/bundle-linux --require-sentry
       run: ./script/bundle-linux --require-sentry
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: zed-linux-x86_64.tar.gz
         path: target/release/zed-linux-x86_64.tar.gz
         if-no-files-found: error
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: zed-remote-server-linux-x86_64.gz
@@ -495,6 +499,7 @@ jobs:
         chmod 755 bwrap-linux-aarch64
         gzip -f --stdout --best bwrap-linux-aarch64 > bwrap-linux-aarch64.gz
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: bwrap-linux-aarch64.gz
@@ -530,6 +535,7 @@ jobs:
         chmod 755 bwrap-linux-x86_64
         gzip -f --stdout --best bwrap-linux-x86_64 > bwrap-linux-x86_64.gz
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: bwrap-linux-x86_64.gz
@@ -587,12 +593,14 @@ jobs:
     - name: run_bundling::bundle_mac::bundle_mac
       run: ./script/bundle-mac aarch64-apple-darwin
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: Zed-aarch64.dmg
         path: target/aarch64-apple-darwin/release/Zed-aarch64.dmg
         if-no-files-found: error
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: zed-remote-server-macos-aarch64.gz
@@ -650,12 +658,14 @@ jobs:
     - name: run_bundling::bundle_mac::bundle_mac
       run: ./script/bundle-mac x86_64-apple-darwin
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: Zed-x86_64.dmg
         path: target/x86_64-apple-darwin/release/Zed-x86_64.dmg
         if-no-files-found: error
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: zed-remote-server-macos-x86_64.gz
@@ -698,12 +708,14 @@ jobs:
       shell: pwsh
       working-directory: ${{ env.ZED_WORKSPACE }}
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: Zed-aarch64.exe
         path: target/Zed-aarch64.exe
         if-no-files-found: error
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: zed-remote-server-windows-aarch64.zip
@@ -746,12 +758,14 @@ jobs:
       shell: pwsh
       working-directory: ${{ env.ZED_WORKSPACE }}
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: Zed-x86_64.exe
         path: target/Zed-x86_64.exe
         if-no-files-found: error
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: zed-remote-server-windows-x86_64.zip
@@ -851,7 +865,7 @@ jobs:
         GITHUB_APP_ID: ${{ secrets.ZED_ZIPPY_APP_ID }}
         GITHUB_APP_KEY: ${{ secrets.ZED_ZIPPY_APP_PRIVATE_KEY }}
     - name: run_bundling::upload_artifact
-      if: always()
+      if: ${{ false }}
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: compliance-report-${{ github.ref_name }}.md
@@ -863,10 +877,10 @@ jobs:
       run: |
         if [ "$COMPLIANCE_OUTCOME" == "success" ]; then
             STATUS="✅ Compliance check passed for $COMPLIANCE_TAG"
-            MESSAGE=$(printf "%s\n\nReport: %s" "$STATUS" "$ARTIFACT_URL")
+            MESSAGE=$(printf "%s\n\nRun: %s" "$STATUS" "$RUN_URL")
         else
             STATUS="❌ Compliance check failed for $COMPLIANCE_TAG"
-            MESSAGE=$(printf "%s\n\nReport: %s\nPRs needing review: %s" "$STATUS" "$ARTIFACT_URL" "https://github.com/zed-industries/zed/pulls?q=is%3Apr+is%3Aclosed+label%3A%22PR+state%3Aneeds+review%22")
+            MESSAGE=$(printf "%s\n\nRun: %s\nPRs needing review: %s" "$STATUS" "$RUN_URL" "https://github.com/zed-industries/zed/pulls?q=is%3Apr+is%3Aclosed+label%3A%22PR+state%3Aneeds+review%22")
         fi
 
         curl -X POST -H 'Content-type: application/json' \
@@ -876,7 +890,7 @@ jobs:
         SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_WORKFLOW_FAILURES }}
         COMPLIANCE_OUTCOME: ${{ steps.run-compliance-check.outcome }}
         COMPLIANCE_TAG: ${{ github.ref_name }}
-        ARTIFACT_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
   auto_release_preview:
     needs:
     - validate_release_assets

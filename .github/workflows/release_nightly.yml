@@ -133,12 +133,14 @@ jobs:
     - name: ./script/bundle-linux --require-sentry
       run: ./script/bundle-linux --require-sentry
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: zed-linux-aarch64.tar.gz
         path: target/release/zed-linux-aarch64.tar.gz
         if-no-files-found: error
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: zed-remote-server-linux-aarch64.gz
@@ -183,12 +185,14 @@ jobs:
     - name: ./script/bundle-linux --require-sentry
       run: ./script/bundle-linux --require-sentry
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: zed-linux-x86_64.tar.gz
         path: target/release/zed-linux-x86_64.tar.gz
         if-no-files-found: error
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: zed-remote-server-linux-x86_64.gz
@@ -222,6 +226,7 @@ jobs:
         chmod 755 bwrap-linux-aarch64
         gzip -f --stdout --best bwrap-linux-aarch64 > bwrap-linux-aarch64.gz
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: bwrap-linux-aarch64.gz
@@ -255,6 +260,7 @@ jobs:
         chmod 755 bwrap-linux-x86_64
         gzip -f --stdout --best bwrap-linux-x86_64 > bwrap-linux-x86_64.gz
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: bwrap-linux-x86_64.gz
@@ -316,12 +322,14 @@ jobs:
     - name: run_bundling::bundle_mac::bundle_mac
       run: ./script/bundle-mac aarch64-apple-darwin
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: Zed-aarch64.dmg
         path: target/aarch64-apple-darwin/release/Zed-aarch64.dmg
         if-no-files-found: error
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: zed-remote-server-macos-aarch64.gz
@@ -383,12 +391,14 @@ jobs:
     - name: run_bundling::bundle_mac::bundle_mac
       run: ./script/bundle-mac x86_64-apple-darwin
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: Zed-x86_64.dmg
         path: target/x86_64-apple-darwin/release/Zed-x86_64.dmg
         if-no-files-found: error
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: zed-remote-server-macos-x86_64.gz
@@ -437,12 +447,14 @@ jobs:
       shell: pwsh
       working-directory: ${{ env.ZED_WORKSPACE }}
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: Zed-aarch64.exe
         path: target/Zed-aarch64.exe
         if-no-files-found: error
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: zed-remote-server-windows-aarch64.zip
@@ -491,12 +503,14 @@ jobs:
       shell: pwsh
       working-directory: ${{ env.ZED_WORKSPACE }}
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: Zed-x86_64.exe
         path: target/Zed-x86_64.exe
         if-no-files-found: error
     - name: run_bundling::upload_artifact
+      if: github.workflow != 'run_bundling'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: zed-remote-server-windows-x86_64.zip

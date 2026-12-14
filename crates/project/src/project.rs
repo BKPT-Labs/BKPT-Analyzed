@@ -4262,6 +4262,29 @@ impl Project {
         })
     }
 
+    pub fn set_language_server_options_overlay(
+        &mut self,
+        worktree: WorktreeId,
+        server: LanguageServerName,
+        owner: gpui::EntityId,
+        overlay: Option<crate::manifest_tree::LanguageServerOptionsOverlay>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if overlay.is_some() {
+            anyhow::ensure!(
+                self.is_local() && !self.is_shared(),
+                "Build-specific language server defaults require an unshared local project"
+            );
+            anyhow::ensure!(
+                self.worktree_for_id(worktree, cx).is_some(),
+                "The indexing worktree is no longer open"
+            );
+        }
+        self.lsp_store.update(cx, |store, cx| {
+            store.set_language_server_options_overlay(worktree, server, owner, overlay, cx)
+        })
+    }
+
     pub fn restart_language_servers_for_buffers(
         &mut self,
         buffers: Vec<Entity<Buffer>>,

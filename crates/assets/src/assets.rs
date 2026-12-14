@@ -25,6 +25,9 @@ util::fs_embed! {
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if path.starts_with(va_presentation::assets::PREFIX) {
+            return va_presentation::assets::Assets.load(path);
+        }
         Self::get(path)
             .map(|f| Some(f.data))
             .with_context(|| format!("loading asset at path {path:?}"))

@@ -40,6 +40,36 @@ pub fn force_backtrace() {
     }));
 }
 
+/// Writes a panic to the log file before the hook installed so far runs. A
+/// windowed app has no stderr, so without this a panic leaves no trace when
+/// no crash handler is installed.
+pub fn log_panics() {
+    const WRITER: &str = "panic-log";
+    let old_hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        // A panic of the writer itself is not logged: that would start a writer per failure.
+        if thread::current().name() == Some(WRITER) {
+            return old_hook(info);
+        }
+        let message = format!(
+            "thread '{}' panicked: {info}\n{}",
+            thread::current().name().unwrap_or("<unnamed>"),
+            std::backtrace::Backtrace::force_capture()
+        );
+        let (done, logged) = std::sync::mpsc::channel();
+        let writer = thread::Builder::new().name(WRITER.into()).spawn(move || {
+            log::error!("{message}");
+            log::logger().flush();
+            done.send(()).ok();
+        });
+        if writer.is_ok() {
+            // A panic raised inside the logger still holds its lock: the wait is bounded.
+            logged.recv_timeout(Duration::from_secs(2)).ok();
+        }
+        old_hook(info);
+    }));
+}
+
 /// Install crash signal handlers and spawn the crash-handler subprocess.
 ///
 /// All work happens lazily in the returned future, so it runs on whichever
@@ -914,6 +944,19 @@ mod tests {
                 serde_json::to_vec(&message).expect("failed to serialize a crash server message");
             self.on_message(0, message);
         }
+    }
+
+    #[test]
+    fn a_logged_panic_still_reaches_the_previous_hook() {
+        static REACHED: AtomicBool = AtomicBool::new(false);
+        let before = panic::take_hook();
+        panic::set_hook(Box::new(|_| REACHED.store(true, Ordering::SeqCst)));
+        log_panics();
+        let outcome = panic::catch_unwind(|| panic!("raised by this test"));
+        drop(panic::take_hook());
+        panic::set_hook(before);
+        assert!(outcome.is_err());
+        assert!(REACHED.load(Ordering::SeqCst), "the hook installed earlier runs after the log write");
     }
 
     fn test_crash_server() -> CrashServer {

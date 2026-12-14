@@ -1536,18 +1536,8 @@ fn initialize_pane(
 }
 
 fn open_about_window(cx: &mut App) {
-    fn about_window_icon(release_channel: ReleaseChannel) -> Arc<Image> {
-        let bytes = match release_channel {
-            ReleaseChannel::Dev => include_bytes!("../resources/app-icon-dev.png").as_slice(),
-            ReleaseChannel::Nightly => {
-                include_bytes!("../resources/app-icon-nightly.png").as_slice()
-            }
-            ReleaseChannel::Preview => {
-                include_bytes!("../resources/app-icon-preview.png").as_slice()
-            }
-            ReleaseChannel::Stable => include_bytes!("../resources/app-icon.png").as_slice(),
-        };
-
+    fn about_window_icon() -> Arc<Image> {
+        let bytes = include_bytes!("../resources/bkpt-app-icon.png");
         Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
     }
 
@@ -1583,7 +1573,7 @@ fn open_about_window(cx: &mut App) {
                 focus_handle: cx.focus_handle(),
                 ok_entry: NavigableEntry::focusable(cx),
                 copy_entry: NavigableEntry::focusable(cx),
-                app_icon: about_window_icon(release_channel),
+                app_icon: about_window_icon(),
                 message,
                 commit,
                 full_version,
@@ -1633,6 +1623,16 @@ fn open_about_window(cx: &mut App) {
                             .items_center()
                             .child(img(self.app_icon.clone()).size_16().flex_none())
                             .child(Headline::new(self.message.clone()))
+                            .child(
+                                Label::new("Independent fork of Zed by BKPT Labs")
+                                    .size(LabelSize::Small),
+                            )
+                            .child(
+                                Label::new(
+                                    "GPLv3; no warranty. See Help > View Dependency Licenses.",
+                                )
+                                .size(LabelSize::Small),
+                            )
                             .when_some(self.commit.clone(), |this, commit| {
                                 this.child(
                                     Label::new("Commit")
@@ -1720,15 +1720,15 @@ fn open_about_window(cx: &mut App) {
     }
 
     let window_size = Size {
-        width: px(440.),
-        height: px(300.),
+        width: px(540.),
+        height: px(360.),
     };
     let display_id = cx.active_display().map(|display| display.id());
 
     cx.open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
-                title: Some("About Zed".into()),
+                title: Some("About BKPT-Analyzed-Studio".into()),
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(12.), px(12.))),
             }),
@@ -2389,6 +2389,7 @@ pub fn load_default_keymap(cx: &mut App) {
         )
         .unwrap(),
     );
+    bkpt_host::bind_widget_keys(cx);
 }
 
 /// Namespaces of actions that are part of an AI feature. When the user opts out
@@ -2532,9 +2533,25 @@ fn open_worktree_setup_tasks_file(
     "hooks": ["create_worktree"]
   }"#;
 
+    // Keep editing an existing hook file instead of installing a second hook.
+    let task_path = workspace.project().read(cx).visible_worktrees(cx)
+        .find_map(|tree| {
+            let tree = tree.read(cx);
+            tree.root_entry()?.is_dir().then(|| {
+                let legacy = paths::local_zed_tasks_file_relative_path();
+                if tree.entry_for_path(legacy).is_some()
+                    && tree.entry_for_path(local_tasks_file_relative_path()).is_none()
+                {
+                    legacy
+                } else {
+                    local_tasks_file_relative_path()
+                }
+            })
+        })
+        .unwrap_or_else(local_tasks_file_relative_path);
     let Some(open_task) = open_local_file(
         workspace,
-        local_tasks_file_relative_path(),
+        task_path,
         settings::initial_worktree_setup_tasks_content(),
         window,
         cx,
@@ -6258,6 +6275,7 @@ mod tests {
                 "assistant",
                 "assistant2",
                 "auto_update",
+                "bkpt",
                 "branch_picker",
                 "bedrock",
                 "branches",
@@ -6277,6 +6295,7 @@ mod tests {
                 "debugger",
                 "dev",
                 "diagnostics",
+                "dock",
                 "edit_prediction",
                 "editor",
                 "encoding_selector",
@@ -6291,6 +6310,7 @@ mod tests {
                 "icon_theme_selector",
                 "image_viewer",
                 "inline_assistant",
+                "input",
                 "journal",
                 "keymap_editor",
                 "keystroke_input",
@@ -6304,6 +6324,7 @@ mod tests {
                 "multi_workspace",
                 "new_process_modal",
                 "notebook",
+                "number_input",
                 "onboarding",
                 "outline",
                 "outline_panel",
@@ -6316,7 +6337,7 @@ mod tests {
                 "projects",
                 "recent_projects",
                 "remote_debug",
-                "repl",
+                "root",
                 "search",
                 "settings_editor",
                 "settings_profile_selector",
@@ -6325,6 +6346,7 @@ mod tests {
                 "stash_picker",
                 "svg",
                 "syntax_tree_view",
+                "table",
                 "tab_switcher",
                 "tabular_data",
                 "task",
@@ -6333,8 +6355,10 @@ mod tests {
                 "text_finder",
                 "theme",
                 "theme_selector",
+                "tiles",
                 "toast",
                 "toolchain",
+                "ui",
                 "variable_list",
                 "vim",
                 "which_key",
@@ -6474,6 +6498,25 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_bundled_embedded_language_server_defaults(cx: &mut App) {
+        use language::language_settings::AllLanguageSettings;
+        let mut store = SettingsStore::new(cx, &settings::default_settings());
+        store.register_setting::<AllLanguageSettings>();
+        let enabled = |store: &SettingsStore, name: &'static str, cx: &App| {
+            store.get::<AllLanguageSettings>(None).language(None, Some(&name.into()), cx).enable_language_server
+        };
+        for name in ["Go", "Go Mod", "Go Work", "CSS", "HTML", "JavaScript", "JSDoc", "TypeScript", "TSX"] {
+            assert!(!enabled(&store, name, cx), "{name} should be opt-in");
+        }
+        for name in ["C", "C++", "Rust", "Python", "JSON", "YAML", "Shell Script"] {
+            assert!(enabled(&store, name, cx), "{name} should be enabled");
+        }
+        store.set_user_settings(r#"{"languages":{"Go":{"enable_language_server":true}}}"#, cx).unwrap();
+        assert!(enabled(&store, "Go", cx));
+        assert!(!enabled(&store, "TypeScript", cx));
+    }
+
+    #[gpui::test]
     async fn test_bundled_languages(cx: &mut TestAppContext) {
         let fs = fs::FakeFs::new(cx.background_executor.clone());
         env_logger::builder().is_test(true).try_init().ok();
@@ -6569,8 +6612,6 @@ mod tests {
                 cx,
             );
 
-            repl::init(app_state.fs.clone(), cx);
-            repl::notebook::init(cx);
             tasks_ui::init(cx);
             project::debugger::breakpoint_store::BreakpointStore::init(
                 &app_state.client.clone().into(),

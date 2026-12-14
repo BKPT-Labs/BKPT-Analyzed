@@ -1,0 +1,58 @@
+name: BKPT bootstrap
+
+on:
+  # Disabled in repository settings. If explicitly re-enabled, run manually
+  # on BKPT-owned runners only; pushes and PR updates must not start Zed CI.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bkpt-bootstrap-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  toolkit-client:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux
+            runner: [self-hosted, Linux, X64]
+          - platform: macOS
+            runner: [self-hosted, macOS, ARM64]
+          - platform: Windows
+            runner: [self-hosted, Windows, X64]
+    name: Toolkit client (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: '4'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - name: Install the pinned compiler
+        run: rustup toolchain install --profile minimal --component rustfmt
+      - name: Check formatting
+        run: cargo fmt -p bkpt_host -p bkpt_toolkit_client -p bkpt_build -p bkpt_process --check
+      - name: Enforce the engine boundary
+        shell: bash
+        run: cargo metadata --locked --no-deps --format-version 1 | python script/check-bkpt-boundary.py
+      - name: Test the reused debugger and external Toolkit client
+        run: cargo test --locked -p bkpt_toolkit_client -p bkpt-client -p bkpt-protocol -p bkpt-debug-model -p bkpt-debug-runtime -p bkpt_process -p bkpt_build --features bkpt_toolkit_client/test-support,bkpt_build/test-support
+
+  windows-application:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - name: Allow long source paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - name: Install the pinned compiler
+        run: rustup toolchain install --profile minimal
+      - name: Check the application and native BKPT host
+        run: cargo check --locked -p zed --bin bkpt-analyzed-studio --features bkpt-automation

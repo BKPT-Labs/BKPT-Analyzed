@@ -1,0 +1,22 @@
+# Index BKPT code and its native editor/workspace integration boundary.
+# Broader upstream internals remain available through ordinary source navigation.
+/*
+!/crates/
+/crates/*
+!/crates/bkpt_*/
+!/crates/va_gpui_kit/
+!/crates/zed/
+!/crates/editor/
+!/crates/workspace/
+!/crates/project_panel/
+!/crates/paths/
+!/crates/release_channel/
+!/crates/theme_settings/
+!/crates/audio/
+!/crates/call/
+!/crates/collab_ui/
+!/crates/title_bar/
+!/crates/settings_ui/
+!/script/
+/script/*
+!/script/*bkpt*

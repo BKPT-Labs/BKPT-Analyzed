@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Build BKPT-Analyzed-Studio. Run --help for this machine's output paths.
+
+python build_app.py build
+    Debug app for development; includes BKPT Perf controls. Executables only.
+python build_app.py build --profile release-fast
+    Optimized app that takes less time to build by skipping some final
+    optimization. "fast" means build time, not a faster app. Perf controls off.
+python build_app.py build --release
+    Full release optimization; takes longer to build. Perf controls off.
+    Still executables only: --release does not make an installer or sign them.
+python build_app.py dist
+    Windows installer + portable ZIP; unsigned, full release optimization.
+python build_app.py build --locked -p zed --bin bkpt-analyzed-studio -p cli --bin cli
+    Build the editor and CLI without staging external services.
+
+Installer commands require four clean main checkouts. They verify companion
+packages and rebuild stale inputs. build and run stage the local tools as an
+installer does, so a development build needs no Toolkit path. build/check/test/run
+support Windows, Linux and macOS. Packaging currently supports Windows x64. Use
+help COMMAND for more options.
+"""
+
+from __future__ import annotations
+
+import argparse
+import filecmp
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+
+if sys.version_info < (3, 11):
+    sys.exit(f'build_app.py needs Python 3.11 or newer; {sys.executable} is {platform.python_version()}.')
+
+import tomllib
+
+ROOT = Path(__file__).resolve().parent
+HOST = {'Windows': 'win', 'Linux': 'linux', 'Darwin': 'mac'}[platform.system()]
+TOOLCHAIN = tomllib.loads((ROOT / 'rust-toolchain.toml').read_text(encoding='utf-8'))['toolchain']['channel']
+
+
+def help_examples():
+    note = ''
+    try:
+        config = local_config()
+        env = configured_environment(config)
+        target = target_directory(config, env)
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        config = {}
+        env = configured_environment(config)
+        target = target_directory(config, env)
+        note = f'Local settings could not be read: {error}\nPaths below use defaults/environment instead.\n'
+    suffix = '.exe' if HOST == 'win' else ''
+    executable = 'bkpt-analyzed-studio' + suffix
+    build = f'''Debug app for development
+  python build_app.py build
+  Includes the BKPT Perf overlay, Timing button and performance commands.
+  App: {target / 'debug' / executable}
+
+Optimized app with a shorter build time
+  python build_app.py build --profile release-fast
+  --profile selects build settings; release-fast is their name.
+  Skips the expensive final optimization across compiled modules.
+  "fast" refers to building it, not a faster app. BKPT Perf controls are off.
+  App: {target / 'release-fast' / executable}
+
+App with full release optimization
+  python build_app.py build --release
+  Keeps the final optimization step, which takes longer to build.
+  BKPT Perf controls are off.
+  App: {target / 'release' / executable}
+
+All three commands produce executables, without packaging or signing them.
+The CLI launcher ({'cli' + suffix}) is built beside the app.
+--target-dir DIR overrides the compiler cache/output directory.
+Current paths use your environment and build.local.{HOST}.json, if present.'''
+    packages = f'''Unsigned Windows installer and portable ZIP
+  python build_app.py dist
+  Compiles with full release optimization, then packages the app and Toolkit.
+  Output folder: {ROOT / 'dist' / 'win' / 'current'}
+
+The output folder contains the installer (.exe), portable app (.zip),
+matching editor source (.tar.gz), BUILD-INFO.json and SHA256SUMS.
+Packaging verifies or builds Toolkit from clean main sources.
+Studio's Toolkit package: {toolkit_package(config, env)}
+Use --windows-signer SCRIPT to supply a signing hook.
+--out DIR overrides the installer output folder. Packaging supports Windows x64
+and never installs, launches or publishes the app.'''
+    return note + build, packages
+
+
+def argument_parser():
+    builds, packages = help_examples()
+    parser = argparse.ArgumentParser(
+        description='Build BKPT-Analyzed-Studio. Full commands and output paths are below.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='Choose what you want (run these commands from this repo):\n\n' + builds + '\n\n' + packages +
+               '\n\nBuild and open the debug app: python build_app.py run\n'
+               'Check code without creating an app: python build_app.py check\n'
+               'Run selected tests: python build_app.py test -p bkpt-debug-ui --lib\n'
+               'Check installed build tools: python build_app.py doctor\n\n'
+               'build/check/test/run support Windows, Linux and macOS.\n'
+               'Use python3 instead of python where required. No command means build.\n'
+               'More options: python build_app.py help build (or dist, run, check, test).\n'
+               'Extra Cargo arguments pass through unchanged; they can override output paths.')
+    commands = parser.add_subparsers(dest='command', title='commands')
+    descriptions = {
+        'build': 'Compile the editor and CLI. Does not package, install, sign or launch.',
+        'run': 'Compile and launch the editor. Arguments after -- go to the app.',
+        'check': 'Check Rust code without linking an executable. Faster feedback than build.',
+        'test': 'Compile and run tests. Select a package to avoid the full Zed test suite.',
+        'doctor': 'Print resolved paths and check Rust/CMake; on Windows also check packaging tools.',
+        'dist': 'Build an unsigned Windows x64 installer, portable ZIP, source archive and checksums.',
+    }
+    examples = {
+        'build': builds,
+        'run': 'python build_app.py run -- /absolute/path/to/project\n'
+               'python build_app.py run --profile release-fast -- /absolute/path/to/project\n'
+               'Cargo runs from this repo; relative app paths also resolve from this repo.',
+        'check': 'python build_app.py check\npython build_app.py check -p bkpt_host',
+        'test': 'python build_app.py test -p bkpt-debug-ui --lib\n'
+                'python build_app.py test -p bkpt_host --lib --features automation\n'
+                'Arguments after -- go to the test runner.',
+        'doctor': 'python build_app.py doctor\n'
+                  'Does not compile, install tools or launch the app.\n'
+                  'Optional local settings: build.local.{win,linux,mac}.json.\n'
+                  'Relative config paths resolve from this repo; ~ means your home directory.',
+        'dist': packages + '\n\nOther examples:\npython build_app.py dist\n'
+                'python build_app.py dist --profile release-fast\n'
+                'python build_app.py dist --editor-only\n\n'
+                'Requires a clean, committed checkout. Never installs or launches.\n'
+                'Reuses a verified current Toolkit or builds it in its existing host cache.\n'
+                'Toolkit default: .build/toolkit/<os>-<arch>, then\n'
+                '  ../BKPT-Toolkit/dist/<os>-<arch>, relative to this script.\n'
+                'Examples: win-x64, linux-x64, linux-arm64, mac-arm64.\n'
+                'Overrides: --toolkit-package, local config toolkit_package, BKPT_TOOLKIT_PACKAGE.\n'
+                'Native Linux/macOS builds are supported; dist currently packages Windows only.\n'
+                'Use --windows-signer SCRIPT to supply a signing hook.',
+    }
+    for name, description in descriptions.items():
+        command = commands.add_parser(name, help=description, description=description,
+                                      epilog='Examples / notes:\n' + examples[name],
+                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+        if name in ('build', 'run', 'check', 'test'):
+            profile = command.add_mutually_exclusive_group()
+            profile.add_argument('--release', action='store_true', help='Final optimized release; slower link, no BKPT performance controls.')
+            profile.add_argument('--profile', metavar='NAME', help='Choose build settings: dev = debug, release-fast = optimized app with less time spent building, release = full release optimization. "fast" describes build time, not app speed.')
+            command.add_argument('-p', '--package', metavar='NAME', help='Cargo package to build/check/test. Defaults: editor + CLI for build/check, editor for run, workspace defaults for test.')
+            command.add_argument('--features', metavar='FEATURES', help='Enable optional Cargo features, e.g. bkpt-automation for editor build/run.')
+            command.add_argument('--locked', action='store_true', help='Require Cargo.lock to stay unchanged.')
+            command.add_argument('-j', '--jobs', metavar='N', help='Limit parallel compiler jobs to control memory use.')
+            command.add_argument('--target-dir', metavar='DIR', help='Override the Cargo build cache. Default: CARGO_TARGET_DIR, local target_dir setting, then target/<os>-<machine>.')
+            if name == 'test':
+                command.add_argument('--lib', action='store_true', help='Run library unit tests for the selected package instead of all its test targets.')
+            command.epilog += '\nOther Cargo flags pass through. Build outputs go to the configured target directory\n(default target/<os>-<machine>), under debug/, release-fast/ or release/.\n--release selects optimization; use dist to create an installer.'
+        elif name == 'dist':
+            command.add_argument('--profile', choices=['release', 'release-fast'], default='release', help='Default release: full release optimization. release-fast: skip some final optimization to shorten build time. Neither includes BKPT Perf controls.')
+            command.add_argument('--out', type=Path, metavar='DIR', help='New/empty output directory; default dist/win/current in this repo.')
+            command.add_argument('--target-dir', type=Path, metavar='DIR', help='Cargo build cache; default CARGO_TARGET_DIR, local target_dir setting, then target/<os>-<machine>.')
+            command.add_argument('--toolkit-package', '--toolkit-dir', type=Path, metavar='DIR', help='Override automatic lookup with a complete built Toolkit package, including BUILD-INFO.json.')
+            command.add_argument('--editor-only', action='store_true', help='Explicitly omit Toolkit and its backend tools from the installer.')
+            command.add_argument('--windows-signer', type=Path, metavar='SCRIPT', help='Optional Windows signing script. The default build is unsigned.')
+            command.add_argument('--skip-build', action='store_true', help='Repackage only if an existing build stamp matches this exact source/profile/binary; otherwise fail. Not a general incremental-build switch.')
+            command.epilog += '\nRelative path options resolve from your current directory; ~ is supported.'
+    commands.add_parser('help', help='Show this overview, or help COMMAND for detailed options.').add_argument('topic', nargs='?')
+    return parser
+
+
+def toolkit_package(config, env, explicit=None):
+    if explicit is not None:
+        return Path(os.path.expandvars(str(explicit))).expanduser().resolve()
+    override = config.get('toolkit_package') or env.get('BKPT_TOOLKIT_PACKAGE')
+    if override:
+        return local_path(override)
+    machine = platform.machine().lower()
+    architecture = {'amd64': 'x64', 'x86_64': 'x64', 'aarch64': 'arm64'}.get(machine, machine)
+    package = f'{HOST}-{architecture}'
+    staged = ROOT / '.build/toolkit' / package
+    sibling = ROOT.parent / 'BKPT-Toolkit/dist' / package
+    return staged if staged.exists() else sibling
+
+
+def local_config():
+    path = ROOT / f'build.local.{HOST}.json'
+    if not path.exists():
+        return {}
+    config = json.loads(path.read_text(encoding='utf-8'))
+    unknown = set(config) - {'env', 'path', 'target_dir', 'inno_compiler', 'toolkit_package', 'firmware_bundle'}
+    if unknown:
+        raise ValueError(f'Unknown settings in {path}: {sorted(unknown)}')
+    return config
+
+
+def local_path(value):
+    path = Path(os.path.expandvars(str(value))).expanduser()
+    return (ROOT / path).resolve()
+
+
+def windows_environment(env):
+    # A developer shell or explicit portable-toolchain config can supply MSVC.
+    if env.get('VCTOOLSINSTALLDIR') and env.get('INCLUDE') and env.get('LIB'):
+        return env
+    vcvars = env.get('BKPT_VCVARS')
+    if not vcvars:
+        vswhere = Path(env.get('PROGRAMFILES(X86)', 'C:/Program Files (x86)')) / 'Microsoft Visual Studio/Installer/vswhere.exe'
+        if vswhere.is_file():
+            installation = subprocess.check_output(
+                [str(vswhere), '-latest', '-products', '*', '-version', '[17.0,18.0)',
+                 '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+                 '-property', 'installationPath'], text=True, env=env).strip()
+            if installation:
+                vcvars = str(Path(installation) / 'VC/Auxiliary/Build/vcvars64.bat')
+    if not vcvars or not Path(vcvars).is_file():
+        raise ValueError('Install VS 2022 C++ Build Tools, set BKPT_VCVARS, or configure a portable MSVC environment in build.local.win.json')
+    if any(character in vcvars for character in '"\r\n'):
+        raise ValueError('Invalid vcvars path')
+    # cmd.exe does not understand subprocess.list2cmdline's backslash-escaped quotes.
+    output = subprocess.check_output(
+        f'cmd.exe /d /s /c "call "{vcvars}" >nul && set"',
+        env=env, text=True, errors='replace')
+    for line in output.splitlines():
+        key, separator, value = line.partition('=')
+        if separator and key:
+            env[key.upper()] = value
+    return env
+
+
+def configured_environment(config):
+    env = dict(os.environ)
+    if HOST == 'win':
+        env = {key.upper(): value for key, value in env.items()}
+    overrides = config.get('env', {})
+    env.update({key.upper() if HOST == 'win' else key: str(value) for key, value in overrides.items()})
+    return env
+
+
+def target_directory(config, env):
+    return local_path(env.get('CARGO_TARGET_DIR') or config.get(
+        'target_dir', f'target/{HOST}-{platform.machine().lower()}'))
+
+
+def build_environment(config):
+    env = configured_environment(config)
+    if HOST == 'win':
+        env = windows_environment(env)
+    paths = [str(ROOT / '.build/tools'), *[str(local_path(path)) for path in config.get('path', [])],
+             str(Path.home() / '.cargo/bin')]
+    env['PATH'] = os.pathsep.join([*paths, env.get('PATH', '')])
+    env['CARGO_TARGET_DIR'] = str(target_directory(config, env))
+    env.setdefault('CARGO_NET_GIT_FETCH_WITH_CLI', 'true')
+    if HOST == 'win':
+        for variable, executable in [('CC', 'clang-cl.exe'), ('CXX', 'cl.exe'), ('GPUI_FXC_PATH', 'fxc.exe')]:
+            resolved = env.get(variable) or shutil.which(executable, path=env['PATH'])
+            if not resolved or not Path(resolved).is_file():
+                # Accept command names in an already configured developer shell.
+                resolved = shutil.which(resolved or executable, path=env['PATH'])
+            if not resolved:
+                raise ValueError(f'Missing {executable}; configure {variable} or PATH')
+            env[variable] = str(Path(resolved).resolve())
+    return env
+
+
+def metal_toolchain_problem(env):
+    # Since Xcode 26 the Metal compiler is a separate download that Xcode updates
+    # remove; gpui_apple's build script then fails deep inside cargo's output.
+    try:
+        result = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '--version'],
+                                env=env, capture_output=True, text=True)
+    except OSError as error:
+        return f'Cannot run xcrun ({error}). Install Xcode, then run: xcode-select -s /Applications/Xcode.app'
+    if result.returncode == 0:
+        return None
+    detail = (result.stderr or result.stdout).strip()
+    return ('The Metal shader compiler is missing (Xcode updates remove it). '
+            f'Run: xcodebuild -downloadComponent MetalToolchain\n{detail}')
+
+
+def run(command, env):
+    print(subprocess.list2cmdline([str(part) for part in command]), flush=True)
+    subprocess.run([str(part) for part in command], cwd=ROOT, env=env, check=True)
+
+
+# Toolkit executables a source build of BKPT-Toolkit produces; the native BKPT-One
+# helpers in the package are pinned and only come from the package.
+SOURCE_BUILT_TOOLKIT = ('bkpt', 'bkpt-trace', 'bkpt-code', 'bkpt-serve', 'bkpt-system')
+
+
+def development_binaries(toolkit, views, editor_env):
+    """Ask each neighboring Cargo workspace for its current host binaries."""
+    env = dict(os.environ)
+    for key in tuple(env):
+        upper = key.upper()
+        if (upper in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'RUSTUP_TOOLCHAIN',
+                      'CARGO_BUILD_TARGET', 'CARGO_BUILD_RUSTFLAGS', 'CARGO_INCREMENTAL')
+                or upper.startswith('CARGO_PROFILE_')
+                or (upper.startswith('CARGO_TARGET_') and upper.endswith('_RUSTFLAGS'))):
+            del env[key]
+    # The editor sets its own profile, compiler and target directory. Only share
+    # the host SDK with these separate workspaces.
+    for key in ('PATH', 'INCLUDE', 'LIB', 'LIBPATH', 'WINDOWSSDKDIR', 'VCTOOLSINSTALLDIR'):
+        if key in editor_env:
+            env[key] = editor_env[key]
+    builds = (
+        (toolkit, toolkit / 'target' / HOST, ['--workspace', '--bins'], SOURCE_BUILT_TOOLKIT),
+        (views, views / 'target', ['-p', 'va-license', '-p', 'bkpt-domain',
+                                   '--bin', 'bkpt-license', '--bin', 'bkpt-domain'], ('bkpt-license', 'bkpt-domain')),
+    )
+    binaries = {}
+    for repo, target, selection, required in builds:
+        command = ['cargo', 'build', '--locked', '--release', '--target-dir', str(target),
+                   '--message-format=json-render-diagnostics', *selection]
+        result = subprocess.run(command, cwd=repo, env=env, check=True, stdout=subprocess.PIPE,
+                                text=True, encoding='utf-8')
+        fresh = []
+        for line in result.stdout.splitlines():
+            artifact = json.loads(line)
+            if artifact['reason'] == 'compiler-artifact':
+                fresh.append(artifact['fresh'])
+                if artifact.get('executable') and artifact['target']['name'] in required:
+                    path = Path(artifact['executable'])
+                    binaries[Path(path.name)] = path
+        suffix = '.exe' if HOST == 'win' else ''
+        if any(Path(name + suffix) not in binaries for name in required):
+            raise ValueError(f'{repo.name} did not produce all required binaries')
+        print(f'{repo.name}: {sum(not ready for ready in fresh)} Cargo artifacts rebuilt in {target}', flush=True)
+    return binaries
+
+
+def app_profile_directory(arguments):
+    """Cargo's output folder for the app a build or run command produces, or
+    None for other commands and for builds of other packages."""
+    command, *rest = arguments or ['build']
+    selector = any(value in ('-p', '--package', '--workspace', '--all', '--manifest-path') or
+                   value.startswith(('--package=', '--manifest-path=')) for value in rest)
+    if command not in ('build', 'run') or selector:
+        return None
+    if '--release' in rest:
+        return 'release'
+    for index, value in enumerate(rest):
+        if value == '--profile' and index + 1 < len(rest):
+            profile = rest[index + 1]
+            return 'debug' if profile == 'dev' else profile
+        if value.startswith('--profile='):
+            profile = value.split('=', 1)[1]
+            return 'debug' if profile == 'dev' else profile
+    return 'debug'
+
+
+def stage_toolkit(arguments, config, env):
+    """Copy the Toolkit package into resources/bins beside the app, where an
+    installed app finds it, so a development build runs without a Toolkit
+    override. In a development workspace Cargo supplies the Toolkit and service
+    executables from the adjacent source trees."""
+    profile = app_profile_directory(arguments)
+    if profile is None or not env.get('CARGO_TARGET_DIR'):
+        return
+    package = toolkit_package(config, env)
+    toolkit_root = ROOT.parent / 'BKPT-Toolkit'
+    workspace = (toolkit_root / 'Cargo.toml').is_file()
+    if workspace and not (package / 'BUILD-INFO.json').is_file():
+        subprocess.run([sys.executable, str(toolkit_root / 'tools/build.py'), '--development-workspace',
+                        '--no-install', '--skip-gdb', '--out', str(package)], cwd=toolkit_root, check=True)
+    if not (package / 'BUILD-INFO.json').is_file():
+        print(f'No Toolkit package at {package}; the app needs a Toolkit override under '
+              'External tools until one is built there (BKPT-Toolkit: python3 tools/build.py).', flush=True)
+        return
+    bins = Path(env['CARGO_TARGET_DIR']) / profile / 'resources' / 'bins'
+    sources = {path.relative_to(package): path for path in package.rglob('*') if path.is_file()}
+    suffix = '.exe' if HOST == 'win' else ''
+    source_build = ROOT.parent / 'BKPT-Toolkit' / 'target' / HOST / 'release'
+    replaced = []
+    try:
+        pinned = json.loads((ROOT.parent / 'BKPT-Toolkit' / 'native-pin.json').read_text(encoding='utf-8'))['revision']
+        packaged = json.loads((package / 'BUILD-INFO.json').read_text(encoding='utf-8'))['native']['revision']
+    except (OSError, KeyError, ValueError):
+        pinned = packaged = None
+    if workspace:
+        built = development_binaries(toolkit_root, ROOT.parent / 'ViewAlyzer-RS', env)
+        sources.update(built)
+        # A mixed development payload cannot claim the package's release inventory.
+        sources.pop(Path('BUILD-INFO.json'), None)
+    elif pinned is not None and pinned == packaged:
+        for name in SOURCE_BUILT_TOOLKIT:
+            built, staged = source_build / f'{name}{suffix}', Path(f'{name}{suffix}')
+            if built.is_file() and staged in sources and built.stat().st_mtime > sources[staged].stat().st_mtime:
+                sources[staged] = built
+                replaced.append(name)
+    elif pinned is not None:
+        print(f'BKPT-Toolkit pins BKPT-One {pinned[:7]} but the package has {str(packaged)[:7]}; '
+              'staging the package as built. Rebuild it with BKPT-Toolkit tools/build.py.', flush=True)
+    # Windows can lock a running executable. Collect all locked paths for retry.
+    copied, skipped = 0, []
+    for relative, source in sources.items():
+        target = bins / relative
+        try:
+            current = target.stat() if target.is_file() else None
+            wanted = source.stat()
+            if (current is None or current.st_size != wanted.st_size or current.st_mtime_ns != wanted.st_mtime_ns
+                    or (workspace and relative in built and not filecmp.cmp(source, target, shallow=False))):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+                copied += 1
+        except OSError as error:
+            skipped.append(f'{relative} ({error.strerror or error})')
+    for stale in [path for path in bins.rglob('*') if path.is_file() and path.relative_to(bins) not in sources]:
+        try:
+            stale.unlink()
+        except OSError as error:
+            skipped.append(f'{stale.relative_to(bins)} ({error.strerror or error})')
+    note = f'; {", ".join(replaced)} from {source_build}' if replaced else ''
+    print(f'Toolkit staged in {bins} from {package}{note} ({copied} files updated)', flush=True)
+    if skipped:
+        if workspace:
+            raise ValueError('Close Studio and retry staging: ' + ', '.join(skipped))
+        print(f'Not updated, close the running app and build again: {", ".join(skipped)}', flush=True)
+
+
+def firmware_bundle(config, env):
+    """The optional firmware bundle (bkpt-fw, the native agent, knowledge-pack
+    catalogs and the Claude plugin). Unlike the Toolkit there is no default
+    location: a bundle is engine-matched data, so it is only ever staged when
+    named."""
+    override = config.get('firmware_bundle') or env.get('BKPT_FIRMWARE_BUNDLE')
+    return local_path(override) if override else None
+
+
+def firmware_inventory(bundle):
+    """Check a bundle against its own bundle.json and return its file list.
+    Raises ValueError on any missing, changed, unlisted or unsafe entry, so a
+    partial or mixed bundle is never staged."""
+    manifest_path = bundle / 'bundle.json'
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise ValueError(f'cannot read {manifest_path}: {error}') from error
+    if manifest.get('schema') != 1 or not manifest.get('id') or not manifest.get('files'):
+        raise ValueError('unsupported or empty bundle manifest')
+    listed = {}
+    for entry in manifest['files']:
+        parts = str(entry['path']).replace(chr(92), '/').split('/')
+        if any(part in ('', '.', '..') or ':' in part for part in parts):
+            raise ValueError(f'unsafe bundle path {entry["path"]}')
+        relative = Path(*parts)
+        source = bundle / relative
+        if relative in listed or not source.is_file() or source.is_symlink():
+            raise ValueError(f'missing or duplicate bundle file {relative.as_posix()}')
+        digest = hashlib.sha256()
+        with source.open('rb') as handle:
+            for block in iter(lambda: handle.read(1 << 20), b''):
+                digest.update(block)
+        if digest.hexdigest() != entry['sha256'] or source.stat().st_size != entry['bytes']:
+            raise ValueError(f'bundle file changed: {relative.as_posix()}')
+        listed[relative] = source
+    generated = {Path('bundle.json'), Path('runtime/bkpt-fw.json'), Path('runtime/agent.json'), Path('runtime/environment.json')}
+    for path in bundle.rglob('*'):
+        if path.is_symlink():
+            raise ValueError(f'link inside the bundle: {path.relative_to(bundle).as_posix()}')
+        if path.is_file() and path.relative_to(bundle) not in listed and path.relative_to(bundle) not in generated:
+            raise ValueError(f'unlisted file inside the bundle: {path.relative_to(bundle).as_posix()}')
+    for required in (Path('routes.json'), Path('bin') / ('bkpt-fw.exe' if HOST == 'win' else 'bkpt-fw')):
+        if required not in listed:
+            raise ValueError(f'required file is not hash-bound: {required.as_posix()}')
+    return manifest_path, listed
+
+
+def stage_firmware(arguments, config, env):
+    """Copy a verified firmware bundle to resources/firmware beside the app.
+    The copy is all or nothing: the app generates its configuration from the
+    bundle it finds, and a half-updated bundle would pair a tool with catalogs
+    built for another engine."""
+    profile = app_profile_directory(arguments)
+    bundle = firmware_bundle(config, env)
+    if profile is None or bundle is None or not env.get('CARGO_TARGET_DIR'):
+        return
+    target = Path(env['CARGO_TARGET_DIR']) / profile / 'resources' / 'firmware'
+    try:
+        manifest_path, listed = firmware_inventory(bundle)
+    except ValueError as error:
+        print(f'Firmware bundle at {bundle} was not staged: {error}', flush=True)
+        return
+    staged_manifest = target / 'bundle.json'
+    if staged_manifest.is_file() and staged_manifest.read_bytes() == manifest_path.read_bytes():
+        try:
+            # Same manifest is not enough: a damaged or extra staged file must be replaced.
+            firmware_inventory(target)
+            print(f'Firmware bundle already staged in {target}', flush=True)
+            return
+        except ValueError as error:
+            print(f'Staged firmware bundle is damaged ({error}); staging it again', flush=True)
+    incoming, previous = target.with_name('firmware.incoming'), target.with_name('firmware.previous')
+    try:
+        for leftover in (incoming, previous):
+            if leftover.exists():
+                shutil.rmtree(leftover)
+        for relative, source in listed.items():
+            destination = incoming / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+        shutil.copy2(manifest_path, incoming / 'bundle.json')
+        if target.exists():
+            target.rename(previous)
+        incoming.rename(target)
+        if previous.exists():
+            shutil.rmtree(previous)
+    except OSError as error:
+        # Windows locks a tool the running app has open; the previous bundle stays whole.
+        if previous.exists() and not target.exists():
+            previous.rename(target)
+        print(f'Firmware bundle not updated, close the running app and build again: {error.strerror or error}', flush=True)
+        return
+    print(f'Firmware bundle staged in {target} from {bundle} ({len(listed)} files)', flush=True)
+
+
+def cargo_arguments(arguments):
+    command, *rest = arguments or ['build']
+    selector = any(value in ('-p', '--package', '--workspace', '--all', '--manifest-path') or
+                   value.startswith(('--package=', '--manifest-path=')) for value in rest)
+    if command in ('build', 'check') and not selector:
+        rest = ['-p', 'zed', '--bin', 'bkpt-analyzed-studio', '-p', 'cli', '--bin', 'cli', *rest]
+    elif command == 'run' and not selector:
+        rest = ['-p', 'zed', '--bin', 'bkpt-analyzed-studio', *rest]
+    return ['cargo', f'+{TOOLCHAIN}', command, *rest]
+
+
+def find_inno(config, env):
+    explicit = config.get('inno_compiler') or env.get('BKPT_INNO_COMPILER')
+    candidates = [local_path(explicit)] if explicit else []
+    found = shutil.which('ISCC.exe', path=env['PATH'])
+    if found:
+        candidates.append(Path(found))
+    for key, suffix in [('LOCALAPPDATA', 'Programs/Inno Setup 6/ISCC.exe'),
+                        ('PROGRAMFILES(X86)', 'Inno Setup 6/ISCC.exe'),
+                        ('PROGRAMFILES', 'Inno Setup 6/ISCC.exe')]:
+        if env.get(key):
+            candidates.append(Path(env[key]) / suffix)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    raise ValueError('Install Inno Setup 6.5+ or set inno_compiler in build.local.win.json')
+
+
+def dist(arguments, config, env):
+    parser = argument_parser()
+    args = parser.parse_args(['dist', *arguments])
+    if HOST != 'win' or platform.machine().lower() not in ('amd64', 'x86_64'):
+        parser.error('Installer packaging currently supports Windows x64; build/check/test/run work on all host platforms')
+    if args.editor_only and args.toolkit_package:
+        parser.error('--editor-only cannot be combined with --toolkit-package')
+    toolkit = None if args.editor_only else toolkit_package(config, env, args.toolkit_package)
+    if toolkit and not (toolkit / 'BUILD-INFO.json').is_file() and (
+            args.toolkit_package or not (ROOT.parent / 'BKPT-Toolkit/tools/build.py').is_file()):
+        parser.error(f'No complete Toolkit package at {toolkit}. Stage the built package there, '
+                     'use --toolkit-package DIR, or use --editor-only to omit the backend.')
+    output = args.out or ROOT / 'dist/win/current'
+    command = [sys.executable, ROOT / 'script/package-bkpt-windows.py', '--profile', args.profile,
+               '--out', output.expanduser().resolve(), '--target-dir',
+               args.target_dir.expanduser().resolve() if args.target_dir else env['CARGO_TARGET_DIR'],
+               '--inno-compiler', find_inno(config, env)]
+    if toolkit:
+        command += ['--toolkit-dir', local_path(toolkit)]
+        if not args.toolkit_package:
+            command.append('--auto-toolkit')
+    if args.windows_signer:
+        command += ['--windows-signer', args.windows_signer.expanduser().resolve()]
+    else:
+        command += ['--unsigned']
+    if args.skip_build:
+        command += ['--skip-build']
+    run(command, env)
+
+
+def main(arguments=None):
+    arguments = list(sys.argv[1:] if arguments is None else arguments)
+    if arguments and arguments[0] == 'help':
+        if len(arguments) > 2:
+            argument_parser().error('Use help or help COMMAND')
+        argument_parser().parse_args([*arguments[1:], '--help'])
+    help_flags = arguments[:arguments.index('--')] if '--' in arguments else arguments
+    if any(flag in ('-h', '--help') for flag in help_flags):
+        topic = arguments[:1] if arguments[0] not in ('-h', '--help') else []
+        if not topic or topic[0] in ('build', 'run', 'check', 'test', 'doctor', 'dist'):
+            argument_parser().parse_args([*topic, '--help'])
+    config = local_config()
+    env = build_environment(config)
+    if arguments and arguments[0] == 'doctor':
+        print(f'Host: {HOST}/{platform.machine()}\nBuild directory: {env["CARGO_TARGET_DIR"]}')
+        package = toolkit_package(config, env)
+        print(f'Toolkit package: {package} ({"found" if (package / "BUILD-INFO.json").is_file() else "not staged"})')
+        bundle = firmware_bundle(config, env)
+        print(f'Firmware bundle: {bundle or "not configured (set firmware_bundle or BKPT_FIRMWARE_BUNDLE)"}')
+        for command in [['rustc', f'+{TOOLCHAIN}', '--version'], ['cmake', '--version']]:
+            run(command, env)
+        if HOST == 'mac':
+            print(f'Metal shader compiler: {metal_toolchain_problem(env) or "found"}')
+        if HOST == 'win':
+            for name in ('CC', 'CXX', 'GPUI_FXC_PATH'):
+                print(f'{name}: {env[name]}')
+            run(['cargo', f'+{TOOLCHAIN}', 'about', '--version'], env)
+            print(f'Inno Setup: {find_inno(config, env)}')
+    elif arguments and arguments[0] == 'dist':
+        dist(arguments[1:], config, env)
+    else:
+        stage_toolkit(arguments, config, env)
+        stage_firmware(arguments, config, env)
+        try:
+            run(cargo_arguments(arguments), env)
+        except subprocess.CalledProcessError:
+            problem = metal_toolchain_problem(env) if HOST == 'mac' else None
+            if problem:
+                raise ValueError(problem) from None
+            raise
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        print(f'Build failed: {error}', file=sys.stderr)
+        sys.exit(1)

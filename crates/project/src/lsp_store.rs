@@ -3382,7 +3382,8 @@ impl LocalLspStore {
         Arc<LocalLspAdapterDelegate>,
         impl FnOnce(&mut LanguageServerTree) -> Vec<LanguageServerTreeNode> + use<'lang_name>,
     )> {
-        if worktree.read(cx).is_visible() {
+        if worktree.read(cx).is_visible() || server_tree.has_options_overlay(worktree.read(cx).id())
+        {
             return None;
         }
 
@@ -4121,7 +4122,7 @@ impl LocalLspStore {
         self.language_server_ids.retain(|seed, state| {
             seed.worktree_id != id_to_remove && !servers_to_remove.contains(&state.id)
         });
-        self.lsp_tree.instances.remove(&id_to_remove);
+        self.lsp_tree.remove_worktree(id_to_remove);
         for server_id_to_remove in &servers_to_remove {
             self.language_server_watched_paths
                 .remove(server_id_to_remove);
@@ -6440,6 +6441,41 @@ impl LspStore {
         }
 
         cx.notify();
+    }
+
+    pub(crate) fn set_language_server_options_overlay(
+        &mut self,
+        worktree: WorktreeId,
+        server: LanguageServerName,
+        owner: gpui::EntityId,
+        overlay: Option<crate::manifest_tree::LanguageServerOptionsOverlay>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if let Some(overlay) = &overlay {
+            anyhow::ensure!(
+                overlay.initialization_options.is_object()
+                    && serde_json::to_vec(&overlay.initialization_options)?.len() <= 65536,
+                "Language server defaults must be an object of at most 64 KiB"
+            );
+            anyhow::ensure!(
+                overlay.conflicting_arguments.len() <= 32
+                    && overlay
+                        .conflicting_arguments
+                        .iter()
+                        .all(|argument| !argument.is_empty() && argument.len() <= 256),
+                "Invalid language server argument guards"
+            );
+        }
+        let local = self
+            .as_local_mut()
+            .context("Language server defaults require a local project")?;
+        let changed = local
+            .lsp_tree
+            .set_options_overlay(worktree, server, owner, overlay);
+        if changed {
+            self.refresh_server_tree(cx);
+        }
+        Ok(())
     }
 
     fn refresh_server_tree(&mut self, cx: &mut Context<Self>) {
@@ -10131,8 +10167,14 @@ impl LspStore {
         &mut self,
         project_id: u64,
         downstream_client: AnyProtoClient,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
+        if self
+            .as_local_mut()
+            .is_some_and(|local| local.lsp_tree.clear_options_overlays())
+        {
+            self.refresh_server_tree(cx);
+        }
         self.downstream_client = Some((downstream_client.clone(), project_id));
 
         for (server_id, status) in &self.language_server_statuses {
@@ -13635,9 +13677,12 @@ impl LspStore {
         let Some(local) = self.as_local_mut() else {
             return;
         };
-        // If the language server for this key doesn't match the server id, don't store the
-        // server. Which will cause it to be dropped, killing the process
-        if local
+        // Shutdown can keep an initialization future alive after removing its
+        // state. A late completion must not resurrect a stopped server.
+        if !matches!(
+            local.language_servers.get(&server_id),
+            Some(LanguageServerState::Starting { .. })
+        ) || local
             .language_server_ids
             .get(&key)
             .map(|state| state.id != server_id)

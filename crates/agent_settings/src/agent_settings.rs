@@ -406,9 +406,33 @@ impl AgentSettings {
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AgentProfileId(pub Arc<str>);
 
+/// Profiles Studio shipped earlier, each with the profile that took over its
+/// work: the one BKPT profile has every BKPT tool, and skills say how to use
+/// them. Saved threads and user settings can still name the earlier ones.
+const RETIRED_PROFILES: &[(&str, &str)] = &[
+    ("bkpt-debug", "bkpt"),
+    ("bkpt-firmware", "bkpt"),
+    ("bkpt-setup", "bkpt"),
+    ("bkpt-system-map", "bkpt"),
+];
+
 impl AgentProfileId {
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// This profile, or the one that replaced it when it is a retired
+    /// profile that `profiles` no longer defines.
+    pub fn current(self, profiles: &IndexMap<AgentProfileId, AgentProfileSettings>) -> Self {
+        if profiles.contains_key(&self) {
+            return self;
+        }
+        RETIRED_PROFILES
+            .iter()
+            .find(|(retired, _)| *retired == self.as_str())
+            .map(|(_, replacement)| AgentProfileId((*replacement).into()))
+            .filter(|replacement| profiles.contains_key(replacement))
+            .unwrap_or(self)
     }
 }
 
@@ -762,8 +786,15 @@ pub fn normalize_path(raw: &str) -> String {
 
 impl Settings for AgentSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
-        let agent = content.agent.clone().unwrap();
+        let mut agent = content.agent.clone().unwrap();
         let threads_sidebar = agent.threads_sidebar.unwrap();
+        let profiles: IndexMap<AgentProfileId, AgentProfileSettings> = agent
+            .profiles
+            .take()
+            .unwrap()
+            .into_iter()
+            .map(|(key, val)| (AgentProfileId(key), val.into()))
+            .collect();
         Self {
             enabled: agent.enabled.unwrap(),
             button: agent.button.unwrap(),
@@ -803,13 +834,8 @@ impl Settings for AgentSettings {
             compaction_model: agent.compaction_model,
             inline_alternatives: agent.inline_alternatives.unwrap_or_default(),
             favorite_models: agent.favorite_models,
-            default_profile: AgentProfileId(agent.default_profile.unwrap()),
-            profiles: agent
-                .profiles
-                .unwrap()
-                .into_iter()
-                .map(|(key, val)| (AgentProfileId(key), val.into()))
-                .collect(),
+            default_profile: AgentProfileId(agent.default_profile.unwrap()).current(&profiles),
+            profiles,
 
             notify_when_agent_waiting: agent.notify_when_agent_waiting.unwrap(),
             play_sound_when_agent_done: agent.play_sound_when_agent_done.unwrap_or_default(),
@@ -1081,6 +1107,45 @@ mod tests {
     fn test_invalid_regex_returns_none() {
         let result = CompiledRegex::new("[invalid(regex", false);
         assert!(result.is_none());
+    }
+
+    #[gpui::test]
+    fn a_retired_profile_resolves_to_the_one_that_replaced_it(cx: &mut gpui::App) {
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        project::DisableAiSettings::register(cx);
+        AgentSettings::register(cx);
+        let profiles = &AgentSettings::get_global(cx).profiles;
+        for retired in ["bkpt-debug", "bkpt-firmware", "bkpt-setup", "bkpt-system-map"] {
+            let retired = AgentProfileId(retired.into());
+            assert!(!profiles.contains_key(&retired), "{retired} is no longer offered");
+            assert_eq!(retired.current(profiles).as_str(), "bkpt", "a saved thread keeps its tools");
+        }
+        let offered: Vec<&str> = profiles.keys().map(AgentProfileId::as_str).filter(|id| id.starts_with("bkpt")).collect();
+        assert_eq!(offered, ["bkpt"], "one BKPT profile: skills, not profiles, say how to do each job");
+        assert_eq!(AgentProfileId("write".into()).current(profiles).as_str(), "write");
+        assert_eq!(AgentProfileId("gone".into()).current(profiles).as_str(), "gone", "only retired profiles move");
+
+        SettingsStore::update_global(cx, |store, cx| {
+            store
+                .set_user_settings(r#"{"agent": {"default_profile": "bkpt-system-map"}}"#, cx)
+                .expect("user settings should load");
+        });
+        assert_eq!(AgentSettings::get_global(cx).default_profile.as_str(), "bkpt", "settings saved by an earlier Studio");
+
+        SettingsStore::update_global(cx, |store, cx| {
+            store
+                .set_user_settings(
+                    r#"{"agent": {"default_profile": "bkpt-system-map", "profiles": {"bkpt-system-map": {"name": "Mine", "tools": {}}}}}"#,
+                    cx,
+                )
+                .expect("user settings should load");
+        });
+        assert_eq!(
+            AgentSettings::get_global(cx).default_profile.as_str(),
+            "bkpt-system-map",
+            "a profile the user defines under that name stays theirs"
+        );
     }
 
     #[gpui::test]

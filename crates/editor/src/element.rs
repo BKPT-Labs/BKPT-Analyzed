@@ -2637,6 +2637,68 @@ impl EditorElement {
             return Vec::new();
         }
 
+        if let Some(debugger) = self.editor.read(cx).external_debugger.clone() {
+            let mut markers = HashMap::<u32, Vec<_>>::default();
+            for marker in debugger.markers {
+                markers.entry(marker.row).or_default().push(marker);
+            }
+            return self.editor.update(cx, |_, cx| {
+                // One target per visible source row, even before a breakpoint
+                // exists. Wrapped lines and coincident PC/breakpoint markers
+                // must not create duplicate click handlers.
+                (gutter.range.start.0..gutter.range.end.0).map(DisplayRow).filter_map(|row| {
+                        let source_row = DisplayPoint::new(row, 0).to_point(gutter.snapshot).row;
+                        if text::Point::new(source_row, 0).to_display_point(gutter.snapshot).row() != row {
+                            return None;
+                        }
+                        let row_markers = markers.get(&source_row);
+                        let label = row_markers.map(|markers| markers.iter().map(|m| m.label.as_ref()).collect::<Vec<_>>().join("\n"))
+                            .unwrap_or_else(|| "Set breakpoint".into());
+                        gutter.layout_item_skipping_folds(
+                            row,
+                            |cx, _| {
+                                let editor = self.editor.downgrade();
+                                let selector = format!("bkpt-gutter-{}-{source_row}", self.editor.entity_id().as_u64());
+                                div()
+                                    .id(("external-debug-marker", source_row))
+                                    .debug_selector(move || selector.clone())
+                                    .w(Self::external_marker_width(gutter.line_height)).h(gutter.line_height)
+                                    .flex().items_center().justify_center()
+                                    .text_color(cx.theme().colors().text_muted)
+                                    .when_some(row_markers, |element, markers| element.children(markers.iter().map(|marker| {
+                                        div().text_color(marker.color).child(marker.glyph.clone())
+                                    })))
+                                    .when(row_markers.is_none(), |element| element.child(
+                                        div().opacity(0.).group_hover("bkpt-gutter", |s| s.opacity(1.)).child("○")
+                                    ))
+                                    .group("bkpt-gutter")
+                                    .cursor_pointer()
+                                    .tooltip(ui::Tooltip::text(label.clone()))
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        if let Err(error) = editor.update(cx, |_, cx| {
+                                            cx.emit(
+                                                crate::EditorEvent::ExternalBreakpointRequested {
+                                                    row: source_row,
+                                                },
+                                            )
+                                        }) {
+                                            log::debug!("Debugger editor closed: {error}");
+                                        }
+                                    })
+                                    .into_any_element()
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                    .collect()
+            });
+        }
+
         self.editor.update(cx, |editor, cx| {
             breakpoints
                 .iter()
@@ -2887,6 +2949,9 @@ impl EditorElement {
         };
 
         let mut line_number = String::new();
+        let sample_counts = self.editor.read(cx).external_debugger.as_ref()
+            .and_then(|debugger| debugger.sample_counts.clone());
+        let number_digits = (gutter.snapshot.widest_line_number().ilog10() + 1) as usize;
         let segments = gutter
             .row_infos
             .iter()
@@ -2894,6 +2959,17 @@ impl EditorElement {
             .flat_map(|(ix, row_info)| {
                 let display_row = DisplayRow(gutter.range.start.0 + ix as u32);
                 line_number.clear();
+                if let Some(counts) = &sample_counts {
+                    let source_row = DisplayPoint::new(display_row, 0).to_point(gutter.snapshot).row;
+                    let label = row_info.buffer_row.and_then(|_| counts.get(&source_row)).map(|count| {
+                        if *count >= 1_000_000_000_000 { format!("{:.1e}", *count as f64) }
+                        else if *count >= 1_000_000_000 { format!("{:.1}B", *count as f64 / 1_000_000_000.) }
+                        else if *count >= 1_000_000 { format!("{:.1}M", *count as f64 / 1_000_000.) }
+                        else if *count >= 10_000 { format!("{:.1}k", *count as f64 / 1_000.) }
+                        else { count.to_string() }
+                    }).unwrap_or_default();
+                    line_number.push_str(&format!("{label:>7} "));
+                }
                 let non_relative_number = if relative.wrapped() {
                     row_info.buffer_row.or(row_info.wrapped_buffer_row)? + 1
                 } else {
@@ -2910,7 +2986,13 @@ impl EditorElement {
                 }
 
                 let number = relative_number.unwrap_or(&non_relative_number);
-                write!(&mut line_number, "{number}").unwrap();
+                if sample_counts.is_some() {
+                    // A fixed line-number column keeps counts aligned across
+                    // digit boundaries and relative line-number changes.
+                    write!(&mut line_number, "{number:>number_digits$}").unwrap();
+                } else {
+                    write!(&mut line_number, "{number}").unwrap();
+                }
 
                 let spec = active_rows.get(&display_row);
                 let color = LineNumberStyle::new(
@@ -5507,6 +5589,15 @@ impl EditorElement {
     const DELETED_MARKER_WIDTH_RATIO: f32 = 0.35 / Self::DEFAULT_STRIP_WIDTH_RATIO;
     const MIN_DELETED_MARKER_WIDTH_RATIO: f32 = 0.2;
 
+    // Leave room for coincident breakpoint and execution markers on the same row.
+    pub(super) fn external_marker_width(line_height: Pixels) -> Pixels {
+        line_height * 2.
+    }
+
+    pub(super) fn gutter_item_left(line_height: Pixels, blame_width: Option<Pixels>, cx: &App) -> Pixels {
+        Self::gutter_strip_width(line_height, cx) + blame_width.unwrap_or_default() + px(2.)
+    }
+
     fn gutter_strip_width(line_height: Pixels, cx: &App) -> Pixels {
         match EditorSettings::get_global(cx).gutter.git_gutter_width {
             GitGutterWidth::Custom(width) => px(*width),
@@ -7095,10 +7186,7 @@ impl Gutter<'_> {
             AvailableSpace::Definite(self.line_height),
         );
         let indicator_size = button.layout_as_root(available_space, window, cx);
-        let git_gutter_width = EditorElement::gutter_strip_width(self.line_height, cx)
-            + self.dimensions.git_blame_entries_width.unwrap_or_default();
-
-        let x = git_gutter_width + px(2.);
+        let x = EditorElement::gutter_item_left(self.line_height, self.dimensions.git_blame_entries_width, cx);
 
         let mut y = Pixels::from(
             (row.as_f64() - self.scroll_position.y) * ScrollPixelOffset::from(self.line_height),
@@ -9704,7 +9792,8 @@ impl Element for EditorElement {
                         cx,
                     );
 
-                    let test_indicators = if gutter_settings.runnables {
+                    let external_debugger = self.editor.read(cx).external_debugger.is_some();
+                    let test_indicators = if gutter_settings.runnables && !external_debugger {
                         self.layout_run_indicators(
                             &gutter,
                             &run_indicator_rows,
@@ -9726,7 +9815,7 @@ impl Element for EditorElement {
                         rows
                     });
 
-                    let bookmarks = if show_bookmarks {
+                    let bookmarks = if show_bookmarks && !external_debugger {
                         self.layout_bookmarks(&gutter, &bookmark_rows, window, cx)
                     } else {
                         Vec::new()
@@ -9752,6 +9841,7 @@ impl Element for EditorElement {
                         .map(|phantom| phantom.display_row);
 
                     if let Some(row) = gutter_hover_button
+                        && !external_debugger
                         && !breakpoint_rows.contains_key(&row)
                         && !run_indicator_rows.contains(&row)
                         && !bookmark_rows.contains(&row)

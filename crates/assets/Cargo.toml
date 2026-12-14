@@ -14,6 +14,7 @@ doctest = false
 workspace = true
 
 [dependencies]
+va-presentation.workspace = true
 anyhow.workspace = true
 gpui.workspace = true
 util.workspace = true

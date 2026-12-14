@@ -629,6 +629,17 @@ impl Render for ProfilerWindow {
                             })),
                     ),
             )
+            .when(display_timings.is_empty(), |body| {
+                body.child(
+                    div().p_4().text_color(cx.theme().colors().text_muted).child(
+                        if self.paused {
+                            "No task timings to display. Resume profiling to collect activity."
+                        } else {
+                            "No tasks lasting at least 1 ms in the last 10 seconds for this source. Use the editor to generate activity, or select another source. The profiler's own work is excluded unless Include profiler timings is checked."
+                        },
+                    ),
+                )
+            })
             .when(!display_timings.is_empty(), |div| {
                 let now_nanos = self.now_nanos();
 

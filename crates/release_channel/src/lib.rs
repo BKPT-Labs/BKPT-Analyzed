@@ -43,11 +43,14 @@ pub static RELEASE_CHANNEL: LazyLock<ReleaseChannel> =
 /// The app identifier for the current release channel, Windows only.
 #[cfg(target_os = "windows")]
 pub fn app_identifier() -> &'static str {
+    if option_env!("BKPT_LOCAL_CANDIDATE").is_some() {
+        return "BKPT-Studio-Zed-Candidate";
+    }
     match *RELEASE_CHANNEL {
-        ReleaseChannel::Dev => "Zed-Editor-Dev",
-        ReleaseChannel::Nightly => "Zed-Editor-Nightly",
-        ReleaseChannel::Preview => "Zed-Editor-Preview",
-        ReleaseChannel::Stable => "Zed-Editor-Stable",
+        ReleaseChannel::Dev => "BKPT-Studio-Zed-Dev",
+        ReleaseChannel::Nightly => "BKPT-Studio-Zed-Nightly",
+        ReleaseChannel::Preview => "BKPT-Studio-Zed-Preview",
+        ReleaseChannel::Stable => "BKPT-Studio-Zed-Stable",
     }
 }
 
@@ -204,11 +207,14 @@ impl ReleaseChannel {
 
     /// Returns the display name for this [`ReleaseChannel`].
     pub fn display_name(&self) -> &'static str {
+        if option_env!("BKPT_LOCAL_CANDIDATE").is_some() {
+            return "BKPT-Analyzed-Studio Local Candidate";
+        }
         match self {
-            ReleaseChannel::Dev => "Zed Dev",
-            ReleaseChannel::Nightly => "Zed Nightly",
-            ReleaseChannel::Preview => "Zed Preview",
-            ReleaseChannel::Stable => "Zed",
+            ReleaseChannel::Dev => "BKPT-Analyzed-Studio Dev",
+            ReleaseChannel::Nightly => "BKPT-Analyzed-Studio Nightly",
+            ReleaseChannel::Preview => "BKPT-Analyzed-Studio Preview",
+            ReleaseChannel::Stable => "BKPT-Analyzed-Studio",
         }
     }
 
@@ -226,11 +232,14 @@ impl ReleaseChannel {
     /// and WM_CLASS on X11.
     /// This also has to match the bundle identifier for Zed on macOS.
     pub fn app_id(&self) -> &'static str {
+        if option_env!("BKPT_LOCAL_CANDIDATE").is_some() {
+            return "com.bkptlabs.StudioZed.Candidate";
+        }
         match self {
-            ReleaseChannel::Dev => "dev.zed.Zed-Dev",
-            ReleaseChannel::Nightly => "dev.zed.Zed-Nightly",
-            ReleaseChannel::Preview => "dev.zed.Zed-Preview",
-            ReleaseChannel::Stable => "dev.zed.Zed",
+            ReleaseChannel::Dev => "com.bkptlabs.StudioZed-Dev",
+            ReleaseChannel::Nightly => "com.bkptlabs.StudioZed-Nightly",
+            ReleaseChannel::Preview => "com.bkptlabs.StudioZed-Preview",
+            ReleaseChannel::Stable => "com.bkptlabs.StudioZed",
         }
     }
 

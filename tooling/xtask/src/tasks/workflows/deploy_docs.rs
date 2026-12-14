@@ -152,7 +152,7 @@ fn docs_deploy_steps(job: Job, project_name: &StepOutput) -> Job {
 
     fn upload_wrangler_logs() -> UploadArtifactStep {
         steps::upload_artifact("wrangler_logs", "/home/runner/.config/.wrangler/logs/")
-            .if_condition(Expression::new("always()"))
+            .if_condition(Expression::new("${{ false }}"))
     }
 
     job.add_step(deploy_to_cf_pages(project_name))

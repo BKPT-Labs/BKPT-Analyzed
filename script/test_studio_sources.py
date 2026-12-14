@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Release selection with real local Git remotes, without using a network."""
+from pathlib import Path
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import studio_sources as policy
+
+
+class ReleaseWorkspace(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.remote = root / 'upstream'
+        subprocess.run(['git', 'init', '-q', '-b', 'main', self.remote], check=True)
+        self.commit(self.remote, 'original')
+        for name in policy.REPOSITORIES.values():
+            subprocess.run(['git', 'clone', '-q', self.remote, root / name], check=True)
+        self.studio = root / 'BKPT-Analyzed'
+        self.toolkit = root / 'BKPT-Toolkit'
+        original_git = policy.git
+        def fixture_git(repo, *args):
+            if args == ('remote', 'get-url', 'origin'):
+                return 'https://github.com/BKPT-Labs/' + repo.name + '.git'
+            return original_git(repo, *args)
+        mocked = patch.object(policy, 'git', side_effect=fixture_git)
+        mocked.start()
+        self.addCleanup(mocked.stop)
+
+    @staticmethod
+    def commit(repo, message):
+        subprocess.run(['git', '-C', repo, '-c', 'user.name=test', '-c', 'user.email=test@localhost',
+                        '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', message], check=True)
+
+    def test_clean_main_and_remote_advance(self):
+        snapshot = policy.release_sources(self.studio)
+        self.assertEqual(set(snapshot['sources']), set(policy.REPOSITORIES))
+        self.assertEqual(snapshot['sources']['studio_ref']['repository'], 'BKPT-Labs/BKPT-Analyzed')
+        self.commit(self.remote, 'upstream advanced')
+        policy.verify_sources(self.studio, snapshot)
+        with self.assertRaisesRegex(ValueError, 'differs'):
+            policy.release_sources(self.studio)
+
+    def test_compiled_views_refuse_files_from_private_companions(self):
+        build = self.studio / 'source path with spaces'
+        build.mkdir()
+        deps = [str(build / 'BKPT-Studio-Zed/vendor/viewalyzer' / name / 'src/lib.rs').replace(' ', '\\ ')
+                for name in policy.VIEW_CRATES]
+        report = build / 'editor.d'
+        report.write_text('editor: ' + ' '.join(deps))
+        policy.verify_compiled_views(build / 'BKPT-Studio-Zed', report)
+        for private in ('ViewAlyzer-RS/crates/va-view-session/src/lib.rs',
+                        'ViewAlyzer-RS/crates/va-engine/src/lib.rs', 'BKPT-Toolkit/crates/private/lib.rs',
+                        'BKPT-Studio-Zed/../ViewAlyzer-RS/crates/va-engine/src/lib.rs'):
+            report.write_text('editor: ' + ' '.join([*deps, str(build / private).replace(' ', '\\ ')]))
+            with self.assertRaisesRegex(ValueError, 'Unreviewed companion'):
+                policy.verify_compiled_views(build / 'BKPT-Studio-Zed', report)
+        report.write_text('editor: ' + ' '.join(deps[:-1]))
+        with self.assertRaisesRegex(ValueError, 'lacks expected'):
+            policy.verify_compiled_views(build / 'BKPT-Studio-Zed', report)
+
+    def test_branch_detached_dirty_and_unpublished_commit_are_refused(self):
+        for args in (('switch', '-c', 'feature'), ('checkout', '--detach')):
+            policy.git(self.toolkit, *args)
+            with self.assertRaisesRegex(ValueError, 'BKPT-Toolkit.*require main'):
+                policy.release_sources(self.studio)
+            policy.git(self.toolkit, 'switch', 'main')
+        change = self.toolkit / 'local-change'
+        change.touch()
+        with self.assertRaisesRegex(ValueError, 'clean working tree'):
+            policy.release_sources(self.studio)
+        change.unlink()
+        self.commit(self.toolkit, 'unpublished')
+        with self.assertRaisesRegex(ValueError, 'differs'):
+            policy.release_sources(self.studio)
+
+    def test_rejects_a_fork_before_fetch(self):
+        with patch.object(policy, 'git', return_value='git@github.com:someone/fork.git') as git:
+            with self.assertRaisesRegex(ValueError, 'origin must refer'):
+                policy.release_sources(self.studio)
+            git.assert_called_once_with(self.studio, 'remote', 'get-url', 'origin')
+
+    def test_reuse_requires_matching_sources_host_and_bytes(self):
+        snapshot = policy.release_sources(self.studio)
+        revision = snapshot['sources']['toolkit_ref']['sha']
+        with (self.studio / '.git/info/exclude').open('a') as exclude:
+            exclude.write('\n/.build/\n')
+        package = self.studio / '.build/toolkit/linux-x64'
+        package.mkdir(parents=True)
+        files = {}
+        for name in ('bkpt', 'bkpt-system', 'bkpt-trace', 'bkpt-serve', 'bkpt-code', 'bkpt-license', 'bkpt-domain',
+                     'bkpt_probe', 'bkpt_gdbserver', 'bkpt_capture', 'bkpt_riscv_server', 'bkpt_riscv_probe', 'bkpt_ntrace'):
+            data = name.encode()
+            (package / name).write_bytes(data)
+            files[name] = {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+        info = dict(package_kind='bkpt-toolkit-local-v1', os='linux', arch='x64', files=files,
+                    toolkit=dict(dirty=False, revision=revision), native=dict(revision=revision),
+                    services=dict(revision=revision), service_versions={'bkpt-license': dict(revision=revision, dev_keys=False),
+                                                                       'bkpt-domain': dict(revision=revision)})
+        with patch.object(policy.platform, 'system', return_value='Linux'), patch.object(policy.platform, 'machine', return_value='x86_64'):
+            manifest = package / 'BUILD-INFO.json'
+            manifest.write_text(json.dumps(info))
+            self.assertEqual(policy.prepare_toolkit(self.studio, snapshot), package)
+            for field, value in [('arch', 'arm64'), ('development_workspace', True), ('native', dict(revision='0' * 40))]:
+                manifest.write_text(json.dumps(dict(info, **{field: value})))
+                with self.assertRaisesRegex(ValueError, 'does not match'):
+                    policy.prepare_toolkit(self.studio, snapshot, preferred=package, explicit=True)
+            manifest.write_text(json.dumps(info))
+            (package / 'bkpt_probe').write_bytes(b'tampered')
+            with self.assertRaisesRegex(ValueError, 'inventory differs'):
+                policy.prepare_toolkit(self.studio, snapshot)
+
+    def test_host_package_uses_one_output_path_and_preserves_snapshot(self):
+        snapshot = policy.release_sources(self.studio)
+        for system, cpu, folder in [('Windows', 'AMD64', 'win-x64'), ('Darwin', 'arm64', 'mac-arm64'),
+                                    ('Linux', 'x86_64', 'linux-x64')]:
+            command_error = subprocess.CalledProcessError(1, 'toolkit build')
+            manifests = []
+            def inspect(command, *, cwd, check):
+                self.assertEqual(cwd, self.toolkit)
+                self.assertTrue(check)
+                self.assertIn('--checked-out-sources', command)
+                self.assertIn('--no-install', command)
+                self.assertEqual(Path(command[command.index('--out') + 1]), self.studio / '.build/toolkit' / folder)
+                manifest = Path(command[command.index('--release-sources') + 1])
+                self.assertEqual(json.loads(manifest.read_bytes()), snapshot)
+                manifests.append(manifest)
+                raise command_error
+            with self.subTest(system=system), patch.object(policy.platform, 'system', return_value=system), \
+                    patch.object(policy.platform, 'machine', return_value=cpu), patch.object(subprocess, 'run', side_effect=inspect):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    policy.prepare_toolkit(self.studio, snapshot)
+                self.assertFalse(manifests[0].exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

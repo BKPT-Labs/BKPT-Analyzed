@@ -2,7 +2,7 @@
 use std::process::Command;
 
 fn main() {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "call-media"))]
     {
         // Add rpaths for libraries that webrtc-sys dlopens at runtime.
         // This is mostly required for hosts with non-standard SO installation
@@ -26,15 +26,17 @@ fn main() {
     if cfg!(target_os = "macos") {
         println!("cargo:rustc-env=MACOSX_DEPLOYMENT_TARGET=12.0");
 
-        println!("cargo:rustc-link-arg=-Wl,-weak_framework,ReplayKit");
-
         // Seems to be required to enable Swift concurrency
         println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
 
         // Register exported Objective-C selectors, protocols, etc
         println!("cargo:rustc-link-arg=-Wl,-ObjC");
 
-        println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
+        #[cfg(any(feature = "call-media", feature = "test-support", feature = "visual-tests"))]
+        {
+            println!("cargo:rustc-link-arg=-Wl,-weak_framework,ReplayKit");
+            println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
+        }
     }
 
     // Populate git sha environment variable if git is available
@@ -91,11 +93,12 @@ fn main() {
         if cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64") {
             let out_dir = std::env::var("OUT_DIR").unwrap();
             let out_dir: &std::path::Path = out_dir.as_ref();
-            let target_dir = std::path::Path::new(&out_dir)
-                .parent()
-                .and_then(|p| p.parent())
-                .and_then(|p| p.parent())
-                .expect("Failed to find target directory");
+            // Cargo versions place the package and its hash in one or two directories.
+            let target_dir = out_dir
+                .ancestors()
+                .find(|path| path.ends_with("build"))
+                .and_then(std::path::Path::parent)
+                .expect("OUT_DIR must be under the Cargo profile's build directory");
 
             let conpty_dll_target = target_dir.join("conpty.dll");
             let open_console_target = target_dir.join("OpenConsole.exe");

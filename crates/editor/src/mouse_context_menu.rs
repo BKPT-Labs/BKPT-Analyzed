@@ -243,9 +243,27 @@ pub fn deploy_context_menu(
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
             });
 
+        let external_debugger = editor.external_debugger.is_some();
+        let debug_editor = cx.weak_entity();
+        let source_point = buffer.summary_for_anchor::<text::Point>(&source_anchor);
+        let (word_range, _) = buffer.surrounding_word(source_point, None);
+        let debug_word: String = buffer.text_for_range(word_range).collect();
         ui::ContextMenu::build(window, cx, |menu, _window, _cx| {
             let builder = menu
                 .on_blur_subscription(Subscription::new(|| {}))
+                .when(external_debugger && !debug_word.is_empty(), |menu| {
+                    menu.entry("Set Run to", None, move |_, cx| {
+                        if let Err(error) = debug_editor.update(cx, |_, cx| {
+                            cx.emit(crate::EditorEvent::ExternalRunToRequested {
+                                word: debug_word.clone(),
+                                row: source_point.row,
+                            })
+                        }) {
+                            log::debug!("Debugger editor closed: {error}");
+                        }
+                    })
+                    .separator()
+                })
                 .when(run_to_cursor, |builder| {
                     builder.action("Run to Cursor", Box::new(RunToCursor))
                 })

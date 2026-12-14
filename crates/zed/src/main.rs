@@ -5,14 +5,12 @@ mod reliability;
 mod watcher_debug;
 mod zed;
 
-// Ensure the binary name stays in sync with APP_NAME so that the paths used
-// at runtime (data dir, config dir, etc.) match what the binary is called.
+// Keep the established storage namespace when renaming the executable so
+// existing settings, layouts and databases remain available on every platform.
 const _: () = assert!(
-    paths::APP_NAME_LOWERCASE
-        .as_bytes()
+    b"bkpt-analyzed-studio"
         .eq_ignore_ascii_case(env!("CARGO_BIN_NAME").as_bytes()),
-    "paths::APP_NAME_LOWERCASE must match the binary name. \
-     Forks: update APP_NAME in crates/paths/src/paths.rs when renaming the binary.",
+    "The executable must be named bkpt-analyzed-studio",
 );
 
 use agent_ui::AgentPanel;
@@ -207,6 +205,7 @@ fn fail_to_open_window(e: anyhow::Error, _cx: &mut App) {
 static STARTUP_TIME: OnceLock<Instant> = OnceLock::new();
 
 fn main() {
+    bkpt_host::run_build_worker_if_invoked();
     STARTUP_TIME.get_or_init(|| Instant::now());
 
     // If this process was re-executed as a Linux sandbox helper, run that mode
@@ -227,6 +226,10 @@ fn main() {
     if let Some(socket) = &args.askpass {
         askpass::main(socket);
         return;
+    }
+
+    if let Some(socket) = &args.bkpt_mcp_relay {
+        bkpt_agent::relay_main(socket);
     }
 
     // `zed --crash-handler` Makes zed operate in minidump crash handler mode
@@ -428,6 +431,7 @@ fn main() {
         )
     } else {
         crashes::force_backtrace();
+        crashes::log_panics();
         None
     };
 
@@ -666,7 +670,7 @@ fn main() {
         AppState::set_global(app_state.clone(), cx);
 
         watcher_debug::init(app_state.clone(), cx);
-        auto_update::init(client.clone(), cx);
+        // Upstream updates would replace the BKPT fork with a stock Zed binary.
         dap_adapters::init(cx);
         auto_update_ui::init(cx);
         reliability::init(client.clone(), app_state.workspace_store.clone(), cx);
@@ -731,7 +735,6 @@ fn main() {
         );
         zed::watch_user_agents_md(app_state.fs.clone(), cx);
 
-        repl::init(app_state.fs.clone(), cx);
         recent_projects::init(cx);
         dev_container::init(cx);
 
@@ -741,11 +744,12 @@ fn main() {
 
         editor::init(cx);
         image_viewer::init(cx);
-        repl::notebook::init(cx);
         diagnostics::init(cx);
 
         audio::init(cx);
         workspace::init(app_state.clone(), cx);
+        bkpt_host::init(cx);
+        bkpt_agent::init(cx);
         ui_prompt::init(cx);
 
         go_to_line::init(cx);
@@ -886,13 +890,14 @@ fn main() {
 
         initialize_workspace(app_state.clone(), cx);
 
+        #[cfg(feature = "bkpt-automation")]
+        if bkpt_host::start_automation_if_requested(app_state.clone(), cx) {
+            return;
+        }
+
         cx.activate(true);
 
-        cx.spawn({
-            let client = app_state.client.clone();
-            async move |cx| authenticate(client, cx).await
-        })
-        .detach_and_log_err(cx);
+        // Hosted-service access is a separate integration decision for this fork.
 
         let urls: Vec<_> = args
             .paths_or_urls
@@ -1861,20 +1866,6 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
     }
 }
 
-async fn authenticate(client: Arc<Client>, cx: &AsyncApp) -> Result<()> {
-    if stdout_is_a_pty() {
-        if client::IMPERSONATE_LOGIN.is_some() {
-            client.sign_in_with_optional_connect(false, cx).await?;
-        } else if client.has_credentials(cx).await {
-            client.sign_in_with_optional_connect(true, cx).await?;
-        }
-    } else if client.has_credentials(cx).await {
-        client.sign_in_with_optional_connect(true, cx).await?;
-    }
-
-    Ok(())
-}
-
 async fn system_id() -> Result<IdType> {
     let key_name = "system_id".to_string();
     let db = GlobalKeyValueStore::global();
@@ -2241,6 +2232,10 @@ struct Args {
     #[cfg(not(target_os = "windows"))]
     #[arg(hide = true)]
     askpass: Option<String>,
+
+    /// Relays an external agent's stdio MCP session to the running Studio's BKPT tools.
+    #[arg(long, hide = true)]
+    bkpt_mcp_relay: Option<String>,
 
     #[arg(long, hide = true)]
     dump_all_actions: bool,

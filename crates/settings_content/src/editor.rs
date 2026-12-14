@@ -1026,9 +1026,9 @@ pub struct SearchSettingsContent {
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema, MergeFrom)]
 #[serde(rename_all = "snake_case")]
 pub struct JupyterContent {
-    /// Whether the Jupyter feature is enabled.
+    /// Enables Jupyter in hosts that include the notebook execution backend.
     ///
-    /// Default: true
+    /// BKPT Studio ships without that backend.
     pub enabled: Option<bool>,
 
     /// Default kernels to select for each language.

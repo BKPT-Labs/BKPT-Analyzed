@@ -1,0 +1,1151 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+mod flow_review;
+mod flow_rows;
+
+use super::SystemGraphView;
+pub(super) use flow_review::FlowRow;
+use flow_review::{Approval, FlowPage, FLOW_PAGE_SIZE};
+use super::declared::{self, EntryRef, Section};
+use super::links_file::{self, LinksFile};
+use super::model::FlowReview;
+use super::topology::Topology;
+use super::view_file::Entry;
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Sizable,
+    button::Button,
+    popover::{Popover, PopoverState},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{Arc, Weak},
+};
+use util::ResultExt as _;
+use va_gpui_kit::theme::{MONO_FONT, Palette, current_palette, sp};
+
+const UNNAMED_SOURCE: &str = "an unnamed source";
+const ROW_HEIGHT: f32 = 26.;
+const LIST_WIDTH: f32 = 460.;
+/// Rows the review list shows at once; the rest scroll.
+const LIST_ROWS: usize = 14;
+
+/// An entry of the links file that waits for the engineer's review.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Item {
+    Link(String),
+    Edit(EntryRef),
+}
+
+impl Item {
+    fn id(&self) -> &str {
+        match self {
+            Self::Link(id) => id,
+            Self::Edit(at) => at.id(),
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Link(_) => "Link",
+            Self::Edit(at) if at.section == Section::Disputes => "Dispute",
+            Self::Edit(_) => "Hand edit",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Proposal {
+    pub(crate) item: Item,
+    pub(crate) text: String,
+    /// Where its source states it, or what the agent read.
+    pub(crate) locator: String,
+    /// The modules it is about, the one to open first.
+    pub(crate) on: Vec<String>,
+    /// A link about a definition, not one occurrence: the definition's id.
+    /// Every copy of it is what the link is about.
+    pub(crate) definition: Option<String>,
+}
+
+/// The proposals whose evidence names one source: links first, then hand
+/// edits and disputes, each in the order of the file.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Group {
+    /// A project file the links were imported from, or `agent`.
+    pub(crate) source: String,
+    pub(crate) proposals: Vec<Proposal>,
+}
+
+impl Group {
+    pub(crate) fn links(&self) -> usize {
+        self.proposals.iter().filter(|proposal| matches!(proposal.item, Item::Link(_))).count()
+    }
+
+    pub(crate) fn edits(&self) -> usize {
+        self.proposals.len() - self.links()
+    }
+}
+
+fn record<'a>(file: &'a LinksFile, evidence: &str) -> Option<&'a Value> {
+    file.evidence.get(evidence).filter(|record| record.is_object())
+}
+
+fn source_of(record: &Value) -> String {
+    record
+        .get("source")
+        .and_then(Value::as_str)
+        .filter(|source| !source.trim().is_empty())
+        .unwrap_or(UNNAMED_SOURCE)
+        .to_owned()
+}
+
+fn locator_of(record: &Value) -> String {
+    record.get("locator").and_then(Value::as_str).unwrap_or_default().to_owned()
+}
+
+/// The unreviewed links and hand edits of the links file, grouped by the
+/// source their evidence names, each source where it first appears.
+pub(crate) fn groups(file: &LinksFile) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
+    let mut place = |source: String, proposal: Proposal| match groups.iter_mut().find(|group| group.source == source) {
+        Some(group) => group.proposals.push(proposal),
+        None => groups.push(Group { source, proposals: vec![proposal] }),
+    };
+    for link in file.known_links() {
+        let Some(record) = record(file, &link.evidence) else {
+            continue;
+        };
+        if record.get("review").and_then(Value::as_str) != Some("unreviewed") {
+            continue;
+        }
+        let target = match &link.target.symbol {
+            Some(symbol) => format!("{} {symbol}", link.target.path),
+            None => link.target.path.clone(),
+        };
+        let text = match &link.subject.contact {
+            Some(contact) => format!("{target}, {} at {contact}", link.role),
+            None => format!("{target}, {}", link.role),
+        };
+        place(
+            source_of(record),
+            Proposal {
+                item: Item::Link(link.id.clone()),
+                text,
+                locator: locator_of(record),
+                on: link.subject.occurrence.iter().cloned().collect(),
+                definition: link
+                    .subject
+                    .definition
+                    .as_ref()
+                    .and_then(|definition| definition.get("id").or(Some(definition)))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            },
+        );
+    }
+    for listed in declared::proposed(file) {
+        let Some(record) = listed
+            .at
+            .content
+            .get("evidence")
+            .and_then(Value::as_str)
+            .and_then(|evidence| record(file, evidence))
+        else {
+            continue;
+        };
+        place(
+            source_of(record),
+            Proposal {
+                locator: locator_of(record),
+                text: listed.text,
+                on: declared::occurrences(&listed.at),
+                definition: None,
+                item: Item::Edit(listed.at),
+            },
+        );
+    }
+    groups
+}
+
+/// Every occurrence of a definition: the copies a link about the
+/// definition applies to.
+fn copies_of(assembly: &super::model::Assembly, definition: &str) -> Vec<String> {
+    assembly
+        .instances
+        .iter()
+        .filter(|instance| instance.definition == definition)
+        .map(|instance| instance.id.clone())
+        .collect()
+}
+
+/// Every module with a proposal on it, and every layer above one (`parent`
+/// of each), so the dots lead down to it.
+pub(crate) fn pending_marks<'a>(
+    on: impl IntoIterator<Item = &'a str>,
+    parent: impl Fn(&str) -> Option<String>,
+) -> HashSet<String> {
+    let mut marks = HashSet::new();
+    for occurrence in on {
+        let mut at = Some(occurrence.to_owned());
+        // A layer already marked has its ancestors marked too.
+        while let Some(id) = at {
+            if !marks.insert(id.clone()) {
+                break;
+            }
+            at = parent(&id);
+        }
+    }
+    marks
+}
+
+fn repoint(next: &mut LinksFile, item: &Item, evidence: &str) {
+    match item {
+        Item::Link(id) => {
+            if let Some(link) = next.links.iter_mut().find_map(|entry| match entry {
+                Entry::Known(link) if link.id == *id => Some(link),
+                _ => None,
+            }) {
+                link.evidence = evidence.to_owned();
+            }
+        }
+        Item::Edit(at) => {
+            if let Some(entry) = next.declared.list_mut(at.section).get_mut(at.index) {
+                entry["evidence"] = json!(evidence);
+            }
+        }
+    }
+}
+
+/// Gives every listed proposal the same review in one edit of the links
+/// file. A record that entries outside the list cite too is copied for the
+/// listed ones, so nothing outside the list changes.
+pub(crate) fn review_all(file: &LinksFile, items: &[Item], review: &str) -> Result<LinksFile, String> {
+    if let Some(locked) = &file.locked {
+        return Err(links_file::Refusal::Locked { file: locked.clone() }.to_string());
+    }
+    let mut citing: Vec<(String, Vec<&Item>)> = Vec::new();
+    for item in items {
+        let evidence = match item {
+            Item::Link(id) => file
+                .link(id)
+                .ok_or_else(|| links_file::Refusal::Gone { id: id.clone() }.to_string())?
+                .evidence
+                .clone(),
+            Item::Edit(at) => declared::resolve(file, &declared::Which::At(at.clone()))?
+                .content
+                .get("evidence")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| format!("The hand edit {} cites no evidence, so its review cannot change.", at.id()))?,
+        };
+        if record(file, &evidence).is_none() {
+            return Err(links_file::Refusal::NoEvidence { id: item.id().to_owned() }.to_string());
+        }
+        match citing.iter_mut().find(|(cited, _)| *cited == evidence) {
+            Some((_, items)) => items.push(item),
+            None => citing.push((evidence, vec![item])),
+        }
+    }
+    let mut next = file.clone();
+    for (evidence, items) in citing {
+        let mut changed = record(&next, &evidence)
+            .cloned()
+            .ok_or_else(|| links_file::Refusal::NoEvidence { id: evidence.clone() }.to_string())?;
+        changed["review"] = json!(review);
+        if next.evidence_users(&evidence) == items.len() {
+            next.evidence.insert(evidence, changed);
+        } else {
+            let own = links_file::fresh_id("ev", |taken| next.evidence.contains_key(taken));
+            next.evidence.insert(own.clone(), changed);
+            for item in items {
+                repoint(&mut next, item, &own);
+            }
+        }
+    }
+    if !links_file::within_limits(&next) {
+        return Err(links_file::Refusal::TooLarge.to_string());
+    }
+    Ok(next)
+}
+
+/// Writes one review of every listed proposal beside `design`, off the UI
+/// thread, only while the links file is still the one the list was built
+/// from (`seen`).
+fn review_beside(design: &Path, design_digest: &str, root: &Path, items: &[Item], review: &str, seen: Option<&str>, flows: Option<&Approval>) -> anyhow::Result<()> {
+    let path = links_file::links_path(design);
+    super::document::ensure_inside(root, design)?;
+    super::document::ensure_inside(root, &path)?;
+    let loaded = links_file::load(&path);
+    if let Some(warning) = loaded.warning {
+        anyhow::bail!(warning);
+    }
+    links_file::unchanged_since_seen(loaded.hash.as_deref(), seen).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+    let mut next = review_all(&loaded.file, items, review).map_err(anyhow::Error::msg)?;
+    if let Some(flows) = flows {
+        anyhow::ensure!(review == "accepted", "Flow evidence requires an explicit acceptance.");
+        flows.apply(&mut next, design_digest)?;
+    }
+    links_file::design_unchanged(design, design_digest)?;
+    links_file::save_with(&path, &next, loaded.hash.as_deref(), links_file::ENGINEER_CONFLICT)?;
+    Ok(())
+}
+
+/// The group a bulk action from the list acts on: the one of its source, as
+/// long as the list is still the one read from the links file `seen`.
+pub(crate) fn chosen_group(groups: &[Group], current: Option<&str>, source: &str, seen: Option<&str>) -> Result<usize, String> {
+    if current != seen {
+        return Err("The proposals were read again since this list was shown. Review them again.".to_owned());
+    }
+    groups
+        .iter()
+        .position(|group| group.source == source)
+        .ok_or_else(|| format!("Nothing from {source} waits for review any more."))
+}
+
+/// One line of the review list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Line {
+    Source(usize),
+    Actions(usize),
+    Proposal(usize, usize),
+}
+
+/// What the list was read for: the design and the links file the picture
+/// was drawn from.
+#[derive(Clone, Debug, PartialEq)]
+struct Key {
+    design_path: PathBuf,
+    design: String,
+    projected: Option<String>,
+}
+
+struct Shown {
+    key: Key,
+    /// The digest of the links file the list was built from; every review
+    /// from the list carries it.
+    links: Option<String>,
+    groups: Rc<[Group]>,
+}
+
+pub(in crate::system_graph) struct SelectedFlow {
+    key: Key,
+    offer: FlowReview,
+    pub(in crate::system_graph) row: FlowRow,
+}
+
+/// What the list and the dots show for one list and one drawing of the view.
+struct Marks {
+    topology: Weak<Topology>,
+    marks: Rc<HashSet<String>>,
+    /// Each line of the list with its text: a source head, or a proposal's
+    /// module and what is proposed.
+    lines: Rc<[(Line, SharedString, SharedString)]>,
+    /// The modules each proposal is about, by group and position, with
+    /// every copy of a definition a link names.
+    copies: Vec<Vec<Vec<String>>>,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    shown: Option<Shown>,
+    pending: Option<(Key, Task<()>)>,
+    /// A review from the list was written: read it again.
+    stale: bool,
+    marks: Option<Marks>,
+    menu_open: bool,
+    flow_offset: usize,
+    previous_flow_pages: Vec<usize>,
+    flow_page: Option<Rc<FlowPage>>,
+    flow_error: Option<String>,
+    flow_read_for: Option<(Key, usize)>,
+    flow_read: Option<Task<()>>,
+    flow_writing: Option<Rc<Key>>,
+    selected_flow: Option<Rc<SelectedFlow>>,
+}
+
+impl SystemGraphView {
+    fn proposals_key(&self, cx: &App) -> Option<Key> {
+        if self.links_blocker(cx).is_some() {
+            return None;
+        }
+        let (design_path, design) = self.design_identity()?;
+        Some(Key { design_path, design, projected: self.projected_links() })
+    }
+
+    /// Reads the links file off the UI thread when the design or the links
+    /// file the picture follows changed.
+    pub(super) fn refresh_proposals(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.proposals_key(cx) else {
+            self.proposals = State::default();
+            return;
+        };
+        if self.proposals.flow_writing.as_ref().is_some_and(|w| w.design != key.design || w.design_path != key.design_path) {
+            self.proposals.flow_writing = None;
+        }
+        self.refresh_flow_page(&key, cx);
+        let state = &self.proposals;
+        if state.shown.as_ref().is_some_and(|shown| shown.key == key) && !state.stale {
+            return;
+        }
+        if state.pending.as_ref().is_some_and(|(pending, _)| *pending == key) {
+            return;
+        }
+        self.proposals.stale = false;
+        let path = links_file::links_path(&key.design_path);
+        let task = cx.spawn({
+            let key = key.clone();
+            async move |this, cx| {
+                let (groups, links) = cx
+                    .background_spawn(async move {
+                        let loaded = links_file::load(&path);
+                        (groups(&loaded.file), loaded.hash)
+                    })
+                    .await;
+                this.update(cx, |this, cx| {
+                    if this.proposals.pending.as_ref().is_none_or(|(pending, _)| *pending != key) {
+                        return;
+                    }
+                    this.proposals.pending = None;
+                    this.proposals.marks = None;
+                    this.proposals.shown = Some(Shown { key, links, groups: groups.into() });
+                    cx.notify();
+                })
+                .log_err();
+            }
+        });
+        self.proposals.pending = Some((key, task));
+    }
+
+    /// The modules and layers with a proposal on them or inside them, worked
+    /// out once per list and drawing of the view.
+    pub(super) fn pending_marks(&mut self) -> Rc<HashSet<String>> {
+        let topology = self.topology.latest().clone();
+        if let Some(marks) = &self.proposals.marks
+            && marks.topology.as_ptr() == Arc::as_ptr(&topology)
+        {
+            return marks.marks.clone();
+        }
+        let groups = self
+            .proposals
+            .shown
+            .as_ref()
+            .map_or_else(|| Rc::from([]), |shown| shown.groups.clone());
+        let copies: Vec<Vec<Vec<String>>> = groups
+            .iter()
+            .map(|group| {
+                group
+                    .proposals
+                    .iter()
+                    .map(|proposal| match (&proposal.definition, &self.assembly) {
+                        (Some(definition), Some(assembly)) => copies_of(assembly, definition),
+                        _ => proposal.on.clone(),
+                    })
+                    .collect()
+            })
+            .collect();
+        let marks = Rc::new(pending_marks(
+            copies.iter().flatten().flatten().map(String::as_str),
+            |id| topology.parent(id).map(str::to_owned),
+        ));
+        let mut lines = Vec::new();
+        for (index, group) in groups.iter().enumerate() {
+            lines.push((
+                Line::Source(index),
+                format!("{} · {} links, {} hand edits", group.source, group.links(), group.edits()).into(),
+                SharedString::default(),
+            ));
+            // The actions name their source and the list they were built
+            // from, never a position a later read could give another source.
+            let seen = self.proposals.shown.as_ref().and_then(|shown| shown.links.clone()).unwrap_or_default();
+            lines.push((Line::Actions(index), group.source.clone().into(), seen.into()));
+            for (position, proposal) in group.proposals.iter().enumerate() {
+                let on = copies.get(index).and_then(|group| group.get(position));
+                let module = on.and_then(|on| on.first()).map_or("no module", |id| topology.layer_label(id));
+                let mut detail = format!("{}: {}", proposal.item.kind(), proposal.text);
+                if proposal.definition.is_some() {
+                    detail.push_str(&format!(", applies to {} copies", on.map_or(0, Vec::len)));
+                }
+                lines.push((Line::Proposal(index, position), module.to_owned().into(), detail.into()));
+            }
+        }
+        self.proposals.marks = Some(Marks {
+            topology: Arc::downgrade(&topology),
+            marks: marks.clone(),
+            lines: lines.into(),
+            copies,
+        });
+        marks
+    }
+
+    /// Whether something waits for review on `id` or inside it, as worked
+    /// out for this drawing.
+    pub(super) fn is_pending(&self, id: &str) -> bool {
+        self.proposals.marks.as_ref().is_some_and(|marks| marks.marks.contains(id))
+    }
+
+    fn proposal_total(&self) -> usize {
+        self.proposals
+            .shown
+            .as_ref()
+            .map_or(0, |shown| shown.groups.iter().map(|group| group.proposals.len()).sum::<usize>())
+            + self.pending_flow_review().map_or(0, |flows| flows.pending)
+    }
+
+    fn pending_flow_review(&self) -> Option<&FlowReview> {
+        let shown = self.proposals.shown.as_ref()?;
+        if !self.projection_settled() || shown.links != shown.key.projected || self.proposals.stale {
+            return None;
+        }
+        self.assembly.as_ref()?.flow_review.as_ref().filter(|flows| flows.pending > 0)
+    }
+
+    fn proposal(&self, index: usize, position: usize) -> Option<&Proposal> {
+        self.proposals.shown.as_ref()?.groups.get(index)?.proposals.get(position)
+    }
+
+    /// Accepts or dismisses every proposal of `source`, as the list built
+    /// from the links file `seen` showed it: refused when the list was read
+    /// again since.
+    fn review_source(&mut self, source: &str, seen: Option<&str>, review: &'static str, cx: &mut Context<Self>) -> Result<(), String> {
+        let shown = self
+            .proposals
+            .shown
+            .as_ref()
+            .ok_or("The proposals are still being read. Try again.")?;
+        let index = chosen_group(&shown.groups, shown.links.as_deref(), source, seen)?;
+        self.review_group(index, review, cx)
+    }
+
+    /// Accepts or dismisses every proposal of one source the list shows, in
+    /// one write that acts only on the links file the list was built from.
+    fn review_group(&mut self, index: usize, review: &'static str, cx: &mut Context<Self>) -> Result<(), String> {
+        let shown = self.proposals.shown.as_ref().ok_or("The proposals are still being read. Try again.")?;
+        let group = shown.groups.get(index).ok_or("That source is no longer listed. Review the proposals again.")?;
+        let items = group.proposals.iter().map(|proposal| proposal.item.clone()).collect();
+        self.write_proposal_review(items, review, None, cx)
+    }
+
+    fn check_proposal_snapshot(&self, key: &Key, digest: Option<&str>, flows: Option<&FlowReview>, cx: &App) -> Result<&Shown, String> {
+        let shown = self.proposals.shown.as_ref().ok_or("The proposals are still being read. Try again.")?;
+        if shown.key != *key || shown.links.as_deref() != digest || self.proposals_key(cx).as_ref() != Some(key)
+            || !self.projection_settled() || self.proposals.stale || shown.key.projected != shown.links || self.pending_flow_review() != flows {
+            return Err("The graph proposals changed. Open the refreshed list.".into());
+        }
+        Ok(shown)
+    }
+
+    fn accept_listed_proposals(&mut self, key: &Key, digest: Option<&str>, flows: Option<&FlowReview>, include_file_proposals: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        let shown = self.check_proposal_snapshot(key, digest, flows, cx)?;
+        let items = if include_file_proposals {
+            shown.groups.iter().flat_map(|group| &group.proposals).map(|proposal| proposal.item.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        self.write_proposal_review(items, "accepted", flows.map(|flow| Approval::All(flow.fingerprint.clone())), cx)
+    }
+
+    fn write_proposal_review(&mut self, items: Vec<Item>, review: &'static str, flows: Option<Approval>, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.proposals.flow_writing.is_some() {
+            return Err("The previous review is still being saved.".into());
+        }
+        if let Some(blocker) = self.links_blocker(cx) {
+            return Err(blocker.to_owned());
+        }
+        let (Some((design, digest)), Some(root)) = (self.design_identity(), self.design_root(cx)) else {
+            return Err(super::NO_OPEN_DESIGN.to_owned());
+        };
+        let shown = self
+            .proposals
+            .shown
+            .as_ref()
+            .ok_or("The proposals are still being read. Try again.")?;
+        if shown.key.design_path != design || shown.key.design != digest {
+            return Err("The design changed since the proposals were listed. Review them again.".to_owned());
+        }
+        let seen = shown.links.clone();
+        let writing = Rc::new(shown.key.clone());
+        self.proposals.flow_writing = Some(writing.clone());
+        cx.notify();
+        let write = cx.background_spawn(async move {
+            review_beside(&design, &digest, &root, &items, review, seen.as_deref(), flows.as_ref())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            this.update(cx, |this, cx| {
+                if !this.proposals.flow_writing.as_ref().is_some_and(|current| Rc::ptr_eq(current, &writing)) {
+                    return;
+                }
+                this.proposals.flow_writing = None;
+                if this.document.source_identity() != Some((writing.design_path.as_path(), writing.design.as_str())) {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(()) => this.error = None,
+                    Err(error) => {
+                        this.error = Some(if super::document::changed_on_disk(&error) {
+                            links_file::ENGINEER_CONFLICT.to_owned()
+                        } else {
+                            format!("{error:#}")
+                        })
+                    }
+                }
+                this.proposals.stale = true;
+                this.reproject(cx);
+                this.invalidate_context();
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
+        Ok(())
+    }
+
+    pub(in crate::system_graph) fn report_refusal(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
+        if let Err(refusal) = result {
+            self.error = Some(refusal);
+            cx.notify();
+        }
+    }
+
+    /// Opens the layer of a proposal with its module picked and the detail
+    /// pane at its row, where it is accepted or dismissed.
+    fn open_proposal(&mut self, index: usize, position: usize, cx: &mut Context<Self>) {
+        let Some(proposal) = self.proposal(index, position) else {
+            return;
+        };
+        let entry = proposal.item.id().to_owned();
+        let first = self
+            .proposals
+            .marks
+            .as_ref()
+            .and_then(|marks| marks.copies.get(index)?.get(position)?.first().cloned());
+        let Some(module) = first.or_else(|| proposal.on.first().cloned()) else {
+            self.error = Some("This proposal names no module of the open design.".to_owned());
+            cx.notify();
+            return;
+        };
+        super::layers::matrix::reveal(self, &module, entry);
+        cx.notify();
+    }
+
+    /// The `accept_source` and `dismiss_source` hand edits of the automation
+    /// hook: every proposal of that source as the list shows it.
+    #[cfg(feature = "automation")]
+    pub(crate) fn automate_review_source(&mut self, source: &str, review: &'static str, cx: &mut Context<Self>) -> Result<(), String> {
+        let index = self
+            .proposals
+            .shown
+            .as_ref()
+            .and_then(|shown| shown.groups.iter().position(|group| group.source == source))
+            .ok_or_else(|| format!("No proposals from {source} are listed"))?;
+        self.review_group(index, review, cx)
+    }
+
+    /// The `open_proposal` hand edit of the automation hook: the same as
+    /// choosing the proposal with this entry id in the review list.
+    #[cfg(feature = "automation")]
+    pub(crate) fn automate_open_proposal(&mut self, entry: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let (index, position) = self
+            .proposals
+            .shown
+            .as_ref()
+            .and_then(|shown| {
+                shown.groups.iter().enumerate().find_map(|(index, group)| {
+                    let position = group.proposals.iter().position(|proposal| proposal.item.id() == entry)?;
+                    Some((index, position))
+                })
+            })
+            .ok_or_else(|| format!("No proposal {entry} is listed"))?;
+        self.open_proposal(index, position, cx);
+        Ok(())
+    }
+
+    /// The proposals the header counts, for the automation report.
+    #[cfg(feature = "automation")]
+    pub(crate) fn proposals_report(&self) -> Value {
+        let Some(shown) = &self.proposals.shown else {
+            return json!({"loaded": false, "total": 0, "sources": [], "marked": []});
+        };
+        let mut marked: Vec<&String> = self.proposals.marks.iter().flat_map(|marks| marks.marks.iter()).collect();
+        marked.sort();
+        json!({
+            "loaded": true,
+            "links_file": shown.links,
+            "total": self.proposal_total(),
+            "pending_source_flows": self.pending_flow_review().map_or(0, |flows| flows.pending),
+            "sources": shown.groups.iter().map(|group| json!({
+                "source": group.source,
+                "links": group.links(),
+                "hand_edits": group.edits(),
+            })).collect::<Vec<_>>(),
+            "marked": marked,
+        })
+    }
+
+    /// "N to review" in the header while anything waits for review: an
+    /// amber drop-down that lists every proposal by source.
+    pub(super) fn proposals_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use gpui_component::Disableable as _;
+
+        let total = self.proposal_total();
+        if total == 0 && !self.proposals.menu_open {
+            return None;
+        }
+        self.pending_marks();
+        let radius = self.view_radius;
+        let owner = cx.weak_entity();
+        let menu_owner = owner.clone();
+        Some(
+            Popover::new("system-review-popover")
+                .anchor(Anchor::TopRight)
+                .on_open_change(move |open, _, cx| {
+                    menu_owner.update(cx, |view, cx| {
+                        view.proposals.menu_open = *open;
+                        cx.notify();
+                    }).log_err();
+                })
+                .trigger(super::look::amber_outline(
+                    Button::new("system-review-proposals")
+                        .small()
+                        .label(format!("Proposals ({total})"))
+                        .debug_selector(|| "system-review-proposals".into())
+                        .tooltip("Review source flows, proposed graph edits and file links"),
+                    radius,
+                    cx,
+                ))
+                .content(move |_, window, cx| {
+                    let p = current_palette(cx);
+                    let (lines, shown, refreshing) = owner.read_with(cx, |view, _| (
+                        view.proposals.marks.as_ref().map(|marks| marks.lines.clone()).unwrap_or_default(),
+                        view.proposals.shown.as_ref().map(|shown| (shown.key.clone(), shown.links.clone(), view.pending_flow_review().cloned())),
+                        !view.projection_settled() || view.proposals.stale || view.proposals.flow_writing.is_some()
+                            || view.proposals.pending.is_some()
+                            || view.proposals.shown.as_ref().is_some_and(|shown| shown.key.projected != shown.links),
+                    )).unwrap_or_default();
+                    let count = lines.len();
+                    let has_flows = shown.as_ref().is_some_and(|(_, _, flows)| flows.is_some());
+                    let viewport = window.viewport_size();
+                    let accept_owner = owner.clone();
+                    let owner = owner.clone();
+                    let list = uniform_list(
+                        "system-review-list",
+                        count,
+                        cx.processor(move |_: &mut PopoverState, range: std::ops::Range<usize>, _, cx| {
+                            let p = current_palette(cx);
+                            range
+                                .filter_map(|index| {
+                                    let (line, text, detail) = lines.get(index)?.clone();
+                                    Some(review_line(line, text, detail, &owner, radius, p, cx))
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .size_full();
+                    div()
+                        .id("system-review-menu")
+                        .debug_selector(|| "system-review-menu".into())
+                        .w(sp(LIST_WIDTH).min((viewport.width - sp(48.)).max(sp(1.))))
+                        .max_h((viewport.height - sp(56.)).max(sp(1.)))
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(sp(5.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.warn)
+                                .child("Graph proposals"),
+                        )
+                        .when_some(shown, |menu, (key, digest, flows)| {
+                            let mut actions = div().flex().flex_wrap().gap(sp(4.));
+                            for (id, label, include_files) in [
+                                ("system-accept-flow-evidence", "Accept all flow evidence", false),
+                                ("system-accept-all-proposals", "Accept all proposals", true),
+                            ] {
+                                if (include_files && count == 0) || (!include_files && flows.is_none()) {
+                                    continue;
+                                }
+                                let owner = accept_owner.clone();
+                                let (key, digest, flows) = (key.clone(), digest.clone(), flows.clone());
+                                actions = actions.child(Button::new(id).xsmall().label(label)
+                                    .debug_selector(move || id.into())
+                                    .disabled(refreshing)
+                                    .on_click(cx.listener(move |state: &mut PopoverState, _, window, cx| {
+                                        owner.update(cx, |view, cx| {
+                                            let result = view.accept_listed_proposals(&key, digest.as_deref(), flows.as_ref(), include_files, cx);
+                                            view.report_refusal(result, cx);
+                                        }).log_err();
+                                        state.dismiss(window, cx);
+                                    })));
+                            }
+                            menu.when(count > 0 || flows.is_some(), |menu| menu.child(actions))
+                                .when_some(flows, |menu, flow| menu.child(flow_rows::section(
+                                    &accept_owner, &key, digest.as_deref(), &flow,
+                                    viewport.height * if count > 0 { 0.27 } else { 0.50 }, cx,
+                                )))
+                        })
+                        .when(refreshing, |menu| menu.child(div().text_size(sp(11.)).text_color(p.text_dim)
+                            .child("Updating proposals…")))
+                        .when(!refreshing && !has_flows && count == 0, |menu| menu.child("No pending proposals"))
+                        .when(count > 0, |menu| menu
+                            .child(div().flex_none().h(sp(ROW_HEIGHT * count.min(LIST_ROWS) as f32)
+                                .min(viewport.height * if has_flows { 0.24 } else { 0.50 })).child(list))
+                            .child(div().text_size(sp(10.)).text_color(p.text_dim)
+                                .child("Choose one to open it in the graph with its details.")))
+                })
+                .into_any_element(),
+        )
+    }
+
+}
+
+fn review_line(
+    line: Line,
+    text: SharedString,
+    detail: SharedString,
+    owner: &WeakEntity<SystemGraphView>,
+    radius: f32,
+    p: Palette,
+    cx: &mut Context<PopoverState>,
+) -> AnyElement {
+    let row = |id: SharedString| div().id(id).h(sp(ROW_HEIGHT)).w_full().px(sp(6.)).flex().items_center().gap(sp(6.));
+    match line {
+        Line::Source(index) => row(format!("system-review-source-{index}").into())
+            .items_end()
+            .child(super::look::section_label(text, p).flex_1().min_w_0().truncate())
+            .into_any_element(),
+        Line::Actions(index) => {
+            let source = text.to_string();
+            let seen = (!detail.is_empty()).then(|| detail.to_string());
+            let total = owner
+                .read_with(cx, |view, _| {
+                    let shown = view.proposals.shown.as_ref()?;
+                    let group = shown.groups.iter().find(|group| group.source == source)?;
+                    Some(group.proposals.len())
+                })
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            // A long source path is shortened to its file name; the tooltip
+            // holds it whole.
+            let short = source.rsplit(['/', '\\']).next().unwrap_or(&source).to_owned();
+            let action = |label: String, selector: String, review: &'static str, cx: &mut Context<PopoverState>| {
+                let owner = owner.clone();
+                let (source, seen) = (source.clone(), seen.clone());
+                let tip = format!("{label}\n{source}");
+                let button = Button::new(SharedString::from(selector.clone()))
+                    .xsmall()
+                    .label(label)
+                    .tooltip(tip)
+                    .debug_selector(move || selector.clone())
+                    .on_click(cx.listener(move |state: &mut PopoverState, _, window, cx| {
+                        owner
+                            .update(cx, |view, cx| {
+                                let result = view.review_source(&source, seen.as_deref(), review, cx);
+                                view.report_refusal(result, cx);
+                            })
+                            .log_err();
+                        state.dismiss(window, cx);
+                    }));
+                if review == "accepted" {
+                    super::look::amber(button, radius, cx)
+                } else {
+                    super::look::quiet(button, radius, cx)
+                }
+            };
+            row(format!("system-review-actions-{index}").into())
+                .child(action(
+                    format!("Accept all from {short} ({total})"),
+                    format!("system-review-accept-source-{index}"),
+                    "accepted",
+                    cx,
+                ))
+                .child(action(
+                    format!("Dismiss all from {short}"),
+                    format!("system-review-dismiss-source-{index}"),
+                    "disputed",
+                    cx,
+                ))
+                .into_any_element()
+        }
+        Line::Proposal(index, position) => {
+            let owner = owner.clone();
+            let selector = format!("system-review-row-{index}-{position}");
+            row(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .cursor_pointer()
+                .hover(|el| el.bg(p.surface_hover))
+                .rounded(sp(radius))
+                .child(div().flex_none().size(sp(6.)).rounded_full().bg(p.warn))
+                .child(div().flex_none().w(sp(130.)).truncate().text_size(sp(12.)).child(text))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(MONO_FONT)
+                        .text_size(sp(11.))
+                        .text_color(p.text_dim)
+                        .child(detail),
+                )
+                .on_click(cx.listener(move |state: &mut PopoverState, _, window, cx| {
+                    owner
+                        .update(cx, |view, cx| view.open_proposal(index, position, cx))
+                        .log_err();
+                    state.dismiss(window, cx);
+                }))
+                .into_any_element()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Item, groups, pending_marks, review_all, review_beside};
+    use crate::system_graph::{
+        declared::{self, Author, EditOp, Graph},
+        links_file::{self, LinkOp, LinkRequest, LinksFile},
+    };
+    use anyhow::Result;
+    use serde_json::{Value, json};
+
+    fn link(file: &LinksFile, path: &str, basis: &str) -> Result<LinksFile> {
+        let request = LinkRequest {
+            occurrence: "root/controller/mcu".into(),
+            contact: None,
+            path: path.into(),
+            symbol: None,
+            role: "implements".into(),
+            sha256: None,
+        };
+        Ok(links_file::apply(file, LinkOp::Propose { request, basis: basis.into() })
+            .map_err(|refusal| anyhow::anyhow!("{refusal}"))?
+            .file)
+    }
+
+    /// Two links imported from docs/architecture.md that share one record,
+    /// which an opaque function entry cites too; one imported from a second
+    /// document; one link, one point and one dispute proposed by the agent;
+    /// and one accepted declaration.
+    fn mixed() -> Result<LinksFile> {
+        let mut file: LinksFile = serde_json::from_value(json!({
+            "schema": links_file::SCHEMA,
+            "links": [
+                {"id": "imp-1", "subject": {"occurrence": "root/controller/mcu", "contact": "PD11"}, "role": "implements",
+                 "target": {"path": "firmware/sounder.c", "symbol": "sounder_update"}, "evidence": "ev-arch"},
+                {"id": "imp-2", "subject": {"occurrence": "root/panel"}, "role": "documents",
+                 "target": {"path": "docs/panel.md"}, "evidence": "ev-arch"},
+                {"id": "imp-3", "subject": {"occurrence": "root/panel"}, "role": "schematic",
+                 "target": {"path": "hardware/panel.kicad_sch"}, "evidence": "ev-index"},
+                {"id": "mine", "subject": {"occurrence": "root/panel"}, "role": "notes",
+                 "target": {"path": "notes.md"}, "evidence": "ev-engineer"}
+            ],
+            "functions": [{"id": "alarm", "label": "Alarm", "members": [{"occurrence": "root/panel"}], "evidence": "ev-arch"}],
+            "evidence": {
+                "ev-arch": {"origin": "exact_import", "review": "unreviewed", "source": "docs/architecture.md", "locator": "Section 3", "sha256": "aa"},
+                "ev-index": {"origin": "exact_import", "review": "unreviewed", "source": "docs/index.md", "locator": "Table 1", "sha256": "bb"},
+                "ev-engineer": {"origin": "declaration", "review": "accepted", "source": "engineer", "locator": "Studio, System Graph"}
+            }
+        }))?;
+        file = link(&file, "firmware/main.c", "main.c:85 calls sounder_update")?;
+        let graph = Graph::of(&declared::tests::tankguard()?);
+        let agent = Author::Agent { basis: "panel notes".into() };
+        for op in [
+            EditOp::AddPoint { occurrence: "root/panel".into(), label: "Spare".into(), probe: true },
+            EditOp::Dispute { owner: "root".into(), relation: "panel_b".into(), reason: "Not fitted".into() },
+        ] {
+            file = declared::apply(&file, op, &agent, &graph).map_err(anyhow::Error::msg)?.file;
+        }
+        Ok(file)
+    }
+
+    fn review(file: &LinksFile, id: &str) -> Option<String> {
+        let link = file.link(id)?;
+        file.review(link).map(str::to_owned)
+    }
+
+    #[test]
+    fn proposals_are_grouped_by_the_source_their_evidence_names() -> Result<()> {
+        let file = mixed()?;
+        let found = groups(&file);
+        let sources: Vec<(&str, usize, usize)> = found
+            .iter()
+            .map(|group| (group.source.as_str(), group.links(), group.edits()))
+            .collect();
+        assert_eq!(sources, [("docs/architecture.md", 2, 0), ("docs/index.md", 1, 0), ("agent", 1, 2)]);
+        let first = &found[0].proposals[0];
+        assert_eq!(first.item, Item::Link("imp-1".into()));
+        assert_eq!(first.text, "firmware/sounder.c sounder_update, implements at PD11");
+        assert_eq!(first.locator, "Section 3");
+        assert_eq!(first.on, ["root/controller/mcu"]);
+        let agent: Vec<(&str, &str, Vec<String>)> = found[2]
+            .proposals
+            .iter()
+            .map(|proposal| (proposal.item.kind(), proposal.text.as_str(), proposal.on.clone()))
+            .collect();
+        assert_eq!(
+            agent,
+            [
+                ("Link", "firmware/main.c, implements", vec!["root/controller/mcu".to_owned()]),
+                ("Hand edit", "point Spare on root/panel", vec!["root/panel".to_owned()]),
+                ("Dispute", "dispute of panel_b in root", vec!["root".to_owned()]),
+            ]
+        );
+        assert!(found.iter().all(|group| group.proposals.iter().all(|proposal| proposal.item != Item::Link("mine".into()))));
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_about_a_definition_applies_to_every_copy() -> Result<()> {
+        let file: LinksFile = serde_json::from_value(json!({
+            "schema": links_file::SCHEMA,
+            "links": [{"id": "def-1", "subject": {"definition": {"id": "panel", "revision": "1"}}, "role": "documents",
+                       "target": {"path": "docs/panel.md"}, "evidence": "ev"}],
+            "evidence": {"ev": {"origin": "exact_import", "review": "unreviewed", "source": "docs/index.md", "locator": "1", "sha256": "aa"}}
+        }))?;
+        let found = groups(&file);
+        let proposal = &found[0].proposals[0];
+        assert_eq!(proposal.definition.as_deref(), Some("panel"));
+        assert!(proposal.on.is_empty());
+        let assembly = declared::tests::tankguard()?;
+        assert_eq!(super::copies_of(&assembly, "panel"), ["root/panel"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_bulk_action_acts_on_its_own_source_and_list_only() -> Result<()> {
+        let file = mixed()?;
+        let shown = groups(&file);
+        let first = shown[0].source.clone();
+        assert_eq!(super::chosen_group(&shown, Some("d1"), &first, Some("d1")), Ok(0));
+        // The first source was accepted elsewhere and the list read again:
+        // another source now sits where the first one was.
+        let later: Vec<_> = shown.iter().skip(1).cloned().collect();
+        assert!(super::chosen_group(&later, Some("d2"), &first, Some("d1")).is_err(), "a newer list refuses the old action");
+        assert!(super::chosen_group(&later, Some("d1"), &first, Some("d1")).is_err(), "the source is gone: nothing else is accepted");
+        Ok(())
+    }
+
+    #[test]
+    fn every_layer_above_a_proposal_is_marked_so_the_dots_lead_down_to_it() {
+        let parent = |id: &str| -> Option<String> {
+            match id {
+                "root/controller/mcu" => Some("~board".into()),
+                "~board" => Some("root/controller".into()),
+                "root/controller" | "root/panel" => Some("root".into()),
+                _ => None,
+            }
+        };
+        let marks = pending_marks(["root/controller/mcu", "root/panel", "root/panel"], parent);
+        let mut marked: Vec<&str> = marks.iter().map(String::as_str).collect();
+        marked.sort_unstable();
+        assert_eq!(marked, ["root", "root/controller", "root/controller/mcu", "root/panel", "~board"]);
+        assert!(pending_marks([], parent).is_empty());
+        let looping = |id: &str| Some(if id == "a" { "b".to_owned() } else { "a".to_owned() });
+        assert_eq!(pending_marks(["a"], looping).len(), 2, "a cycle ends");
+    }
+
+    #[test]
+    fn accepting_a_source_changes_only_its_entries_and_copies_a_record_others_cite() -> Result<()> {
+        let file = mixed()?;
+        let found = groups(&file);
+        let items: Vec<Item> = found[0].proposals.iter().map(|proposal| proposal.item.clone()).collect();
+        let accepted = review_all(&file, &items, "accepted").map_err(anyhow::Error::msg)?;
+        assert_eq!(review(&accepted, "imp-1").as_deref(), Some("accepted"));
+        assert_eq!(review(&accepted, "imp-2").as_deref(), Some("accepted"));
+        let copy = accepted.link("imp-1").map(|link| link.evidence.clone()).unwrap_or_default();
+        assert_ne!(copy, "ev-arch", "the function cites ev-arch too");
+        assert_eq!(accepted.link("imp-2").map(|link| link.evidence.clone()), Some(copy.clone()), "one copy for the group");
+        assert_eq!(accepted.evidence["ev-arch"]["review"], "unreviewed");
+        assert_eq!(accepted.functions[0]["evidence"], "ev-arch");
+        assert_eq!(accepted.evidence[&copy]["locator"], "Section 3");
+        assert_eq!(review(&accepted, "imp-3").as_deref(), Some("unreviewed"), "another source is untouched");
+        let after = groups(&accepted);
+        let left: Vec<&str> = after.iter().map(|group| group.source.as_str()).collect();
+        assert_eq!(left, ["docs/index.md", "agent"]);
+
+        // A record only the group cites changes in place.
+        let items: Vec<Item> = after[0].proposals.iter().map(|proposal| proposal.item.clone()).collect();
+        let accepted_index = review_all(&accepted, &items, "accepted").map_err(anyhow::Error::msg)?;
+        assert_eq!(accepted_index.evidence["ev-index"]["review"], "accepted");
+        assert_eq!(accepted_index.evidence.len(), accepted.evidence.len());
+        Ok(())
+    }
+
+    #[test]
+    fn dismissing_a_source_covers_links_and_hand_edits_and_one_entry_can_still_be_dismissed_alone() -> Result<()> {
+        let file = mixed()?;
+        let found = groups(&file);
+        let agent: Vec<Item> = found[2].proposals.iter().map(|proposal| proposal.item.clone()).collect();
+        let dismissed = review_all(&file, &agent, "disputed").map_err(anyhow::Error::msg)?;
+        assert!(groups(&dismissed).iter().all(|group| group.source != "agent"));
+        let Item::Edit(at) = &agent[1] else {
+            anyhow::bail!("expected a hand edit");
+        };
+        assert_eq!(declared::review_of(&dismissed, &at.content), "disputed");
+        assert_eq!(review(&dismissed, "imp-1").as_deref(), Some("unreviewed"));
+
+        // Dismissing one link of a shared record copies its evidence first.
+        let one = links_file::apply(&file, LinkOp::Dismiss { id: "imp-1".into() })
+            .map_err(|refusal| anyhow::anyhow!("{refusal}"))?
+            .file;
+        assert_eq!(review(&one, "imp-1").as_deref(), Some("disputed"));
+        assert_eq!(review(&one, "imp-2").as_deref(), Some("unreviewed"));
+        assert_ne!(one.link("imp-1").map(|link| link.evidence.as_str()), Some("ev-arch"));
+        assert_eq!(one.evidence["ev-arch"]["review"], "unreviewed");
+        Ok(())
+    }
+
+    #[test]
+    fn a_bulk_review_of_entries_that_are_gone_or_changed_is_refused() -> Result<()> {
+        let file = mixed()?;
+        assert!(review_all(&file, &[Item::Link("nothing".into())], "accepted").is_err());
+        let found = groups(&file);
+        let Item::Edit(mut at) = found[2].proposals[1].item.clone() else {
+            anyhow::bail!("expected a hand edit");
+        };
+        at.content["label"] = json!("Renamed meanwhile");
+        assert!(review_all(&file, &[Item::Edit(at)], "accepted").is_err());
+        let locked = LinksFile::locked("board.system.links.json".into());
+        assert!(review_all(&locked, &[], "accepted").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_bulk_review_is_one_write_refused_when_the_links_file_changed_since_it_was_listed() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("project");
+        std::fs::create_dir_all(&root)?;
+        let design = root.join("board.system.json");
+        use sha2::Digest as _;
+        std::fs::write(&design, b"{}")?;
+        let digest = format!("{:x}", sha2::Sha256::digest(b"{}"));
+        let path = links_file::links_path(&design);
+        links_file::save(&path, &mixed()?, None)?;
+        let listed = links_file::load(&path);
+        let items: Vec<Item> = groups(&listed.file)[0].proposals.iter().map(|proposal| proposal.item.clone()).collect();
+
+        let changed = link(&listed.file, "firmware/other.c", "read other.c")?;
+        links_file::save(&path, &changed, listed.hash.as_deref())?;
+        let before = std::fs::read(&path)?;
+        let refused = review_beside(&design, &digest, &root, &items, "accepted", listed.hash.as_deref(), None)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("refused"))?;
+        assert_eq!(refused.to_string(), links_file::ENGINEER_CONFLICT);
+        assert_eq!(std::fs::read(&path)?, before, "nothing was written");
+
+        let current = links_file::load(&path);
+        review_beside(&design, &digest, &root, &items, "accepted", current.hash.as_deref(), None)?;
+        let written = links_file::load(&path).file;
+        assert_eq!(review(&written, "imp-1").as_deref(), Some("accepted"));
+        assert_eq!(review(&written, "imp-2").as_deref(), Some("accepted"));
+        assert_eq!(written.links.len(), changed.links.len());
+        let unchanged: Vec<Value> = written.functions.clone();
+        assert_eq!(unchanged, changed.functions);
+        Ok(())
+    }
+}

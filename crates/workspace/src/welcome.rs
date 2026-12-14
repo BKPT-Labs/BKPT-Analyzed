@@ -451,9 +451,9 @@ impl Render for WelcomePage {
         };
 
         let welcome_label = if self.fallback_to_recent_projects {
-            "Welcome back to Zed"
+            "Welcome back to BKPT Studio"
         } else {
-            "Welcome to Zed"
+            "Welcome to BKPT Studio"
         };
 
         h_flex()
@@ -480,10 +480,10 @@ impl Render for WelcomePage {
                             .justify_center()
                             .mb_4()
                             .gap_4()
-                            .child(Vector::square(VectorName::ZedLogo, rems_from_px(45_f32)))
+                            .child(Vector::square(VectorName::BkptLogo, rems_from_px(45_f32)))
                             .child(
                                 v_flex().child(Headline::new(welcome_label)).child(
-                                    Label::new("The editor for what's next")
+                                    Label::new("Embedded development with BKPT Toolkit")
                                         .size(LabelSize::Small)
                                         .color(Color::Muted)
                                         .italic(),

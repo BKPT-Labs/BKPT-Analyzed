@@ -7958,6 +7958,21 @@ impl Window {
         let _ = self.dispatch_event(event, cx);
     }
 
+    /// Dispatches test input within this window without sending OS input or activating it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulate_input(&mut self, event: PlatformInput, cx: &mut App) {
+        self.dispatch_event(event, cx);
+    }
+
+    /// Returns the rendered bounds of an element with a debug selector.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn debug_element_bounds(&self, selector: &str) -> Option<Bounds<Pixels>> {
+        #[cfg(any(test, debug_assertions))]
+        { self.rendered_frame.debug_bounds.get(selector).copied() }
+        #[cfg(not(any(test, debug_assertions)))]
+        { let _ = selector; None }
+    }
+
     #[inline(never)]
     fn take_element_state(
         &mut self,

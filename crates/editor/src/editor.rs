@@ -1166,6 +1166,7 @@ pub struct Editor {
     bookmarks_tab_state: Option<Entity<BookmarksTabState>>,
     bookmarks_tab_subscription: Option<Subscription>,
     breakpoint_store: Option<Entity<BreakpointStore>>,
+    pub(crate) external_debugger: Option<ExternalDebugger>,
     gutter_hover_button: (Option<GutterHoverButton>, Option<Task<()>>),
     pub(crate) gutter_diff_review_indicator: (Option<PhantomDiffReviewIndicator>, Option<Task<()>>),
     pub(crate) diff_review_drag_state: Option<DiffReviewDragState>,
@@ -1263,6 +1264,8 @@ impl NextScrollCursorCenterTopBottom {
 #[derive(Clone)]
 pub struct EditorSnapshot {
     pub mode: EditorMode,
+    external_marker_gutter: bool,
+    external_sample_gutter: bool,
     show_gutter: bool,
     offset_content: bool,
     sticky_line_number_digits: usize,
@@ -2540,6 +2543,7 @@ impl Editor {
             bookmarks_tab_state: None,
             bookmarks_tab_subscription: None,
             breakpoint_store,
+            external_debugger: None,
             gutter_hover_button: (None, None),
             gutter_diff_review_indicator: (None, None),
             diff_review_drag_state: None,
@@ -3157,6 +3161,8 @@ impl Editor {
 
         EditorSnapshot {
             mode: self.mode.clone(),
+            external_marker_gutter: self.external_debugger.is_some(),
+            external_sample_gutter: self.external_debugger.as_ref().is_some_and(|debugger| debugger.sample_counts.is_some()),
             show_gutter: self.show_gutter,
             offset_content: self.offset_content,
             sticky_line_number_digits: self
@@ -4462,6 +4468,18 @@ impl Editor {
             .snapshot(cx)
             .summary_for_anchor::<Point>(&anchor)
             .row;
+
+        if self.external_debugger.is_some() {
+            // DAP conditions/logpoints must not be offered for a Toolkit-owned
+            // gutter: those actions would edit a different breakpoint store.
+            return ContextMenu::build(window, cx, |menu, _, _| {
+                menu.context(focus_handle).entry("Toggle source breakpoint", None, move |_, cx| {
+                    weak_editor.update(cx, |_, cx| {
+                        cx.emit(EditorEvent::ExternalBreakpointRequested { row });
+                    }).log_err();
+                })
+            });
+        }
 
         let breakpoint = self
             .breakpoint_at_row(row, window, cx)
@@ -6683,6 +6701,15 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.external_debugger.is_some() {
+            let row = self
+                .selections
+                .newest::<Point>(&self.snapshot(window, cx).display_snapshot)
+                .head()
+                .row;
+            cx.emit(EditorEvent::ExternalBreakpointRequested { row });
+            return;
+        }
         if self.breakpoint_store.is_none() {
             return;
         }
@@ -6713,6 +6740,13 @@ impl Editor {
         edit_action: BreakpointEditAction,
         cx: &mut Context<Self>,
     ) {
+        if self.external_debugger.is_some() {
+            let row = breakpoint_position
+                .to_point(&self.buffer.read(cx).snapshot(cx))
+                .row;
+            cx.emit(EditorEvent::ExternalBreakpointRequested { row });
+            return;
+        }
         let Some(breakpoint_store) = &self.breakpoint_store else {
             return;
         };
@@ -9445,7 +9479,8 @@ impl Editor {
 
         let buffer_snapshot = snapshot.buffer_snapshot();
         let mut used_highlight_orders = HashMap::default();
-        self.highlighted_rows
+        let mut rows = self
+            .highlighted_rows
             .values()
             .flat_map(|highlighted_rows| {
                 let end_index = highlighted_rows.partition_point(|highlight| {
@@ -9532,7 +9567,27 @@ impl Editor {
                     }
                     unique_rows
                 },
-            )
+            );
+        if let Some(debugger) = &self.external_debugger {
+            for (row, color) in &debugger.backgrounds {
+                if *row > buffer_snapshot.max_point().row {
+                    continue;
+                }
+                let display_row = Point::new(*row, 0).to_display_point(snapshot).row();
+                if display_row_range.contains(&display_row) {
+                    rows.insert(
+                        display_row,
+                        LineHighlight {
+                            include_gutter: true,
+                            border: None,
+                            background: (*color).into(),
+                            type_id: None,
+                        },
+                    );
+                }
+            }
+        }
+        rows
     }
 
     pub fn highlighted_display_row_for_autoscroll(
@@ -12546,7 +12601,7 @@ impl EditorSnapshot {
 
             let is_singleton = self.buffer_snapshot().is_singleton();
 
-            let left_padding = git_blame_entries_width.unwrap_or(Pixels::ZERO)
+            let mut left_padding = git_blame_entries_width.unwrap_or(Pixels::ZERO)
                 + if !is_singleton {
                     ch_width * 4.0
                 // runnables, breakpoints and bookmarks are shown in the same place
@@ -12561,6 +12616,12 @@ impl EditorSnapshot {
                     px(0.)
                 };
 
+            if self.external_marker_gutter {
+                let line_height = style.text.line_height_in_pixels(window.rem_size());
+                let marker_right = EditorElement::gutter_item_left(line_height, git_blame_entries_width, cx)
+                    + EditorElement::external_marker_width(line_height);
+                left_padding = left_padding.max(marker_right + ch_advance / 2.);
+            }
             let shows_folds = is_singleton && gutter_settings.folds;
 
             let right_padding = if shows_folds && show_line_numbers {
@@ -12576,7 +12637,8 @@ impl EditorSnapshot {
             GutterDimensions {
                 left_padding,
                 right_padding,
-                width: line_gutter_width + left_padding + right_padding,
+                width: line_gutter_width + left_padding + right_padding
+                    + if self.external_sample_gutter && show_line_numbers { ch_advance * 8. } else { px(0.) },
                 margin: GutterDimensions::default_gutter_margin(font_id, font_size, cx),
                 git_blame_entries_width,
             }
@@ -12707,6 +12769,13 @@ impl Deref for EditorSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditorEvent {
+    ExternalBreakpointRequested {
+        row: u32,
+    },
+    ExternalRunToRequested {
+        word: String,
+        row: u32,
+    },
     /// Emitted when the stored review comments change (added, removed, or updated).
     ReviewCommentsChanged {
         /// The new total count of review comments.
@@ -13431,4 +13500,31 @@ pub fn multibuffer_context_lines(cx: &App) -> u32 {
         .map(|settings| settings.excerpt_context_lines)
         .unwrap_or(2)
         .min(32)
+}
+
+/// Decorations owned by an external debugger. They never enter Zed's DAP breakpoint store.
+#[derive(Clone, Default, PartialEq)]
+pub struct ExternalDebugger {
+    pub markers: Vec<ExternalDebugMarker>,
+    pub backgrounds: Vec<(u32, Hsla)>,
+    pub sample_counts: Option<Arc<BTreeMap<u32, u64>>>,
+}
+#[derive(Clone, PartialEq)]
+pub struct ExternalDebugMarker {
+    pub row: u32,
+    pub glyph: SharedString,
+    pub label: SharedString,
+    pub color: Hsla,
+}
+impl Editor {
+    pub fn set_external_debugger(
+        &mut self,
+        debugger: Option<ExternalDebugger>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.external_debugger != debugger {
+            self.external_debugger = debugger;
+            cx.notify();
+        }
+    }
 }

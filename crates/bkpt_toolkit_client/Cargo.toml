@@ -1,0 +1,39 @@
+[package]
+name = "bkpt_toolkit_client"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/bkpt_toolkit_client.rs"
+
+[features]
+test-support = []
+
+[[bin]]
+name = "bkpt_fake_toolkit"
+path = "tests/tools/fake_toolkit.rs"
+required-features = ["test-support"]
+
+[dependencies]
+bkpt_build.workspace = true
+bkpt-protocol.workspace = true
+log.workspace = true
+anyhow.workspace = true
+bkpt-debug-model.workspace = true
+bkpt-debug-runtime.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+smol.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "bkpt_fake_code"
+path = "tests/tools/fake_code.rs"
+required-features = ["test-support"]

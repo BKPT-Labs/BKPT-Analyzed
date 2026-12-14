@@ -193,6 +193,56 @@ async fn test_opening_file(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_explorer_reports_every_successful_file_click(cx: &mut TestAppContext) {
+    init_test_with_editor(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({ "main.rs": "fn main() {}", "folder": {} })).await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let (window, panel) = create_drag_test_panel(&project, cx);
+    let workspace = panel.read_with(cx, |panel, _| panel.workspace.upgrade().unwrap());
+    let opens = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _subscription = panel.update(cx, |_, cx| {
+        let opens = opens.clone();
+        cx.subscribe(&workspace, move |_, _, event, _| {
+            if matches!(event, workspace::Event::ProjectFileOpened) {
+                opens.set(opens.get() + 1);
+            }
+        })
+    });
+
+    let cx = &mut VisualTestContext::from_window(window, cx);
+    click_project_entry(&panel, "project/folder", Modifiers::none(), cx);
+    assert_eq!(opens.get(), 0);
+    let file = find_project_entry(&panel, "project/main.rs", cx).unwrap();
+    for count in 1..=2 {
+        let bounds = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.debug_element_bounds(&format!("project-panel-file-{}", file.to_proto())).unwrap()
+        });
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+        ensure_single_file_is_opened(&workspace, "main.rs", cx);
+        assert_eq!(opens.get(), count);
+    }
+
+    workspace.update(cx, |workspace, _| workspace.set_restoring_workspace(true));
+    let path = project.read_with(cx, |project, cx| project.path_for_entry(file, cx).unwrap());
+    let background = workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_path_preview(path.clone(), None, false, false, false, window, cx)
+    });
+    background.await.unwrap();
+    cx.run_until_parked();
+    assert_eq!(opens.get(), 2, "a background load during restore stays quiet");
+
+    let explicit = workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_path(path, None, true, window, cx)
+    });
+    explicit.await.unwrap();
+    cx.run_until_parked();
+    assert_eq!(opens.get(), 3, "an explicit file open during restore reveals Code once");
+}
+
+#[gpui::test]
 async fn test_opening_file_with_project_panel_previews_disabled(cx: &mut gpui::TestAppContext) {
     init_test_with_editor(cx);
     cx.update(|cx| {

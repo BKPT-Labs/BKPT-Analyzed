@@ -1,0 +1,36 @@
+BKPT-Analyzed-Studio: local development candidate
+
+This is an independent BKPT Labs fork based on the Zed editor. It is not an
+official Zed Industries release and is not endorsed by Zed Industries.
+Copyright Zed Industries, Inc. and contributors; see retained source notices.
+BKPT modifications and artwork: Copyright 2026 BKPT Labs.
+BKPT modifications were made in 2026. Exact source revisions and build tools
+are recorded in BUILD-INFO.json. SOURCE.txt identifies the matching editor
+source archive supplied alongside this installer.
+
+EDITOR
+The editor and BKPT frontend/client additions are licensed under
+GPL-3.0-or-later. Other components retain their individual licenses, including
+Apache-2.0 for GPUI and marked reusable components. Copyright notices and full
+license texts are supplied in licenses/ and THIRD-PARTY.md. You may copy,
+modify and redistribute the GPL-covered editor under that license.
+The editor is supplied WITHOUT ANY WARRANTY, including the implied warranties
+of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE, as stated in the GPL.
+
+OPTIONAL BKPT TOOLKIT
+The programs under resources/bins are separate BKPT Toolkit/backend programs,
+invoked through process protocols. BKPT's proprietary implementations are not
+licensed under the editor's GPL. Their existing BKPT licenses apply; their
+third-party components retain their own licenses and notices in that directory.
+The editor can be installed without Toolkit, and a different Toolkit executable
+can be selected in its settings. No proprietary license restricts your rights
+to the GPL-covered editor or its source code.
+
+EXTERNAL SOFTWARE AND SERVICES
+GDB, compiler toolchains, SEGGER/J-Link software and vendor SDKs are not included.
+Install those separately under their respective licenses as needed. Zed-hosted
+services are separate services subject to their providers' terms; inclusion of
+open-source client code does not grant a service subscription or endorsement.
+
+This informational notice does not require agreement to additional editor terms.
+Automatic application updates are disabled for this local candidate.

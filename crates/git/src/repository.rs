@@ -22,7 +22,7 @@ use smol::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use text::LineEnding;
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::sync::atomic::AtomicBool;
 
@@ -45,6 +45,26 @@ use uuid::Uuid;
 pub use askpass::{AskPassDelegate, AskPassResult, AskPassSession};
 
 pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
+
+/// The commit that saved worktree files are compared with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WorktreeChangeBase {
+    #[default]
+    Head,
+    /// The commit where HEAD left the repository's default branch.
+    DefaultBranch,
+    /// The commit where HEAD left the named branch or ref.
+    Branch(String),
+}
+
+pub struct WorktreeLineChanges {
+    pub base: String,
+    pub reference: String,
+    /// None for binary changes. Renames have separate old and new paths.
+    pub files: BTreeMap<String, Option<(u64, u64)>>,
+    /// Saved files present only in the worktree, absent from the comparison base.
+    pub untracked: BTreeSet<String>,
+}
 
 /// Format string used in graph log to get initial data for the git graph
 /// %H - Full commit hash
@@ -775,6 +795,13 @@ pub fn delete_branch_flag(is_remote_tracking_ref: bool, force: bool) -> &'static
 }
 
 pub trait GitRepository: Send + Sync {
+    /// Count saved worktree changes against a resolved commit.
+    fn worktree_line_changes(
+        &self,
+        _base: WorktreeChangeBase,
+    ) -> BoxFuture<'_, Result<WorktreeLineChanges>> {
+        async { bail!("Worktree change review is unavailable for this Git backend") }.boxed()
+    }
     /// Returns the contents of an entry in the repository's index, or None if there is no entry for the given path.
     ///
     /// Also returns `None` for symlinks.
@@ -815,6 +842,15 @@ pub trait GitRepository: Send + Sync {
 
     fn load_revisions(&self, revisions: Vec<String>)
     -> BoxFuture<'_, Result<Vec<Option<Vec<u8>>>>>;
+
+    /// Refuse objects over `max_bytes` before allocating their contents.
+    fn load_revisions_bounded(
+        &self,
+        _revisions: Vec<String>,
+        _max_bytes: usize,
+    ) -> BoxFuture<'_, Result<Vec<Option<Vec<u8>>>>> {
+        async { bail!("This Git backend cannot read bounded revisions") }.boxed()
+    }
 
     fn head_sha(&self) -> BoxFuture<'_, Option<String>> {
         async move {
@@ -1381,7 +1417,125 @@ fn parse_remote_urls(stdout: &str) -> HashMap<String, String> {
     urls
 }
 
+fn untracked_or_recreated(status: FileStatus) -> bool {
+    matches!(
+        status,
+        FileStatus::Untracked
+            | FileStatus::Tracked(TrackedStatus {
+                index_status: StatusCode::Deleted,
+                worktree_status: StatusCode::Added,
+            })
+    )
+}
+
+fn parse_line_changes(output: &str) -> Result<BTreeMap<String, Option<(u64, u64)>>> {
+    let mut files = BTreeMap::new();
+    for record in output.split_terminator('\0') {
+        let mut fields = record.splitn(3, '\t');
+        let added = fields.next().context("Missing added line count")?;
+        let removed = fields.next().context("Missing removed line count")?;
+        let path = fields.next().context("Missing changed path")?;
+        let stats = match (added, removed) {
+            ("-", "-") => None,
+            _ => Some((added.parse()?, removed.parse()?)),
+        };
+        files.insert(path.to_owned(), stats);
+    }
+    Ok(files)
+}
+
 impl GitRepository for RealGitRepository {
+    fn worktree_line_changes(
+        &self,
+        base: WorktreeChangeBase,
+    ) -> BoxFuture<'_, Result<WorktreeLineChanges>> {
+        async move {
+            let mut git = self.git_binary_in_worktree()?;
+            let branch = match base {
+                WorktreeChangeBase::Head => None,
+                WorktreeChangeBase::DefaultBranch => Some(
+                    self.default_branch(true)
+                        .await?
+                        .context("No default branch is available")?
+                        .to_string(),
+                ),
+                WorktreeChangeBase::Branch(branch) => Some(branch),
+            };
+            let (reference, base) = match branch {
+                Some(reference) => {
+                    let base = git
+                        .run(&["merge-base", "--", reference.as_str(), "HEAD"])
+                        .await
+                        .with_context(|| {
+                            format!("{reference} is missing or shares no history with HEAD")
+                        })?;
+                    (reference, base)
+                }
+                None => (
+                    "HEAD".to_owned(),
+                    git.run(&["rev-parse", "--verify", "HEAD^{commit}"]).await?,
+                ),
+            };
+            let args = [
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--numstat",
+                "-z",
+                &base,
+                "--",
+            ];
+            let (output, status) = futures::try_join!(git.run_raw(&args), self.status(&[]))?;
+            let mut files = parse_line_changes(&output)?;
+            let mut untracked = BTreeSet::new();
+            let mut recreated = Vec::new();
+            for (path, status) in status.entries.iter() {
+                if untracked_or_recreated(*status) {
+                    let path = path.as_unix_str();
+                    if files.remove(path).is_some() {
+                        recreated.push(path);
+                    } else {
+                        untracked.insert(path.to_owned());
+                    }
+                }
+            }
+            if !recreated.is_empty() {
+                // The real index makes Git report a deletion even if the file was recreated.
+                // Compare those paths with a base index so Git applies its normal filters,
+                // attributes, file mode and binary rules to the saved files.
+                git.with_temp_index(async |git| {
+                    git.run(&["read-tree", base.as_str()]).await?;
+                    for path in &recreated {
+                        let output = git
+                            .run_raw(&[
+                                "--literal-pathspecs",
+                                "diff",
+                                "--no-ext-diff",
+                                "--no-textconv",
+                                "--no-renames",
+                                "--numstat",
+                                "-z",
+                                base.as_str(),
+                                "--",
+                                path,
+                            ])
+                            .await?;
+                        files.extend(parse_line_changes(&output)?);
+                    }
+                    Ok(())
+                })
+                .await?;
+            }
+            Ok(WorktreeLineChanges {
+                reference,
+                base,
+                files,
+                untracked,
+            })
+        }
+        .boxed()
+    }
     fn path(&self) -> PathBuf {
         self.git_dir.clone()
     }
@@ -1758,6 +1912,10 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
         self.executor
             .spawn(async move {
+                anyhow::ensure!(
+                    revs.iter().all(|rev| !rev.contains('\n')),
+                    "A revision containing a newline cannot be passed to git cat-file --batch-check"
+                );
                 let mut process = git
                     .build_command(&["cat-file", "--batch-check=%(objectname)"])
                     .stdin(Stdio::piped())
@@ -1769,15 +1927,21 @@ impl GitRepository for RealGitRepository {
                     .stdin
                     .take()
                     .context("no stdin for git cat-file subprocess")?;
-                let mut stdin = BufWriter::new(stdin);
-                for rev in &revs {
-                    stdin.write_all(rev.as_bytes()).await?;
-                    stdin.write_all(b"\n").await?;
-                }
-                stdin.flush().await?;
-                drop(stdin);
-
-                let output = process.output().await?;
+                // Drain responses while writing. A large path list can fill both pipes.
+                let write_requests = async {
+                    let mut stdin = BufWriter::new(stdin);
+                    for rev in &revs {
+                        stdin.write_all(rev.as_bytes()).await?;
+                        stdin.write_all(b"\n").await?;
+                    }
+                    stdin.flush().await
+                };
+                let ((), output) = futures::try_join!(write_requests, process.output())?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "git cat-file failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
                 let output = std::str::from_utf8(&output.stdout)?;
                 let shas = output
                     .lines()
@@ -1803,6 +1967,14 @@ impl GitRepository for RealGitRepository {
     fn load_revisions(
         &self,
         revisions: Vec<String>,
+    ) -> BoxFuture<'_, Result<Vec<Option<Vec<u8>>>>> {
+        self.load_revisions_bounded(revisions, usize::MAX)
+    }
+
+    fn load_revisions_bounded(
+        &self,
+        revisions: Vec<String>,
+        max_bytes: usize,
     ) -> BoxFuture<'_, Result<Vec<Option<Vec<u8>>>>> {
         let git = self.git_binary();
         self.executor
@@ -1851,6 +2023,7 @@ impl GitRepository for RealGitRepository {
                                 .parse()
                                 .with_context(|| format!("invalid object size: {size_str}"))?;
 
+                            anyhow::ensure!(size <= max_bytes, "Git object {rev} exceeds the {max_bytes} byte limit");
                             let mut content = vec![0u8; size];
                             stdout.read_exact(&mut content).await?;
                             stdout.read_exact(&mut newline).await?;
@@ -1992,16 +2165,7 @@ impl GitRepository for RealGitRepository {
                 let recreated: Vec<(RepoPath, Oid)> = status
                     .entries
                     .iter()
-                    .filter(|(_, status)| {
-                        matches!(
-                            *status,
-                            FileStatus::Untracked
-                                | FileStatus::Tracked(TrackedStatus {
-                                    index_status: StatusCode::Deleted,
-                                    worktree_status: StatusCode::Added,
-                                })
-                        )
-                    })
+                    .filter(|(_, status)| untracked_or_recreated(*status))
                     .filter_map(|(path, _)| match tree_diff.entries.get(path) {
                         Some(TreeDiffStatus::Deleted { old }) => Some((path.clone(), *old)),
                         _ => None,
@@ -4442,6 +4606,199 @@ mod tests {
             original_repo_path_from_common_dir(&repository.common_dir).unwrap(),
             repo_dir.path(),
         );
+    }
+
+    #[gpui::test]
+    async fn test_worktree_line_changes_use_saved_files_against_the_selected_commit(
+        cx: &mut TestAppContext,
+    ) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        git_init_repo(root);
+        let source = root.join("source.c");
+        fs::write(&source, "old\nshared\n").unwrap();
+        fs::write(root.join("binary"), [0, 1]).unwrap();
+        git_command(root, ["add", "."]);
+        git_command(root, ["commit", "-m", "base"]);
+        let initial = git_command_output(root, ["rev-parse", "HEAD"]);
+        git_command(root, ["checkout", "-b", "change"]);
+        git_command(root, ["rm", "--cached", "source.c"]);
+        let repository =
+            RealGitRepository::new(&root.join(".git"), None, Some("git".into()), cx.executor())
+                .unwrap();
+        let equal = repository
+            .worktree_line_changes(WorktreeChangeBase::Head)
+            .await
+            .unwrap();
+        assert_eq!(equal.base, initial);
+        assert!(equal.files.is_empty() && equal.untracked.is_empty());
+        fs::write(&source, "new\nshared\nadded\n").unwrap();
+        fs::write(root.join("binary"), [0, 2]).unwrap();
+        fs::write(root.join("new.txt"), "new").unwrap();
+        let staged = git_command_output(root, ["diff", "--cached"]);
+        let changed = repository
+            .worktree_line_changes(WorktreeChangeBase::Head)
+            .await
+            .unwrap();
+        assert_eq!(changed.files.get("source.c"), Some(&Some((2, 1))));
+        assert_eq!(changed.files.get("binary"), Some(&None));
+        assert_eq!(changed.untracked, BTreeSet::from(["new.txt".to_owned()]));
+        assert_eq!(git_command_output(root, ["diff", "--cached"]), staged);
+        git_command(root, ["commit", "-m", "remove source"]);
+        let head = repository
+            .worktree_line_changes(WorktreeChangeBase::Head)
+            .await
+            .unwrap();
+        assert!(!head.files.contains_key("source.c"));
+        assert!(head.untracked.contains("source.c"));
+        let branch = repository
+            .worktree_line_changes(WorktreeChangeBase::DefaultBranch)
+            .await
+            .unwrap();
+        assert_eq!(branch.base, initial);
+        assert_eq!(branch.files.get("source.c"), Some(&Some((2, 1))));
+        assert!(!branch.untracked.contains("source.c"));
+        fs::write(&source, "old\nshared\n").unwrap();
+        let restored = repository
+            .worktree_line_changes(WorktreeChangeBase::DefaultBranch)
+            .await
+            .unwrap();
+        assert!(!restored.files.contains_key("source.c"));
+        assert!(!restored.untracked.contains("source.c"));
+    }
+
+    #[gpui::test]
+    async fn test_worktree_line_changes_against_a_chosen_branch(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        git_init_repo(root);
+        fs::write(root.join("shared.c"), "base\n").unwrap();
+        git_command(root, ["add", "."]);
+        git_command(root, ["commit", "-m", "base"]);
+        git_command(root, ["checkout", "-b", "release"]);
+        fs::write(root.join("release.c"), "release\n").unwrap();
+        git_command(root, ["add", "."]);
+        git_command(root, ["commit", "-m", "release work"]);
+        let fork = git_command_output(root, ["rev-parse", "HEAD"]);
+        git_command(root, ["checkout", "-b", "feature"]);
+        fs::write(root.join("feature.c"), "one\ntwo\n").unwrap();
+        git_command(root, ["add", "."]);
+        git_command(root, ["commit", "-m", "feature work"]);
+        git_command(root, ["checkout", "release"]);
+        fs::write(root.join("later.c"), "later\n").unwrap();
+        git_command(root, ["add", "."]);
+        git_command(root, ["commit", "-m", "release moved on"]);
+        git_command(root, ["checkout", "feature"]);
+        fs::write(root.join("shared.c"), "base\nsaved\n").unwrap();
+        let repository =
+            RealGitRepository::new(&root.join(".git"), None, Some("git".into()), cx.executor())
+                .unwrap();
+
+        let head = repository
+            .worktree_line_changes(WorktreeChangeBase::Head)
+            .await
+            .unwrap();
+        assert_eq!(
+            head.files.keys().collect::<Vec<_>>(),
+            ["shared.c"],
+            "HEAD shows only the uncommitted edit"
+        );
+
+        let release = repository
+            .worktree_line_changes(WorktreeChangeBase::Branch("refs/heads/release".into()))
+            .await
+            .unwrap();
+        assert_eq!(release.reference, "refs/heads/release");
+        assert_eq!(release.base, fork);
+        assert_eq!(release.files.get("feature.c"), Some(&Some((2, 0))));
+        assert_eq!(release.files.get("shared.c"), Some(&Some((1, 0))));
+        assert!(
+            !release.files.contains_key("later.c") && !release.files.contains_key("release.c"),
+            "work on the base branch itself is outside the comparison"
+        );
+
+        let default = repository
+            .worktree_line_changes(WorktreeChangeBase::Branch("main".into()))
+            .await
+            .unwrap();
+        assert_eq!(default.files.get("release.c"), Some(&Some((1, 0))));
+        assert_eq!(default.files.get("feature.c"), Some(&Some((2, 0))));
+
+        let missing = repository
+            .worktree_line_changes(WorktreeChangeBase::Branch("refs/heads/gone".into()))
+            .await;
+        assert!(
+            missing.is_err_and(|error| error.to_string().contains("refs/heads/gone")),
+            "a deleted base branch is named in the error"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_bounded_revisions_check_object_length_and_keep_missing_positions(
+        cx: &mut TestAppContext,
+    ) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        git_init_repo(root);
+        fs::write(root.join("four"), b"four").unwrap();
+        fs::write(root.join("five"), b"12345").unwrap();
+        git_command(root, ["add", "."]);
+        git_command(root, ["commit", "-m", "bounded blobs"]);
+        let repository =
+            RealGitRepository::new(&root.join(".git"), None, Some("git".into()), cx.executor())
+                .unwrap();
+        let values = repository
+            .load_revisions_bounded(vec!["HEAD:missing".into(), "HEAD:four".into()], 4)
+            .await
+            .unwrap();
+        assert_eq!(values, vec![None, Some(b"four".to_vec())]);
+        let oversized = repository
+            .load_revisions_bounded(vec!["HEAD:five".into()], 4)
+            .await;
+        assert!(oversized.unwrap_err().to_string().contains("4 byte limit"));
+        let unlimited = repository
+            .load_revisions(vec!["HEAD:five".into()])
+            .await
+            .unwrap();
+        assert_eq!(unlimited, vec![Some(b"12345".to_vec())]);
+    }
+
+    #[gpui::test]
+    async fn test_revparse_batch_resolves_large_pinned_path_lists_in_order(
+        cx: &mut TestAppContext,
+    ) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        git_init_repo(root);
+        fs::write(root.join("source.c"), b"first\n").unwrap();
+        git_command(root, ["add", "."]);
+        git_command(root, ["commit", "-m", "first"]);
+        let commit = git_command_output(root, ["rev-parse", "HEAD"]);
+        let expected = git_command_output(root, ["rev-parse", "HEAD:source.c"]);
+        fs::write(root.join("source.c"), b"second\n").unwrap();
+        git_command(root, ["commit", "-am", "second"]);
+        let repository =
+            RealGitRepository::new(&root.join(".git"), None, Some("git".into()), cx.executor())
+                .unwrap();
+        let revisions = [format!("{commit}:source.c"), format!("{commit}:missing")]
+            .into_iter()
+            .cycle()
+            .take(4096)
+            .collect();
+        let found = repository.revparse_batch(revisions).await.unwrap();
+        assert_eq!(found.len(), 4096);
+        for pair in found.chunks_exact(2) {
+            assert_eq!(pair[0].as_deref(), Some(expected.as_str()));
+            assert!(pair[1].is_none());
+        }
     }
 
     #[gpui::test]

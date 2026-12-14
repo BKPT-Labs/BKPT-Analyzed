@@ -6,8 +6,9 @@ use super::{
     ForegroundWork, ReadOnlyConfigOptions, UnsupportedVersion, apply_subagent_update,
     drain_foreground_queue, enqueue_notification, enqueue_request, first_class_terminal_auth_task,
     handle_elicitation, handle_v2_complete_elicitation, map_acp_error,
-    mcp_configurations_for_project, respond_err, respond_result, runtime, session_thread,
-    terminal_auth_task_id, transport, with_v2_client_ingress, work_dirs_from_session_info,
+    SessionMcpBinding, SessionMcpServer, mcp_configurations_for_project, respond_err,
+    respond_result, runtime, session_mcp_server, session_thread, terminal_auth_task_id,
+    transport, with_v2_client_ingress, work_dirs_from_session_info,
 };
 use acp_thread::{
     AgentConnection, AgentSessionInfo, AgentSessionList, AgentSessionListRequest,
@@ -80,6 +81,9 @@ pub struct AcpConnection {
     connection: ConnectionTo<Agent>,
     sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
     pending_sessions: RefCell<HashMap<acp_v2::SessionId, PendingAcpSession>>,
+    /// Guards from `SessionMcpBinding::bind`, keyed like `sessions` and owned by
+    /// the thread that was bound.
+    session_mcp_guards: RefCell<HashMap<acp_v2::SessionId, (gpui::EntityId, Box<dyn Any>)>>,
     auth_methods: Vec<acp_v2::AuthMethod>,
     auth_status: Option<Rc<ConnectionAuthStatus>>,
     agent_server_store: WeakEntity<AgentServerStore>,
@@ -765,6 +769,7 @@ impl AcpConnection {
             agent_version,
             sessions,
             pending_sessions: RefCell::new(HashMap::default()),
+            session_mcp_guards: RefCell::new(HashMap::default()),
             agent_capabilities: response.agent_capabilities,
             accepts_subagent_updates,
             request_elicitations,
@@ -812,6 +817,7 @@ impl AcpConnection {
             connection,
             sessions,
             pending_sessions: RefCell::new(HashMap::default()),
+            session_mcp_guards: RefCell::new(HashMap::default()),
             auth_methods: vec![],
             auth_status: None,
             agent_server_store,
@@ -892,6 +898,7 @@ impl AcpConnection {
                 return;
             }
             sessions.remove(session_id);
+            self.drop_session_mcp_guard(session_id, thread_id);
             sessions
                 .extract_if(|_, session| session.subagent_root.as_ref() == Some(session_id))
                 .filter_map(|(_, session)| session.thread.upgrade())
@@ -900,6 +907,37 @@ impl AcpConnection {
         for child in children {
             child.update(cx, |child, cx| child.handle_connection_lost(cx));
         }
+    }
+
+    fn bind_session_mcp(
+        &self,
+        session_id: &acp_v2::SessionId,
+        thread: &Entity<AcpThread>,
+        binding: Option<Box<dyn SessionMcpBinding>>,
+        cx: &mut App,
+    ) {
+        if let Some(binding) = binding {
+            let guard = binding.bind(thread, cx);
+            let replaced = self
+                .session_mcp_guards
+                .borrow_mut()
+                .insert(session_id.clone(), (thread.entity_id(), guard));
+            drop(replaced);
+        }
+    }
+
+    fn drop_session_mcp_guard(&self, session_id: &acp_v2::SessionId, thread_id: gpui::EntityId) {
+        let mut guards = self.session_mcp_guards.borrow_mut();
+        let guard = if guards
+            .get(session_id)
+            .is_some_and(|(bound_thread, _)| *bound_thread == thread_id)
+        {
+            guards.remove(session_id)
+        } else {
+            None
+        };
+        drop(guards);
+        drop(guard);
     }
 
     fn remove_pending_session(&self, session_id: &acp_v2::SessionId, thread_id: gpui::EntityId) {
@@ -931,6 +969,7 @@ impl AcpConnection {
         if let Some(session) = self.sessions.borrow_mut().get_mut(&session_id) {
             session.default_config_task.take();
         }
+        self.drop_session_mcp_guard(&session_id, thread.entity_id());
 
         let task = cx
             .spawn({
@@ -978,6 +1017,7 @@ impl AcpConnection {
     /// `rpc_call` gets a receiver that resolves once its response has been applied, and
     /// holds the agent's later messages until then (see `ordered_response`). With
     /// `replays_history`, the response ends a history replay.
+    #[cfg(test)]
     fn open_or_create_session(
         self: Rc<Self>,
         session_id: acp_v2::SessionId,
@@ -985,6 +1025,38 @@ impl AcpConnection {
         work_dirs: PathList,
         title: Option<SharedString>,
         replays_history: bool,
+        rpc_call: impl FnOnce(
+            ConnectionTo<Agent>,
+            acp_v2::SessionId,
+            SessionDirectories,
+            futures::channel::oneshot::Receiver<()>,
+        )
+            -> futures::future::LocalBoxFuture<'static, Result<SessionConfigResponse>>
+        + 'static,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
+        self.open_or_create_bound_session(
+            session_id,
+            project,
+            work_dirs,
+            title,
+            replays_history,
+            None,
+            rpc_call,
+            cx,
+        )
+    }
+
+    /// Like `open_or_create_session`; `session_mcp` is bound to the thread this
+    /// call creates, whose request carries that binding's server.
+    fn open_or_create_bound_session(
+        self: Rc<Self>,
+        session_id: acp_v2::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        replays_history: bool,
+        session_mcp: Option<Box<dyn SessionMcpBinding>>,
         rpc_call: impl FnOnce(
             ConnectionTo<Agent>,
             acp_v2::SessionId,
@@ -1022,12 +1094,13 @@ impl AcpConnection {
             return cx.spawn(async move |cx| {
                 task.await.log_err();
                 cx.update(|cx| {
-                    self.open_or_create_session(
+                    self.open_or_create_bound_session(
                         session_id,
                         project,
                         work_dirs,
                         title,
                         replays_history,
+                        session_mcp,
                         rpc_call,
                         cx,
                     )
@@ -1047,12 +1120,13 @@ impl AcpConnection {
             }
             // Entity-release effects may not have run yet when a view reopens.
             self.release_session(session_id.clone(), thread, cx);
-            return self.open_or_create_session(
+            return self.open_or_create_bound_session(
                 session_id,
                 project,
                 work_dirs,
                 title,
                 replays_history,
+                session_mcp,
                 rpc_call,
                 cx,
             );
@@ -1088,7 +1162,6 @@ impl AcpConnection {
             None,
             cx,
         );
-
         // The connection owns this task, so retaining the thread (which owns the
         // connection) here would keep both alive after all callers abandon the load.
         let shared_task: Shared<Task<Result<(), Arc<anyhow::Error>>>> = cx
@@ -1100,6 +1173,7 @@ impl AcpConnection {
                 let dispatch_tx = self.dispatch_tx.clone();
                 let supports_close = self.agent_supports_session_close();
                 async move |cx| {
+                    let session_mcp = session_mcp;
                     if thread.upgrade().is_none() {
                         if let Some(this) = this.upgrade() {
                             this.remove_session(&session_id, thread.entity_id(), cx);
@@ -1151,6 +1225,16 @@ impl AcpConnection {
                             replay.borrow_mut().finished = true;
                         }
                         connection_state.remove_pending_session(&session_id, thread.entity_id());
+                        if let Some(thread) = thread.upgrade() {
+                            cx.update(|cx| {
+                                connection_state.bind_session_mcp(
+                                    &session_id,
+                                    &thread,
+                                    session_mcp,
+                                    cx,
+                                )
+                            });
+                        }
                         return Ok(());
                     }
 
@@ -1405,7 +1489,7 @@ impl AgentConnection for AcpConnection {
             Err(error) => return Task::ready(Err(error)),
         };
         let name = self.id.0.clone();
-        let mcp_servers = mcp_servers_for_project(&project, cx);
+        let (mcp_servers, session_mcp) = session_mcp_servers(&project, cx);
         let sends_initial_config_options = self.agent_supports_initial_config_options(cx);
 
         cx.spawn(async move |cx| {
@@ -1558,6 +1642,8 @@ impl AgentConnection for AcpConnection {
             registered
                 .send(())
                 .map_err(|_| anyhow!("ACP new-session ordering callback ended before registration"))?;
+            let session_id = cx.update(|cx| thread.read(cx).session_id().clone());
+            cx.update(|cx| self.bind_session_mcp(&session_id, &thread, session_mcp, cx));
             Ok(thread)
         })
     }
@@ -1598,13 +1684,14 @@ impl AgentConnection for AcpConnection {
             ))));
         }
 
-        let mcp_servers = mcp_servers_for_project(&project, cx);
-        self.open_or_create_session(
+        let (mcp_servers, session_mcp) = session_mcp_servers(&project, cx);
+        self.open_or_create_bound_session(
             session_id,
             project,
             work_dirs,
             title,
             true,
+            session_mcp,
             move |connection, session_id, directories, applied| {
                 Box::pin(async move {
                     let response = ordered_response(
@@ -1642,13 +1729,14 @@ impl AgentConnection for AcpConnection {
             ))));
         }
 
-        let mcp_servers = mcp_servers_for_project(&project, cx);
-        self.open_or_create_session(
+        let (mcp_servers, session_mcp) = session_mcp_servers(&project, cx);
+        self.open_or_create_bound_session(
             session_id,
             project,
             work_dirs,
             title,
             false,
+            session_mcp,
             move |connection, session_id, directories, applied| {
                 Box::pin(async move {
                     let response = ordered_response(
@@ -10185,6 +10273,32 @@ exit 7
         cx.update(|_| ());
         cx.run_until_parked();
     }
+}
+
+/// The project's servers plus, for a local project, the session's own bridge server.
+fn session_mcp_servers(
+    project: &Entity<Project>,
+    cx: &mut App,
+) -> (Vec<acp::McpServer>, Option<Box<dyn SessionMcpBinding>>) {
+    let mut servers = mcp_servers_for_project(project, cx);
+    let Some(SessionMcpServer {
+        name,
+        command,
+        args,
+        env,
+        binding,
+    }) = session_mcp_server(project, cx)
+    else {
+        return (servers, None);
+    };
+    servers.push(acp::McpServer::Stdio(
+        acp::McpServerStdio::new(name, command).args(args).env(
+            env.iter()
+                .map(|(name, value)| acp::EnvVariable::new(name, value))
+                .collect(),
+        ),
+    ));
+    (servers, Some(binding))
 }
 
 fn mcp_servers_for_project(project: &Entity<Project>, cx: &App) -> Vec<acp::McpServer> {

@@ -1,0 +1,12 @@
+[package]
+name = "va-view-session"
+version = "0.1.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Native panel bindings to a ViewAlyzer recording engine session"
+
+[dependencies]
+va-view-data = { version = "=0.1.1", path = "../va-view-data" }
+va-presentation = { version = "=0.2.1", path = "../va-presentation" }
+gpui = { version = "=0.2.2", default-features = false }

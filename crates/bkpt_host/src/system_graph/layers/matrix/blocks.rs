@@ -1,0 +1,7397 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::super::super::{
+    declared::{self, Badge},
+    drawing,
+    model::{Assembly, Endpoint},
+    topology::Topology,
+};
+use super::super::{NodeId, SystemGraphView, choose, escaped};
+use super::super::super::chat_panel::{ContextChip, ShapeKey, ShapeKind, Shapes, recorder};
+use super::super::super::context_panel;
+use super::super::super::node_chat;
+use super::super::super::test_points::{Markers, with_test_point_menu};
+use super::{Card, Child, Edge, Entry, Split, enter, enter_from_picture, route, tiers};
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Disableable, Sizable,
+    button::{Button, ButtonVariants},
+    input::Input,
+    menu::{DropdownMenu, PopupMenuItem},
+    scroll::{Scrollbar, ScrollbarShow},
+};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map},
+    rc::Rc,
+};
+use util::ResultExt as _;
+use va_gpui_kit::theme::{MONO_FONT, Palette, current_palette, sp};
+
+pub(super) const CARD: (f32, f32) = (172., 76.);
+pub(super) const GAP: (f32, f32) = (104., 44.);
+const PAD: f32 = 36.;
+const HEAD: f32 = 58.;
+const FOOT: f32 = 58.;
+const STUB: (f32, f32) = (120., 40.);
+const REACH: f32 = 52.;
+pub(super) const EDGE: f32 = 16.;
+const DOCK: f32 = 22.;
+pub(super) const CHIP: f32 = 20.;
+pub(super) const LANE: f32 = 16.;
+const MIN_FRAME: f32 = 460.;
+const DETAIL_ROW: f32 = 24.;
+pub(super) const ZOOM: (f32, f32) = (0.05, 2.);
+/// A layer whose derived tiers are more than this goes on a grid: a long
+/// chain reads better side by side than as a tall column.
+const MOST_TIERS: usize = 16;
+/// A layer with a derived tier that wraps into more rows than this goes on
+/// a grid: a wide tier of many rows says nothing about order.
+const MOST_ROWS: usize = 2;
+/// A tier wraps only past this many modules across, however narrow the area.
+const LEAST_ACROSS: usize = 4;
+/// Room at the left of the frame for each band's number and name.
+const GUTTER: f32 = 96.;
+/// How much a bend of a solid line is rounded, in picture units.
+const BEND: f32 = 8.;
+/// Below this zoom a module's name cannot be read, so it is drawn as a dot.
+pub(super) const DOT_ZOOM: f32 = 0.25;
+/// How far past the visible part of the picture modules and lines are still
+/// drawn, so a pan shows no gap before the next frame.
+const SIGHT_MARGIN: f32 = CARD.0 + GAP.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Pick {
+    Module(usize),
+    Link(usize),
+    Net(usize),
+    Exit(usize),
+    Points { wired: bool },
+}
+
+/// What the picture currently emphasizes.
+pub(super) struct Shown {
+    pub(super) labels_hidden: bool,
+    /// The press that may become a drag of the picture.
+    pub(super) drag: Rc<Cell<Option<PanDrag>>>,
+    /// The picture of whatever the Icon row in the side panel is for.
+    pub(super) icon: Option<std::sync::Arc<super::super::super::icon::Icon>>,
+    /// Everything selected. A plain click replaces it and a click with the
+    /// platform's secondary modifier adds to it or takes away from it.
+    pub(super) picks: Rc<[Pick]>,
+    /// The exact contact a search, trace or click asked for.
+    pub(super) focus: Option<usize>,
+    /// The wire list sits under the picture instead of beside it.
+    pub(super) stacked: bool,
+    /// 1 at full size, smaller when the whole layer is fitted to the view.
+    pub(super) zoom: f32,
+    /// The opacity of the picture: below 1 only while a change of layer
+    /// moves.
+    pub(super) fade: f32,
+    pub(super) viewport: Size<Pixels>,
+    /// Width of the wire list when it sits beside the picture.
+    pub(super) side: Pixels,
+    /// The test point markers of the graph by occurrence and contact.
+    pub(super) markers: Markers,
+    /// What is linked to the module the side panel is about.
+    pub(super) context: Option<context_panel::Panel>,
+    /// How many links each module of this layer has, once the layer's
+    /// context arrived.
+    pub(super) link_counts: Option<Rc<HashMap<String, u64>>>,
+    /// The engineer hid the detail pane; the picture takes its width.
+    pub(super) detail_hidden: bool,
+    /// Where modules, wires and linked files are drawn, for the chat.
+    pub(super) shapes: Rc<Shapes>,
+    /// The corner radius of the debugger's Styling menu.
+    pub(super) radius: f32,
+    /// The links file changed and the picture is from before that.
+    pub(super) stale: bool,
+    /// What the detail pane offers to edit by hand for what is picked.
+    pub(super) hand: Option<HandEdit>,
+    /// Why hand edits cannot be written for this design.
+    pub(super) hand_blocker: Option<&'static str>,
+    /// A connection by hand in progress, offered in the detail pane.
+    pub(super) connect: Option<super::super::super::ConnectShown>,
+    /// The modules with a proposal waiting for review on them or inside them.
+    pub(super) pending: Rc<HashSet<String>>,
+    pub(super) changed: Rc<HashSet<String>>,
+    pub(super) affected: Rc<HashMap<Pick,bool>>,
+    pub(super) changes: std::sync::Arc<super::super::super::changes::Report>,
+    pub(super) change_controls: Option<Div>,
+    pub(super) flow_panel: Option<(Div, AnyElement)>,
+    /// Names a module for its chat button; absent when there is no agent
+    /// chat to ask.
+    pub(super) ask: Option<Rc<dyn Fn(&str) -> String>>,
+    /// The chat box open on a node, if one is.
+    pub(super) chat: Option<node_chat::Shown>,
+}
+
+/// How tall the list of points offered while connecting is: it scrolls, so
+/// every point stays reachable however many there are.
+const CONNECT_LIST: f32 = 168.;
+
+/// The connection by hand in the detail pane: what to do next, a filter,
+/// every matching point, the kind of connection and Cancel. Escape cancels.
+fn connect_panel(connect: &super::super::super::ConnectShown, p: Palette, cx: &mut Context<SystemGraphView>) -> Stateful<Div> {
+    let points = connect.points.clone();
+    let mut panel = div()
+        .id("system-edit-connecting")
+        .debug_selector(|| "system-edit-connecting".into())
+        .pt(sp(4.))
+        .flex()
+        .flex_col()
+        .gap(sp(4.))
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            if event.keystroke.key == "escape" {
+                this.cancel_connecting(cx);
+            }
+        }))
+        .child(div().text_size(sp(11.)).whitespace_normal().child(connect.prompt.clone()));
+    if !connect.waiting {
+        panel = panel
+            .child(
+                div()
+                    .id("system-edit-connect-filter")
+                    .debug_selector(|| "system-edit-connect-filter".into())
+                    .child(Input::new(&connect.filter).small()),
+            )
+            .child(
+                div().h(sp(CONNECT_LIST)).child(
+                    uniform_list(
+                        "system-edit-connect-points",
+                        points.len(),
+                        cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .filter_map(|index| {
+                                    let (contact, label) = points.get(index)?.clone();
+                                    let selector = format!("system-edit-point-{contact}");
+                                    Some(
+                                        div()
+                                            .id(("system-edit-point", index))
+                                            .debug_selector(move || selector.clone())
+                                            .h(sp(DETAIL_ROW))
+                                            .px(sp(8.))
+                                            .flex()
+                                            .items_center()
+                                            .font_family(MONO_FONT)
+                                            .text_size(sp(11.))
+                                            .cursor_pointer()
+                                            .hover(|el| el.bg(p.surface_hover))
+                                            .child(div().truncate().child(label))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pick_connect_point(contact.clone(), cx)
+                                            }))
+                                            .into_any_element(),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .size_full(),
+                ),
+            );
+    }
+    panel.child(
+        div()
+            .flex()
+            .gap(sp(4.))
+            .child(
+                Button::new("system-edit-connect-kind")
+                    .xsmall()
+                    .ghost()
+                    .debug_selector(|| "system-edit-connect-kind".into())
+                    .label(if connect.flow { "Signal flow, one way" } else { "Wire" })
+                    .tooltip("A wire by default; the other choice is a signal that flows one way, from the first point")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_connect_kind(cx))),
+            )
+            .child(
+                Button::new("system-edit-connect-cancel")
+                    .xsmall()
+                    .ghost()
+                    .debug_selector(|| "system-edit-connect-cancel".into())
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_connecting(cx))),
+            ),
+    )
+}
+
+/// What can be edited by hand for what is picked in the picture.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum HandEdit {
+    /// Nothing picked: a module can be added in the open layer.
+    Layer(String),
+    /// One module: a point, a connection, and its removal when it was added
+    /// by hand (`entry`).
+    Module { id: String, entry: Option<String> },
+    /// One link: the wires it draws.
+    Wires(Vec<WireRecord>),
+}
+
+/// A wire a link draws: a recorded one is disputed, one added by hand removed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct WireRecord {
+    pub(super) owner: String,
+    pub(super) relation: String,
+    pub(super) declared: bool,
+    /// A one-way flow rather than a wire.
+    pub(super) flow: bool,
+}
+
+/// The wires between `first` and `second`, or anything inside them, as the
+/// projection records them; with `flows`, the one-way flows instead.
+pub(super) fn wire_records(assembly: &Assembly, first: &str, second: &str, flows: bool) -> Vec<WireRecord> {
+    let inside = |occurrence: &str, module: &str| {
+        occurrence == module || occurrence.strip_prefix(module).is_some_and(|rest| rest.starts_with('/'))
+    };
+    let mut found: Vec<WireRecord> = Vec::new();
+    for connection in assembly.connections.iter().filter(|connection| connection.admitted()) {
+        let super::super::super::model::Connection::Documented(record) = connection else {
+            continue;
+        };
+        if connection.directed() != flows {
+            continue;
+        }
+        let [a, b] = &record.endpoints;
+        let joins = (inside(&a.instance, first) && inside(&b.instance, second))
+            || (inside(&a.instance, second) && inside(&b.instance, first));
+        let provenance = &record.provenance;
+        let (Some(owner), Some(relation)) = (
+            provenance.get("occurrence").and_then(serde_json::Value::as_str),
+            provenance.get("relation").and_then(serde_json::Value::as_str),
+        ) else {
+            continue;
+        };
+        let wire = WireRecord {
+            owner: owner.to_owned(),
+            relation: relation.to_owned(),
+            declared: provenance.get("declared").and_then(serde_json::Value::as_bool) == Some(true),
+            flow: flows,
+        };
+        if joins && !found.contains(&wire) {
+            found.push(wire);
+        }
+    }
+    found
+}
+
+/// Add module, Add point, Connect and Remove for what is picked. A control
+/// that cannot run here stays visible, disabled, with the reason.
+fn edit_controls(hand: &HandEdit, blocker: Option<&'static str>, radius: f32, cx: &mut Context<SystemGraphView>) -> Div {
+    let button = |id: String, label: String, tip: &'static str, cx: &mut Context<SystemGraphView>, action: Rc<dyn Fn(&mut SystemGraphView, &mut Window, &mut Context<SystemGraphView>)>| {
+        let selector = id.clone();
+        Button::new(SharedString::from(id))
+            .xsmall()
+            .map(|button| super::super::super::look::quiet(button, radius, cx))
+            .label(label)
+            .debug_selector(move || selector.clone())
+            .disabled(blocker.is_some())
+            .tooltip(blocker.unwrap_or(tip))
+            .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
+    };
+    let mut row = div().pt(sp(4.)).flex().flex_wrap().gap(sp(4.));
+    match hand {
+        HandEdit::Layer(layer) => {
+            let layer = layer.clone();
+            row = row.child(button(
+                "system-edit-add-module".into(),
+                "Add module\u{2026}".into(),
+                "Add a module to this layer by hand. It is written to the links file, not the design.",
+                cx,
+                Rc::new(move |view, window, cx| view.start_naming(super::super::super::Purpose::AddModule(layer.clone()), window, cx)),
+            ));
+        }
+        HandEdit::Module { id, entry } => {
+            let module = id.clone();
+            row = row.child(button(
+                "system-edit-add-point".into(),
+                "Add point\u{2026}".into(),
+                "Add a point to this module by hand",
+                cx,
+                Rc::new(move |view, window, cx| view.start_naming(super::super::super::Purpose::AddPoint(module.clone()), window, cx)),
+            ));
+            let module = id.clone();
+            row = row.child(button(
+                "system-edit-connect".into(),
+                "Connect\u{2026}".into(),
+                "Wire a point of this module to a point of another module by hand",
+                cx,
+                Rc::new(move |view, window, cx| view.start_connecting(module.clone(), None, window, cx)),
+            ));
+            if let Some(entry) = entry.clone() {
+                row = row.child(button(
+                    "system-edit-remove".into(),
+                    "Remove module".into(),
+                    "Remove this module added by hand, with its points and wires",
+                    cx,
+                    Rc::new(move |view, _, cx| {
+                        let seen = view.picture_seen();
+                        view.write_declared(declared::EditOp::Remove(declared::Which::Id(entry.clone())), seen, cx);
+                    }),
+                ));
+            }
+        }
+        HandEdit::Wires(wires) => {
+            for (index, wire) in wires.iter().take(4).enumerate() {
+                let id = if index == 0 { "system-edit-remove".to_owned() } else { format!("system-edit-remove-{index}") };
+                let named = if wires.len() > 1 { format!(" {}", wire.relation) } else { String::new() };
+                let what = if wire.flow { "flow" } else { "wire" };
+                let wire = wire.clone();
+                row = row.child(if wire.declared {
+                    button(
+                        id,
+                        format!("Remove {what}{named}"),
+                        if wire.flow { "Remove this flow added by hand" } else { "Remove this wire added by hand" },
+                        cx,
+                        Rc::new(move |view, _, cx| {
+                            let seen = view.picture_seen();
+                            view.write_declared(declared::EditOp::Remove(declared::Which::Id(wire.relation.clone())), seen, cx);
+                        }),
+                    )
+                } else {
+                    button(
+                        id,
+                        format!("Remove {what}{named}\u{2026}"),
+                        if wire.flow {
+                            "Say this recorded flow is not there, and why. The design keeps it; the picture and queries leave it out."
+                        } else {
+                            "Say this recorded wire is not there, and why. The design keeps it; the picture and queries leave it out."
+                        },
+                        cx,
+                        Rc::new(move |view, window, cx| {
+                            let seen = view.picture_seen();
+                            view.start_naming(
+                                super::super::super::Purpose::Dispute { owner: wire.owner.clone(), relation: wire.relation.clone(), seen },
+                                window,
+                                cx,
+                            )
+                        }),
+                    )
+                });
+            }
+        }
+    }
+    row
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tone {
+    Idle,
+    Selected,
+    Related,
+    /// On a wire that runs between two or more selected modules.
+    Between,
+    /// On the shortest chain of separate links between selected modules
+    /// that no single wire joins.
+    Chain,
+    Dim,
+}
+
+/// Fill, ink and edge of a label in each tone.
+pub(super) fn label_colors(tone: Tone, palette: Palette) -> (Rgba, Rgba, Rgba) {
+    match tone {
+        Tone::Selected | Tone::Between => (palette.accent, palette.on_accent(), palette.accent),
+        Tone::Related | Tone::Chain => (palette.well, palette.accent, palette.accent),
+        Tone::Idle if palette.kind != super::ThemeKind::Light => (
+            palette.surface,
+            super::mix(palette.text, palette.text_dim, 0.45),
+            super::mix(palette.border_strong, palette.surface, 0.76),
+        ),
+        Tone::Idle | Tone::Dim => (palette.well, palette.text, palette.border_strong),
+    }
+}
+
+/// What runs between the selected modules, by the rule a route uses: a
+/// conductor that reaches two or more of them, straight or through other
+/// modules. Without one, the shortest chains of separate links.
+#[derive(Default)]
+pub(super) struct Between {
+    /// Each such wire, as its first contact, with the modules it is on
+    /// between the selected ones, those included.
+    wires: Vec<(usize, Vec<usize>)>,
+    links: Vec<usize>,
+    nets: Vec<usize>,
+    /// Modules such a wire runs through that are not selected themselves.
+    modules: Vec<usize>,
+    /// The shortest chain of links between two selected modules that no
+    /// wire between them joins, as modules.
+    chains: Vec<Vec<usize>>,
+    chain_links: Vec<usize>,
+    /// The wires above with a lit link stretch. The rest only share a net.
+    lit: Vec<usize>,
+    /// Too many modules are selected to look for chains, so none are shown.
+    too_many: bool,
+}
+
+/// The modules of one conductor's link stretches that lie between selected
+/// modules: dead ends that reach no selected module are peeled off one
+/// end at a time, so the work grows with the stretches, not their square.
+fn between_modules(ends: &[[usize; 2]], chosen: &[usize]) -> Vec<usize> {
+    let mut degree: HashMap<usize, usize> = HashMap::new();
+    let mut touching: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (index, [first, second]) in ends.iter().enumerate() {
+        for module in [first, second] {
+            *degree.entry(*module).or_default() += 1;
+            touching.entry(*module).or_default().push(index);
+        }
+    }
+    let mut cut = vec![false; ends.len()];
+    let mut gone: HashSet<usize> = HashSet::new();
+    let mut pending: Vec<usize> = degree
+        .iter()
+        .filter(|(module, count)| **count <= 1 && !chosen.contains(module))
+        .map(|(module, _)| *module)
+        .collect();
+    while let Some(module) = pending.pop() {
+        if !gone.insert(module) {
+            continue;
+        }
+        for &index in touching.get(&module).map(Vec::as_slice).unwrap_or_default() {
+            if cut.get(index).copied().unwrap_or(true) {
+                continue;
+            }
+            if let Some(flag) = cut.get_mut(index) {
+                *flag = true;
+            }
+            let Some(pair) = ends.get(index) else {
+                continue;
+            };
+            let other = if pair[0] == module { pair[1] } else { pair[0] };
+            if let Some(count) = degree.get_mut(&other) {
+                *count = count.saturating_sub(1);
+                if *count <= 1 && !chosen.contains(&other) && !gone.contains(&other) {
+                    pending.push(other);
+                }
+            }
+        }
+    }
+    let mut alive: Vec<usize> = degree
+        .keys()
+        .copied()
+        .filter(|module| !gone.contains(module))
+        .collect();
+    alive.sort_unstable();
+    alive
+}
+
+/// The longest selection a chain of links is looked for. Past it the
+/// picture of separate chains would not read.
+const CHAIN_PICKS: usize = 4;
+
+fn between(overview: &Overview, chosen: &[usize]) -> Between {
+    let mut found = Between::default();
+    if chosen.len() < 2 {
+        return found;
+    }
+    let mut joined: HashSet<[usize; 2]> = HashSet::new();
+    let mut carried: BTreeMap<usize, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+    for (index, link) in overview.links.iter().enumerate() {
+        for wire in &link.bundle.wires {
+            carried.entry(*wire).or_default().0.push(index);
+        }
+    }
+    for (index, net) in overview.nets.iter().enumerate() {
+        for wire in &net.wires {
+            carried.entry(*wire).or_default().1.push(index);
+        }
+    }
+    for (wire, (links, nets)) in &carried {
+        let ends: Vec<[usize; 2]> = links
+            .iter()
+            .filter_map(|link| overview.links.get(*link).map(|link| link.ends))
+            .collect();
+        // A stretch that leads to no selected module is not between them.
+        let alive = between_modules(&ends, chosen);
+        let shared: Vec<usize> = nets
+            .iter()
+            .copied()
+            .filter(|net| {
+                overview.nets.get(*net).is_some_and(|net| {
+                    net.members
+                        .iter()
+                        .filter(|member| chosen.contains(member))
+                        .count()
+                        > 1
+                })
+            })
+            .collect();
+        let mut on: Vec<usize> = alive.clone();
+        for net in &shared {
+            if let Some(net) = overview.nets.get(*net) {
+                on.extend(net.members.iter().filter(|member| chosen.contains(member)));
+            }
+        }
+        on.sort_unstable();
+        on.dedup();
+        if on.iter().filter(|module| chosen.contains(module)).count() < 2 {
+            continue;
+        }
+        let mut lit = false;
+        for (link, pair) in links.iter().zip(&ends) {
+            if pair.iter().all(|end| alive.binary_search(end).is_ok()) {
+                found.links.push(*link);
+                lit = true;
+            }
+        }
+        if lit {
+            found.lit.push(*wire);
+            let picked: Vec<usize> = chosen
+                .iter()
+                .copied()
+                .filter(|module| alive.binary_search(module).is_ok())
+                .collect();
+            for (index, first) in picked.iter().enumerate() {
+                for second in picked.iter().skip(index + 1) {
+                    joined.insert([*first.min(second), *first.max(second)]);
+                }
+            }
+        }
+        found.nets.extend(shared);
+        found
+            .modules
+            .extend(alive.iter().filter(|module| !chosen.contains(module)));
+        found.wires.push((*wire, on));
+    }
+    for list in [&mut found.links, &mut found.nets, &mut found.modules] {
+        list.sort_unstable();
+        list.dedup();
+    }
+    // On a real board every pair of modules shares ground and supply
+    // rails, so a shared net alone says nothing about how they connect.
+    // Unless a link stretch carries a wire between two selected modules,
+    // the chain of links is what shows how they connect.
+    let unjoined: Vec<[usize; 2]> = chosen
+        .iter()
+        .enumerate()
+        .flat_map(|(index, first)| {
+            chosen
+                .iter()
+                .skip(index + 1)
+                .map(move |second| [*first, *second])
+        })
+        .filter(|[first, second]| !joined.contains(&[*first.min(second), *first.max(second)]))
+        .collect();
+    if unjoined.is_empty() {
+        return found;
+    }
+    if chosen.len() > CHAIN_PICKS {
+        found.too_many = true;
+        return found;
+    }
+    let mut near: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    for (index, link) in overview.links.iter().enumerate() {
+        let [first, second] = link.ends;
+        near.entry(first).or_default().push((second, index));
+        near.entry(second).or_default().push((first, index));
+    }
+    for &start in chosen {
+        let targets: Vec<usize> = unjoined
+            .iter()
+            .filter(|[first, _]| *first == start)
+            .map(|[_, second]| *second)
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        let mut came: HashMap<usize, (usize, usize)> = HashMap::new();
+        let mut pending = VecDeque::from([start]);
+        while let Some(module) = pending.pop_front() {
+            for &(next, link) in near.get(&module).map(Vec::as_slice).unwrap_or_default() {
+                if next != start && !came.contains_key(&next) {
+                    came.insert(next, (module, link));
+                    pending.push_back(next);
+                }
+            }
+        }
+        for target in targets {
+            let mut chain = vec![target];
+            let mut links = Vec::new();
+            let mut at = target;
+            while at != start {
+                let Some(&(previous, link)) = came.get(&at) else {
+                    chain.clear();
+                    break;
+                };
+                links.push(link);
+                chain.push(previous);
+                at = previous;
+            }
+            if chain.len() > 1 {
+                chain.reverse();
+                found.chains.push(chain);
+                found.chain_links.extend(links);
+            }
+        }
+    }
+    found.chain_links.sort_unstable();
+    found.chain_links.dedup();
+    found
+}
+
+impl Between {
+    /// A selected item keeps its own tone. Anything on a wire between the
+    /// selected modules outranks being merely related to one of them.
+    fn shade(&self, tone: Tone, item: Pick) -> Tone {
+        if tone == Tone::Selected {
+            return tone;
+        }
+        let on = |list: &[usize], index: usize| list.binary_search(&index).is_ok();
+        match item {
+            Pick::Link(link) if on(&self.links, link) => Tone::Between,
+            Pick::Net(net) if on(&self.nets, net) => Tone::Between,
+            Pick::Module(module) if on(&self.modules, module) => Tone::Between,
+            Pick::Link(link) if on(&self.chain_links, link) => Tone::Chain,
+            Pick::Module(module) if self.chains.iter().any(|chain| chain.contains(&module)) => {
+                Tone::Chain
+            }
+            _ => tone,
+        }
+    }
+}
+
+/// Conductors drawn as one line. The name is only a label taken from their
+/// own signal names. Membership always comes from recorded connectivity.
+/// Or, apart from any conductor, the one-way flows between two places.
+struct Bundle {
+    name: Option<String>,
+    wires: Vec<usize>,
+    flows: Option<Flows>,
+}
+
+/// One-way flows drawn as one line: how many go each way and what flows.
+/// For a link `forward` runs from its first module to its second; for an
+/// exit it leaves the layer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Flows {
+    chains: Vec<(usize, bool)>,
+    pub(super) forward: usize,
+    pub(super) backward: usize,
+    /// What flows, as the design names it, without repeats.
+    pub(super) labels: Vec<String>,
+    /// What flows each way: `true` for forward.
+    directed: Vec<(bool, String)>,
+    badge: Option<Badge>,
+}
+
+impl Flows {
+    fn count(&self) -> usize {
+        self.forward + self.backward
+    }
+
+    /// What flows one way, joined for a row.
+    fn going(&self, forward: bool) -> String {
+        self.directed
+            .iter()
+            .filter(|(way, _)| *way == forward)
+            .map(|(_, label)| label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// What flows, short enough for a label.
+    fn what(&self) -> String {
+        let first = self.labels.first().map(String::as_str).unwrap_or("flow");
+        let mut text: String = first.chars().take(28).collect();
+        if first.chars().count() > 28 {
+            text.push('\u{2026}');
+        }
+        if self.labels.len() > 1 {
+            text.push_str(&format!(" +{}", self.labels.len() - 1));
+        }
+        text
+    }
+
+    fn add(&mut self, forward: bool, label: &str, badge: Option<Badge>, chain:usize) {
+        self.chains.push((chain, forward));
+        if forward {
+            self.forward += 1;
+        } else {
+            self.backward += 1;
+        }
+        if !label.is_empty() && !self.labels.iter().any(|known| known == label) {
+            self.labels.push(label.to_owned());
+        }
+        if !label.is_empty() && !self.directed.iter().any(|(way, known)| *way == forward && known == label) {
+            self.directed.push((forward, label.to_owned()));
+        }
+        self.badge = Badge::strongest(self.badge.take(), badge);
+    }
+}
+
+impl Bundle {
+    fn new(card: &Card, wires: Vec<usize>) -> Self {
+        let names: Vec<&str> = wires
+            .iter()
+            .filter_map(|wire| card.contacts.get(*wire))
+            .map(wire_name)
+            .collect();
+        Self {
+            name: bundle_name(&names),
+            wires,
+            flows: None,
+        }
+    }
+
+    fn flow(flows: Flows) -> Self {
+        Self {
+            name: None,
+            wires: Vec::new(),
+            flows: Some(flows),
+        }
+    }
+
+    fn title(&self) -> String {
+        if let Some(flows) = &self.flows {
+            return format!("{} ({} one-way)", flows.labels.join(", "), flows.count());
+        }
+        self.name
+            .clone()
+            .unwrap_or_else(|| format!("{} wires", self.wires.len()))
+    }
+
+    /// How many it carries: "1 flow", "3 flows", "2 wires".
+    fn amount(&self) -> String {
+        let (total, one) = match &self.flows {
+            Some(flows) => (flows.count(), "flow"),
+            None => (self.wires.len(), "wire"),
+        };
+        if total == 1 { format!("1 {one}") } else { format!("{total} {one}s") }
+    }
+
+    fn label(&self) -> String {
+        if let Some(flows) = &self.flows {
+            return format!("{} · {}", flows.what(), flows.count());
+        }
+        match &self.name {
+            Some(name) => format!("{name} · {}", self.wires.len()),
+            None => format!("{} wires", self.wires.len()),
+        }
+    }
+}
+
+struct Link {
+    ends: [usize; 2],
+    bundle: Bundle,
+}
+
+/// Every net that sits on one set of modules, drawn as one chip. Wires that
+/// pass through a backplane or connector would otherwise each get their own.
+struct Net {
+    name: SharedString,
+    wires: Vec<usize>,
+    /// How many modules the net is on, this one included for a leaf.
+    span: usize,
+    members: Vec<usize>,
+}
+
+/// One place a leaf layer's points go: a peer, the layer above, or beyond it.
+struct Reach {
+    id: SharedString,
+    title: SharedString,
+    kind: SharedString,
+    beyond: bool,
+    bundle: Bundle,
+    far: Vec<SharedString>,
+}
+
+struct Leaf {
+    parent: SharedString,
+    reaches: Vec<Reach>,
+    net_peers: Vec<Vec<SharedString>>,
+}
+
+struct Exit {
+    module: usize,
+    bundle: Bundle,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Rect {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) w: f32,
+    pub(super) h: f32,
+}
+
+impl Rect {
+    pub(super) fn middle(&self) -> f32 {
+        self.y + self.h / 2.
+    }
+    pub(super) fn right(&self) -> f32 {
+        self.x + self.w
+    }
+    pub(super) fn overlaps(&self, other: &Rect, margin: f32) -> bool {
+        self.x < other.right() + margin
+            && other.x < self.right() + margin
+            && self.y < other.y + other.h + margin
+            && other.y < self.y + self.h + margin
+    }
+}
+
+struct Block {
+    rect: Rect,
+    id: SharedString,
+    title: SharedString,
+    meta: SharedString,
+    selector: SharedString,
+    tip: SharedString,
+    nets: Vec<SharedString>,
+    more: usize,
+    group: bool,
+    renamed: bool,
+    hidden: bool,
+    badge: Option<Badge>,
+}
+
+/// A stripe across the frame for one tier of the picture.
+struct Band {
+    rect: Rect,
+    kind: tiers::BandKind,
+    label: SharedString,
+}
+
+struct Trace {
+    pick: Pick,
+    dashed: bool,
+    points: Vec<(f32, f32)>,
+    /// Arrowheads of a one-way flow at the first and the last point.
+    arrows: [bool; 2],
+}
+
+struct Chip {
+    pick: Pick,
+    rect: Rect,
+    label: SharedString,
+    selector: SharedString,
+    tip: SharedString,
+    leaves: bool,
+    note: Option<SharedString>,
+    badge: Option<Badge>,
+}
+
+#[derive(Default)]
+struct Plan {
+    size: (f32, f32),
+    frame: Rect,
+    blocks: Vec<Block>,
+    traces: Vec<Trace>,
+    chips: Vec<Chip>,
+    /// Top to bottom; none on a grid or a leaf.
+    bands: Vec<Band>,
+}
+
+/// What one layer looks like as modules and the recorded conductors between
+/// them. Every index points into the plain card's `children` and `contacts`.
+#[derive(Default)]
+pub(super) struct Overview {
+    links: Vec<Link>,
+    nets: Vec<Net>,
+    exits: Vec<Exit>,
+    local: Vec<(usize, usize)>,
+    wired: Vec<usize>,
+    unwired: Vec<usize>,
+    /// Points of this layer whose only wires go to hidden modules. They are
+    /// wired, so they must not read as unwired.
+    hidden_only: Vec<usize>,
+    /// Further contacts of this layer on a conductor that is already listed.
+    same: Vec<(usize, usize)>,
+    /// Conductors drawn inside the layer that also have an end outside it.
+    outside: Vec<usize>,
+    /// Conductors that run through a module and are drawn as each recorded
+    /// stretch between two modules.
+    through: Vec<usize>,
+    leaf: Option<Leaf>,
+    /// Connections left out for want of review. Unknown for a generated
+    /// design, which is filtered before it reaches this view.
+    excluded: Option<usize>,
+    /// Width over height of the picture area the layout followed: a grid,
+    /// or tiers wide enough to wrap. None when the shape of the area does
+    /// not change the picture.
+    aspect: Option<f32>,
+    /// Links against the order, links that skip a tier and cycles broken,
+    /// as the tiers were laid out. Not drawn yet.
+    tangle: tiers::Tangle,
+    /// The strongest badge of the hand edits on each link's wires.
+    link_badges: Vec<Option<Badge>>,
+    plan: Plan,
+}
+
+fn wire_name(entry: &Entry) -> &str {
+    if entry.signal.is_empty() {
+        &entry.title
+    } else {
+        &entry.signal
+    }
+}
+
+/// The leading tokens every name shares: `UART1_TX` and `UART1_DE` give
+/// `UART1`, `SPI1_MISO` and `SPI1_MOSI` give `SPI1`. Names that share none are
+/// summed up by their most common leading tokens, so a mixed bundle still says
+/// what it carries: `BUS, SPI1 +1`.
+pub(super) fn bundle_name(names: &[&str]) -> Option<String> {
+    shared_token(names).or_else(|| {
+        let mut tokens: Vec<(&str, usize)> = Vec::new();
+        for name in names {
+            let end = name
+                .char_indices()
+                .skip(1)
+                .find(|(_, letter)| matches!(letter, '_' | '-' | ' ' | '.' | ':' | '/'))
+                .map_or(name.len(), |(at, _)| at);
+            let token = name.get(..end).unwrap_or(name);
+            match tokens.iter_mut().find(|(seen, _)| *seen == token) {
+                Some((_, count)) => *count += 1,
+                None => tokens.push((token, 1)),
+            }
+        }
+        tokens.sort_by(|first, second| second.1.cmp(&first.1));
+        match tokens.as_slice() {
+            [] => None,
+            [only] => Some(only.0.to_owned()),
+            [first, second] => Some(format!("{}, {}", first.0, second.0)),
+            [first, second, rest @ ..] => {
+                Some(format!("{}, {} +{}", first.0, second.0, rest.len()))
+            }
+        }
+    })
+}
+
+fn shared_token(names: &[&str]) -> Option<String> {
+    let (first, rest) = names.split_first()?;
+    let mut prefix = *first;
+    for name in rest {
+        let shared = prefix
+            .char_indices()
+            .zip(name.chars())
+            .find(|((_, ours), theirs)| ours != theirs)
+            .map_or(prefix.len().min(name.len()), |((at, _), _)| at);
+        prefix = prefix.get(..shared)?;
+    }
+    let whole_token = names.iter().all(|name| {
+        name.get(prefix.len()..)
+            .and_then(|tail| tail.chars().next())
+            .is_none_or(|next| !next.is_alphanumeric())
+    });
+    if !whole_token {
+        let boundary = prefix
+            .char_indices()
+            .rev()
+            .find(|(_, letter)| !letter.is_alphanumeric())
+            .map_or(0, |(at, _)| at);
+        prefix = prefix.get(..boundary)?;
+    }
+    let trimmed = prefix.trim_end_matches(|last: char| !last.is_alphanumeric());
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Recorded connections under this layer that the reviewed design does not
+/// admit yet. They are absent from the picture, so the picture must say so.
+pub(super) fn excluded(assembly: &Assembly, topology: &Topology, instance: &str) -> usize {
+    let inside = topology.branches_under(instance);
+    assembly
+        .connections
+        .iter()
+        .filter(|edge| {
+            !edge.admitted()
+                && edge.ends().iter().any(|end| {
+                    end.instance == instance || inside.contains_key(end.instance.as_str())
+                })
+        })
+        .count()
+}
+
+pub(super) fn depths(from: usize, near: &[Vec<usize>]) -> Vec<Option<usize>> {
+    let mut depth = vec![None; near.len()];
+    let mut pending = VecDeque::new();
+    if let Some(start) = depth.get_mut(from) {
+        *start = Some(0);
+        pending.push_back(from);
+    }
+    while let Some(module) = pending.pop_front() {
+        let next = depth[module].map_or(0, |steps| steps + 1);
+        for &other in &near[module] {
+            if depth[other].is_none() {
+                depth[other] = Some(next);
+                pending.push_back(other);
+            }
+        }
+    }
+    depth
+}
+
+/// Column and row of every module. Linked modules read left to right from one
+/// end of their longest chain. Modules without a link fill rows underneath.
+pub(super) fn place(count: usize, links: &[[usize; 2]]) -> (Vec<(usize, f32)>, usize, f32) {
+    let near = neighbours(count, links);
+    let mut slots = vec![(0, 0.); count];
+    let mut placed = vec![false; count];
+    let mut rows = vec![0.; count];
+    let mut loose = Vec::new();
+    let mut columns = usize::from(count > 0);
+    let mut base = 0.;
+    for start in 0..count {
+        if placed[start] {
+            continue;
+        }
+        if near[start].is_empty() {
+            placed[start] = true;
+            loose.push(start);
+            continue;
+        }
+        let depth = depths(chain_end(start, &near), &near);
+        let mut layers: Vec<Vec<usize>> = Vec::new();
+        for module in 0..count {
+            if let Some(column) = depth[module] {
+                if layers.len() <= column {
+                    layers.resize(column + 1, Vec::new());
+                }
+                layers[column].push(module);
+                placed[module] = true;
+            }
+        }
+        let height = layers.iter().map(Vec::len).max().unwrap_or(1) as f32;
+        for (column, layer) in layers.iter_mut().enumerate() {
+            if column > 0 {
+                let pull = |module: usize| {
+                    let (sum, peers) = near[module]
+                        .iter()
+                        .filter(|other| depth[**other] == Some(column - 1))
+                        .fold((0., 0), |(sum, peers), other| {
+                            (sum + rows[*other], peers + 1)
+                        });
+                    if peers == 0 {
+                        f32::MAX
+                    } else {
+                        sum / peers as f32
+                    }
+                };
+                layer.sort_by(|first, second| {
+                    pull(*first)
+                        .total_cmp(&pull(*second))
+                        .then(first.cmp(second))
+                });
+            }
+            let offset = (height - layer.len() as f32) / 2.;
+            for (index, module) in layer.iter().enumerate() {
+                rows[*module] = offset + index as f32;
+                slots[*module] = (column, base + offset + index as f32);
+            }
+        }
+        columns = columns.max(layers.len());
+        base += height;
+    }
+    if !loose.is_empty() {
+        let width = columns.max(loose.len().min(4));
+        for (index, module) in loose.iter().enumerate() {
+            slots[*module] = (index % width, base + (index / width) as f32);
+        }
+        columns = width;
+        base += loose.len().div_ceil(width) as f32;
+    }
+    (slots, columns, base)
+}
+
+pub(super) fn neighbours(count: usize, links: &[[usize; 2]]) -> Vec<Vec<usize>> {
+    let mut near = vec![Vec::new(); count];
+    for &[first, second] in links {
+        if first < count && second < count && first != second {
+            near[first].push(second);
+            near[second].push(first);
+        }
+    }
+    near
+}
+
+/// The module farthest from `start` along the links, lowest first on a tie.
+pub(super) fn chain_end(start: usize, near: &[Vec<usize>]) -> usize {
+    let reach = depths(start, near);
+    (0..near.len())
+        .filter(|module| reach[*module].is_some())
+        .max_by(|first, second| reach[*first].cmp(&reach[*second]).then(second.cmp(first)))
+        .unwrap_or(start)
+}
+
+/// Modules in the order a walk along their links meets them, from one end of
+/// each chain, so neighbours in a chain are neighbours in the order. Modules
+/// without a link come last.
+fn walk(near: &[Vec<usize>]) -> Vec<usize> {
+    let count = near.len();
+    let mut order = Vec::with_capacity(count);
+    let mut seen = vec![false; count];
+    for start in 0..count {
+        if seen[start] || near[start].is_empty() {
+            continue;
+        }
+        let mut pending = vec![chain_end(start, near)];
+        while let Some(module) = pending.pop() {
+            if std::mem::replace(&mut seen[module], true) {
+                continue;
+            }
+            order.push(module);
+            pending.extend(near[module].iter().rev().filter(|other| !seen[**other]));
+        }
+    }
+    order.extend((0..count).filter(|module| !seen[*module]));
+    order
+}
+
+/// Column and row of every module on a grid shaped like the picture area.
+/// Rows run back and forth, so each module of a walk sits beside the one
+/// before it. A module with many links goes in the middle, where its lines
+/// fan out instead of crossing the whole grid.
+fn grid(count: usize, links: &[[usize; 2]], aspect: f32) -> (Vec<(usize, usize)>, usize, usize) {
+    let near = neighbours(count, links);
+    let columns = columns(count, aspect);
+    let rows = count.div_ceil(columns);
+    let mut order = walk(&near);
+    if let Some(hub) = (0..count).max_by_key(|module| (near[*module].len(), std::cmp::Reverse(*module)))
+        && near[hub].len() > 4
+        && let Some(at) = order.iter().position(|module| *module == hub)
+    {
+        order.remove(at);
+        order.insert(((rows / 2) * columns + columns / 2).min(order.len()), hub);
+    }
+    let mut cells = vec![(0, 0); count];
+    for (index, module) in order.into_iter().enumerate() {
+        let row = index / columns;
+        let across = index % columns;
+        if let Some(cell) = cells.get_mut(module) {
+            *cell = (if row % 2 == 0 { across } else { columns - 1 - across }, row);
+        }
+    }
+    (cells, columns, rows)
+}
+
+/// How many of `count` modules sit across a grid shaped like a picture area
+/// `aspect` times as wide as it is tall.
+fn columns(count: usize, aspect: f32) -> usize {
+    let pitch = (CARD.0 + GAP.0, CARD.1 + GAP.1);
+    ((count as f32 * aspect.max(0.1) * pitch.1 / pitch.0).sqrt().round() as usize).clamp(1, count.max(1))
+}
+
+/// The part of the picture in view, in picture units, and a margin round it.
+/// None until the area has been measured, and then everything is drawn.
+fn sight(offset: Point<Pixels>, viewport: Size<Pixels>, unit: f32) -> Option<Rect> {
+    (viewport.width > px(0.) && unit > 0.).then(|| Rect {
+        x: -f32::from(offset.x) / unit - SIGHT_MARGIN,
+        y: -f32::from(offset.y) / unit - SIGHT_MARGIN,
+        w: f32::from(viewport.width) / unit + 2. * SIGHT_MARGIN,
+        h: f32::from(viewport.height) / unit + 2. * SIGHT_MARGIN,
+    })
+}
+
+/// Where the straight line from the middle of `from` to the middle of `to`
+/// leaves `from`.
+fn border(from: Rect, to: Rect) -> (f32, f32) {
+    let centre = (from.x + from.w / 2., from.middle());
+    let (dx, dy) = (to.x + to.w / 2. - centre.0, to.middle() - centre.1);
+    let scale = (from.w / 2. / dx.abs().max(f32::EPSILON)).min(from.h / 2. / dy.abs().max(f32::EPSILON)).min(1.);
+    (centre.0 + dx * scale, centre.1 + dy * scale)
+}
+
+fn in_sight(sight: Option<Rect>, rect: &Rect) -> bool {
+    sight.is_none_or(|sight| sight.overlaps(rect, 0.))
+}
+
+fn bounds_of(points: &[(f32, f32)]) -> Rect {
+    let (mut low, mut high) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+    for (x, y) in points {
+        low = (low.0.min(*x), low.1.min(*y));
+        high = (high.0.max(*x), high.1.max(*y));
+    }
+    Rect {
+        x: low.0,
+        y: low.1,
+        w: (high.0 - low.0).max(0.),
+        h: (high.1 - low.1).max(0.),
+    }
+}
+
+/// Where a link's arrowheads go: at each drawn end whose module a flow
+/// goes to. `drawn` names the modules at the first and last point.
+fn arrows_toward(flows: Option<&Flows>, ends: [usize; 2], drawn: [usize; 2]) -> [bool; 2] {
+    let Some(flows) = flows else {
+        return [false; 2];
+    };
+    let into = |module: usize| {
+        (flows.forward > 0 && module == ends[1]) || (flows.backward > 0 && module == ends[0])
+    };
+    [into(drawn[0]), into(drawn[1])]
+}
+
+/// A module's box as the picture draws it.
+fn module_block(overview: &Overview, module: usize, child: &Child, rect: Rect) -> Block {
+    let nets: Vec<&Net> = overview
+        .nets
+        .iter()
+        .filter(|net| net.members.contains(&module))
+        .collect();
+    Block {
+        rect,
+        id: child.id.clone().into(),
+        title: child.title.clone().into(),
+        meta: block_meta(child).into(),
+        selector: format!("system-block-{}", escaped(&child.id)).into(),
+        tip: match &child.recorded {
+            Some(recorded) => format!("{}\n{}\n{recorded}", child.title, block_meta(child)),
+            None => format!("{}\n{}", child.title, block_meta(child)),
+        }
+        .into(),
+        more: nets.len().saturating_sub(2),
+        nets: nets.iter().take(2).map(|net| net.name.clone()).collect(),
+        group: child.group,
+        renamed: child.recorded.is_some(),
+        hidden: child.hidden,
+        badge: child.badge.clone(),
+    }
+}
+
+/// The label of the link at `index`, saying whether its wires also leave.
+fn link_chip(overview: &Overview, index: usize, label: SharedString, rect: Rect) -> Chip {
+    let wires = overview
+        .links
+        .get(index)
+        .map_or(&[][..], |link| link.bundle.wires.as_slice());
+    let outside = wires
+        .iter()
+        .filter(|wire| overview.outside.binary_search(wire).is_ok())
+        .count();
+    let tip = if outside > 0 {
+        format!(
+            "{label} · {outside} of {} also continue outside this layer",
+            wires.len()
+        )
+    } else {
+        format!("{label} · select to list the recorded wires")
+    };
+    Chip {
+        pick: Pick::Link(index),
+        rect,
+        selector: format!("system-block-link-{index}").into(),
+        tip: tip.into(),
+        label,
+        leaves: outside > 0,
+        note: None,
+        badge: overview.link_badges.get(index).cloned().flatten(),
+    }
+}
+
+fn exit_chip(exit: &Exit, rect: Rect) -> Chip {
+    let label: SharedString = match &exit.bundle.flows {
+        Some(flows) if flows.forward > 0 => format!("\u{2192} {}", exit.bundle.label()).into(),
+        Some(_) => format!("\u{2190} {}", exit.bundle.label()).into(),
+        None => exit.bundle.label().into(),
+    };
+    Chip {
+        pick: Pick::Exit(exit.module),
+        note: (rect.h > DOCK).then(|| "leaves this layer".into()),
+        rect,
+        selector: format!("system-block-exit-{}", exit.module).into(),
+        tip: format!("{label} continues outside this layer").into(),
+        label,
+        leaves: true,
+        badge: exit.bundle.flows.as_ref().and_then(|flows| flows.badge.clone()),
+    }
+}
+
+/// Whether the recorded joins string every module of a net into one line. A
+/// wire through a backplane or connector does. A bus or a rail branches, and
+/// drawing each of its branches would bring back the web of lines.
+fn chain(members: &[usize], joins: &[[usize; 2]]) -> bool {
+    if joins.len() + 1 != members.len() {
+        return false;
+    }
+    let degree = |module: usize| joins.iter().filter(|pair| pair.contains(&module)).count();
+    if members
+        .iter()
+        .any(|module| !(1..=2).contains(&degree(*module)))
+    {
+        return false;
+    }
+    let Some(mut at) = members.iter().copied().find(|module| degree(*module) == 1) else {
+        return false;
+    };
+    let (mut previous, mut seen) = (None, 1);
+    while let Some(next) = joins
+        .iter()
+        .filter(|pair| pair.contains(&at))
+        .filter_map(|pair| pair.iter().copied().find(|end| *end != at))
+        .find(|end| Some(*end) != previous)
+    {
+        (previous, at) = (Some(at), next);
+        seen += 1;
+        if seen > members.len() {
+            return false;
+        }
+    }
+    seen == members.len()
+}
+
+/// The zoom at which a picture of `size` fits an `area`, both in picture
+/// units, never above full size.
+pub(super) fn fit(area: (f32, f32), size: (f32, f32)) -> f32 {
+    (area.0 / size.0.max(1.)).min(area.1 / size.1.max(1.)).clamp(ZOOM.0, 1.)
+}
+
+pub(super) fn zoomed(current: f32, turned: f32) -> f32 {
+    (current * 1.1f32.powf(turned)).clamp(ZOOM.0, ZOOM.1)
+}
+
+pub(super) fn chip_width(label: &str) -> f32 {
+    (label.chars().count() as f32 * 6.2 + 16.).clamp(44., 150.)
+}
+
+impl Plan {
+    /// The open module is the frame. Its points sit inside, grouped by where
+    /// they go, and each destination waits outside the edge it is wired to.
+    fn leaf(overview: &Overview, card: &Card) -> Self {
+        let Some(leaf) = &overview.leaf else {
+            return Self::default();
+        };
+        let peer = (STUB.0 + 28., STUB.1);
+        let on_right = |index: usize| index % 2 == 1;
+        let rows = |right: bool| {
+            (0..leaf.reaches.len())
+                .filter(|index| on_right(*index) == right)
+                .count()
+        };
+        let tallest = rows(false).max(rows(true)).max(1) as f32;
+        let frame = Rect {
+            x: EDGE + if rows(false) > 0 { peer.0 + REACH } else { 0. },
+            y: EDGE + 10.,
+            w: (2. * CARD.0 + GAP.0 + 2. * PAD).max(MIN_FRAME),
+            h: HEAD + tallest * CARD.1 + (tallest - 1.) * GAP.1 + 16. + FOOT,
+        };
+        let mut plan = Self {
+            size: (
+                frame.right() + if rows(true) > 0 { REACH + peer.0 } else { 0. } + EDGE,
+                frame.y + frame.h + EDGE,
+            ),
+            frame,
+            ..Self::default()
+        };
+        let mut used = [0usize; 2];
+        for (index, reach) in leaf.reaches.iter().enumerate() {
+            let right = on_right(index);
+            let row = used[usize::from(right)];
+            used[usize::from(right)] += 1;
+            let rect = Rect {
+                x: if right {
+                    frame.right() - PAD - CARD.0
+                } else {
+                    frame.x + PAD
+                },
+                y: frame.y + HEAD + row as f32 * (CARD.1 + GAP.1),
+                w: CARD.0,
+                h: CARD.1,
+            };
+            let ghost = Rect {
+                x: if right { frame.right() + REACH } else { EDGE },
+                y: rect.middle() - peer.1 / 2.,
+                w: peer.0,
+                h: peer.1,
+            };
+            let names: Vec<SharedString> = reach
+                .bundle
+                .wires
+                .iter()
+                .filter_map(|wire| card.contacts.get(*wire))
+                .map(|entry| entry.title.clone().into())
+                .collect();
+            let label = reach.bundle.label();
+            plan.traces.push(Trace {
+                pick: Pick::Module(index),
+                dashed: reach.beyond,
+                arrows: [false; 2],
+                points: if right {
+                    vec![(rect.right(), rect.middle()), (ghost.x, rect.middle())]
+                } else {
+                    vec![(ghost.right(), rect.middle()), (rect.x, rect.middle())]
+                },
+            });
+            plan.chips.push(Chip {
+                pick: Pick::Module(index),
+                rect: ghost,
+                label: reach.title.clone(),
+                selector: format!("system-block-peer-{index}").into(),
+                tip: format!("{} · {}", reach.title, reach.kind).into(),
+                leaves: true,
+                note: Some(reach.kind.clone()),
+                badge: None,
+            });
+            plan.blocks.push(Block {
+                rect,
+                id: reach.id.clone(),
+                meta: format!("to {}", reach.title).into(),
+                selector: format!("system-block-reach-{index}").into(),
+                tip: format!("{label}\nTo {}", reach.title).into(),
+                title: label.into(),
+                more: names.len().saturating_sub(2),
+                nets: names.into_iter().take(2).collect(),
+                group: false,
+                renamed: false,
+                hidden: false,
+                badge: None,
+            });
+        }
+        plan
+    }
+
+    /// The layer as tiers from top to bottom: each band a stage its design
+    /// declares or a step along its flows, with the modules that take part
+    /// in no order in a band of their own. The plan is None when tiers would
+    /// not read: derived tiers too many, or one that wraps into too many
+    /// rows. Also says whether the shape of the area decided the layout, and
+    /// returns the tangle either way.
+    fn tiered(overview: &Overview, card: &Card, aspect: f32) -> (Option<(Self, bool)>, tiers::Tangle) {
+        let count = card.children.len();
+        let labels: Vec<SharedString> = overview.links.iter().map(|link| link.bundle.label().into()).collect();
+        let links: Vec<tiers::Link> = overview
+            .links
+            .iter()
+            .zip(&labels)
+            .map(|(link, label)| tiers::Link {
+                ends: link.ends,
+                way: match &link.bundle.flows {
+                    Some(flows) if flows.forward > flows.backward => tiers::Way::Forward,
+                    Some(flows) if flows.backward > flows.forward => tiers::Way::Backward,
+                    _ => tiers::Way::None,
+                },
+                label_width: chip_width(label),
+            })
+            .collect();
+        let staged: Vec<Option<usize>> = card.children.iter().map(|child| child.stage).collect();
+        let stages = (!card.stages.is_empty()).then_some(tiers::Stages {
+            count: card.stages.len(),
+            of: &staged,
+        });
+        let ranks = tiers::ranks(count, &links, stages);
+        let across = columns(count, aspect).max(LEAST_ACROSS);
+        let mut members = vec![0usize; ranks.bands.len()];
+        for band in &ranks.band_of {
+            if let Some(total) = members.get_mut(*band) {
+                *total += 1;
+            }
+        }
+        let declared = ranks
+            .bands
+            .iter()
+            .any(|kind| matches!(kind, tiers::BandKind::Declared(_)));
+        let derived = ranks
+            .bands
+            .iter()
+            .filter(|kind| matches!(kind, tiers::BandKind::Derived(_)))
+            .count();
+        if !declared && (derived > MOST_TIERS || members.iter().any(|total| total.div_ceil(across) > MOST_ROWS)) {
+            return (None, ranks.tangle);
+        }
+        let shaped = members.iter().any(|total| *total > LEAST_ACROSS);
+        // Each way a module leaves the layer docks under its box, so the box
+        // is laid out taller by the docks it carries.
+        let docks = |module: usize| overview.exits.iter().filter(|exit| exit.module == module).count();
+        let heights: Vec<f32> = (0..count)
+            .map(|module| CARD.1 + docks(module) as f32 * (4. + DOCK))
+            .collect();
+        let layout = tiers::layout(
+            &tiers::Input {
+                heights: &heights,
+                links: &links,
+                metrics: tiers::Metrics {
+                    card_width: CARD.0,
+                    gap: GAP,
+                    lane: LANE,
+                    label_height: CHIP,
+                    face_height: CARD.1,
+                    across,
+                },
+            },
+            &ranks,
+        );
+        let content = layout.size;
+        let frame = Rect {
+            x: EDGE,
+            y: EDGE + 10.,
+            w: (GUTTER + content.0 + 2. * PAD).max(MIN_FRAME),
+            h: HEAD + content.1 + 12. + FOOT,
+        };
+        let (inset, top) = (frame.x + GUTTER + (frame.w - GUTTER - content.0) / 2., frame.y + HEAD);
+        let shift = |rect: Rect| Rect {
+            x: rect.x + inset,
+            y: rect.y + top,
+            ..rect
+        };
+        let blocks = card
+            .children
+            .iter()
+            .enumerate()
+            .map(|(module, child)| {
+                let node = shift(layout.nodes.get(module).copied().unwrap_or_default());
+                module_block(overview, module, child, Rect { h: CARD.1, w: CARD.0, ..node })
+            })
+            .collect();
+        let bands = layout
+            .bands
+            .iter()
+            .map(|band| Band {
+                rect: Rect {
+                    x: frame.x,
+                    y: top + band.y,
+                    w: frame.w,
+                    h: band.h,
+                },
+                kind: band.kind,
+                label: match band.kind {
+                    tiers::BandKind::Declared(stage) => card.stages.get(stage).cloned().unwrap_or_default().into(),
+                    tiers::BandKind::Derived(_) => SharedString::default(),
+                    tiers::BandKind::Other => "Other".into(),
+                    tiers::BandKind::Loose => "Not connected".into(),
+                },
+            })
+            .collect();
+        let mut plan = Self {
+            size: (frame.right() + EDGE, frame.y + frame.h + EDGE),
+            frame,
+            blocks,
+            traces: Vec::new(),
+            chips: Vec::new(),
+            bands,
+        };
+        for (index, ((link, route), label)) in overview.links.iter().zip(&layout.routes).zip(labels).enumerate() {
+            let Some(route) = route else {
+                continue;
+            };
+            plan.traces.push(Trace {
+                pick: Pick::Link(index),
+                dashed: false,
+                arrows: arrows_toward(link.bundle.flows.as_ref(), link.ends, link.ends),
+                points: route.points.iter().map(|(x, y)| (x + inset, y + top)).collect(),
+            });
+            plan.chips.push(link_chip(overview, index, label, shift(route.label)));
+        }
+        let mut docked: HashMap<usize, usize> = HashMap::new();
+        for exit in &overview.exits {
+            let Some(block) = plan.blocks.get(exit.module).map(|block| block.rect) else {
+                continue;
+            };
+            let below = docked.entry(exit.module).or_default();
+            let rect = Rect {
+                x: block.x,
+                y: block.y + block.h + 4. + *below as f32 * (4. + DOCK),
+                w: block.w,
+                h: DOCK,
+            };
+            *below += 1;
+            plan.chips.push(exit_chip(exit, rect));
+        }
+        (Some((plan, shaped)), ranks.tangle)
+    }
+
+    /// A layer tiers do not suit: modules on a grid, each link a straight
+    /// line between its modules with its label halfway, and the wires that
+    /// leave the layer docked under their module.
+    fn dense(overview: &Overview, card: &Card, aspect: f32) -> Self {
+        let ends: Vec<[usize; 2]> = overview.links.iter().map(|link| link.ends).collect();
+        let (cells, columns, rows) = grid(card.children.len(), &ends, aspect);
+        let pitch = (CARD.0 + GAP.0, CARD.1 + GAP.1);
+        let content = columns as f32 * pitch.0 - GAP.0;
+        let frame = Rect {
+            x: EDGE,
+            y: EDGE + 10.,
+            w: (content + 2. * PAD).max(MIN_FRAME),
+            h: HEAD + rows.max(1) as f32 * pitch.1 - GAP.1 + DOCK + 12. + FOOT,
+        };
+        let (inset, top) = (frame.x + (frame.w - content) / 2., frame.y + HEAD);
+        let blocks = card
+            .children
+            .iter()
+            .zip(&cells)
+            .enumerate()
+            .map(|(module, (child, (column, row)))| {
+                let rect = Rect {
+                    x: inset + *column as f32 * pitch.0,
+                    y: top + *row as f32 * pitch.1,
+                    w: CARD.0,
+                    h: CARD.1,
+                };
+                module_block(overview, module, child, rect)
+            })
+            .collect();
+        let mut plan = Self {
+            size: (frame.right() + EDGE, frame.y + frame.h + EDGE),
+            frame,
+            blocks,
+            traces: Vec::new(),
+            chips: Vec::new(),
+            bands: Vec::new(),
+        };
+        for (index, link) in overview.links.iter().enumerate() {
+            let (Some(near), Some(far)) = (
+                plan.blocks.get(link.ends[0]).map(|block| block.rect),
+                plan.blocks.get(link.ends[1]).map(|block| block.rect),
+            ) else {
+                continue;
+            };
+            let (first, second) = (border(near, far), border(far, near));
+            let label: SharedString = link.bundle.label().into();
+            let width = chip_width(&label);
+            let rect = Rect {
+                x: (first.0 + second.0 - width) / 2.,
+                y: (first.1 + second.1 - CHIP) / 2.,
+                w: width,
+                h: CHIP,
+            };
+            plan.traces.push(Trace {
+                pick: Pick::Link(index),
+                dashed: false,
+                arrows: arrows_toward(link.bundle.flows.as_ref(), link.ends, link.ends),
+                points: vec![first, second],
+            });
+            plan.chips.push(link_chip(overview, index, label, rect));
+        }
+        for exit in &overview.exits {
+            if let Some(block) = plan.blocks.get(exit.module).map(|block| block.rect) {
+                let rect = Rect {
+                    x: block.x,
+                    y: block.y + block.h + 4.,
+                    w: block.w,
+                    h: DOCK,
+                };
+                plan.chips.push(exit_chip(exit, rect));
+            }
+        }
+        plan
+    }
+}
+
+/// The line under a module's name: what is inside it, or for a group how
+/// many modules it holds, and whether the view hides it.
+fn block_meta(child: &Child) -> String {
+    let mut meta = if child.group {
+        format!("Your group · {} modules", child.children)
+    } else if child.children > 0 {
+        format!("{} layers inside · {} points", child.children, child.nodes)
+    } else {
+        format!("{} points", child.nodes)
+    };
+    if let Some(kind) = &child.kind {
+        meta = format!("{kind} · {meta}");
+    }
+    if child.hidden {
+        meta.push_str(" · Hidden");
+    }
+    meta
+}
+
+impl Overview {
+    /// A layer with nothing inside is drawn from its own side: its points
+    /// grouped by the peer, the layer above or the outside they reach.
+    pub(super) fn leaf(
+        card: &Card,
+        assembly: &Assembly,
+        topology: &Topology,
+        parent: &str,
+        excluded: Option<usize>,
+    ) -> Self {
+        let mut overview = Self {
+            excluded,
+            ..Self::default()
+        };
+        let above: SharedString = topology.layer_label(parent).to_owned().into();
+        let siblings: Vec<&String> = topology
+            .children(parent)
+            .iter()
+            .filter(|id| **id != card.instance)
+            .collect();
+        let hidden_peers = topology.hidden_children(parent);
+        let label = |endpoint: &Endpoint| -> SharedString {
+            assembly
+                .scene(&endpoint.instance)
+                .and_then(|scene| {
+                    scene
+                        .contacts
+                        .iter()
+                        .find(|contact| contact.id == endpoint.contact)
+                })
+                .map(|contact| {
+                    if contact.label.is_empty() {
+                        contact.id.clone()
+                    } else {
+                        contact.label.clone()
+                    }
+                })
+                .unwrap_or_else(|| endpoint.contact.clone())
+                .into()
+        };
+        // Peers keep the order of the layer above. Its own points and the
+        // outside come after them.
+        let (own, beyond) = (siblings.len(), siblings.len() + 1);
+        let mut groups: BTreeMap<usize, (Vec<usize>, Vec<SharedString>)> = BTreeMap::new();
+        let mut listed: HashMap<usize, usize> = HashMap::new();
+        let mut grouped: HashMap<Vec<usize>, usize> = HashMap::new();
+        let mut net_peers = Vec::new();
+        for (wire, entry) in card.contacts.iter().enumerate() {
+            let NodeId::Contact(endpoint) = &entry.id else {
+                continue;
+            };
+            let peers: Vec<usize> = siblings
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| topology.touches_child(endpoint, id.as_str()))
+                .map(|(index, _)| index)
+                .collect();
+            let via = topology
+                .component(endpoint)
+                .iter()
+                .find(|member| member.instance == parent);
+            let outside = topology.continues_outside(endpoint, parent);
+            if peers.is_empty() && via.is_none() && !outside {
+                if hidden_peers
+                    .iter()
+                    .any(|id| *id != card.instance && topology.touches_child(endpoint, id))
+                {
+                    overview.hidden_only.push(wire);
+                } else {
+                    overview.unwired.push(wire);
+                }
+                continue;
+            }
+            overview.wired.push(wire);
+            if let Some(net) = topology.net(endpoint) {
+                match listed.entry(net) {
+                    hash_map::Entry::Occupied(first) => {
+                        overview.same.push((wire, *first.get()));
+                        continue;
+                    }
+                    hash_map::Entry::Vacant(slot) => {
+                        slot.insert(wire);
+                    }
+                }
+            }
+            match peers.as_slice() {
+                [] => {
+                    let group = groups
+                        .entry(if outside { beyond } else { own })
+                        .or_default();
+                    group.0.push(wire);
+                    group.1.push(via.map(&label).unwrap_or_default());
+                    continue;
+                }
+                [peer] => {
+                    let group = groups.entry(*peer).or_default();
+                    group.0.push(wire);
+                    group.1.push(
+                        siblings
+                            .get(*peer)
+                            .and_then(|id| topology.contact_in_branch(endpoint, id.as_str()))
+                            .map(&label)
+                            .unwrap_or_default(),
+                    );
+                }
+                _ => {
+                    if let Some(net) = grouped
+                        .get(&peers)
+                        .and_then(|index| overview.nets.get_mut(*index))
+                    {
+                        net.wires.push(wire);
+                    } else {
+                        grouped.insert(peers.clone(), overview.nets.len());
+                        overview.nets.push(Net {
+                            name: wire_name(entry).to_owned().into(),
+                            wires: vec![wire],
+                            span: peers.len() + 1,
+                            members: Vec::new(),
+                        });
+                        net_peers.push(
+                            peers
+                                .iter()
+                                .filter_map(|peer| siblings.get(*peer))
+                                .map(|id| topology.layer_label(id.as_str()).to_owned().into())
+                                .collect(),
+                        );
+                    }
+                }
+            }
+            if outside {
+                overview.outside.push(wire);
+            }
+        }
+        overview.name_nets(card);
+        let reaches = groups
+            .into_iter()
+            .map(|(key, (wires, far))| {
+                let peer = siblings.get(key).filter(|_| key < own);
+                Reach {
+                    id: peer.map_or(parent, |id| id.as_str()).to_owned().into(),
+                    title: match peer {
+                        Some(id) => topology.layer_label(id.as_str()).to_owned().into(),
+                        None if key == own => above.clone(),
+                        None => format!("Outside {above}").into(),
+                    },
+                    kind: match peer {
+                        Some(_) => format!("Peer in {above}").into(),
+                        None if key == own => "Points of the layer above".into(),
+                        None => "Leaves the layer above".into(),
+                    },
+                    beyond: key == beyond,
+                    bundle: Bundle::new(card, wires),
+                    far,
+                }
+            })
+            .collect();
+        overview.leaf = Some(Leaf {
+            parent: above,
+            reaches,
+            net_peers,
+        });
+        overview.plan = Plan::leaf(&overview, card);
+        overview
+    }
+
+    /// `aspect` is the width over height of the picture area: a wide tier
+    /// wraps to its shape, and a layer tiers do not suit fills it as a grid.
+    pub(super) fn new(card: &Card, topology: &Topology, excluded: Option<usize>, aspect: f32) -> Self {
+        let mut overview = Self {
+            excluded,
+            ..Self::default()
+        };
+        let mut pairs: BTreeMap<[usize; 2], Vec<usize>> = BTreeMap::new();
+        let mut leaving: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut listed: HashMap<usize, usize> = HashMap::new();
+        let mut grouped: HashMap<Vec<usize>, usize> = HashMap::new();
+        let siblings = topology.children(&card.instance);
+        let hidden = topology.hidden_children(&card.instance);
+        let modules: HashMap<&str, usize> = card
+            .children
+            .iter()
+            .enumerate()
+            .map(|(module, child)| (child.id.as_str(), module))
+            .collect();
+        for (wire, entry) in card.contacts.iter().enumerate() {
+            let NodeId::Contact(endpoint) = &entry.id else {
+                continue;
+            };
+            let mut touched: Vec<usize> = topology
+                .touched_children(endpoint, &card.instance)
+                .into_iter()
+                .filter_map(|id| modules.get(id).copied())
+                .collect();
+            touched.sort_unstable();
+            let own = endpoint.instance == card.instance;
+            let reaches_hidden = hidden.iter().any(|id| topology.touches_child(endpoint, id));
+            // A point that carries a one-way flow is connected, though no
+            // wire joins it.
+            let connected = !touched.is_empty() || topology.carries_flow(endpoint);
+            if own && !connected && !reaches_hidden {
+                overview.unwired.push(wire);
+            } else if own && connected {
+                overview.wired.push(wire);
+            }
+            // A connector pin and a test point on one net are two contacts of
+            // one conductor. It is drawn and counted once.
+            if let Some(net) = topology.net(endpoint) {
+                match listed.entry(net) {
+                    hash_map::Entry::Occupied(first) => {
+                        overview.same.push((wire, *first.get()));
+                        continue;
+                    }
+                    hash_map::Entry::Vacant(slot) => {
+                        slot.insert(wire);
+                    }
+                }
+            }
+            // Hiding a module never changes what is wired to what: a wire to
+            // a hidden module is listed as such, not as leaving the layer, and
+            // no stretch is drawn across a hidden module to the next one.
+            if reaches_hidden {
+                overview.hidden_only.push(wire);
+                continue;
+            }
+            let outside = topology.continues_outside(endpoint, &card.instance);
+            match touched.as_slice() {
+                [] => continue,
+                [module] if own && !outside => {
+                    overview.local.push((*module, wire));
+                    continue;
+                }
+                [module] => {
+                    leaving.entry(*module).or_default().push(wire);
+                    continue;
+                }
+                [first, second] => pairs.entry([*first, *second]).or_default().push(wire),
+                _ => {
+                    let slot = |sibling: usize| {
+                        let id = siblings.get(sibling)?;
+                        modules
+                            .get(id.as_str())
+                            .copied()
+                            .filter(|slot| touched.contains(slot))
+                    };
+                    let joins: Vec<[usize; 2]> = topology
+                        .joined_children(endpoint, &card.instance)
+                        .into_iter()
+                        .filter_map(|[first, second]| {
+                            let (first, second) = (slot(first)?, slot(second)?);
+                            Some([first.min(second), first.max(second)])
+                        })
+                        .collect();
+                    if chain(&touched, &joins) {
+                        for pair in joins {
+                            pairs.entry(pair).or_default().push(wire);
+                        }
+                        overview.through.push(wire);
+                    } else if let Some(net) = grouped
+                        .get(&touched)
+                        .and_then(|index| overview.nets.get_mut(*index))
+                    {
+                        net.wires.push(wire);
+                    } else {
+                        grouped.insert(touched.clone(), overview.nets.len());
+                        overview.nets.push(Net {
+                            name: wire_name(entry).to_owned().into(),
+                            wires: vec![wire],
+                            span: touched.len(),
+                            members: touched,
+                        });
+                    }
+                }
+            }
+            if outside {
+                overview.outside.push(wire);
+            }
+        }
+        overview.name_nets(card);
+        overview.links = pairs
+            .into_iter()
+            .map(|(ends, wires)| Link {
+                ends,
+                bundle: Bundle::new(card, wires),
+            })
+            .collect();
+        overview.exits = leaving
+            .into_iter()
+            .map(|(module, wires)| Exit {
+                module,
+                bundle: Bundle::new(card, wires),
+            })
+            .collect();
+        overview.link_badges = overview
+            .links
+            .iter()
+            .map(|link| {
+                link.bundle
+                    .wires
+                    .iter()
+                    .filter_map(|wire| match &card.contacts.get(*wire)?.id {
+                        NodeId::Contact(endpoint) => topology.badge(endpoint).cloned(),
+                        _ => None,
+                    })
+                    .fold(None, |strongest, next| Badge::strongest(strongest, Some(next)))
+            })
+            .collect();
+        overview.add_flows(card, topology);
+        let (tiered, tangle) = Plan::tiered(&overview, card, aspect);
+        overview.tangle = tangle;
+        match tiered {
+            Some((plan, shaped)) => {
+                overview.aspect = shaped.then_some(aspect);
+                overview.plan = plan;
+            }
+            None => {
+                overview.aspect = Some(aspect);
+                overview.plan = Plan::dense(&overview, card, aspect);
+            }
+        }
+        overview
+    }
+
+    /// Whether the layout still suits a picture area of this shape. Only a
+    /// grid or wrapping tiers follow the area, and only a clear change of
+    /// shape lays them out again.
+    pub(super) fn suits(&self, aspect: f32) -> bool {
+        self.aspect
+            .is_none_or(|laid| (laid / aspect.max(0.01) - 1.).abs() < 0.25)
+    }
+
+    /// The one-way flows of the layer, apart from its wires: a link for each
+    /// pair of modules they join, with how many go each way, and an exit for
+    /// each module they enter or leave the layer through.
+    fn add_flows(&mut self, card: &Card, topology: &Topology) {
+        let siblings = topology.children(&card.instance);
+        let modules: HashMap<&str, usize> = card
+            .children
+            .iter()
+            .enumerate()
+            .map(|(module, child)| (child.id.as_str(), module))
+            .collect();
+        let slot = |child: Option<usize>| {
+            child
+                .and_then(|child| siblings.get(child))
+                .and_then(|id| modules.get(id.as_str()).copied())
+        };
+        let mut links: BTreeMap<[usize; 2], Flows> = BTreeMap::new();
+        let mut exits: BTreeMap<(usize, bool), Flows> = BTreeMap::new();
+        for flow in topology.flows_in(&card.instance) {
+            // An end on a child the picture does not draw is inside the
+            // layer, never an exit.
+            if flow.from.is_some() && slot(flow.from).is_none() || flow.to.is_some() && slot(flow.to).is_none() {
+                continue;
+            }
+            match (slot(flow.from), slot(flow.to)) {
+                (Some(from), Some(to)) if from != to => {
+                    links
+                        .entry([from.min(to), from.max(to)])
+                        .or_default()
+                        .add(from < to, &flow.label, flow.badge,flow.chain);
+                }
+                (Some(from), None) => exits.entry((from, true)).or_default().add(true, &flow.label, flow.badge,flow.chain),
+                (None, Some(to)) => exits.entry((to, false)).or_default().add(false, &flow.label, flow.badge,flow.chain),
+                _ => {}
+            }
+        }
+        for (ends, flows) in links {
+            self.link_badges.push(flows.badge.clone());
+            self.links.push(Link { ends, bundle: Bundle::flow(flows) });
+        }
+        for ((module, _), flows) in exits {
+            self.exits.push(Exit { module, bundle: Bundle::flow(flows) });
+        }
+    }
+
+    /// Whether the layer draws any one-way flow.
+    pub(super) fn has_flows(&self) -> bool {
+        self.links.iter().any(|link| link.bundle.flows.is_some())
+            || self.exits.iter().any(|exit| exit.bundle.flows.is_some())
+    }
+
+    /// A chip that carries several nets is named the way a link is.
+    fn name_nets(&mut self, card: &Card) {
+        for net in &mut self.nets {
+            if net.wires.len() > 1 {
+                let names: Vec<&str> = net
+                    .wires
+                    .iter()
+                    .filter_map(|wire| card.contacts.get(*wire))
+                    .map(wire_name)
+                    .collect();
+                net.name = bundle_name(&names)
+                    .unwrap_or_else(|| format!("{} nets", net.wires.len()))
+                    .into();
+            }
+        }
+    }
+
+    fn net_label(net: &Net) -> String {
+        if net.wires.len() > 1 {
+            format!(
+                "{} · {} nets · {} modules",
+                net.name,
+                net.wires.len(),
+                net.span
+            )
+        } else {
+            format!("{} · {} modules", net.name, net.span)
+        }
+    }
+
+    pub(super) fn size(&self) -> (f32, f32) {
+        self.plan.size
+    }
+
+    /// How many modules, links and disputed wires of the layer were
+    /// declared, proposed, or differ from a source: the one count the layer
+    /// header and the automation report both show.
+    pub(super) fn badge_counts(&self, assembly: &Assembly, layer: &str) -> [usize; 3] {
+        let inside = |occurrence: &str| {
+            occurrence == layer || occurrence.strip_prefix(layer).is_some_and(|rest| rest.starts_with('/'))
+        };
+        let disputes: Vec<Badge> = assembly
+            .disputed
+            .iter()
+            .filter(|disputed| {
+                disputed
+                    .get("endpoints")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|ends| {
+                        ends.iter()
+                            .all(|end| end.get("instance").and_then(serde_json::Value::as_str).is_some_and(inside))
+                    })
+            })
+            .flat_map(declared::disputes_of)
+            .filter_map(|(_, _, badge)| badge)
+            .collect();
+        let mut counts = [0; 3];
+        for badge in self
+            .plan
+            .blocks
+            .iter()
+            .filter_map(|block| block.badge.as_ref())
+            .chain(self.link_badges.iter().flatten())
+            .chain(disputes.iter())
+        {
+            counts[match badge {
+                Badge::Declared => 0,
+                Badge::Proposed => 1,
+                Badge::Differs(_) => 2,
+                Badge::UnreviewedFlow => continue,
+            }] += 1;
+        }
+        counts
+    }
+
+    /// How the picture is laid out, for the automation report: its bands top
+    /// to bottom with the modules in each, whether the layer went on the grid,
+    /// and the tangle of its tiers.
+    #[cfg(any(test, feature = "automation"))]
+    pub(super) fn layout_report(&self) -> serde_json::Value {
+        let bands: Vec<serde_json::Value> = self
+            .plan
+            .bands
+            .iter()
+            .map(|band| {
+                let (kind, number) = match band.kind {
+                    tiers::BandKind::Declared(stage) => ("declared", Some(stage + 1)),
+                    tiers::BandKind::Derived(tier) => ("derived", Some(tier)),
+                    tiers::BandKind::Other => ("other", None),
+                    tiers::BandKind::Loose => ("not_connected", None),
+                };
+                let modules: Vec<&str> = self
+                    .plan
+                    .blocks
+                    .iter()
+                    .filter(|block| block.rect.y >= band.rect.y && block.rect.y < band.rect.y + band.rect.h)
+                    .map(|block| block.id.as_ref())
+                    .collect();
+                serde_json::json!({"kind": kind, "number": number, "label": band.label.as_ref(), "modules": modules})
+            })
+            .collect();
+        serde_json::json!({
+            "grid": self.leaf.is_none() && self.plan.bands.is_empty() && !self.plan.blocks.is_empty(),
+            "bands": bands,
+            "tangle": {
+                "against": self.tangle.against,
+                "skipping": self.tangle.skipping,
+                "cycles": self.tangle.cycles,
+            },
+        })
+    }
+
+    /// Whether the layer is drawn from its own side, as a module with
+    /// nothing inside: its boxes are where its points go, not modules.
+    pub(super) fn is_leaf(&self) -> bool {
+        self.leaf.is_some()
+    }
+
+    /// Where the box of the module in card slot `slot` is drawn.
+    pub(super) fn module_rect(&self, slot: usize) -> Option<Rect> {
+        self.plan.blocks.get(slot).map(|block| block.rect)
+    }
+
+    /// The two modules link `index` joins, as card slots.
+    pub(super) fn link_modules(&self, index: usize) -> Option<[usize; 2]> {
+        self.links.get(index).map(|link| link.ends)
+    }
+
+    /// Whether the link carries one-way flows rather than wires.
+    pub(super) fn link_is_flow(&self, index: usize) -> bool {
+        self.links.get(index).is_some_and(|link| link.bundle.flows.is_some())
+    }
+
+    pub(super) fn proposed_flow_pick(&self, card: &Card, chain: usize, from: Option<&str>, to: Option<&str>) -> Option<Pick> {
+        let slot = |id: &str| card.children.iter().position(|child| child.id == id);
+        let carries = |bundle: &Bundle, forward| {
+            bundle.flows.as_ref().is_some_and(|flows| flows.chains.contains(&(chain, forward)))
+        };
+        match (from, to) {
+            (Some(from), Some(to)) => {
+                let (from, to) = (slot(from)?, slot(to)?);
+                let ends = [from.min(to), from.max(to)];
+                self.links.iter().position(|link| link.ends == ends && carries(&link.bundle, from < to)).map(Pick::Link)
+            }
+            (Some(child), None) | (None, Some(child)) => {
+                let module = slot(child)?;
+                // An exit pick represents every exit on its module. Only highlight it when
+                // that mark identifies the requested bundle without also lighting other exits.
+                let mut exits = self.exits.iter().filter(|exit| exit.module == module);
+                let exit = exits.next()?;
+                (exits.next().is_none() && carries(&exit.bundle, from.is_some())).then_some(Pick::Exit(module))
+            }
+            (None, None) => None,
+        }
+    }
+
+    pub(super) fn affected_bundles(
+        &self,
+        card: &Card,
+        topology: &Topology,
+        report: &super::super::super::changes::Report,
+    ) -> HashMap<Pick, bool> {
+        let nets = report.affected_conductors(topology);
+        let flows = report.affected_flows(topology);
+        let mut marks = HashMap::new();
+        let wire = |index: usize| {
+            let NodeId::Contact(end) = &card.contacts.get(index)?.id else {
+                return None;
+            };
+            nets.get(&topology.net(end)?).copied()
+        };
+        let mut bundle = |pick: Pick, wires: &[usize], group: Option<&Flows>| {
+            let structural = wires
+                .iter()
+                .filter_map(|i| wire(*i))
+                .chain(
+                    group
+                        .into_iter()
+                        .flat_map(|f| f.chains.iter())
+                        .filter_map(|(id, _)| flows.get(id).copied()),
+                )
+                .max();
+            if let Some(value) = structural {
+                *marks.entry(pick).or_default() |= value;
+            }
+        };
+        if !nets.is_empty() || !flows.is_empty() {
+            for (i, link) in self.links.iter().enumerate() {
+                bundle(
+                    Pick::Link(i),
+                    &link.bundle.wires,
+                    link.bundle.flows.as_ref(),
+                );
+            }
+            for exit in &self.exits {
+                bundle(
+                    Pick::Exit(exit.module),
+                    &exit.bundle.wires,
+                    exit.bundle.flows.as_ref(),
+                );
+            }
+            for (i, net) in self.nets.iter().enumerate() {
+                bundle(Pick::Net(i), &net.wires, None);
+            }
+            for &(module, w) in &self.local {
+                bundle(Pick::Module(module), &[w], None);
+            }
+            bundle(Pick::Points { wired: true }, &self.wired, None);
+            if let Some(leaf) = &self.leaf {
+                for (i, reach) in leaf.reaches.iter().enumerate() {
+                    bundle(
+                        Pick::Module(i),
+                        &reach.bundle.wires,
+                        reach.bundle.flows.as_ref(),
+                    );
+                }
+            }
+        }
+        marks
+    }
+
+    pub(super) fn pick_of(&self, wire: usize) -> Option<Pick> {
+        let wire = self
+            .same
+            .iter()
+            .find(|(other, _)| *other == wire)
+            .map_or(wire, |(_, first)| *first);
+        if let Some(leaf) = &self.leaf
+            && let Some(reach) = leaf
+                .reaches
+                .iter()
+                .position(|reach| reach.bundle.wires.contains(&wire))
+        {
+            return Some(Pick::Module(reach));
+        }
+        if let Some(link) = self
+            .links
+            .iter()
+            .position(|link| link.bundle.wires.contains(&wire))
+        {
+            return Some(Pick::Link(link));
+        }
+        if let Some(net) = self.nets.iter().position(|net| net.wires.contains(&wire)) {
+            return Some(Pick::Net(net));
+        }
+        if let Some(exit) = self
+            .exits
+            .iter()
+            .find(|exit| exit.bundle.wires.contains(&wire))
+        {
+            return Some(Pick::Exit(exit.module));
+        }
+        if let Some((module, _)) = self.local.iter().find(|(_, local)| *local == wire) {
+            return Some(Pick::Module(*module));
+        }
+        self.unwired
+            .contains(&wire)
+            .then_some(Pick::Points { wired: false })
+    }
+
+    fn joins(&self, group: Pick, module: Pick) -> bool {
+        let Pick::Module(module) = module else {
+            return false;
+        };
+        match group {
+            Pick::Link(link) => self
+                .links
+                .get(link)
+                .is_some_and(|link| link.ends.contains(&module)),
+            Pick::Net(net) => self
+                .nets
+                .get(net)
+                .is_some_and(|net| net.members.contains(&module)),
+            Pick::Exit(exit) => exit == module,
+            Pick::Module(_) | Pick::Points { .. } => false,
+        }
+    }
+
+    fn tone(&self, picks: &[Pick], item: Pick) -> Tone {
+        if picks.contains(&item) {
+            return Tone::Selected;
+        }
+        // A list of points says nothing about which modules belong together.
+        let mut chosen = picks
+            .iter()
+            .filter(|pick| !matches!(pick, Pick::Points { .. }))
+            .peekable();
+        if chosen.peek().is_none() {
+            Tone::Idle
+        } else if chosen.any(|chosen| self.joins(*chosen, item) || self.joins(item, *chosen)) {
+            Tone::Related
+        } else {
+            Tone::Dim
+        }
+    }
+
+    fn named(&self, card: &Card, pick: Pick) -> (String, &'static str) {
+        match pick {
+            Pick::Module(slot) => match &self.leaf {
+                Some(leaf) => (
+                    leaf.reaches
+                        .get(slot)
+                        .map_or_else(String::new, |reach| reach.title.to_string()),
+                    "destination",
+                ),
+                None => (
+                    card.children
+                        .get(slot)
+                        .map_or_else(String::new, |child| child.title.clone()),
+                    "module",
+                ),
+            },
+            Pick::Link(index) => (
+                self.links
+                    .get(index)
+                    .map_or_else(String::new, |link| link.bundle.title()),
+                "link",
+            ),
+            Pick::Net(index) => (
+                self.nets
+                    .get(index)
+                    .map_or_else(String::new, |net| net.name.to_string()),
+                "shared net",
+            ),
+            Pick::Exit(module) => (
+                self.exits
+                    .iter()
+                    .find(|exit| exit.module == module)
+                    .map_or_else(String::new, |exit| exit.bundle.title()),
+                "leaves this layer",
+            ),
+            Pick::Points { wired } => (
+                if wired {
+                    "Connected points".to_owned()
+                } else {
+                    "Points not connected".to_owned()
+                },
+                "on this layer",
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+enum Go {
+    Wire(usize),
+    Pick(Pick),
+}
+
+struct Row {
+    head: bool,
+    name: SharedString,
+    note: SharedString,
+    go: Option<Go>,
+}
+
+/// "Feeds" and "Fed by" for one module: where its one-way flows go and come
+/// from, with what flows, from the layer's own flows.
+fn flow_rows(card: &Card, overview: &Overview, module: usize) -> Vec<Row> {
+    let name = |slot: usize| card.children.get(slot).map_or_else(String::new, |child| child.title.clone());
+    let row = |name: String, note: String| Row {
+        head: false,
+        name: name.into(),
+        note: note.into(),
+        go: None,
+    };
+    let (mut feeds, mut fed) = (Vec::new(), Vec::new());
+    for link in &overview.links {
+        let Some(flows) = &link.bundle.flows else {
+            continue;
+        };
+        let [first, second] = link.ends;
+        let (other, out, into, outward) = if first == module {
+            (second, flows.forward, flows.backward, true)
+        } else if second == module {
+            (first, flows.backward, flows.forward, false)
+        } else {
+            continue;
+        };
+        if out > 0 {
+            feeds.push(row(name(other), format!("{} ({out})", flows.going(outward))));
+        }
+        if into > 0 {
+            fed.push(row(name(other), format!("{} ({into})", flows.going(!outward))));
+        }
+    }
+    for exit in overview.exits.iter().filter(|exit| exit.module == module) {
+        let Some(flows) = &exit.bundle.flows else {
+            continue;
+        };
+        if flows.forward > 0 {
+            feeds.push(row("outside this layer".into(), format!("{} ({})", flows.going(true), flows.forward)));
+        }
+        if flows.backward > 0 {
+            fed.push(row("outside this layer".into(), format!("{} ({})", flows.going(false), flows.backward)));
+        }
+    }
+    let mut rows = Vec::new();
+    for (title, list) in [("Feeds", feeds), ("Fed by", fed)] {
+        if !list.is_empty() {
+            rows.push(Row {
+                head: true,
+                name: title.into(),
+                note: SharedString::default(),
+                go: None,
+            });
+            rows.extend(list);
+        }
+    }
+    rows
+}
+
+/// The side panel for the current selection, or for the layer when nothing is
+/// selected. Built once per selection and listed through a uniform list.
+pub(super) struct Detail {
+    kicker: SharedString,
+    title: SharedString,
+    sub: SharedString,
+    /// The recorded name of a renamed layer or module.
+    pub(super) recorded: Option<SharedString>,
+    /// The layer or module whose picture the Icon row chooses.
+    pub(super) icon_target: Option<String>,
+    open: Option<usize>,
+    /// The destination a leaf's selected group leads to.
+    jump: Option<usize>,
+    rows: Vec<Row>,
+    /// What runs between the selected modules, worked out with the list.
+    between: Between,
+    /// The selected modules "Open as route" makes stops of.
+    stops: Vec<String>,
+}
+
+impl Detail {
+    pub(super) fn row_of(&self, wire: usize) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| matches!(row.go, Some(Go::Wire(listed)) if listed == wire))
+    }
+
+    fn leaf(card: &Card, overview: &Overview, leaf: &Leaf, pick: Option<Pick>) -> Self {
+        let mut rows = Vec::new();
+        let head = |text: String| Row {
+            head: true,
+            name: text.into(),
+            note: SharedString::default(),
+            go: None,
+        };
+        let item = |name: SharedString, note: SharedString, go: Option<Go>| Row {
+            head: false,
+            name,
+            note,
+            go,
+        };
+        let point = |wire: usize, note: SharedString| {
+            card.contacts
+                .get(wire)
+                .map(|entry| item(entry.title.clone().into(), note, Some(Go::Wire(wire))))
+        };
+        let count = |total: usize, one: &str| {
+            if total == 1 {
+                format!("1 {one}")
+            } else {
+                format!("{total} {one}s")
+            }
+        };
+        let (kicker, title, sub, jump): (SharedString, SharedString, SharedString, _) = match pick {
+            Some(Pick::Module(index)) if leaf.reaches.get(index).is_some() => {
+                let reach = &leaf.reaches[index];
+                rows.push(head(format!(
+                    "Points on this module ({})",
+                    reach.bundle.wires.len()
+                )));
+                for (wire, far) in reach.bundle.wires.iter().zip(&reach.far) {
+                    rows.extend(point(*wire, far.clone()));
+                    for (other, _) in overview.same.iter().filter(|(_, first)| first == wire) {
+                        rows.extend(point(*other, "same conductor".into()));
+                    }
+                }
+                (
+                    reach.kind.clone(),
+                    reach.title.clone(),
+                    reach.bundle.label().into(),
+                    Some(index),
+                )
+            }
+            Some(Pick::Net(index)) if overview.nets.get(index).is_some() => {
+                let net = &overview.nets[index];
+                rows.push(head(format!("Points on this module ({})", net.wires.len())));
+                for wire in &net.wires {
+                    rows.extend(point(
+                        *wire,
+                        if overview.outside.binary_search(wire).is_ok() {
+                            "continues outside".into()
+                        } else {
+                            SharedString::default()
+                        },
+                    ));
+                }
+                let peers = leaf
+                    .net_peers
+                    .get(index)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                rows.push(head(format!("Also on ({})", peers.len())));
+                for peer in peers {
+                    rows.push(item(peer.clone(), SharedString::default(), None));
+                }
+                (
+                    "Shared net".into(),
+                    net.name.clone(),
+                    format!(
+                        "{} on {} modules of {}",
+                        count(net.wires.len(), "net"),
+                        net.span,
+                        leaf.parent
+                    )
+                    .into(),
+                    None,
+                )
+            }
+            Some(Pick::Points { .. }) => {
+                rows.push(head(format!("Points ({})", overview.unwired.len())));
+                for wire in &overview.unwired {
+                    rows.extend(point(*wire, SharedString::default()));
+                }
+                (
+                    "On this module".into(),
+                    "Not wired outside".into(),
+                    "No recorded wire from these points leaves this module".into(),
+                    None,
+                )
+            }
+            _ => {
+                rows.push(head(format!(
+                    "Where its points go ({})",
+                    leaf.reaches.len()
+                )));
+                for (index, reach) in leaf.reaches.iter().enumerate() {
+                    rows.push(item(
+                        reach.title.clone(),
+                        reach.bundle.label().into(),
+                        Some(Go::Pick(Pick::Module(index))),
+                    ));
+                }
+                if !overview.nets.is_empty() {
+                    rows.push(head(format!("Shared nets ({})", overview.nets.len())));
+                    for (index, net) in overview.nets.iter().enumerate() {
+                        rows.push(item(
+                            net.name.clone(),
+                            format!("{} modules", net.span).into(),
+                            Some(Go::Pick(Pick::Net(index))),
+                        ));
+                    }
+                }
+                if !overview.hidden_only.is_empty() {
+                    rows.push(head(format!(
+                        "To hidden modules ({})",
+                        overview.hidden_only.len()
+                    )));
+                    for wire in &overview.hidden_only {
+                        rows.extend(point(*wire, SharedString::default()));
+                    }
+                }
+                if !overview.unwired.is_empty() {
+                    rows.push(head("Points on this module".into()));
+                    rows.push(item(
+                        "Not wired outside".into(),
+                        overview.unwired.len().to_string().into(),
+                        Some(Go::Pick(Pick::Points { wired: false })),
+                    ));
+                }
+                (
+                    "This layer".into(),
+                    card.title.clone().into(),
+                    format!("Leaf · inside {}", leaf.parent).into(),
+                    None,
+                )
+            }
+        };
+        let recorded = match pick {
+            Some(Pick::Module(_)) | Some(Pick::Link(_)) | Some(Pick::Net(_)) => None,
+            _ => card.recorded.clone().map(SharedString::from),
+        };
+        let icon_target = match pick {
+            None | Some(Pick::Points { .. }) => Some(card.instance.clone()),
+            _ => None,
+        };
+        Self {
+            kicker,
+            title,
+            sub,
+            recorded,
+            icon_target,
+            open: None,
+            jump,
+            rows,
+            between: Between::default(),
+            stops: Vec::new(),
+        }
+    }
+
+    fn several(card: &Card, overview: &Overview, picks: &[Pick]) -> Self {
+        let row = |head: bool, name: String, note: String, go: Option<Go>| Row {
+            head,
+            name: name.into(),
+            note: note.into(),
+            go,
+        };
+        let mut rows = vec![row(
+            true,
+            format!("Selected ({})", picks.len()),
+            String::new(),
+            None,
+        )];
+        for pick in picks {
+            let (name, kind) = overview.named(card, *pick);
+            rows.push(row(false, name, kind.to_owned(), Some(Go::Pick(*pick))));
+        }
+        let mut found = Between::default();
+        let mut stops = Vec::new();
+        if overview.leaf.is_none() {
+            let chosen = |module: &usize| picks.contains(&Pick::Module(*module));
+            let title = |module: usize| {
+                card.children
+                    .get(module)
+                    .map_or("", |child| child.title.as_str())
+            };
+            let modules: Vec<usize> = picks
+                .iter()
+                .filter_map(|pick| match pick {
+                    Pick::Module(module) => Some(*module),
+                    _ => None,
+                })
+                .collect();
+            found = between(overview, &modules);
+            // A chain's modules in between are stops too, so a route keeps
+            // both of its hops.
+            let mut route_modules = modules.clone();
+            for module in found.chains.iter().flatten() {
+                if !route_modules.contains(module) {
+                    route_modules.push(*module);
+                }
+            }
+            stops = route_modules
+                .iter()
+                .filter_map(|module| card.children.get(*module))
+                .map(|child| child.id.clone())
+                .collect();
+            let names = |modules: &[usize]| {
+                modules
+                    .iter()
+                    .map(|module| title(*module))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if modules.len() > 1 {
+                let lit: Vec<&(usize, Vec<usize>)> = found
+                    .wires
+                    .iter()
+                    .filter(|(wire, _)| found.lit.contains(wire))
+                    .collect();
+                let only_nets = lit.is_empty() && !found.wires.is_empty();
+                if !lit.is_empty() {
+                    rows.push(row(
+                        true,
+                        format!("Wires that run between the selected modules ({})", lit.len()),
+                        String::new(),
+                        None,
+                    ));
+                    for (wire, on) in &lit {
+                        if let Some(entry) = card.contacts.get(*wire) {
+                            rows.push(row(
+                                false,
+                                entry.title.clone(),
+                                names(on),
+                                Some(Go::Wire(*wire)),
+                            ));
+                        }
+                    }
+                    let netted: Vec<&(usize, Vec<usize>)> = found
+                        .wires
+                        .iter()
+                        .filter(|(wire, _)| !found.lit.contains(wire))
+                        .collect();
+                    if !netted.is_empty() {
+                        rows.push(row(
+                            true,
+                            format!("Also on shared nets only ({})", netted.len()),
+                            String::new(),
+                            None,
+                        ));
+                        for (wire, on) in netted {
+                            if let Some(entry) = card.contacts.get(*wire) {
+                                rows.push(row(
+                                    false,
+                                    entry.title.clone(),
+                                    names(on),
+                                    Some(Go::Wire(*wire)),
+                                ));
+                            }
+                        }
+                    }
+                } else if only_nets {
+                    rows.push(row(
+                        true,
+                        format!("Only shared nets run between them ({})", found.nets.len()),
+                        String::new(),
+                        None,
+                    ));
+                    for index in &found.nets {
+                        if let Some(net) = overview.nets.get(*index) {
+                            rows.push(row(
+                                false,
+                                net.name.to_string(),
+                                format!("{} modules", net.members.len()),
+                                Some(Go::Pick(Pick::Net(*index))),
+                            ));
+                        }
+                    }
+                }
+                if found.too_many {
+                    rows.push(row(
+                        true,
+                        format!(
+                            "Chains of links are looked for between at most {CHAIN_PICKS} selected modules. Select fewer to see how the others connect."
+                        ),
+                        String::new(),
+                        None,
+                    ));
+                } else if found.chains.is_empty() && lit.is_empty() {
+                    rows.push(row(
+                        true,
+                        if only_nets {
+                            "No chain of links joins them".to_owned()
+                        } else {
+                            "No wire or chain of links joins them".to_owned()
+                        },
+                        String::new(),
+                        None,
+                    ));
+                }
+                for chain in &found.chains {
+                    rows.push(row(
+                        true,
+                        if only_nets || !lit.is_empty() {
+                            format!("Shortest chain of links: {}", names(chain))
+                        } else {
+                            format!(
+                                "No single wire runs between them. Shortest chain of links: {}",
+                                names(chain)
+                            )
+                        },
+                        String::new(),
+                        None,
+                    ));
+                    for pair in chain.windows(2) {
+                        let [from, to] = pair else {
+                            continue;
+                        };
+                        let ends = [*from.min(to), *from.max(to)];
+                        if let Some((index, link)) = overview
+                            .links
+                            .iter()
+                            .enumerate()
+                            .find(|(_, link)| link.ends == ends)
+                        {
+                            rows.push(row(
+                                false,
+                                link.bundle.title(),
+                                format!(
+                                    "{} ↔ {} · {}",
+                                    title(*from),
+                                    title(*to),
+                                    link.bundle.wires.len()
+                                ),
+                                Some(Go::Pick(Pick::Link(index))),
+                            ));
+                        }
+                    }
+                }
+            }
+            let between: Vec<_> = overview
+                .links
+                .iter()
+                .enumerate()
+                .filter(|(_, link)| link.ends.iter().all(chosen))
+                .collect();
+            if !between.is_empty() {
+                rows.push(row(
+                    true,
+                    format!("Links between the selected modules ({})", between.len()),
+                    String::new(),
+                    None,
+                ));
+                for (index, link) in between {
+                    rows.push(row(
+                        false,
+                        link.bundle.title(),
+                        format!(
+                            "{} ↔ {} · {}",
+                            title(link.ends[0]),
+                            title(link.ends[1]),
+                            link.bundle.wires.len()
+                        ),
+                        Some(Go::Pick(Pick::Link(index))),
+                    ));
+                }
+            }
+            let shared: Vec<_> = overview
+                .nets
+                .iter()
+                .enumerate()
+                .filter(|(_, net)| net.members.iter().filter(|member| chosen(member)).count() > 1)
+                .collect();
+            if !shared.is_empty() {
+                rows.push(row(
+                    true,
+                    format!("Shared nets on the selected modules ({})", shared.len()),
+                    String::new(),
+                    None,
+                ));
+                for (index, net) in shared {
+                    rows.push(row(
+                        false,
+                        net.name.to_string(),
+                        format!("{} modules", net.members.len()),
+                        Some(Go::Pick(Pick::Net(index))),
+                    ));
+                }
+            }
+        }
+        Self {
+            kicker: "Selection".into(),
+            recorded: None,
+            icon_target: None,
+            title: format!("{} selected", picks.len()).into(),
+            sub: "Click a row to select only that item. Click an empty part of the picture to clear."
+                .into(),
+            open: None,
+            jump: None,
+            rows,
+            between: found,
+            stops: if stops.len() > 1 { stops } else { Vec::new() },
+        }
+    }
+
+    pub(super) fn new(card: &Card, overview: &Overview, picks: &[Pick]) -> Self {
+        let mut detail = Self::built(card, overview, picks);
+        if let [Pick::Module(module)] = picks
+            && overview.leaf.is_none()
+        {
+            detail.rows.extend(flow_rows(card, overview, *module));
+        }
+        detail
+    }
+
+    fn built(card: &Card, overview: &Overview, picks: &[Pick]) -> Self {
+        if picks.len() > 1 {
+            return Self::several(card, overview, picks);
+        }
+        let pick = picks.first().copied();
+        if let Some(leaf) = &overview.leaf {
+            return Self::leaf(card, overview, leaf, pick);
+        }
+        let module = |slot: usize| {
+            card.children
+                .get(slot)
+                .map_or_else(String::new, |child| child.title.clone())
+        };
+        let mut rows = Vec::new();
+        let head = |rows: &mut Vec<Row>, text: String| {
+            rows.push(Row {
+                head: true,
+                name: text.into(),
+                note: SharedString::default(),
+                go: None,
+            })
+        };
+        let item = |rows: &mut Vec<Row>, name: String, note: &str, go: Option<Go>| {
+            rows.push(Row {
+                head: false,
+                name: name.into(),
+                note: note.to_owned().into(),
+                go,
+            })
+        };
+        let wires = |rows: &mut Vec<Row>, wires: &[usize]| {
+            for wire in wires {
+                let Some(entry) = card.contacts.get(*wire) else {
+                    continue;
+                };
+                let note = match (
+                    overview.through.binary_search(wire).is_ok(),
+                    overview.outside.binary_search(wire).is_ok(),
+                ) {
+                    (true, true) => "runs on through other modules and outside",
+                    (true, false) => "runs on through other modules",
+                    (false, true) => "continues outside",
+                    (false, false) => "",
+                };
+                item(rows, entry.title.clone(), note, Some(Go::Wire(*wire)));
+                for (other, _) in overview.same.iter().filter(|(_, first)| first == wire) {
+                    if let Some(entry) = card.contacts.get(*other) {
+                        item(
+                            rows,
+                            entry.title.clone(),
+                            "same conductor",
+                            Some(Go::Wire(*other)),
+                        );
+                    }
+                }
+            }
+        };
+        let count = |total: usize, one: &str| {
+            if total == 1 {
+                format!("1 {one}")
+            } else {
+                format!("{total} {one}s")
+            }
+        };
+        let (kicker, title, sub, open) = match pick {
+            Some(Pick::Module(slot)) if card.children.get(slot).is_some() => {
+                let child = &card.children[slot];
+                for (index, link) in overview.links.iter().enumerate() {
+                    if let Some(other) = link.ends.iter().find(|end| **end != slot)
+                        && link.ends.contains(&slot)
+                    {
+                        head(&mut rows, format!("To {}", module(*other)));
+                        item(
+                            &mut rows,
+                            link.bundle.title(),
+                            &link.bundle.amount(),
+                            Some(Go::Pick(Pick::Link(index))),
+                        );
+                        wires(&mut rows, &link.bundle.wires);
+                    }
+                }
+                if let Some(exit) = overview.exits.iter().find(|exit| exit.module == slot) {
+                    head(&mut rows, "Leaves this layer".into());
+                    wires(&mut rows, &exit.bundle.wires);
+                }
+                let nets: Vec<_> = overview
+                    .nets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, net)| net.members.contains(&slot))
+                    .collect();
+                if !nets.is_empty() {
+                    head(&mut rows, "Shared nets".into());
+                    for (index, net) in nets {
+                        item(
+                            &mut rows,
+                            net.name.to_string(),
+                            &count(net.members.len(), "module"),
+                            Some(Go::Pick(Pick::Net(index))),
+                        );
+                    }
+                }
+                let local: Vec<usize> = overview
+                    .local
+                    .iter()
+                    .filter(|(owner, _)| *owner == slot)
+                    .map(|(_, wire)| *wire)
+                    .collect();
+                if !local.is_empty() {
+                    head(&mut rows, "Points on this layer wired only here".into());
+                    wires(&mut rows, &local);
+                }
+                if rows.is_empty() {
+                    head(&mut rows, "No recorded wire leaves this module".into());
+                }
+                (
+                    "Module",
+                    child.title.clone(),
+                    if child.children > 0 {
+                        format!(
+                            "{} inside · {}",
+                            count(child.children, "layer"),
+                            count(child.nodes, "point")
+                        )
+                    } else {
+                        format!("Leaf · {}", count(child.nodes, "point"))
+                    },
+                    Some(slot),
+                )
+            }
+            Some(Pick::Link(index))
+                if overview.links.get(index).is_some_and(|link| link.bundle.flows.is_some()) =>
+            {
+                let link = &overview.links[index];
+                let [first, second] = link.ends;
+                let flows = link.bundle.flows.as_ref();
+                head(&mut rows, format!("One-way flows ({})", link.bundle.amount()));
+                let mut directions = Vec::new();
+                for (forward, from, to) in [(true, first, second), (false, second, first)] {
+                    let going = flows.map(|flows| if forward { flows.forward } else { flows.backward }).unwrap_or(0);
+                    if going == 0 {
+                        continue;
+                    }
+                    directions.push(format!("{} \u{2192} {}", module(from), module(to)));
+                    item(
+                        &mut rows,
+                        format!("From {} to {}", module(from), module(to)),
+                        &flows.map(|flows| flows.going(forward)).unwrap_or_default(),
+                        Some(Go::Pick(Pick::Module(to))),
+                    );
+                }
+                (
+                    "One-way flow",
+                    link.bundle.title(),
+                    directions.join(", "),
+                    None,
+                )
+            }
+            Some(Pick::Link(index)) if overview.links.get(index).is_some() => {
+                let link = &overview.links[index];
+                head(
+                    &mut rows,
+                    format!("Recorded wires ({})", link.bundle.wires.len()),
+                );
+                wires(&mut rows, &link.bundle.wires);
+                head(&mut rows, "Ends".into());
+                for end in link.ends {
+                    item(
+                        &mut rows,
+                        module(end),
+                        "",
+                        Some(Go::Pick(Pick::Module(end))),
+                    );
+                }
+                (
+                    "Link · electrical continuity",
+                    link.bundle.title(),
+                    format!("{} ↔ {}", module(link.ends[0]), module(link.ends[1])),
+                    None,
+                )
+            }
+            Some(Pick::Net(index)) if overview.nets.get(index).is_some() => {
+                let net = &overview.nets[index];
+                head(&mut rows, format!("Contacts ({})", net.wires.len()));
+                wires(&mut rows, &net.wires);
+                head(&mut rows, format!("Members ({})", net.members.len()));
+                for member in &net.members {
+                    item(
+                        &mut rows,
+                        module(*member),
+                        "",
+                        Some(Go::Pick(Pick::Module(*member))),
+                    );
+                }
+                (
+                    "Shared net",
+                    net.name.to_string(),
+                    format!(
+                        "{} on the same {}, drawn once",
+                        count(net.wires.len(), "net"),
+                        count(net.members.len(), "module")
+                    ),
+                    None,
+                )
+            }
+            Some(Pick::Exit(slot)) if overview.exits.iter().any(|exit| exit.module == slot) => {
+                let mut title = String::new();
+                for exit in overview.exits.iter().filter(|exit| exit.module == slot) {
+                    title = exit.bundle.title();
+                    head(
+                        &mut rows,
+                        format!(
+                            "Wires crossing the layer edge ({})",
+                            exit.bundle.wires.len()
+                        ),
+                    );
+                    wires(&mut rows, &exit.bundle.wires);
+                }
+                head(&mut rows, "From".into());
+                item(
+                    &mut rows,
+                    module(slot),
+                    "",
+                    Some(Go::Pick(Pick::Module(slot))),
+                );
+                (
+                    "Leaves this layer",
+                    title,
+                    format!("From {}, continues outside {}", module(slot), card.title),
+                    None,
+                )
+            }
+            Some(Pick::Points { wired }) => {
+                let listed = if wired {
+                    &overview.wired
+                } else {
+                    &overview.unwired
+                };
+                head(&mut rows, format!("Points ({})", listed.len()));
+                for wire in listed {
+                    if let Some(entry) = card.contacts.get(*wire) {
+                        item(&mut rows, entry.title.clone(), "", Some(Go::Wire(*wire)));
+                    }
+                }
+                (
+                    "On this layer",
+                    if wired {
+                        "Wired to modules".to_owned()
+                    } else {
+                        "Not wired to a module".to_owned()
+                    },
+                    if wired {
+                        "This layer's own points that reach a module inside".to_owned()
+                    } else {
+                        "No recorded wire from these points to a module inside".to_owned()
+                    },
+                    None,
+                )
+            }
+            _ => {
+                let modules: Vec<_> = card
+                    .children
+                    .iter()
+                    .enumerate()
+                    .collect();
+                head(&mut rows, format!("Modules inside ({})", modules.len()));
+                for (slot, child) in modules {
+                    item(
+                        &mut rows,
+                        child.title.clone(),
+                        &count(child.nodes, "point"),
+                        Some(Go::Pick(Pick::Module(slot))),
+                    );
+                }
+                if !overview.links.is_empty() {
+                    head(
+                        &mut rows,
+                        format!("Links between modules ({})", overview.links.len()),
+                    );
+                    for (index, link) in overview.links.iter().enumerate() {
+                        item(
+                            &mut rows,
+                            link.bundle.title(),
+                            &format!(
+                                "{} ↔ {} · {}",
+                                module(link.ends[0]),
+                                module(link.ends[1]),
+                                link.bundle.wires.len()
+                            ),
+                            Some(Go::Pick(Pick::Link(index))),
+                        );
+                    }
+                }
+                if !overview.nets.is_empty() {
+                    head(&mut rows, format!("Shared nets ({})", overview.nets.len()));
+                    for (index, net) in overview.nets.iter().enumerate() {
+                        item(
+                            &mut rows,
+                            net.name.to_string(),
+                            &count(net.members.len(), "module"),
+                            Some(Go::Pick(Pick::Net(index))),
+                        );
+                    }
+                }
+                if !overview.exits.is_empty() {
+                    let wires: usize = overview.exits.iter().map(|exit| exit.bundle.wires.len()).sum();
+                    let flows: usize = overview
+                        .exits
+                        .iter()
+                        .filter_map(|exit| exit.bundle.flows.as_ref())
+                        .map(Flows::count)
+                        .sum();
+                    let total = match (wires, flows) {
+                        (_, 0) => count(wires, "wire"),
+                        (0, _) => count(flows, "flow"),
+                        _ => format!("{}, {}", count(wires, "wire"), count(flows, "flow")),
+                    };
+                    head(&mut rows, format!("Leaves this layer ({total})"));
+                    for exit in &overview.exits {
+                        item(
+                            &mut rows,
+                            exit.bundle.title(),
+                            &format!("{} from {}", exit.bundle.amount(), module(exit.module)),
+                            Some(Go::Pick(Pick::Exit(exit.module))),
+                        );
+                    }
+                }
+                if !overview.hidden_only.is_empty() {
+                    head(
+                        &mut rows,
+                        format!(
+                            "To hidden modules ({})",
+                            overview.hidden_only.len()
+                        ),
+                    );
+                    for wire in &overview.hidden_only {
+                        if let Some(entry) = card.contacts.get(*wire) {
+                            item(&mut rows, entry.title.clone(), "", Some(Go::Wire(*wire)));
+                        }
+                    }
+                }
+                if !overview.wired.is_empty() || !overview.unwired.is_empty() {
+                    head(&mut rows, "Points on this layer".into());
+                    for (wired, listed) in [(true, &overview.wired), (false, &overview.unwired)] {
+                        if !listed.is_empty() {
+                            item(
+                                &mut rows,
+                                if wired {
+                                    "Wired to modules".to_owned()
+                                } else {
+                                    "Not wired to a module".to_owned()
+                                },
+                                &listed.len().to_string(),
+                                Some(Go::Pick(Pick::Points { wired })),
+                            );
+                        }
+                    }
+                }
+                (
+                    "This layer",
+                    card.title.clone(),
+                    if card.copies > 1 {
+                        format!(
+                            "Occurrence {} of {} · definition {}",
+                            card.position, card.copies, card.definition
+                        )
+                    } else {
+                        format!("Definition {}", card.definition)
+                    },
+                    None,
+                )
+            }
+        };
+        let recorded = match pick {
+            Some(Pick::Module(slot)) => card
+                .children
+                .get(slot)
+                .and_then(|child| child.recorded.clone()),
+            None => card.recorded.clone(),
+            _ => None,
+        };
+        let icon_target = match pick {
+            Some(Pick::Module(slot)) => card
+                .children
+                .get(slot)
+                .map(|child| child.id.clone()),
+            None => Some(card.instance.clone()),
+            _ => None,
+        };
+        Self {
+            kicker: kicker.into(),
+            title: title.into(),
+            sub: sub.into(),
+            recorded: recorded.map(SharedString::from),
+            icon_target,
+            open,
+            jump: None,
+            rows,
+            between: Between::default(),
+            stops: Vec::new(),
+        }
+    }
+}
+
+fn set(view: &mut SystemGraphView, picks: Vec<Pick>, cx: &mut Context<SystemGraphView>) {
+    view.clear_flow_selection();
+    let state = &mut view.layer_canvas.matrix;
+    state.picks = picks;
+    state.pick_follows_focus = false;
+    state.detail = None;
+    cx.notify();
+}
+
+/// What a click on `pick` selects. A plain click selects it alone, or clears
+/// it when it was the only thing selected. With `extend` it joins or leaves
+/// whatever is selected.
+pub(super) fn clicked<T: PartialEq>(mut picks: Vec<T>, pick: T, extend: bool) -> Vec<T> {
+    if extend {
+        match picks.iter().position(|chosen| *chosen == pick) {
+            Some(at) => {
+                picks.remove(at);
+            }
+            None => picks.push(pick),
+        }
+        picks
+    } else if picks.len() == 1 && picks.first() == Some(&pick) {
+        Vec::new()
+    } else {
+        vec![pick]
+    }
+}
+
+fn click(
+    view: &mut SystemGraphView,
+    pick: Pick,
+    event: &ClickEvent,
+    cx: &mut Context<SystemGraphView>,
+) {
+    // The picture's own click handler clears the selection.
+    cx.stop_propagation();
+    super::finish_drill(view, cx);
+    // Connecting two points by hand: a module clicked is where the wire goes.
+    if let Pick::Module(slot) = pick
+        && let Some(id) = view
+            .layer_canvas
+            .matrix
+            .card
+            .as_ref()
+            .and_then(|card| card.children.get(slot))
+            .map(|child| child.id.clone())
+        && view.pick_connect_module(&id, cx)
+    {
+        return;
+    }
+    let picks = std::mem::take(&mut view.layer_canvas.matrix.picks);
+    set(
+        view,
+        clicked(picks, pick, event.modifiers().secondary(cx)),
+        cx,
+    );
+}
+
+/// How many points a box or chip stands for.
+const OFFERED_LIMIT: usize = 64;
+
+/// The ends of the conductor `wire` is on that lie in `module` or below it.
+fn ends_inside<'a>(
+    topology: &'a Topology,
+    wire: &'a Endpoint,
+    module: &str,
+) -> impl Iterator<Item = &'a Endpoint> + 'a {
+    let range = topology.interval(module);
+    topology.component(wire).iter().filter(move |end| {
+        range.as_ref().is_some_and(|range| {
+            topology
+                .interval(&end.instance)
+                .is_some_and(|own| range.contains(&own.start))
+        })
+    })
+}
+
+/// The points a box or a chip stands for, all of them in or on the modules it shows: a module's points on its wires and
+/// its own contacts, a link's ends in each of its two modules, first
+/// module first, a shared net's ends in its modules. A wire with no end in
+/// the box is left out. Each point is offered once, at most
+/// `OFFERED_LIMIT` of them.
+pub(super) fn candidates(
+    card: &Card,
+    overview: &Overview,
+    topology: &Topology,
+    assembly: &Assembly,
+    pick: Pick,
+) -> Vec<Endpoint> {
+    let wire_end = |wire: &usize| match card.contacts.get(*wire).map(|entry| &entry.id) {
+        Some(NodeId::Contact(endpoint)) => Some(endpoint),
+        _ => None,
+    };
+    let module = |slot: usize| card.children.get(slot).map(|child| child.id.as_str());
+    let inside = |wires: &[usize], module: Option<&str>| -> Vec<Endpoint> {
+        let Some(module) = module else {
+            return Vec::new();
+        };
+        wires
+            .iter()
+            .filter_map(wire_end)
+            .flat_map(|wire| ends_inside(topology, wire, module))
+            .cloned()
+            .collect()
+    };
+    let mut points: Vec<Endpoint> = Vec::new();
+    match pick {
+        Pick::Module(slot) => match &overview.leaf {
+            Some(leaf) => {
+                if let Some(reach) = leaf.reaches.get(slot) {
+                    // The layer above holds this module too; only its other
+                    // ends are where the box points.
+                    let own = topology.interval(&card.instance);
+                    points.extend(
+                        inside(&reach.bundle.wires, Some(reach.id.as_ref()))
+                            .into_iter()
+                            .filter(|end| {
+                                !own.as_ref().is_some_and(|own| {
+                                    topology
+                                        .interval(&end.instance)
+                                        .is_some_and(|at| own.contains(&at.start))
+                                })
+                            }),
+                    );
+                }
+            }
+            None => {
+                let mut wires: Vec<usize> = Vec::new();
+                for link in overview.links.iter().filter(|link| link.ends.contains(&slot)) {
+                    wires.extend(&link.bundle.wires);
+                }
+                for net in overview.nets.iter().filter(|net| net.members.contains(&slot)) {
+                    wires.extend(&net.wires);
+                }
+                for exit in overview.exits.iter().filter(|exit| exit.module == slot) {
+                    wires.extend(&exit.bundle.wires);
+                }
+                wires.extend(
+                    overview
+                        .local
+                        .iter()
+                        .filter(|(module, _)| *module == slot)
+                        .map(|(_, wire)| *wire),
+                );
+                wires.sort_unstable();
+                wires.dedup();
+                points.extend(inside(&wires, module(slot)));
+                if let Some(id) = module(slot)
+                    && let Some(scene) = assembly.scene(id)
+                {
+                    points.extend(scene.contacts.iter().map(|contact| Endpoint {
+                        instance: id.to_owned(),
+                        contact: contact.id.clone(),
+                    }));
+                }
+            }
+        },
+        Pick::Link(index) => {
+            if let Some(link) = overview.links.get(index) {
+                for end in link.ends {
+                    points.extend(inside(&link.bundle.wires, module(end)));
+                }
+            }
+        }
+        Pick::Net(index) => {
+            if let Some(net) = overview.nets.get(index) {
+                for member in &net.members {
+                    points.extend(inside(&net.wires, module(*member)));
+                }
+            }
+        }
+        Pick::Exit(slot) => {
+            for exit in overview.exits.iter().filter(|exit| exit.module == slot) {
+                points.extend(inside(&exit.bundle.wires, module(slot)));
+            }
+        }
+        Pick::Points { wired } => {
+            let wires = if wired {
+                &overview.wired
+            } else {
+                &overview.unwired
+            };
+            points.extend(wires.iter().filter_map(wire_end).cloned());
+        }
+    }
+    let mut seen = HashSet::new();
+    points.retain(|point| seen.insert(point.clone()));
+    points.truncate(OFFERED_LIMIT);
+    points
+}
+
+/// The markers of the test points on a chip's wires, as one short line and
+/// the whole text.
+fn wire_marker(card: &Card, wires: &[usize], markers: &Markers) -> Option<(SharedString, SharedString)> {
+    let found: Vec<&super::super::super::test_points::Marker> = wires
+        .iter()
+        .filter_map(|wire| match &card.contacts.get(*wire)?.id {
+            NodeId::Contact(endpoint) => markers.get(&(endpoint.instance.clone(), endpoint.contact.clone())),
+            _ => None,
+        })
+        .collect();
+    let first = found.first()?;
+    let short = if found.len() > 1 {
+        format!("{} +{}", first.short, found.len() - 1)
+    } else {
+        first.short.to_string()
+    };
+    let full = found.iter().map(|marker| marker.full.as_ref()).collect::<Vec<_>>().join("\n");
+    Some((short.into(), full.into()))
+}
+
+/// The contacts a chip or net stands for, for its test point menu.
+fn points_of(view: &mut SystemGraphView, card: &Card, overview: &Overview, pick: Pick) -> Vec<Endpoint> {
+    let Some(assembly) = view.assembly.clone() else {
+        return Vec::new();
+    };
+    let topology = view.topology(&assembly);
+    candidates(card, overview, &topology, &assembly, pick)
+}
+
+fn follow(view: &mut SystemGraphView, card: &Card, go: Go, cx: &mut Context<SystemGraphView>) {
+    match go {
+        Go::Pick(pick) => set(view, vec![pick], cx),
+        Go::Wire(wire) => {
+            let Some(NodeId::Contact(endpoint)) = card.contacts.get(wire).map(|entry| &entry.id)
+            else {
+                return;
+            };
+            if endpoint.instance == card.instance {
+                // The list the user is stepping through stays in place.
+                view.layer_canvas.matrix.keep_pick = true;
+                choose(view, endpoint, cx);
+            } else {
+                // The wire belongs to a layer further in. Its pin is inspected
+                // and probed on that layer, the same as from the table.
+                view.navigate(&endpoint.instance);
+                view.selected = Some(endpoint.contact.clone());
+                cx.notify();
+            }
+        }
+    }
+}
+
+/// Strokes a line, skipping it, or each dashed stretch of it, when it lies
+/// wholly outside the part of the picture on screen.
+/// The arrowhead of a one-way flow at `tip`, pointing away from `from`.
+fn paint_arrow(from: Point<Pixels>, tip: Point<Pixels>, size: f32, width: f32, color: Rgba, window: &mut Window) {
+    let (dx, dy) = (f32::from(tip.x - from.x), f32::from(tip.y - from.y));
+    let length = (dx * dx + dy * dy).sqrt();
+    if length < 0.5 {
+        return;
+    }
+    let (along, across) = ((dx / length, dy / length), (-dy / length, dx / length));
+    let wing = |side: f32| {
+        point(
+            tip.x - px(size * along.0) + px(side * size * 0.5 * across.0),
+            tip.y - px(size * along.1) + px(side * size * 0.5 * across.1),
+        )
+    };
+    paint_path(&[wing(1.), tip, wing(-1.)], false, width, color, window);
+}
+
+pub(super) fn paint_path(
+    points: &[Point<Pixels>],
+    dashed: bool,
+    width: f32,
+    color: Rgba,
+    window: &mut Window,
+) {
+    paint_bent(points, dashed, 0., width, color, window);
+}
+
+/// `paint_path` with the bends of a solid line rounded by `radius` pixels.
+/// Dashes keep sharp corners.
+fn paint_bent(points: &[Point<Pixels>], dashed: bool, radius: f32, width: f32, color: Rgba, window: &mut Window) {
+    let shown = window.content_mask().bounds;
+    let visible = |from: Point<Pixels>, to: Point<Pixels>| {
+        let margin = px(width + 2.);
+        let reach = Bounds::from_corners(
+            point(from.x.min(to.x) - margin, from.y.min(to.y) - margin),
+            point(from.x.max(to.x) + margin, from.y.max(to.y) + margin),
+        );
+        reach.intersects(&shown)
+    };
+    if dashed {
+        for pair in points.windows(2) {
+            if let [from, to] = pair
+                && visible(*from, *to)
+            {
+                dashes(*from, *to, width, color, window);
+            }
+        }
+    } else if points
+        .windows(2)
+        .any(|pair| matches!(pair, [from, to] if visible(*from, *to)))
+    {
+        if radius > 0. {
+            drawing::rounded_stroke(points, radius, width, color, window);
+        } else {
+            drawing::stroke(points.iter().copied(), width, color, window);
+        }
+    }
+}
+
+pub(super) fn dashes(
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+    width: f32,
+    color: Rgba,
+    window: &mut Window,
+) {
+    let (run, rise) = (f32::from(to.x - from.x), f32::from(to.y - from.y));
+    let length = run.hypot(rise);
+    if length <= 0. {
+        return;
+    }
+    let (dash, pitch) = (f32::from(sp(5.)), f32::from(sp(9.)));
+    let at = |travelled: f32| {
+        point(
+            from.x + px(run * travelled / length),
+            from.y + px(rise * travelled / length),
+        )
+    };
+    let mut travelled = 0.;
+    while travelled < length {
+        drawing::stroke(
+            [at(travelled), at((travelled + dash).min(length))],
+            width,
+            color,
+            window,
+        );
+        travelled += pitch;
+    }
+}
+
+pub(super) fn pill(
+    id: impl Into<ElementId>,
+    selector: String,
+    label: impl Into<SharedString>,
+    tone: Tone,
+    leaves: bool,
+    zoom: f32,
+    palette: Palette,
+) -> Stateful<Div> {
+    let (fill, ink, edge) = label_colors(tone, palette);
+    div()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .on_mouse_down(MouseButton::Left, |_, _, _| refuse_pan())
+        .flex_none()
+        .max_w(sp(190. * zoom))
+        .h(sp(22. * zoom))
+        .px(sp(7. * zoom))
+        .flex()
+        .items_center()
+        .rounded(sp(4.))
+        .border_1()
+        .when(leaves, |el| el.border_dashed())
+        .border_color(edge)
+        .bg(fill)
+        .text_color(ink)
+        .when(tone == Tone::Dim, |el| el.opacity(0.45))
+        .cursor_pointer()
+        .hover(|el| el.border_color(palette.accent))
+        .child(
+            div()
+                .truncate()
+                .font_family(MONO_FONT)
+                .text_size(sp((10. * zoom).max(6.5)))
+                .child(label.into()),
+        )
+}
+
+/// What the chevron on a card does: open its layer, and its pin if it is one.
+pub(super) type Opener = Rc<dyn Fn(&mut SystemGraphView, &mut Context<SystemGraphView>)>;
+
+/// A module card as the block and route pictures draw it. The caller places
+/// it and decides what a click does.
+pub(super) struct Face<'a> {
+    pub(super) id: ElementId,
+    pub(super) selector: SharedString,
+    pub(super) size: (f32, f32),
+    pub(super) title: SharedString,
+    pub(super) meta: SharedString,
+    pub(super) nets: &'a [SharedString],
+    pub(super) more: usize,
+    pub(super) tone: Tone,
+    pub(super) dashed: bool,
+    /// The engineer renamed it: the name is drawn in italics.
+    pub(super) italic: bool,
+    /// Hidden, drawn because "show hidden" is on.
+    pub(super) dim: bool,
+    /// The chevron's element id and selector, and the layer it opens.
+    pub(super) open: (ElementId, SharedString, Opener),
+    /// The chat button's element id and selector, what its box is about and
+    /// which card of the picture this is.
+    pub(super) chat: Option<(ElementId, SharedString, ContextChip, usize)>,
+    /// How many links the module has, beside its meta line.
+    pub(super) linked: Option<SharedString>,
+    /// Where the module came from, when a person or the agent added it.
+    pub(super) badge: Option<Badge>,
+    /// The corner radius of the debugger's Styling menu, for the badge.
+    pub(super) radius: f32,
+    /// Something on the module or inside it waits for review.
+    pub(super) pending: bool,
+    pub(super) change: Option<&'static str>,
+}
+
+/// The amber dot of a module, layer or node with a proposal waiting for
+/// review on it or inside it.
+pub(super) fn pending_dot(id: impl Into<ElementId>, size: Pixels, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .size(size)
+        .rounded_full()
+        .bg(p.warn)
+        .tooltip(ui::Tooltip::text("Something here waits for review"))
+}
+
+/// "2 declared, 1 proposed, 1 differs", or nothing when there are none.
+pub(super) fn badge_summary(counts: [usize; 3]) -> Option<String> {
+    let parts: Vec<String> = counts
+        .iter()
+        .zip(["declared", "proposed", "differs"])
+        .filter(|(count, _)| **count > 0)
+        .map(|(count, word)| format!("{count} {word}"))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// A badge as text on its own colour, so it reads without the colour too.
+/// Its corners use the debugger's Styling radius, scaled with the picture.
+pub(super) fn badge_mark(
+    id: impl Into<ElementId>,
+    badge: &Badge,
+    zoom: f32,
+    compact: bool,
+    radius: f32,
+    p: Palette,
+) -> Stateful<Div> {
+    let (ink, fill) = match badge {
+        Badge::Declared => (p.text_dim, p.surface_2),
+        Badge::Proposed | Badge::UnreviewedFlow => (p.warn, p.warn_soft),
+        Badge::Differs(_) => (p.err, p.err_soft),
+    };
+    div()
+        .id(id)
+        .flex_none()
+        .px(sp(4. * zoom.max(0.5)))
+        .rounded(sp(radius * zoom.max(0.5)))
+        .border_1()
+        .border_color(ink)
+        .bg(fill)
+        .text_color(ink)
+        .text_size(sp((9. * zoom).max(6.5)))
+        .whitespace_nowrap()
+        .tooltip(ui::Tooltip::text(format!("{}: {}", badge.label(), badge.tip())))
+        .child(if compact { badge.short().to_owned() } else { badge.label() })
+}
+
+pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> Stateful<Div> {
+    let p = current_palette(cx);
+    let z = move |value: f32| sp(value * zoom);
+    let t = move |value: f32| sp((value * zoom).max(6.5));
+    let roomy = zoom >= 0.6;
+    let tone = face.tone;
+    let changed = face.change.is_some();
+    let quiet = tone == Tone::Idle && p.kind != super::ThemeKind::Light;
+    let selector = face.selector;
+    if zoom < DOT_ZOOM {
+        return div()
+            .id(face.id)
+            .debug_selector(move || selector.to_string())
+            .w(z(face.size.0))
+            .h(z(face.size.1))
+            .rounded(z(4.))
+            .bg(match tone {
+                _ if changed && tone == Tone::Selected => p.warn,
+                _ if changed => super::mix(p.warn, p.bg, 0.66),
+                Tone::Selected | Tone::Related | Tone::Between | Tone::Chain => p.accent,
+                Tone::Idle | Tone::Dim => p.border_strong,
+            })
+            .when(changed && !matches!(tone, Tone::Idle | Tone::Dim), |el| el.border_1().border_color(p.accent))
+            .when(tone == Tone::Dim || face.dim, |el| el.opacity(0.45))
+            .cursor_pointer()
+            .hover(|el| el.border_1().border_color(p.accent))
+            .tooltip(ui::Tooltip::text(face.title));
+    }
+    let (open_element, open_selector, opener) = face.open;
+    let pending_id = SharedString::from(format!("{selector}-pending"));
+    // The name keeps priority: with little room the badge is a letter.
+    let compact = zoom < 1. || face.title.chars().count() > 14;
+    let mark = face
+        .badge
+        .as_ref()
+        .map(|badge| badge_mark(SharedString::from(format!("{selector}-badge")), badge, zoom, compact, face.radius, p));
+    let mut badges = div().flex().items_center().gap(z(4.)).min_w_0();
+    for net in face.nets {
+        badges = badges.child(
+            div()
+                .max_w(z(66.))
+                .truncate()
+                .px(z(4.))
+                .rounded(z(2.))
+                .border_1()
+                .border_color(p.border_strong)
+                .font_family(MONO_FONT)
+                .text_size(t(9.))
+                .text_color(p.text_dim)
+                .child(net.clone()),
+        );
+    }
+    if face.more > 0 {
+        badges = badges.child(
+            div()
+                .text_size(t(9.))
+                .text_color(p.text_dim)
+                .child(format!("+{}", face.more)),
+        );
+    }
+    let edge = match tone {
+        Tone::Selected | Tone::Related | Tone::Between | Tone::Chain => p.accent,
+        _ if changed => p.warn,
+        Tone::Idle if quiet => super::mix(p.border_strong, p.surface, 0.76),
+        Tone::Idle | Tone::Dim => p.border_strong,
+    };
+    div()
+        .id(face.id)
+        .debug_selector(move || selector.to_string())
+        .relative()
+        .w(z(face.size.0))
+        .h(z(face.size.1))
+        .px(z(10.))
+        .py(z(7.))
+        .flex()
+        .flex_col()
+        .gap(z(3.))
+        .rounded(z(4.))
+        .border_1()
+        .when(face.dashed || tone == Tone::Chain, |el| el.border_dashed())
+        .when(tone == Tone::Between || (changed && tone == Tone::Selected), |el| el.border_2())
+        .border_color(edge)
+        .bg(if changed {
+            super::changed_fill(p, tone == Tone::Selected)
+        } else if tone == Tone::Selected {
+            p.accent_soft
+        } else {
+            p.bg
+        })
+        .when(tone == Tone::Dim || face.dim, |el| el.opacity(0.45))
+        .cursor_pointer()
+        .hover(|el| el.border_color(p.accent))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(z(4.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(quiet, |el| el.text_color(super::mix(p.text, p.text_dim, 0.64)))
+                        .text_size(t(12.))
+                        .when(face.italic, |el| el.italic())
+                        .child(face.title),
+                )
+                .children(mark)
+                .when_some(face.change, |row, text| row.child(div().text_color(if p.kind == super::ThemeKind::Light { p.text } else { p.warn }).text_size(t(10.)).child(text)))
+                .when(face.pending, |row| row.child(pending_dot(pending_id, z(7.), p)))
+                .when_some(face.chat, |row, (chat_element, chat_selector, chip, place)| {
+                    row.child(
+                        div()
+                            .id(chat_element)
+                            .group("system-node-chat-button")
+                            .on_mouse_down(MouseButton::Left, |_, _, _| refuse_pan())
+                            .debug_selector(move || chat_selector.to_string())
+                            .flex_none()
+                            .px(z(2.))
+                            .tooltip(ui::Tooltip::text("Ask the agent about this in a new thread"))
+                            .child(
+                                svg()
+                                    .path("icons/chat.svg")
+                                    .size(t(12.))
+                                    .text_color(p.text_dim)
+                                    .group_hover("system-node-chat-button", |icon| icon.text_color(p.accent)),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_node_chat(chip.clone(), place, window, cx);
+                            })),
+                    )
+                })
+                .child(
+                    div()
+                        .id(open_element)
+                        .on_mouse_down(MouseButton::Left, |_, _, _| refuse_pan())
+                        .debug_selector(move || open_selector.to_string())
+                        .flex_none()
+                        .px(z(4.))
+                        .text_color(p.text_dim)
+                        .hover(|el| el.text_color(p.accent))
+                        .child("›")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            opener(this, cx);
+                        })),
+                ),
+        )
+        .when(roomy, |el| {
+            // The count shares the meta line, so it appears without
+            // moving anything when the layer's context arrives.
+            el.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(z(4.))
+                    .min_w_0()
+                    .text_size(t(10.))
+                    .text_color(p.text_dim)
+                    .child(div().flex_1().min_w_0().truncate().child(face.meta))
+                    .when_some(face.linked, |line, linked| {
+                        line.child(div().flex_none().text_color(p.accent).child(linked))
+                    }),
+            )
+            .child(badges)
+        })
+}
+
+pub(super) fn render(
+    card: &Rc<Card>,
+    overview: &Rc<Overview>,
+    detail: &Rc<Detail>,
+    shown: Shown,
+    scroll: &UniformListScrollHandle,
+    pan: &ScrollHandle,
+    cx: &mut Context<SystemGraphView>,
+) -> AnyElement {
+    let p = current_palette(cx);
+    let Shown {
+        labels_hidden,
+        drag,
+        icon,
+        picks,
+        focus,
+        stacked,
+        zoom,
+        fade,
+        viewport,
+        side,
+        markers,
+        context,
+        link_counts,
+        detail_hidden,
+        shapes,
+        radius,
+        stale,
+        hand,
+        hand_blocker,
+        connect,
+        pending, changed, changes, change_controls, affected, flow_panel,
+        ask,
+        chat,
+    } = shown;
+    let chosen = picks.clone();
+    let z = move |value: f32| sp(value * zoom);
+    let t = move |value: f32| sp((value * zoom).max(6.5));
+    let roomy = zoom >= 0.6;
+    let dots = zoom < DOT_ZOOM;
+    let plan = &overview.plan;
+    // Only what is in view and a margin round it is drawn: a layer of
+    // hundreds of modules would otherwise build every box every frame.
+    // A picture smaller than its area is centred in it, so it starts that
+    // far in from the area's edge.
+    let inset = point(
+        px(super::drill::span(f32::from(viewport.width), f32::from(z(plan.size.0)), true).inset),
+        px(super::drill::span(f32::from(viewport.height), f32::from(z(plan.size.1)), true).inset),
+    );
+    let sight = sight(pan.offset() + inset, viewport, f32::from(z(1.)));
+    let frame = plan.frame;
+    let traces = overview.clone();
+    let direct_marks = affected.clone();
+    let wire_changes = changes.clone();
+    let wire_marks = changed.clone();
+    let lit = detail.clone();
+    let wire_shapes = shapes.clone();
+    let selected = !picks.is_empty();
+    let wire_origin = Rc::new(Cell::new(Point::default()));
+    let hit_wire = {
+        let origin = wire_origin.clone();
+        let overview = overview.clone();
+        Rc::new(move |position: Point<Pixels>| {
+            let paths = overview.plan.traces.iter().filter(|trace| matches!(trace.pick, Pick::Link(_)))
+                .map(|trace| (trace.pick, trace.points.as_slice()));
+            nearest_wire(position - origin.get(), zoom, paths)
+        })
+    };
+    let on_line = hit_wire.clone();
+    let pick_wire: WireClick = Rc::new(move |view, event, cx| {
+        let Some(pick) = on_line(event.position()) else { return false };
+        click(view, pick, event, cx);
+        true
+    });
+    let mut sheet = div()
+        .relative()
+        .flex_none()
+        .w(z(plan.size.0))
+        .h(z(plan.size.1))
+        .when(stale || fade < 1., |el| el.opacity(fade * if stale { 0.5 } else { 1. }))
+        .child(
+            div()
+                .absolute()
+                .left(z(frame.x))
+                .top(z(frame.y))
+                .w(z(frame.w))
+                .h(z(frame.h))
+                .rounded(z(6.))
+                .border_1()
+                .border_color(p.border_strong)
+                .bg(p.surface),
+        );
+    // Every other band is a shade toward the raised surface, enough to tell
+    // bands apart on light and dark themes without competing with the boxes.
+    let stripe = va_gpui_kit::theme::mix(p.surface, p.surface_3, 0.4);
+    for (index, band) in plan.bands.iter().enumerate() {
+        if !in_sight(sight, &band.rect) {
+            continue;
+        }
+        let number = match band.kind {
+            tiers::BandKind::Declared(stage) => Some(stage + 1),
+            tiers::BandKind::Derived(tier) => Some(tier),
+            tiers::BandKind::Other | tiers::BandKind::Loose => None,
+        };
+        let selector = format!("system-block-band-{index}");
+        sheet = sheet.child(
+            div()
+                .debug_selector(move || selector.clone())
+                .absolute()
+                .left(z(band.rect.x + 1.))
+                .top(z(band.rect.y))
+                .w(z(band.rect.w - 2.))
+                .h(z(band.rect.h))
+                .when(index % 2 == 1, |el| el.bg(stripe))
+                .when(index > 0, |el| el.border_t_1().border_color(p.border))
+                .when(!dots, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(z(10.))
+                            .top(z(8.))
+                            .w(z(GUTTER - 20.))
+                            .flex()
+                            .flex_col()
+                            .gap(z(2.))
+                            .text_color(p.text_dim)
+                            .when_some(number, |column, number| {
+                                column.child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(t(15.))
+                                        .line_height(t(18.))
+                                        .child(number.to_string()),
+                                )
+                            })
+                            .when(!band.label.is_empty(), |column| {
+                                column.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(t(11.))
+                                        .line_height(t(13.))
+                                        .line_clamp(2)
+                                        .text_ellipsis()
+                                        .child(band.label.clone()),
+                                )
+                            }),
+                    )
+                }),
+        );
+    }
+    let (menu_card, menu_overview) = (card.clone(), overview.clone());
+    sheet = sheet.child(div().absolute().inset_0().child(with_test_point_menu(
+        "system-block-wire-menu",
+        div().w(z(plan.size.0)).h(z(plan.size.1)),
+        move |view, position| hit_wire(position)
+            .map(|pick| points_of(view, &menu_card, &menu_overview, pick)).unwrap_or_default(),
+        cx,
+    )));
+    sheet = sheet
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    wire_origin.set(bounds.origin);
+                    for trace in &traces.plan.traces {
+                        if !in_sight(sight, &bounds_of(&trace.points)) {
+                            continue;
+                        }
+                        let tone = lit
+                            .between
+                            .shade(traces.tone(&chosen, trace.pick), trace.pick);
+                        let mut direct = direct_marks.get(&trace.pick).copied();
+                        let mut both = false;
+                        if !wire_marks.is_empty() && let Pick::Link(i) = trace.pick && let Some(link) = traces.links.get(i)
+                            && let [Some(a),Some(b)] = link.ends.map(|slot|traces.plan.blocks.get(slot)) {
+                            direct = direct.max(wire_changes.edge_change(&a.id,&b.id,link.bundle.flows.is_some()));
+                            both = wire_marks.contains(a.id.as_ref()) && wire_marks.contains(b.id.as_ref());
+                        }
+                        let (width, color) = match tone {
+                            Tone::Idle if direct == Some(true) => (1.25, p.accent),
+                            Tone::Idle if direct == Some(false) => (1.25, p.ok),
+                            Tone::Idle if both => (1., va_gpui_kit::theme::mix(p.text_dim, p.ok, 0.5)),
+                            Tone::Between => (2., p.accent),
+                            Tone::Selected | Tone::Related | Tone::Chain => (1.5, p.accent),
+                            Tone::Idle => (1., super::idle_wire(p)),
+                            Tone::Dim => (1., p.border),
+                        };
+                        let points: Vec<_> = trace
+                            .points
+                            .iter()
+                            .map(|(x, y)| bounds.origin + point(z(*x), z(*y)))
+                            .collect();
+                        if let Pick::Link(index) = trace.pick
+                            && let Some(link) = traces.links.get(index)
+                            && let (Some(first), Some(second)) = (
+                                traces.plan.blocks.get(link.ends[0]),
+                                traces.plan.blocks.get(link.ends[1]),
+                            )
+                        {
+                            wire_shapes.record(
+                                ShapeKey::Wire(first.id.to_string(), second.id.to_string()),
+                                ShapeKind::Path(points.clone()),
+                                window.content_mask().bounds,
+                            );
+                        }
+                        paint_bent(
+                            &points,
+                            trace.dashed || tone == Tone::Chain || direct==Some(true),
+                            f32::from(z(BEND)),
+                            width,
+                            color,
+                            window,
+                        );
+                        // Arrowheads stay while the boxes are readable.
+                        if !dots {
+                            let size = f32::from(z(9.)).max(5.);
+                            if trace.arrows[1]
+                                && let [.., before, tip] = points.as_slice()
+                            {
+                                paint_arrow(*before, *tip, size, width, color, window);
+                            }
+                            if trace.arrows[0]
+                                && let [tip, after, ..] = points.as_slice()
+                            {
+                                paint_arrow(*after, *tip, size, width, color, window);
+                            }
+                        }
+                    }
+                },
+            )
+            .absolute()
+            .size_full(),
+        )
+        .child(
+            // The layer's own menu: right-click its name on the frame.
+            div()
+                .absolute()
+                .left(z(frame.x + 12.))
+                .top(z(frame.y - 9.))
+                .max_w(z(frame.w - 24.))
+                .child(route::with_menu(
+                    "system-block-layer-menu",
+                    div()
+                        .id("system-block-layer-title")
+                        .debug_selector(|| "system-block-layer-title".into())
+                        .truncate()
+                        .px(z(6.))
+                        .bg(p.well)
+                        .text_size(t(11.))
+                        .text_color(p.text_dim)
+                        .child(card.title.clone()),
+                    "Right-click for this layer's menu".into(),
+                    route::Stop::Layer(card.instance.clone()),
+                    (!card.group).then(|| route::ViewTarget {
+                        node: card.instance.clone(),
+                        level: true,
+                    }),
+                    cx,
+                )),
+        );
+
+    for (slot, block) in plan.blocks.iter().enumerate() {
+        if !in_sight(sight, &block.rect) {
+            continue;
+        }
+        let select_id = block.id.clone();
+        // Named as a selection of this card names it: in a leaf the card's
+        // own title is a bundle of points, not the module they reach.
+        let chip = ask.as_ref().filter(|_| !dots).map(|name| ContextChip::module(block.id.to_string(), name(&block.id)));
+        let asked = chat.as_ref().filter(|chat| chip.as_ref().is_some_and(|chip| chat.is_on(&chip.key, slot)));
+        let drawn_zoom = asked.map_or(zoom, |asked| asked.zoom(zoom));
+        let module = face(
+            Face {
+                id: ("system-block", slot).into(),
+                selector: block.selector.clone(),
+                size: (block.rect.w, block.rect.h),
+                title: block.title.clone(),
+                meta: block.meta.clone(),
+                nets: &block.nets,
+                more: block.more,
+                tone: detail.between.shade(
+                    overview.tone(&picks, Pick::Module(slot)),
+                    Pick::Module(slot),
+                ),
+                dashed: block.group,
+                italic: block.renamed,
+                dim: block.hidden,
+                linked: link_counts
+                    .as_ref()
+                    .and_then(|counts| counts.get(block.id.as_ref()))
+                    .filter(|count| **count > 0)
+                    .map(|count| format!("{count} linked").into()),
+                badge: block.badge.clone(),
+                radius,
+                pending: pending.contains(block.id.as_ref()),
+                change: if let Some(module)=changes.modules.get(block.id.as_ref()) {Some(if module.added {"Added"} else {"Δ"})}
+                    else if changed.contains(block.id.as_ref()){Some("Δ inside")}
+                    else if affected.contains_key(&Pick::Module(slot)){Some("Wire Δ")} else {None},
+                open: (
+                    ("system-block-open", slot).into(),
+                    format!("system-block-open-{}", escaped(&block.id)).into(),
+                    {
+                        let id = block.id.to_string();
+                        Rc::new(
+                            move |view: &mut SystemGraphView, cx: &mut Context<SystemGraphView>| {
+                                enter_from_picture(view, &id, cx)
+                            },
+                        )
+                    },
+                ),
+                chat: chip.map(|chip| {
+                    (
+                        ("system-block-chat", slot).into(),
+                        format!("system-block-chat-{}", escaped(&block.id)).into(),
+                        chip,
+                        slot,
+                    )
+                }),
+            },
+            drawn_zoom,
+            cx,
+        );
+        if let Some(asked) = asked {
+            // Grown about its middle, over the dimmed picture. The node it
+            // covers is left out, with its menu and its click.
+            let grown = |from: f32, length: f32| z(from) - (sp(length * drawn_zoom) - z(length)) / 2.;
+            let corner = point(grown(block.rect.x, block.rect.w), grown(block.rect.y, block.rect.h));
+            let spot = node_chat::Spot {
+                node: Bounds::new(
+                    corner + pan.offset() + inset,
+                    size(sp(block.rect.w * drawn_zoom), sp(block.rect.h * drawn_zoom)),
+                ),
+                area: viewport,
+            };
+            sheet = sheet.child(
+                div()
+                    .absolute()
+                    .left(corner.x)
+                    .top(corner.y)
+                    .child(recorder(&shapes, ShapeKey::Module(block.id.to_string()), z(4.)))
+                    .child(node_chat::focused(
+                        asked,
+                        // The picture under the node never sees this press,
+                        // so a refusal its buttons made is taken back here.
+                        div()
+                            .on_mouse_down(MouseButton::Left, |_, _, _| PAN_REFUSED.with(|refused| refused.set(false)))
+                            .child(module.border_color(p.accent)),
+                        spot,
+                        cx,
+                    )),
+            );
+            continue;
+        }
+        let module = module.on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            if event.click_count() > 1 {
+                cx.stop_propagation();
+                enter_from_picture(this, &select_id, cx);
+            } else {
+                click(this, Pick::Module(slot), event, cx);
+            }
+        }));
+        let placed = div().absolute().left(z(block.rect.x)).top(z(block.rect.y));
+        // A dot is only for finding and picking a module, so it skips the
+        // menu and the shape the chat reads; zooming in brings them back.
+        if dots {
+            sheet = sheet.child(placed.child(module));
+            continue;
+        }
+        sheet = sheet.child(
+            placed
+                .child(recorder(&shapes, ShapeKey::Module(block.id.to_string()), z(4.)))
+                .child(route::with_menu(
+                    ("system-block-menu", slot),
+                    module,
+                    block.tip.clone(),
+                    route::Stop::Layer(block.id.to_string()),
+                    // A leaf's boxes are what its points reach, not its modules.
+                    overview.leaf.is_none().then(|| route::ViewTarget {
+                        node: block.id.to_string(),
+                        level: false,
+                    }),
+                    cx,
+                )),
+        );
+    }
+
+    for (index, chip) in plan.chips.iter().enumerate() {
+        if !in_sight(sight, &chip.rect) {
+            continue;
+        }
+        let tone = detail
+            .between
+            .shade(overview.tone(&picks, chip.pick), chip.pick);
+        let caption_hidden = labels_hidden && matches!(chip.pick, Pick::Link(_));
+        if caption_hidden && markers.is_empty() {
+            continue;
+        }
+        // Fitted small, a label per line is noise, and at dot size every
+        // label is. The lines stay, and the labels of whatever is selected
+        // come back.
+        if matches!(tone, Tone::Idle | Tone::Dim) && (dots || (!roomy && matches!(chip.pick, Pick::Link(_)))) {
+            continue;
+        }
+        let (fill, ink, mut edge) = label_colors(tone, p);
+        if tone == Tone::Idle && let Some(structural)=affected.get(&chip.pick) {edge=if *structural {p.accent} else {p.ok};}
+        let target = chip.pick;
+        let wires: &[usize] = match chip.pick {
+            Pick::Link(index) => overview.links.get(index).map(|link| link.bundle.wires.as_slice()),
+            Pick::Net(index) => overview.nets.get(index).map(|net| net.wires.as_slice()),
+            _ => None,
+        }
+        .unwrap_or_default();
+        let marker = wire_marker(card, wires, &markers);
+        if caption_hidden {
+            if let Some((short, full)) = marker {
+                sheet = sheet.child(div().absolute().left(z(chip.rect.x + chip.rect.w / 2.)).top(z(chip.rect.y))
+                    .text_size(t(9.)).text_color(p.accent).bg(p.surface).child(short)
+                    .id(("system-block-chip-marker", index)).tooltip(ui::Tooltip::text(full)));
+            }
+            continue;
+        }
+        let selector = chip.selector.clone();
+        let (menu_card, menu_overview) = (card.clone(), overview.clone());
+        sheet = sheet.child(div().absolute().left(z(chip.rect.x)).top(z(chip.rect.y)).child(with_test_point_menu(
+            ("system-block-chip-menu", index),
+            div()
+                .id(("system-block-chip", index))
+                .debug_selector(move || selector.to_string())
+                .w(z(chip.rect.w))
+                .h(z(chip.rect.h))
+                .px(z(6.))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .when(chip.note.is_none(), |el| el.items_center())
+                .rounded(z(4.))
+                .border_1()
+                .when(chip.leaves, |el| el.border_dashed())
+                .border_color(edge)
+                .bg(fill)
+                .text_color(ink)
+                .when(tone == Tone::Dim, |el| el.opacity(0.45))
+                .cursor_pointer()
+                .hover(|el| el.border_color(p.accent))
+                .tooltip(ui::Tooltip::text(chip.tip.clone()))
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| click(this, target, event, cx)))
+                .child(
+                    div()
+                        .max_w_full()
+                        .truncate()
+                        .font_family(MONO_FONT)
+                        .text_size(t(10.))
+                        .child(chip.label.clone()),
+                )
+                .when_some(chip.note.clone(), |el, note| {
+                    el.child(div().max_w_full().truncate().text_size(t(9.)).child(note))
+                })
+                .when_some(chip.badge.as_ref().filter(|_| roomy), |el, badge| {
+                    el.child(badge_mark(("system-block-chip-badge", index), badge, zoom, true, radius, p))
+                })
+                .when_some(marker, |el, (short, full)| {
+                    el.child(
+                        div()
+                            .id(("system-block-chip-marker", index))
+                            .whitespace_nowrap()
+                            .text_size(t(9.))
+                            .text_color(p.accent)
+                            .tooltip(ui::Tooltip::text(full))
+                            .child(short),
+                    )
+                }),
+            move |view, _| points_of(view, &menu_card, &menu_overview, target),
+            cx,
+        )));
+    }
+
+    if let Some(change)=changes.modules.get(&card.instance).filter(|change| !change.removed.is_empty()) {
+        let labels=change.removed.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+        let more=change.removed.len().saturating_sub(2);
+        sheet=sheet.child(div().absolute().top(z(frame.y+frame.h-17.)).left(z(frame.x+14.)).w(z(frame.w-28.))
+            .text_size(t(10.)).text_color(p.err).flex().gap(z(4.)).overflow_hidden()
+            .child("Removed").child(div().truncate().line_through().child(labels))
+            .when(more>0,|row|row.child(format!("+{more}"))));
+    }
+
+    if !overview.nets.is_empty() {
+        let room = (((frame.w - 28. - 84.) / 196.).floor() as usize).max(1);
+        let mut strip = div()
+            .absolute()
+            .left(z(frame.x + 14.))
+            .top(z(frame.y + 18.))
+            .w(z(frame.w - 28.))
+            .h(z(24.))
+            .flex()
+            .items_center()
+            .gap(z(6.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(t(11.))
+                    .text_color(p.text_dim)
+                    .child("Shared nets"),
+            );
+        for (index, net) in overview.nets.iter().enumerate().take(room) {
+            let (menu_card, menu_overview) = (card.clone(), overview.clone());
+            let marker = wire_marker(card, &net.wires, &markers);
+            strip = strip.child(with_test_point_menu(
+                ("system-block-net-menu", index),
+                pill(
+                    ("system-block-net", index),
+                    format!("system-block-net-{index}"),
+                    Overview::net_label(net),
+                    detail
+                        .between
+                        .shade(overview.tone(&picks, Pick::Net(index)), Pick::Net(index)),
+                    net.wires
+                        .iter()
+                        .any(|wire| overview.outside.binary_search(wire).is_ok()),
+                    zoom,
+                    p,
+                )
+                .when_some(affected.get(&Pick::Net(index)), |pill,design|pill.border_color(if *design {p.accent} else {p.ok}))
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    click(this, Pick::Net(index), event, cx)
+                }))
+                .when_some(marker, |el, (short, full)| {
+                    el.child(
+                        div()
+                            .id(("system-block-net-marker", index))
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_color(p.accent)
+                            .tooltip(ui::Tooltip::text(full))
+                            .child(short),
+                    )
+                }),
+                move |view, _| points_of(view, &menu_card, &menu_overview, Pick::Net(index)),
+                cx,
+            ));
+        }
+        if overview.nets.len() > room {
+            strip = strip.child(
+                div()
+                    .flex_none()
+                    .text_size(t(10.))
+                    .text_color(p.text_dim)
+                    .child(format!(
+                        "+{} more, listed at right",
+                        overview.nets.len() - room
+                    )),
+            );
+        }
+        sheet = sheet.child(strip);
+    }
+
+    if !overview.wired.is_empty()
+        || !overview.unwired.is_empty()
+        || !overview.hidden_only.is_empty()
+    {
+        let mut strip = div()
+            .absolute()
+            .left(z(frame.x + 14.))
+            .top(z(frame.y + frame.h - 40.))
+            .w(z(frame.w - 28.))
+            .h(z(24.))
+            .flex()
+            .items_center()
+            .gap(z(6.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(t(11.))
+                    .text_color(p.text_dim)
+                    .child(if overview.leaf.is_some() {
+                        "On this module"
+                    } else {
+                        "On this layer"
+                    }),
+            );
+        // A leaf's wired points are the groups themselves.
+        for (wired, total, text) in if overview.leaf.is_some() {
+            [
+                (true, 0, ""),
+                (false, overview.unwired.len(), "not connected outside"),
+            ]
+        } else {
+            [
+                (true, overview.wired.len(), "connected to modules"),
+                (false, overview.unwired.len(), "not connected"),
+            ]
+        } {
+            if total > 0 {
+                let target = Pick::Points { wired };
+                strip = strip.child(
+                    pill(
+                        ("system-block-points", usize::from(wired)),
+                        format!(
+                            "system-block-points-{}",
+                            if wired { "wired" } else { "unwired" }
+                        ),
+                        format!("{total} points {text}"),
+                        overview.tone(&picks, target),
+                        false,
+                        zoom,
+                        p,
+                    )
+                    .when_some(affected.get(&target),|pill,design|pill.border_color(if *design {p.accent} else {p.ok}))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        click(this, target, event, cx)
+                    })),
+                );
+            }
+        }
+        if !overview.hidden_only.is_empty() {
+            strip = strip.child(
+                pill(
+                    "system-block-points-hidden",
+                    "system-block-points-hidden".to_owned(),
+                    format!("{} to hidden modules", overview.hidden_only.len()),
+                    Tone::Idle,
+                    true,
+                    zoom,
+                    p,
+                )
+                .tooltip(ui::Tooltip::text(
+                    "Wires to modules you hid. They are listed under This layer; use Show beside Layers inside to draw them.",
+                )),
+            );
+        }
+        sheet = sheet.child(strip);
+    }
+
+    let listed = detail.clone();
+    let source = card.clone();
+    let context_rows: Rc<[context_panel::Row]> = context
+        .as_ref()
+        .map_or_else(|| Rc::from([]), |context| context.rows.clone());
+    // What is linked to the module comes first: the wiring rows below it
+    // can be many, and the heading above leaves room for only a few rows.
+    let context_count = context_rows.len();
+    let list = uniform_list(
+        "system-block-rows",
+        detail.rows.len() + context_count,
+        cx.processor(move |this: &mut SystemGraphView, range: std::ops::Range<usize>, _, cx| {
+            this.note_drawn_rows(range.clone(), context_count);
+            let p = current_palette(cx);
+            range
+                .filter_map(|index| {
+                    if let Some(row) = context_rows.get(index) {
+                        return Some(context_line(index, row, &this.shapes, this.view_radius, p, cx).into_any_element());
+                    }
+                    let index = index.checked_sub(context_count)?;
+                    let row = listed.rows.get(index)?;
+                    let focused = matches!(row.go, Some(Go::Wire(wire)) if Some(wire) == focus);
+                    let mut line = detail_line(
+                        ("system-block-row", index),
+                        row.head,
+                        row.name.clone(),
+                        row.note.clone(),
+                        focused,
+                        p,
+                    );
+                    if let Some(go) = row.go.filter(|_| !row.head) {
+                        let source = source.clone();
+                        line = line
+                            .cursor_pointer()
+                            .hover(|el| el.bg(p.surface_hover))
+                            .tooltip(ui::Tooltip::text(row.name.clone()))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| follow(this, &source, go, cx)),
+                            );
+                    }
+                    Some(line.into_any_element())
+                })
+                .collect::<Vec<_>>()
+        }),
+    )
+    .track_scroll(scroll)
+    .size_full();
+    // Automation scrolls the list by this selector; the pane's own centre
+    // is often its heading.
+    let list = div()
+        .id("system-block-rows-area")
+        .debug_selector(|| "system-block-rows".into())
+        .size_full()
+        .child(list);
+
+    let mut heading = heading(
+        "system-block",
+        detail.kicker.clone(),
+        detail.title.clone(),
+        detail.sub.clone(),
+        p,
+    );
+    heading = heading.children(change_controls);
+    if let Some(recorded) = detail.recorded.clone() {
+        heading = heading.child(
+            div()
+                .id("system-detail-recorded")
+                .debug_selector(|| "system-detail-recorded".into())
+                .truncate()
+                .font_family(MONO_FONT)
+                .text_size(sp(10.))
+                .text_color(p.text_dim)
+                .child(recorded),
+        );
+    }
+    if let Some(target) = detail.icon_target.clone() {
+        let group = card
+            .children
+            .iter()
+            .find(|child| child.id == target)
+            .map_or(card.group, |child| child.group);
+        heading = heading.child(super::icon_row(target, icon, group, cx));
+    }
+    if !detail.stops.is_empty() {
+        let stops = detail.stops.clone();
+        heading = heading.child(
+            div().pt(sp(4.)).child(
+                Button::new("system-block-route-selected")
+                    .small()
+                    .map(|button| super::super::super::look::quiet(button, radius, cx))
+                    .label("Open as route")
+                    .tooltip(
+                        "Add the selected modules as route stops and show every recorded path between them",
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        route::open_as_route(this, &stops, cx)
+                    })),
+            ),
+        );
+    }
+    if let Some(child) = detail.open.and_then(|slot| card.children.get(slot)) {
+        let id = child.id.clone();
+        heading = heading.child(
+            div().pt(sp(4.)).child(
+                Button::new("system-block-open-selected")
+                    .small()
+                    .map(|button| super::super::super::look::quiet(button, radius, cx))
+                    .label("Open module")
+                    .on_click(cx.listener(move |this, _, _, cx| enter_from_picture(this, &id, cx))),
+            ),
+        );
+    }
+    if let Some(reach) = detail
+        .jump
+        .and_then(|index| overview.leaf.as_ref()?.reaches.get(index))
+    {
+        let id = reach.id.clone();
+        heading = heading.child(
+            div().pt(sp(4.)).child(
+                Button::new("system-block-open-selected")
+                    .small()
+                    .map(|button| super::super::super::look::quiet(button, radius, cx))
+                    .label(format!("Open {}", reach.title))
+                    .on_click(cx.listener(move |this, _, _, cx| enter(this, &id, cx))),
+            ),
+        );
+    }
+    if let Some(context) = &context {
+        heading = heading.child(context_controls(context, p, radius, cx));
+    }
+    if let Some(hand) = &hand {
+        heading = heading.child(edit_controls(hand, hand_blocker, radius, cx));
+    }
+    if let Some(connect) = &connect {
+        heading = heading.child(connect_panel(connect, p, cx));
+    }
+    let caution = match overview.excluded {
+        Some(0) => None,
+        Some(1) => Some(
+            "1 recorded connection under this layer is not drawn: review pending or evidence unresolved."
+                .to_owned(),
+        ),
+        Some(total) => Some(format!(
+            "{total} recorded connections under this layer are not drawn: review pending or evidence unresolved."
+        )),
+        // A generated design draws accepted claims only; the legend under
+        // the picture says how to read it.
+        None => None,
+    };
+    if let Some(caution) = caution {
+        heading = heading.child(
+            div()
+                .id("system-block-excluded")
+                .debug_selector(|| "system-block-excluded".into())
+                .mt(sp(4.))
+                .whitespace_normal()
+                .text_size(sp(10.))
+                .text_color(p.text_dim)
+                .child(caution),
+        );
+    }
+
+    let reviewing_flow = flow_panel.is_some();
+    let (heading, list) = flow_panel.unwrap_or_else(|| (heading, list.into_any_element()));
+    shell(
+        Pane {
+            prefix: "system-block",
+            drag,
+            sheet,
+            heading,
+            list,
+            stacked,
+            side,
+            viewport,
+            clear: (selected || reviewing_flow).then_some(clear_picks as Clear),
+            pick_wire,
+            hidden: detail_hidden,
+            centred: Some(Centred { size: plan.size, zoom }),
+        },
+        scroll,
+        pan,
+        cx,
+    )
+}
+
+fn clear_picks(view: &mut SystemGraphView, cx: &mut Context<SystemGraphView>) {
+    set(view, Vec::new(), cx);
+}
+
+/// One row of a side list: a heading or an item with a note.
+pub(super) fn detail_line(
+    id: impl Into<ElementId>,
+    head: bool,
+    name: SharedString,
+    note: SharedString,
+    focused: bool,
+    p: Palette,
+) -> Stateful<Div> {
+    let line = div()
+        .id(id)
+        .h(sp(DETAIL_ROW))
+        .w_full()
+        .px(sp(10.))
+        .flex()
+        .gap(sp(8.));
+    if head {
+        return line
+            .items_end()
+            .pb(sp(3.))
+            .child(super::super::super::look::section_label(name, p).truncate());
+    }
+    line.items_center()
+        .when(focused, |el| el.bg(p.accent_soft))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(MONO_FONT)
+                .text_size(sp(11.))
+                .child(name),
+        )
+        .child(
+            div()
+                .flex_none()
+                .max_w(relative(0.55))
+                .truncate()
+                .text_size(sp(10.))
+                .text_color(p.text_dim)
+                .child(note),
+        )
+}
+
+/// One context row of the side list: a heading, a linked file or use site
+/// that opens in an editor, or a quiet line. A proposed link has Accept and
+/// Dismiss beside it, a declared one Remove.
+pub(super) fn context_line(
+    position: usize,
+    row: &context_panel::Row,
+    shapes: &Rc<Shapes>,
+    radius: f32,
+    p: Palette,
+    cx: &mut Context<SystemGraphView>,
+) -> Stateful<Div> {
+    use context_panel::{Control, Edit, Style};
+    let selector = format!("system-context-row-{position}");
+    let line = div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector)
+        .h(sp(DETAIL_ROW))
+        .w_full()
+        .px(sp(10.))
+        .flex()
+        .gap(sp(8.));
+    if row.style == Style::Head {
+        return line
+            .items_end()
+            .pb(sp(3.))
+            .child(super::super::super::look::section_label(row.name.clone(), p).truncate());
+    }
+    let tip: SharedString = match &row.tip {
+        Some(tip) => tip.clone(),
+        None if row.note.is_empty() => row.name.clone(),
+        None => format!("{}\n{}", row.name, row.note).into(),
+    };
+    if row.style == Style::Prose {
+        return line.items_center().child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .text_size(sp(10.5))
+                .line_height(sp(DETAIL_ROW / 2.))
+                .text_color(p.text_dim)
+                .children(row.name.split('\n').map(|text| div().truncate().child(SharedString::from(text.to_owned())))),
+        );
+    }
+    let mut name = div()
+        .id(("system-context-open", position))
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .text_size(sp(11.))
+        .child(row.name.clone());
+    name = match row.style {
+        Style::Item => name.font_family(MONO_FONT),
+        Style::Use => name.pl(sp(12.)).font_family(MONO_FONT).text_color(p.text_dim),
+        Style::Error => name.text_color(p.danger),
+        Style::Head | Style::Quiet | Style::Prose | Style::Pending => name.text_size(sp(10.)).text_color(p.text_dim),
+    };
+    name = name.tooltip(ui::Tooltip::text(tip));
+    if let Some(target) = row.open.clone() {
+        name = name
+            .relative()
+            .child(recorder(shapes, ShapeKey::File(target.path.clone()), px(0.)))
+            .cursor_pointer()
+            .hover(|el| el.bg(p.surface_hover))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_context_file(target.clone(), window, cx)
+            }));
+    }
+    let mut line = line.items_center().child(name);
+    if let Some(badge) = &row.badge {
+        line = line.child(badge_mark(("system-context-badge", position), badge, 1., false, radius, p));
+    }
+    if !row.note.is_empty() {
+        line = line.child(
+            div()
+                .flex_none()
+                .max_w(relative(0.5))
+                .truncate()
+                .text_size(sp(10.))
+                .text_color(p.text_dim)
+                .child(row.note.clone()),
+        );
+    }
+    let edit = |label: &'static str, id: &str, edit: Edit, cx: &mut Context<SystemGraphView>| {
+        let link = id.to_owned();
+        Button::new(SharedString::from(format!("system-context-{}-{id}", label.to_lowercase())))
+            .xsmall()
+            .map(|button| {
+                if edit == Edit::Accept {
+                    super::super::super::look::amber_outline(button, radius, cx)
+                } else {
+                    super::super::super::look::quiet(button, radius, cx)
+                }
+            })
+            .label(label)
+            .on_click(cx.listener(move |this, _, _, cx| this.edit_context_link(edit, link.clone(), cx)))
+    };
+    // A row acts on the exact entry it shows, in the links file it was
+    // read from, for the design it was read for.
+    let hand = |label: &'static str, id: &str, op: declared::EditOp, cx: &mut Context<SystemGraphView>| {
+        let selector = format!("system-edit-{}-{id}", label.to_lowercase());
+        Button::new(SharedString::from(selector.clone()))
+            .xsmall()
+            .map(|button| {
+                if matches!(op, declared::EditOp::Accept(_)) {
+                    super::super::super::look::amber_outline(button, radius, cx)
+                } else {
+                    super::super::super::look::quiet(button, radius, cx)
+                }
+            })
+            .label(label)
+            .debug_selector(move || selector.clone())
+            .on_click(cx.listener(move |this, _, _, cx| match this.pane_seen() {
+                Some(seen) => {
+                    this.write_declared(op.clone(), seen, cx);
+                }
+                None => {
+                    this.error = Some("The design changed since this row was shown. Review it again.".into());
+                    cx.notify();
+                }
+            }))
+    };
+    use declared::{EditOp, Which};
+    match &row.control {
+        Some(Control::Review(id)) => line
+            .child(edit("Accept", id, Edit::Accept, cx))
+            .child(edit("Dismiss", id, Edit::Dismiss, cx)),
+        Some(Control::Remove(id)) => line.child(edit("Remove", id, Edit::Remove, cx)),
+        Some(Control::ReviewEdit(at)) => line
+            .child(hand("Accept", at.id(), EditOp::Accept(Which::At(at.clone())), cx))
+            .child(hand("Dismiss", at.id(), EditOp::Dismiss(Which::At(at.clone())), cx)),
+        Some(Control::RemoveEdit(at, label)) => {
+            let id = at.id();
+            let line = match label {
+                Some(label) => {
+                    let (entry, current) = (at.clone(), label.clone());
+                    let selector = format!("system-edit-rename-{id}");
+                    line.child(
+                        Button::new(SharedString::from(selector.clone()))
+                            .xsmall()
+                            .map(|button| super::super::super::look::quiet(button, radius, cx))
+                            .label("Rename")
+                            .debug_selector(move || selector.clone())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let Some(seen) = this.pane_seen() else {
+                                    return;
+                                };
+                                this.start_naming(
+                                    super::super::super::Purpose::Relabel { at: entry.clone(), current: current.clone(), seen },
+                                    window,
+                                    cx,
+                                )
+                            })),
+                    )
+                }
+                None => line,
+            };
+            line.child(hand("Remove", id, EditOp::Remove(Which::At(at.clone())), cx))
+        }
+        Some(Control::Restore(at)) => line.child(hand("Restore", at.id(), EditOp::Remove(Which::At(at.clone())), cx)),
+        None => line,
+    }
+}
+
+/// "Link a file…" for the module in context, and the small form for a file
+/// just picked. A control that cannot run here stays visible, disabled,
+/// with the reason as its tooltip.
+pub(super) fn context_controls(context: &context_panel::Panel, p: Palette, radius: f32, cx: &mut Context<SystemGraphView>) -> Div {
+    let linked = context.instance.clone();
+    let contact = context.contact.clone();
+    let link_tip = context.link_blocker.unwrap_or(if contact.is_some() {
+        "Record that a project file belongs to the selected contact of this module"
+    } else {
+        "Record that a project file belongs to this module"
+    });
+    let mut controls = div().pt(sp(4.)).flex().flex_col().gap(sp(4.)).child(
+        div()
+            .flex()
+            .gap(sp(4.))
+            .child(
+                Button::new("system-context-link-file")
+                    .xsmall()
+                    .map(|button| super::super::super::look::quiet(button, radius, cx))
+                    .label("Link a file\u{2026}")
+                    .disabled(context.link_blocker.is_some())
+                    .tooltip(link_tip)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.link_context_file(linked.clone(), contact.clone(), window, cx)
+                    })),
+            ),
+    );
+    if let Some(form) = &context.form {
+        let owner = cx.weak_entity();
+        controls = controls.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(sp(4.))
+                .child(
+                    div()
+                        .id("system-context-link-path")
+                        .debug_selector(|| "system-context-link-path".into())
+                        .max_w(relative(1.))
+                        .truncate()
+                        .font_family(MONO_FONT)
+                        .text_size(sp(10.))
+                        .text_color(p.text_dim)
+                        .tooltip(ui::Tooltip::text(form.path.clone()))
+                        .child(form.path.clone()),
+                )
+                .child(
+                    Button::new("system-context-link-role")
+                        .small()
+                        .ghost()
+                        .label(form.role.clone())
+                        .tooltip("What the file is to this module")
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for role in context_panel::ROLES {
+                                let owner = owner.clone();
+                                menu = menu.item(PopupMenuItem::new(role).on_click(move |_, _, cx| {
+                                    owner.update(cx, |view, cx| view.set_link_role(role, cx)).log_err();
+                                }));
+                            }
+                            menu
+                        }),
+                )
+                .child(
+                    div()
+                        .id("system-context-link-symbol")
+                        .debug_selector(|| "system-context-link-symbol".into())
+                        .w(sp(140.))
+                        .child(Input::new(&form.symbol).small()),
+                )
+                .child(
+                    Button::new("system-context-link-save")
+                        .small()
+                        .label("Link")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_link_form(cx))),
+                )
+                .child(
+                    Button::new("system-context-link-cancel")
+                        .small()
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_link_form(cx))),
+                ),
+        );
+    }
+    controls
+}
+
+/// What the picked parts of the picture are, as chips for the chat: each
+/// module, each wire or net as the two modules it joins. A layer pick has
+/// none here; the caller falls back to the open layer.
+pub(super) fn selection(
+    card: &Card,
+    overview: &Overview,
+    picks: &[Pick],
+    name: &dyn Fn(&str) -> String,
+) -> Vec<ContextChip> {
+    let module = |index: usize| -> Option<(String, String)> {
+        let id = match &overview.leaf {
+            Some(leaf) => leaf.reaches.get(index).map(|reach| reach.id.to_string()),
+            None => card
+                .children
+                .get(index)
+                .map(|child| child.id.clone()),
+        }?;
+        let title = name(&id);
+        Some((id, title))
+    };
+    let mut chips: Vec<ContextChip> = Vec::new();
+    let mut add = |chip: ContextChip| {
+        if !chips.contains(&chip) {
+            chips.push(chip);
+        }
+    };
+    for pick in picks {
+        match *pick {
+            Pick::Module(index) => {
+                if let Some((id, title)) = module(index) {
+                    add(ContextChip::module(id, title));
+                }
+            }
+            Pick::Link(index) => {
+                if let Some(link) = overview.links.get(index)
+                    && let (Some(first), Some(second)) = (module(link.ends[0]), module(link.ends[1]))
+                {
+                    add(ContextChip::pair(first, second, Some(link.bundle.title())));
+                }
+            }
+            Pick::Net(index) => {
+                if let Some(net) = overview.nets.get(index) {
+                    let members: Vec<(String, String)> = net.members.iter().filter_map(|member| module(*member)).collect();
+                    match members.as_slice() {
+                        [first, second, ..] => add(ContextChip::pair(first.clone(), second.clone(), Some(net.name.to_string()))),
+                        [only] => add(ContextChip::module(only.0.clone(), only.1.clone())),
+                        [] => {}
+                    }
+                }
+            }
+            Pick::Exit(index) => {
+                if let Some((id, title)) = overview.exits.get(index).and_then(|exit| module(exit.module)) {
+                    add(ContextChip::module(id, title));
+                }
+            }
+            Pick::Points { .. } => {}
+        }
+    }
+    chips
+}
+
+/// The module the side panel context is about: the one picked module, or
+/// the open layer when nothing is picked. A group, a function column,
+/// several picks or a pick that is not a module have none.
+pub(super) fn context_subject(card: &Card, overview: &Overview, picks: &[Pick]) -> Option<String> {
+    match picks {
+        [] => (!card.group).then(|| card.instance.clone()),
+        [Pick::Module(index)] => match &overview.leaf {
+            Some(leaf) => leaf.reaches.get(*index).map(|reach| reach.id.to_string()),
+            None => card
+                .children
+                .get(*index)
+                .filter(|child| !child.group)
+                .map(|child| child.id.clone()),
+        },
+        _ => None,
+    }
+}
+
+/// The kicker, title and line of explanation above a side list.
+pub(super) fn heading(
+    prefix: &'static str,
+    kicker: SharedString,
+    title: SharedString,
+    sub: SharedString,
+    p: Palette,
+) -> Div {
+    let selector = format!("{prefix}-detail-title");
+    div()
+        .px(sp(10.))
+        .pt(sp(10.))
+        .pb(sp(6.))
+        .flex()
+        .flex_col()
+        .gap(sp(2.))
+        .child(
+            div()
+                .text_size(sp(10.))
+                .text_color(p.text_dim)
+                .child(kicker),
+        )
+        .child(
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .truncate()
+                .text_size(sp(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .tooltip(ui::Tooltip::text(title.clone()))
+                .child(title),
+        )
+        .child(
+            div()
+                .whitespace_normal()
+                .text_size(sp(11.))
+                .text_color(p.text_dim)
+                .child(sub),
+        )
+}
+
+pub(super) type Clear = fn(&mut SystemGraphView, &mut Context<SystemGraphView>);
+pub(super) type WireClick = Rc<dyn Fn(&mut SystemGraphView, &ClickEvent, &mut Context<SystemGraphView>) -> bool>;
+
+/// Use the drawn path so hiding its caption leaves the connection selectable.
+pub(super) fn nearest_wire<'a, T: Copy>(
+    offset: Point<Pixels>, zoom: f32, paths: impl Iterator<Item = (T, &'a [(f32, f32)])>,
+) -> Option<T> {
+    let scale = f32::from(sp(zoom));
+    let (x, y) = (f32::from(offset.x) / scale, f32::from(offset.y) / scale);
+    let mut nearest = None;
+    let mut distance_sq = (5. / zoom).powi(2);
+    for (id, points) in paths {
+        for segment in points.windows(2) {
+            let [(ax, ay), (bx, by)] = segment else { continue };
+            let (dx, dy) = (bx - ax, by - ay);
+            let length_sq = dx * dx + dy * dy;
+            if length_sq == 0. { continue; }
+            let t = (((x - ax) * dx + (y - ay) * dy) / length_sq).clamp(0., 1.);
+            let d = (x - (ax + t * dx)).powi(2) + (y - (ay + t * dy)).powi(2);
+            if d <= distance_sq {
+                distance_sq = d;
+                nearest = Some(id);
+            }
+        }
+    }
+    nearest
+}
+
+/// Everything around a picture: the scrolling, zoomable sheet and the side
+/// list beside or under it.
+pub(super) struct Pane {
+    /// Selectors are named after it: `{prefix}-view`, `{prefix}-diagram`.
+    pub(super) prefix: &'static str,
+    pub(super) drag: Rc<Cell<Option<PanDrag>>>,
+    pub(super) sheet: Div,
+    pub(super) heading: Div,
+    pub(super) list: AnyElement,
+    pub(super) stacked: bool,
+    pub(super) side: Pixels,
+    pub(super) viewport: Size<Pixels>,
+    /// What a click on an empty part of the picture does.
+    pub(super) clear: Option<Clear>,
+    pub(super) pick_wire: WireClick,
+    /// The detail pane is hidden and the picture has the whole width.
+    pub(super) hidden: bool,
+    /// The picture when it is centred in its area wherever it is smaller
+    /// than the area.
+    pub(super) centred: Option<Centred>,
+}
+
+/// A picture centred in its area: its size in picture units, drawn at `zoom`.
+#[derive(Clone, Copy)]
+pub(super) struct Centred {
+    pub(super) size: (f32, f32),
+    pub(super) zoom: f32,
+}
+
+/// How far, in pixels, a press must move before it drags the picture
+/// instead of clicking what is under it.
+pub(super) const PAN_START: f32 = 4.;
+
+/// A primary-button press on the picture, and the scroll offset it began at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PanDrag {
+    press: Point<Pixels>,
+    from: Point<Pixels>,
+    panning: bool,
+}
+
+thread_local! {
+    // Set by a label chip or a chevron on the way down, so the picture under
+    // it does not start a drag. All of this runs on the UI thread.
+    static PAN_REFUSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A press on a label chip or a chevron selects or opens; it never drags.
+fn refuse_pan() {
+    PAN_REFUSED.with(|refused| refused.set(true));
+}
+
+/// Whether a press that has moved from `press` to `now` drags the picture
+/// rather than clicking what is under it.
+pub(super) fn is_pan(press: Point<Pixels>, now: Point<Pixels>, threshold: Pixels) -> bool {
+    let (dx, dy) = (f32::from(now.x - press.x), f32::from(now.y - press.y));
+    dx * dx + dy * dy > f32::from(threshold) * f32::from(threshold)
+}
+
+/// The scroll offset that keeps the picture under the pointer, within the
+/// scrollable range (offsets run from minus `max` to zero).
+pub(super) fn panned(
+    from: Point<Pixels>,
+    press: Point<Pixels>,
+    now: Point<Pixels>,
+    max: Point<Pixels>,
+) -> Point<Pixels> {
+    let clamp = |value: Pixels, limit: Pixels| value.min(px(0.)).max(-limit.max(px(0.)));
+    point(
+        clamp(from.x + (now.x - press.x), max.x),
+        clamp(from.y + (now.y - press.y), max.y),
+    )
+}
+
+pub(super) fn shell(
+    pane: Pane,
+    scroll: &UniformListScrollHandle,
+    pan: &ScrollHandle,
+    cx: &mut Context<SystemGraphView>,
+) -> AnyElement {
+    let p = current_palette(cx);
+    let Pane {
+        prefix,
+        drag,
+        sheet,
+        heading,
+        list,
+        stacked,
+        side,
+        viewport,
+        clear,
+        pick_wire,
+        hidden,
+        centred,
+    } = pane;
+    let measure = cx.weak_entity();
+    let (zoomer, zoom_pan) = (cx.weak_entity(), pan.clone());
+    let (press_drag, press_pan) = (drag.clone(), pan.clone());
+    let named = |suffix: &str| format!("{prefix}-{suffix}");
+    let (view, diagram, detail, resize, scrollbar) = (
+        named("view"),
+        named("diagram"),
+        named("detail"),
+        named("detail-resize"),
+        named("scrollbar"),
+    );
+    div()
+        .id(SharedString::from(view.clone()))
+        .debug_selector(move || view)
+        .w_full()
+        .min_w_0()
+        .min_h(sp(260.))
+        .flex_1()
+        .flex()
+        .when(stacked, |el| el.flex_col())
+        .border_t_1()
+        .border_b_1()
+        .border_color(p.border)
+        .overflow_hidden()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h(sp(if stacked { 230. } else { 160. }))
+                .relative()
+                .bg(p.well)
+                .child(
+                    div()
+                        .id(SharedString::from(diagram.clone()))
+                        .debug_selector(move || diagram)
+                        .size_full()
+                        .overflow_scroll()
+                        .track_scroll(pan)
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                            // A press on a label or an open control is its own
+                            // input; any other press may start a pan.
+                            if PAN_REFUSED.with(|refused| refused.replace(false)) {
+                                return;
+                            }
+                            super::finish_drill(view, cx);
+                            press_drag.set(Some(PanDrag {
+                                press: event.position,
+                                from: press_pan.offset(),
+                                panning: false,
+                            }));
+                        }))
+                        .on_click(cx.listener(move |this, event, _, cx| {
+                            if pick_wire(this, event, cx) { return; }
+                            if let Some(clear) = clear {
+                                clear(this, cx);
+                            }
+                        }))
+                        .map(|area| match centred {
+                            // The scroll range comes from this extent, so it
+                            // is sized explicitly: the picture where it is
+                            // larger than the area, the area where it is
+                            // smaller, with the picture in its middle.
+                            Some(picture) => {
+                                let unit = f32::from(sp(1.));
+                                let across = super::drill::span(f32::from(viewport.width), picture.size.0 * unit * picture.zoom, true);
+                                let down = super::drill::span(f32::from(viewport.height), picture.size.1 * unit * picture.zoom, true);
+                                area.child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .w(px(across.extent))
+                                        .h(px(down.extent))
+                                        .child(sheet.m_auto()),
+                                )
+                            }
+                            None => area.child(sheet),
+                        }),
+                )
+                // Above the scrolling picture, so it measures what is visible
+                // and takes a zooming wheel turn before the picture scrolls.
+                .child(
+                    canvas(
+                        move |bounds, window, cx| {
+                            if bounds.size != viewport {
+                                let (measured, handle) = (bounds.size, measure.clone());
+                                window.defer(cx, move |_, cx| {
+                                    handle
+                                        .update(cx, |view, cx| {
+                                            view.layer_canvas.matrix.viewport = measured;
+                                            cx.notify();
+                                        })
+                                        .log_err();
+                                });
+                            }
+                            window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                        },
+                        move |bounds, hitbox, window, _| {
+                            if drag.get().is_some_and(|pressed| pressed.panning) {
+                                window.set_window_cursor_style(CursorStyle::ClosedHand);
+                            }
+                            // The window sees the pointer also outside the picture,
+                            // so a drag keeps going until the button comes up.
+                            let (move_drag, move_pan) = (drag.clone(), zoom_pan.clone());
+                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+                                if phase != DispatchPhase::Capture {
+                                    return;
+                                }
+                                let Some(mut pressed) = move_drag.get() else {
+                                    return;
+                                };
+                                if event.pressed_button != Some(MouseButton::Left) {
+                                    move_drag.set(None);
+                                    return;
+                                }
+                                if !pressed.panning
+                                    && !is_pan(pressed.press, event.position, px(PAN_START))
+                                {
+                                    return;
+                                }
+                                pressed.panning = true;
+                                move_drag.set(Some(pressed));
+                                move_pan.set_offset(panned(
+                                    pressed.from,
+                                    pressed.press,
+                                    event.position,
+                                    move_pan.max_offset(),
+                                ));
+                                window.refresh();
+                            });
+                            let release = drag.clone();
+                            // Capture runs before the click handlers, so a release
+                            // that ends a drag neither selects nor clears.
+                            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Capture
+                                    || event.button != MouseButton::Left
+                                {
+                                    return;
+                                }
+                                if release.take().is_some_and(|pressed| pressed.panning) {
+                                    cx.stop_propagation();
+                                }
+                            });
+                            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                                if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
+                                    return;
+                                }
+                                if !event.modifiers.secondary(cx) {
+                                    // A plain scroll moves the picture itself: a
+                                    // motion in progress ends first, so its next
+                                    // frame does not take the scroll back.
+                                    zoomer.update(cx, |view, cx| super::finish_drill(view, cx)).log_err();
+                                    return;
+                                }
+                                let turned = f32::from(event.delta.pixel_delta(px(40.)).y) / 40.;
+                                if turned == 0. {
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                let pointer = event.position - bounds.origin;
+                                let pan = zoom_pan.clone();
+                                zoomer
+                                    .update(cx, |view, cx| {
+                                        super::finish_drill(view, cx);
+                                        let state = &mut view.layer_canvas.matrix;
+                                        let next = zoomed(state.shown_zoom, turned);
+                                        let scale = next / state.shown_zoom;
+                                        // The point under the pointer stays under it, also
+                                        // where a smaller picture is centred.
+                                        let unit = f32::from(sp(1.));
+                                        let area = bounds.size;
+                                        let inset = |zoom: f32| match centred {
+                                            Some(picture) => (
+                                                super::drill::span(f32::from(area.width), picture.size.0 * unit * zoom, true).inset,
+                                                super::drill::span(f32::from(area.height), picture.size.1 * unit * zoom, true).inset,
+                                            ),
+                                            None => (0., 0.),
+                                        };
+                                        let (before, after) = (inset(state.shown_zoom), inset(next));
+                                        let offset = pan.offset();
+                                        pan.set_offset(point(
+                                            px(super::drill::anchored(f32::from(pointer.x), f32::from(offset.x), scale, before.0, after.0)),
+                                            px(super::drill::anchored(f32::from(pointer.y), f32::from(offset.y), scale, before.1, after.1)),
+                                        ));
+                                        state.zoom = Some(next);
+                                        state.shown_zoom = next;
+                                        state.own_zoom = true;
+                                        cx.notify();
+                                    })
+                                    .log_err();
+                            });
+                        },
+                    )
+                    // Without an inset an absolute child keeps its place in
+                    // the flow, which is under the picture, not over it.
+                    .absolute()
+                    .inset_0(),
+                ),
+        )
+        .when(!hidden, |row| row.child(
+            div()
+                .id(SharedString::from(detail.clone()))
+                .debug_selector(move || detail)
+                .flex_none()
+                .relative()
+                .when(!stacked, |el| {
+                    el.w(side).border_l_1().child(
+                        Split::on(
+                            div()
+                                .id(SharedString::from(resize.clone()))
+                                .debug_selector(move || resize),
+                            Edge::Side,
+                            side,
+                        )
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(5.))
+                        .cursor_col_resize()
+                        .hover(|el| el.bg(p.accent_soft)),
+                    )
+                })
+                .when(stacked, |el| el.w_full().h(sp(190.)).border_t_1())
+                .border_color(p.border_faint)
+                .bg(p.surface)
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(heading)
+                .child(
+                    div().relative().min_h_0().flex_1().child(list).child(
+                        div().absolute().inset_0().child(
+                            Scrollbar::vertical(scroll)
+                                .id(SharedString::from(scrollbar))
+                                .scrollbar_show(ScrollbarShow::Scrolling),
+                        ),
+                    ),
+                ),
+        ))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::super::{model::Assembly, topology::Topology};
+    use super::{
+        CARD, Card, DOCK, Detail, Go, MOST_TIERS, Overview, Pick, Rect, SIGHT_MARGIN, Tone, ZOOM,
+        between, bounds_of, bundle_name, chain, clicked, excluded, grid, in_sight, place, sight,
+        zoomed,
+    };
+    use anyhow::Result;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn a_click_selects_alone_and_an_extending_click_adds_or_removes() {
+        let (first, second) = (Pick::Module(0), Pick::Link(2));
+        assert_eq!(clicked(Vec::new(), first, false), [first]);
+        assert_eq!(clicked(vec![first], first, false), []);
+        assert_eq!(clicked(vec![first, second], first, false), [first]);
+        assert_eq!(clicked(vec![first], second, true), [first, second]);
+        assert_eq!(clicked(vec![first, second], first, true), [second]);
+    }
+
+    #[test]
+    fn only_a_net_strung_through_its_modules_in_one_line_is_drawn_as_wire() {
+        // A wire through a backplane.
+        assert!(chain(&[0, 1, 2], &[[0, 1], [1, 2]]));
+        assert!(chain(&[0, 3, 5, 7], &[[0, 5], [3, 5], [3, 7]]));
+        // A rail fanned out from one module, a loop, and a net joined only at
+        // the layer's own contact all stay chips.
+        assert!(!chain(&[0, 1, 2, 3], &[[0, 1], [0, 2], [0, 3]]));
+        assert!(!chain(&[0, 1, 2], &[[0, 1], [0, 2], [1, 2]]));
+        assert!(!chain(&[0, 1, 2], &[]));
+        assert!(!chain(&[0, 1, 2, 3, 4], &[[0, 1], [2, 3], [2, 4], [3, 4]]));
+    }
+
+    #[test]
+    fn zoom_steps_by_the_wheel_and_stays_in_range() {
+        assert!(zoomed(1., 1.) > 1.);
+        assert!(zoomed(1., -1.) < 1.);
+        assert_eq!(zoomed(ZOOM.1, 5.), ZOOM.1);
+        assert_eq!(zoomed(ZOOM.0, -5.), ZOOM.0);
+    }
+
+    #[test]
+    fn link_names_need_a_whole_shared_token() {
+        for (names, expected) in [
+            (vec!["UART1_TX", "UART1_DE"], Some("UART1")),
+            (vec!["DMX_OUT+", "DMX_OUT-", "DMX_OUT_COM"], Some("DMX_OUT")),
+            (vec!["SPI1_MISO", "SPI1_MOSI"], Some("SPI1")),
+            (vec!["I2C1_SCL", "I2C1_SDA"], Some("I2C1")),
+            (vec!["+5V_A", "+5V_B"], Some("+5V")),
+            (vec!["RESET"], Some("RESET")),
+            (vec!["SDA", "SCL"], Some("SDA, SCL")),
+            (vec!["TX", "RX"], Some("TX, RX")),
+            (vec!["UART1_TX", "UART10_TX"], Some("UART1, UART10")),
+            (
+                vec!["BUS_D0", "BUS_D1", "SPI1_SCK", "SPI1_CS", "BUS_D2", "IRQ"],
+                Some("BUS, SPI1 +1"),
+            ),
+            (vec![], None),
+        ] {
+            assert_eq!(bundle_name(&names).as_deref(), expected, "{names:?}");
+        }
+    }
+
+    #[test]
+    fn modules_read_along_their_longest_chain_and_unlinked_ones_sit_below() {
+        let (slots, columns, rows) = place(6, &[[0, 1], [0, 2], [0, 3]]);
+        assert_eq!(columns, 3);
+        assert_eq!(slots[1], (0, 0.5));
+        assert_eq!(slots[0], (1, 0.5));
+        assert_eq!((slots[2], slots[3]), ((2, 0.), (2, 1.)));
+        assert_eq!((slots[4], slots[5]), ((0, 2.), (1, 2.)));
+        assert_eq!(rows, 3.);
+        let (ring, columns, _) = place(3, &[[0, 1], [1, 2], [2, 0]]);
+        assert_eq!(columns, 2);
+        assert_eq!(ring.iter().filter(|(column, _)| *column == 1).count(), 2);
+        assert_eq!(place(0, &[]).1, 0);
+    }
+
+    fn scene(id: &str, ids: &[&str]) -> Value {
+        let contacts: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"id":id,"label":id,"signal":id,"at":[0,0,0]}))
+            .collect();
+        json!({"id":id,"name":id,"parts":[],"links":[],"contacts":contacts})
+    }
+
+    fn wire(from: (&str, &str), to: (&str, &str)) -> Value {
+        json!([{"instance":from.0,"contact":from.1},{"instance":to.0,"contact":to.1}])
+    }
+
+    fn gateway(extra: Vec<Value>) -> Result<Assembly> {
+        let mut connections = vec![
+            wire(("cm", "SER_TX"), ("ot", "SER_TX")),
+            wire(("cm", "SER_RX"), ("ot", "SER_RX")),
+            wire(("ot", "OPT_RX"), ("rack", "FIBER_RX")),
+            wire(("ot", "OPT_TX"), ("rack", "FIBER_TX")),
+            wire(("board", "+5V_LOGIC"), ("cm", "VCC")),
+            wire(("board", "GND_LOGIC"), ("cm", "GND")),
+            wire(("board", "GND_LOGIC"), ("ot", "GND")),
+            wire(("board", "TP_BOOT"), ("cm", "BOOT")),
+        ];
+        for (card, bus, universe) in [("x1", "UART1", "A"), ("x2", "UART2", "B")] {
+            for pin in ["TX", "DE"] {
+                connections.push(wire(
+                    ("cm", &format!("{bus}_{pin}")),
+                    (card, &format!("UART_{pin}")),
+                ));
+            }
+            for pin in ["DMX_OUT+", "DMX_OUT-", "DMX_OUT_COM"] {
+                connections.push(wire((card, pin), ("rack", &format!("{universe}:{pin}"))));
+            }
+            connections.push(wire(("board", "+5V_LOGIC"), (card, "VCC")));
+            connections.push(wire(("board", "GND_LOGIC"), (card, "GND")));
+        }
+        connections.extend(extra);
+        let rack = [
+            "FIBER_RX",
+            "FIBER_TX",
+            "UPLINK",
+            "SERVICE",
+            "A:DMX_OUT+",
+            "A:DMX_OUT-",
+            "A:DMX_OUT_COM",
+            "B:DMX_OUT+",
+            "B:DMX_OUT-",
+            "B:DMX_OUT_COM",
+        ];
+        let board = [
+            "+5V_LOGIC",
+            "GND_LOGIC",
+            "TP_BOOT",
+            "J10_1",
+            "J10_2",
+            "SER_TX_TP",
+            "SER_TX_J",
+            "+5V_TP",
+            "J_UP",
+        ];
+        let compute = [
+            "SER_TX", "SER_RX", "UART1_TX", "UART1_DE", "UART2_TX", "UART2_DE", "VCC", "GND",
+            "BOOT", "SPARE",
+        ];
+        let output = [
+            "UART_TX",
+            "UART_DE",
+            "DMX_OUT+",
+            "DMX_OUT-",
+            "DMX_OUT_COM",
+            "VCC",
+            "GND",
+        ];
+        Assembly::parse(&serde_json::to_vec(&json!({
+            "schema":"bkpt.system-assembly.v1","name":"Gateway","basis":"test","root":"rack",
+            "instances":[{"id":"rack","definition":"rack"},{"id":"board","definition":"board","parent":"rack"},
+                {"id":"cm","definition":"cm","parent":"board"},{"id":"ot","definition":"ot","parent":"board"},
+                {"id":"x1","definition":"card","parent":"board"},{"id":"x2","definition":"card","parent":"board"}],
+            "scenes":[scene("rack", &rack), scene("board", &board), scene("cm", &compute),
+                scene("ot", &["SER_TX","SER_RX","OPT_RX","OPT_TX","GND","SPARE"]), scene("card", &output)],
+            "connections":connections
+        }))?)
+    }
+
+    fn leaf(assembly: &Assembly, layer: &str, parent: &str) -> Result<(Card, Overview)> {
+        let topology = Topology::new(assembly);
+        let card = Card::from_assembly(assembly, layer, &topology)
+            .ok_or_else(|| anyhow::anyhow!("Missing {layer}"))?;
+        let overview = Overview::leaf(
+            &card,
+            assembly,
+            &topology,
+            parent,
+            Some(excluded(assembly, &topology, layer)),
+        );
+        Ok((card, overview))
+    }
+
+    #[test]
+    fn a_module_with_nothing_inside_groups_its_points_by_where_they_go() -> Result<()> {
+        let assembly = gateway(vec![
+            wire(("board", "J_UP"), ("cm", "SPARE")),
+            wire(("board", "J_UP"), ("rack", "UPLINK")),
+            wire(("ot", "SER_TX"), ("rack", "SERVICE")),
+        ])?;
+        let (card, overview) = leaf(&assembly, "cm", "board")?;
+        let reaches = &overview
+            .leaf
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Not a leaf view"))?
+            .reaches;
+        let seen: Vec<_> = reaches
+            .iter()
+            .map(|reach| {
+                (
+                    reach.title.as_ref(),
+                    reach.id.as_ref(),
+                    reach.bundle.label(),
+                    reach.beyond,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("ot", "ot", "SER · 2".to_owned(), false),
+                ("x1 · card", "x1", "UART1 · 2".to_owned(), false),
+                ("x2 · card", "x2", "UART2 · 2".to_owned(), false),
+                ("board", "board", "BOOT · 1".to_owned(), false),
+                ("Outside board", "board", "SPARE · 1".to_owned(), true),
+            ]
+        );
+        // The far end named beside each point is the peer's own contact.
+        assert_eq!(
+            reaches[1]
+                .far
+                .iter()
+                .map(|label| label.as_ref())
+                .collect::<Vec<_>>(),
+            ["UART_TX", "UART_DE"]
+        );
+        assert_eq!(reaches[3].far[0].as_ref(), "TP_BOOT");
+        let nets: Vec<_> = overview
+            .nets
+            .iter()
+            .map(|net| (net.name.as_ref(), net.span))
+            .collect();
+        assert_eq!(nets, [("VCC", 3), ("GND", 4)]);
+        assert!(overview.unwired.is_empty());
+        // The serial wire also reaches the rack, two layers up.
+        assert_eq!(overview.outside, [contact(&card, "SER_TX")?]);
+
+        assert_eq!(
+            overview.pick_of(contact(&card, "UART2_TX")?),
+            Some(Pick::Module(2))
+        );
+        assert_eq!(overview.pick_of(contact(&card, "GND")?), Some(Pick::Net(1)));
+        let plan = &overview.plan;
+        assert_eq!((plan.blocks.len(), plan.chips.len()), (5, 5));
+        assert!(plan.blocks[0].rect.x < plan.blocks[1].rect.x);
+        assert!(plan.traces[4].dashed && !plan.traces[0].dashed);
+        assert_labels_clear(&overview);
+        assert_lines_clear(&overview);
+
+        let detail = Detail::new(&card, &overview, &[Pick::Module(0)]);
+        assert_eq!(
+            (detail.title.as_ref(), detail.jump, detail.open),
+            ("ot", Some(0), None)
+        );
+        let row = detail
+            .row_of(contact(&card, "SER_RX")?)
+            .ok_or_else(|| anyhow::anyhow!("Missing point row"))?;
+        assert_eq!(detail.rows[row].note.as_ref(), "SER_RX");
+        let summary = Detail::new(&card, &overview, &[]);
+        assert_eq!(summary.sub.as_ref(), "Leaf · inside board");
+        Ok(())
+    }
+
+    fn overview(assembly: &Assembly, layer: &str) -> Result<(Card, Overview)> {
+        let topology = Topology::new(assembly);
+        let card = Card::from_assembly(assembly, layer, &topology)
+            .ok_or_else(|| anyhow::anyhow!("Missing {layer}"))?;
+        let overview = Overview::new(&card, &topology, Some(excluded(assembly, &topology, layer)), 1.6);
+        Ok((card, overview))
+    }
+
+    fn module(card: &Card, id: &str) -> Result<usize> {
+        card.children
+            .iter()
+            .position(|child| child.id == id)
+            .ok_or_else(|| anyhow::anyhow!("Missing module {id}"))
+    }
+
+    fn contact(card: &Card, name: &str) -> Result<usize> {
+        card.contacts
+            .iter()
+            .position(|entry| entry.signal == name)
+            .ok_or_else(|| anyhow::anyhow!("Missing contact {name}"))
+    }
+
+    fn labels(overview: &Overview) -> Vec<([usize; 2], String)> {
+        overview
+            .links
+            .iter()
+            .map(|link| (link.ends, link.bundle.label()))
+            .collect()
+    }
+
+    fn assert_labels_clear(overview: &Overview) {
+        let plan = &overview.plan;
+        for (index, chip) in plan.chips.iter().enumerate() {
+            for other in &plan.chips[index + 1..] {
+                assert!(
+                    !chip.rect.overlaps(&other.rect, 0.),
+                    "{} covers {}",
+                    chip.label,
+                    other.label
+                );
+            }
+            for block in &plan.blocks {
+                assert!(
+                    !chip.rect.overlaps(&block.rect, 0.),
+                    "{} covers {}",
+                    chip.label,
+                    block.title
+                );
+            }
+        }
+    }
+
+    /// A module's box as the tiers laid it out: its card and the docks under it.
+    fn laid(overview: &Overview, module: usize) -> Rect {
+        let docks = overview.exits.iter().filter(|exit| exit.module == module).count();
+        let rect = overview.plan.blocks[module].rect;
+        Rect {
+            h: rect.h + docks as f32 * (4. + DOCK),
+            ..rect
+        }
+    }
+
+    /// On the top or bottom edge of `rect`, or on a side edge, inside its corners.
+    fn on_edge((x, y): (f32, f32), rect: Rect) -> bool {
+        let at = |first: f32, second: f32| (first - second).abs() < 0.01;
+        let across = x > rect.x && x < rect.right() && (at(y, rect.y) || at(y, rect.y + rect.h));
+        let beside = y > rect.y && y < rect.y + rect.h && (at(x, rect.x) || at(x, rect.right()));
+        across || beside
+    }
+
+    /// No line runs through a module or along another link's line.
+    fn assert_lines_clear(overview: &Overview) {
+        let plan = &overview.plan;
+        let segments: Vec<(usize, (f32, f32), (f32, f32))> = plan
+            .traces
+            .iter()
+            .enumerate()
+            .flat_map(|(trace, line)| {
+                line.points
+                    .windows(2)
+                    .map(move |pair| (trace, pair[0], pair[1]))
+            })
+            .collect();
+        for (_, from, to) in &segments {
+            let (left, right) = (from.0.min(to.0), from.0.max(to.0));
+            let (top, bottom) = (from.1.min(to.1), from.1.max(to.1));
+            for block in &plan.blocks {
+                let rect = block.rect;
+                assert!(
+                    !(left < rect.right() - 0.5
+                        && right > rect.x + 0.5
+                        && top < rect.y + rect.h - 0.5
+                        && bottom > rect.y + 0.5),
+                    "a line runs through {}",
+                    block.title
+                );
+            }
+        }
+        let shared = |first: (f32, f32), second: (f32, f32)| {
+            first.0.max(first.1).min(second.0.max(second.1))
+                - first.0.min(first.1).max(second.0.min(second.1))
+        };
+        for (index, (trace, from, to)) in segments.iter().enumerate() {
+            for (other, start, end) in &segments[index + 1..] {
+                if trace == other {
+                    continue;
+                }
+                let level = (from.1 - to.1).abs() < 0.5
+                    && (start.1 - end.1).abs() < 0.5
+                    && (from.1 - start.1).abs() < 0.5;
+                let upright = (from.0 - to.0).abs() < 0.5
+                    && (start.0 - end.0).abs() < 0.5
+                    && (from.0 - start.0).abs() < 0.5;
+                let along = if level {
+                    shared((from.0, to.0), (start.0, end.0))
+                } else if upright {
+                    shared((from.1, to.1), (start.1, end.1))
+                } else {
+                    0.
+                };
+                assert!(along <= 1., "two links share a line for {along} px");
+            }
+        }
+    }
+
+    #[test]
+    fn a_layer_reads_as_links_shared_nets_and_exits_taken_from_recorded_wires() -> Result<()> {
+        let assembly = gateway(Vec::new())?;
+        let (card, overview) = overview(&assembly, "board")?;
+        let (cm, ot, x1, x2) = (
+            module(&card, "cm")?,
+            module(&card, "ot")?,
+            module(&card, "x1")?,
+            module(&card, "x2")?,
+        );
+        assert_eq!(
+            labels(&overview),
+            [
+                ([cm, ot], "SER · 2".to_owned()),
+                ([cm, x1], "UART1 · 2".to_owned()),
+                ([cm, x2], "UART2 · 2".to_owned()),
+            ]
+        );
+        let nets: Vec<_> = overview
+            .nets
+            .iter()
+            .map(|net| (net.name.as_ref(), net.members.clone()))
+            .collect();
+        assert_eq!(
+            nets,
+            [
+                ("+5V_LOGIC", vec![cm, x1, x2]),
+                ("GND_LOGIC", vec![cm, ot, x1, x2])
+            ]
+        );
+        // Both output cards carry the same pin names. Equal labels must not
+        // merge the two universes or link the cards to each other.
+        let exits: Vec<_> = overview
+            .exits
+            .iter()
+            .map(|exit| (exit.module, exit.bundle.label()))
+            .collect();
+        assert_eq!(
+            exits,
+            [
+                (ot, "OPT · 2".to_owned()),
+                (x1, "DMX_OUT · 3".to_owned()),
+                (x2, "DMX_OUT · 3".to_owned()),
+            ]
+        );
+        let title = |wire: &usize| card.contacts[*wire].title.as_str();
+        assert_eq!(
+            overview.unwired.iter().map(title).collect::<Vec<_>>(),
+            ["J10_1", "J10_2", "SER_TX_TP", "SER_TX_J", "+5V_TP", "J_UP"]
+        );
+        assert_eq!(
+            overview
+                .local
+                .iter()
+                .map(|(owner, wire)| (*owner, title(wire)))
+                .collect::<Vec<_>>(),
+            [(cm, "TP_BOOT")]
+        );
+        assert_eq!(overview.excluded, Some(0));
+        assert!(overview.outside.is_empty() && overview.same.is_empty());
+
+        for (name, expected) in [
+            ("UART1_DE", Pick::Link(1)),
+            ("GND_LOGIC", Pick::Net(1)),
+            ("OPT_TX", Pick::Exit(ot)),
+            ("TP_BOOT", Pick::Module(cm)),
+            ("J10_2", Pick::Points { wired: false }),
+        ] {
+            assert_eq!(
+                overview.pick_of(contact(&card, name)?),
+                Some(expected),
+                "{name}"
+            );
+        }
+
+        let plan = &overview.plan;
+        assert!(
+            plan.blocks[ot].rect.y < plan.blocks[cm].rect.y
+                && plan.blocks[cm].rect.y < plan.blocks[x1].rect.y
+        );
+        assert_eq!(plan.blocks[x1].rect.y, plan.blocks[x2].rect.y);
+        for trace in plan.traces.iter().filter(|trace| !trace.dashed) {
+            let Pick::Link(link) = trace.pick else {
+                anyhow::bail!("Solid traces are links");
+            };
+            let ends = overview.links[link].ends;
+            for (x, y) in [trace.points[0], trace.points[trace.points.len() - 1]] {
+                assert!(
+                    ends.iter().any(|end| on_edge((x, y), laid(&overview, *end))),
+                    "a link must end on the edge of one of its modules"
+                );
+            }
+        }
+        assert_labels_clear(&overview);
+        assert_lines_clear(&overview);
+
+        for (selection, item, expected) in [
+            (Some(Pick::Link(1)), Pick::Module(cm), Tone::Related),
+            (Some(Pick::Link(1)), Pick::Module(ot), Tone::Dim),
+            (Some(Pick::Link(1)), Pick::Link(1), Tone::Selected),
+            (
+                Some(Pick::Points { wired: false }),
+                Pick::Module(cm),
+                Tone::Idle,
+            ),
+            (None, Pick::Net(0), Tone::Idle),
+        ] {
+            let picks: Vec<Pick> = selection.into_iter().collect();
+            assert_eq!(overview.tone(&picks, item), expected);
+        }
+        // Two picks light up what either of them joins.
+        let both = [Pick::Link(1), Pick::Module(ot)];
+        assert_eq!(overview.tone(&both, Pick::Module(ot)), Tone::Selected);
+        assert_eq!(overview.tone(&both, Pick::Module(cm)), Tone::Related);
+        let several = Detail::new(&card, &overview, &both);
+        assert_eq!(several.title.as_ref(), "2 selected");
+        assert_eq!(
+            several
+                .rows
+                .iter()
+                .filter(|row| matches!(row.go, Some(Go::Pick(_))))
+                .count(),
+            2
+        );
+
+        let detail = Detail::new(&card, &overview, &[Pick::Module(cm)]);
+        assert_eq!(detail.open, Some(cm));
+        let heads: Vec<&str> = detail
+            .rows
+            .iter()
+            .filter(|row| row.head)
+            .map(|row| row.name.as_ref())
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                "To ot",
+                "To x1 · card",
+                "To x2 · card",
+                "Shared nets",
+                "Points on this layer wired only here"
+            ]
+        );
+        assert!(detail.row_of(contact(&card, "UART2_TX")?).is_some());
+        assert!(detail.row_of(contact(&card, "OPT_TX")?).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn connections_awaiting_review_stay_out_of_the_picture_and_are_counted() -> Result<()> {
+        let spare = |provenance: Option<Value>| {
+            let ends =
+                json!([{"instance":"cm","contact":"SPARE"},{"instance":"ot","contact":"SPARE"}]);
+            match provenance {
+                Some(provenance) => json!({"endpoints":ends,"provenance":provenance}),
+                None => ends,
+            }
+        };
+        let (card, admitted) = overview(&gateway(vec![spare(None)])?, "board")?;
+        let between = [module(&card, "cm")?, module(&card, "ot")?];
+        let wires = |overview: &Overview| {
+            overview
+                .links
+                .iter()
+                .find(|link| link.ends == between)
+                .map(|link| link.bundle.wires.len())
+        };
+        assert_eq!((wires(&admitted), admitted.excluded), (Some(3), Some(0)));
+        let (_, pending) = overview(
+            &gateway(vec![spare(Some(json!({"review":"proposed"})))])?,
+            "board",
+        )?;
+        assert_eq!((wires(&pending), pending.excluded), (Some(2), Some(1)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_wire_that_also_leaves_the_layer_says_so() -> Result<()> {
+        let assembly = gateway(vec![
+            wire(("board", "J_UP"), ("cm", "SPARE")),
+            wire(("board", "J_UP"), ("rack", "UPLINK")),
+            wire(("ot", "SER_TX"), ("rack", "SERVICE")),
+        ])?;
+        let (card, overview) = overview(&assembly, "board")?;
+        let (cm, ot) = (module(&card, "cm")?, module(&card, "ot")?);
+        // The module reaches the outside through this layer's own connector.
+        let through = contact(&card, "J_UP")?;
+        assert_eq!(overview.pick_of(through), Some(Pick::Exit(cm)));
+        assert!(overview.local.iter().all(|(_, wire)| *wire != through));
+        // A link between two modules that also continues outside stays a link
+        // and is marked, in the picture and in the list.
+        let serial = contact(&card, "SER_TX")?;
+        assert_eq!(overview.pick_of(serial), Some(Pick::Link(0)));
+        assert_eq!(overview.outside, [serial]);
+        let chip = overview
+            .plan
+            .chips
+            .iter()
+            .find(|chip| chip.pick == Pick::Link(0))
+            .ok_or_else(|| anyhow::anyhow!("Missing link label"))?;
+        assert!(chip.leaves && chip.tip.contains("1 of 2 also continue outside"));
+        let detail = Detail::new(&card, &overview, &[Pick::Link(0)]);
+        let row = detail
+            .row_of(serial)
+            .ok_or_else(|| anyhow::anyhow!("Missing wire row"))?;
+        assert_eq!(detail.rows[row].note.as_ref(), "continues outside");
+        assert_eq!(labels(&overview)[0], ([cm, ot], "SER · 2".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn two_contacts_of_one_conductor_are_drawn_and_counted_once() -> Result<()> {
+        let assembly = gateway(vec![
+            wire(("board", "SER_TX_TP"), ("cm", "SER_TX")),
+            wire(("board", "SER_TX_J"), ("cm", "SER_TX")),
+            wire(("board", "+5V_TP"), ("cm", "VCC")),
+        ])?;
+        let (card, overview) = overview(&assembly, "board")?;
+        assert_eq!(labels(&overview)[0].1, "SER · 2");
+        assert_eq!(overview.nets.len(), 2);
+        let (first, second, rail) = (
+            contact(&card, "SER_TX_TP")?,
+            contact(&card, "SER_TX_J")?,
+            contact(&card, "+5V_TP")?,
+        );
+        assert_eq!(
+            overview.same,
+            [(second, first), (rail, contact(&card, "+5V_LOGIC")?)]
+        );
+        assert_eq!(overview.pick_of(second), Some(Pick::Link(0)));
+        assert_eq!(overview.pick_of(rail), Some(Pick::Net(0)));
+        let detail = Detail::new(&card, &overview, &[Pick::Link(0)]);
+        let row = detail
+            .row_of(second)
+            .ok_or_else(|| anyhow::anyhow!("Missing second contact"))?;
+        assert_eq!(detail.rows[row].note.as_ref(), "same conductor");
+        Ok(())
+    }
+
+    #[test]
+    fn nets_on_the_same_modules_share_one_chip() -> Result<()> {
+        // Two nets that each branch at one of the board's own points to the
+        // same three modules. They are listed apart and drawn as one chip.
+        let assembly = gateway(vec![
+            wire(("board", "J10_1"), ("ot", "SPARE")),
+            wire(("board", "J10_1"), ("x1", "UART_TX")),
+            wire(("board", "J10_2"), ("ot", "OPT_RX")),
+            wire(("board", "J10_2"), ("x1", "UART_DE")),
+        ])?;
+        let (card, overview) = overview(&assembly, "board")?;
+        assert_eq!(overview.nets.len(), 3);
+        let branched = &overview.nets[2];
+        assert_eq!(Overview::net_label(branched), "J10 · 2 nets · 3 modules");
+        for name in ["J10_1", "J10_2"] {
+            assert_eq!(
+                overview.pick_of(contact(&card, name)?),
+                Some(Pick::Net(2)),
+                "{name}"
+            );
+        }
+        assert!(overview.through.is_empty());
+        // One of the two also reaches the rack.
+        assert_eq!(overview.outside, [contact(&card, "J10_2")?]);
+        let detail = Detail::new(&card, &overview, &[Pick::Net(2)]);
+        assert_eq!(
+            detail.sub.as_ref(),
+            "2 nets on the same 3 modules, drawn once"
+        );
+        assert!(detail.row_of(contact(&card, "J10_1")?).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_wire_through_a_module_is_drawn_as_each_recorded_stretch() -> Result<()> {
+        // The two UART wires run on from the compute module to the optical
+        // one. Nothing records a wire between the optical module and the card.
+        let assembly = gateway(vec![
+            wire(("ot", "SPARE"), ("cm", "UART1_TX")),
+            wire(("ot", "OPT_RX"), ("cm", "UART1_DE")),
+        ])?;
+        let (card, overview) = overview(&assembly, "board")?;
+        let (cm, ot, x1) = (
+            module(&card, "cm")?,
+            module(&card, "ot")?,
+            module(&card, "x1")?,
+        );
+        let (tx, de) = (contact(&card, "UART1_TX")?, contact(&card, "UART1_DE")?);
+        assert_eq!(overview.nets.len(), 2, "only the two rails stay chips");
+        assert_eq!(overview.through, [tx.min(de), tx.max(de)]);
+        let link = |first: usize, second: usize| {
+            overview
+                .links
+                .iter()
+                .position(|link| link.ends == [first.min(second), first.max(second)])
+        };
+        assert!(link(ot, x1).is_none());
+        for ends in [(cm, ot), (cm, x1)] {
+            let index = link(ends.0, ends.1).ok_or_else(|| anyhow::anyhow!("no link {ends:?}"))?;
+            for wire in [tx, de] {
+                assert!(overview.links[index].bundle.wires.contains(&wire));
+            }
+        }
+        assert_eq!(overview.outside, [de]);
+        let index = link(cm, ot).ok_or_else(|| anyhow::anyhow!("no link"))?;
+        let detail = Detail::new(&card, &overview, &[Pick::Link(index)]);
+        let note = |wire: usize| {
+            detail
+                .row_of(wire)
+                .and_then(|row| detail.rows.get(row))
+                .map(|row| row.note.to_string())
+        };
+        assert_eq!(note(tx).as_deref(), Some("runs on through other modules"));
+        assert_eq!(
+            note(de).as_deref(),
+            Some("runs on through other modules and outside")
+        );
+        assert_labels_clear(&overview);
+        assert_lines_clear(&overview);
+        Ok(())
+    }
+
+    #[test]
+    fn controller_free_layers_show_direct_module_wiring_without_promoting_component_pins() -> Result<()> {
+        let mut instances = vec![json!({"id":"room","definition":"empty"})];
+        for id in ["a", "b", "c", "spare"] {
+            instances.push(json!({"id":id,"definition":"empty","parent":"room"}));
+            instances.push(json!({"id":format!("{id}-port"),"definition":"port","parent":id}));
+        }
+        let end = |id: &str| json!({"instance":id,"contact":"BUS"});
+        let assembly = Assembly::parse(&serde_json::to_vec(&json!({
+            "schema":"bkpt.system-assembly.v1","name":"Patch panels","basis":"test","root":"room",
+            "instances":instances,
+            "scenes":[{"id":"empty","name":"Shell","contacts":[],"parts":[],"links":[]},
+                {"id":"port","name":"Patch connector","parts":[],"links":[],"contacts":[
+                    {"id":"BUS","label":"BUS","at":[0,0,0],"signal":"BUS"}]}],
+            "connections":[[end("a-port"),end("b-port")],[end("b-port"),end("c-port")]]
+        }))?)?;
+        let (room, drawn) = overview(&assembly, "room")?;
+        assert_eq!(room.children.len(), 4);
+        assert_eq!(room.contacts.len(), 1, "the bus is listed once, not once per port");
+        let joined: Vec<[&str; 2]> = drawn
+            .links
+            .iter()
+            .map(|link| [room.children[link.ends[0]].id.as_str(), room.children[link.ends[1]].id.as_str()])
+            .collect();
+        assert_eq!(joined, [["a", "b"], ["b", "c"]]);
+        assert!(drawn.wired.is_empty() && drawn.unwired.is_empty(), "a port pin is not the room's own point");
+        let (_, inside) = overview(&assembly, "a")?;
+        assert_eq!(inside.exits.len(), 1, "inside a, the port's bus leaves the layer");
+        assert!(inside.links.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn service_contacts_preserve_nested_modules_and_flat_board_pin_defaults() -> Result<()> {
+        let scene = |id: &str| {
+            json!({"id":id,"name":id,"parts":[],"links":[],"contacts":[
+            {"id":"SERVICE", "label":"Test port","signal":"SERVICE","at":[0,0,0]}]})
+        };
+        let end = |id: &str| json!({"instance":id,"contact":"SERVICE"});
+        let assembly = Assembly::parse(&serde_json::to_vec(&json!({
+            "schema":"bkpt.system-assembly.v1","name":"Service enclosure","basis":"test","root":"site",
+            "instances":[{"id":"site","definition":"site"},{"id":"cab","definition":"cab","parent":"site"},
+                {"id":"board","definition":"board","parent":"cab"},{"id":"jack","definition":"jack","parent":"board"}],
+            "scenes":[scene("site"),scene("cab"),scene("board"),scene("jack")],
+            "connections":[[end("cab"),end("jack")],[end("jack"),end("site")]]
+        }))?)?;
+        // The cabinet keeps its board as a module: the service wire runs
+        // through it to the cabinet's own port and on outside the layer.
+        let (cab, drawn) = overview(&assembly, "cab")?;
+        assert_eq!(cab.children.iter().map(|child| child.id.as_str()).collect::<Vec<_>>(), ["board"]);
+        assert_eq!(drawn.wired, [contact(&cab, "SERVICE")?], "this layer's interface");
+        assert_eq!(drawn.exits.iter().map(|exit| exit.module).collect::<Vec<_>>(), [0], "outside this layer");
+        // The board's own pin is unwired; the jack inside carries the wire out.
+        let (board, flat) = overview(&assembly, "board")?;
+        assert_eq!(board.children.len(), 1);
+        assert_eq!(flat.unwired, [contact(&board, "SERVICE")?]);
+        assert_eq!(flat.exits.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_large_layer_fills_a_grid_shaped_like_its_area_with_chain_neighbours_side_by_side() {
+        let chained: Vec<[usize; 2]> = (1..100).map(|index| [index - 1, index]).collect();
+        let (cells, columns, rows) = grid(100, &chained, 1.6);
+        assert!(columns * rows >= 100 && columns * (rows - 1) < 100);
+        let mut taken = cells.clone();
+        taken.sort();
+        taken.dedup();
+        assert_eq!(taken.len(), 100, "one module per cell");
+        for [first, second] in &chained {
+            let (a, b) = (cells[*first], cells[*second]);
+            assert_eq!(a.0.abs_diff(b.0) + a.1.abs_diff(b.1), 1, "{first} beside {second}");
+        }
+        assert!(grid(100, &chained, 3.).1 > columns && columns > grid(100, &chained, 0.5).1);
+        // A module wired to every other sits in the middle.
+        let star: Vec<[usize; 2]> = (1..100).map(|index| [0, index]).collect();
+        let (cells, columns, rows) = grid(100, &star, 1.6);
+        assert_eq!(cells[0].1, rows / 2);
+        assert!(cells[0].0.abs_diff(columns / 2) <= 1);
+    }
+
+    fn chained(modules: usize) -> Result<Assembly> {
+        let mut instances = vec![json!({"id":"top","definition":"top"})];
+        let mut connections = Vec::new();
+        for index in 0..modules {
+            instances.push(json!({"id":format!("m{index}"),"definition":"node","parent":"top"}));
+            if index > 0 {
+                connections.push(wire(
+                    (&format!("m{}", index - 1), "B"),
+                    (&format!("m{index}"), "A"),
+                ));
+            }
+        }
+        Assembly::parse(&serde_json::to_vec(&json!({
+            "schema":"bkpt.system-assembly.v1","name":"Chain","basis":"test","root":"top",
+            "instances":instances,
+            "scenes":[scene("top", &[]), scene("node", &["A", "B"])],
+            "connections":connections
+        }))?)
+    }
+
+    #[test]
+    fn a_layer_above_the_dense_size_is_a_grid_that_follows_the_area() -> Result<()> {
+        let (_, small) = overview(&chained(MOST_TIERS)?, "top")?;
+        assert!(small.aspect.is_none() && small.suits(0.2));
+        let (card, large) = overview(&chained(MOST_TIERS + 1)?, "top")?;
+        assert_eq!(large.aspect, Some(1.6));
+        assert!(large.suits(1.8) && !large.suits(1.), "a clear change of shape lays it out again");
+        let (width, height) = large.size();
+        assert!((width / height / 1.6 - 1.).abs() < 0.5, "{width} x {height}");
+        assert_eq!(large.plan.blocks.len(), card.children.len());
+        assert_eq!(large.plan.traces.len(), large.links.len());
+        assert_eq!(large.plan.chips.len(), large.links.len());
+        assert_lines_clear(&large);
+        Ok(())
+    }
+
+    /// Three modules: a wire between a and c, and one-way flows a to b
+    /// (reaching b's worker through b's boundary), b to a, and c to a.
+    fn flowing() -> Result<Assembly> {
+        let flow = |relation: &str, owner: &str, from: (&str, &str), to: (&str, &str)| {
+            json!({"endpoints": [{"instance": from.0, "contact": from.1}, {"instance": to.0, "contact": to.1}],
+                "provenance": {"directed": true, "kind": "functional_transfer", "occurrence": owner, "relation": relation}})
+        };
+        let point = |id: &str, label: &str| json!({"id": id, "label": label, "signal": "", "at": [0, 0, 0], "kind": "net"});
+        let scene = |id: &str, contacts: Vec<Value>| json!({"id": id, "name": id, "parts": [], "links": [], "contacts": contacts});
+        Ok(Assembly::parse(&serde_json::to_vec(&json!({
+            "schema": "bkpt.system-assembly.v1", "name": "Flows", "basis": "test", "root": "top",
+            "instances": [{"id": "top", "definition": "top"},
+                {"id": "a", "definition": "a", "parent": "top"},
+                {"id": "b", "definition": "b", "parent": "top"},
+                {"id": "c", "definition": "c", "parent": "top"},
+                {"id": "b/worker", "definition": "worker", "parent": "b"}],
+            "scenes": [scene("top", vec![]),
+                scene("a", vec![point("W", "W"), point("f1-out", "bytes"), point("f2-in", "acks"), point("f3-in", "clock")]),
+                scene("b", vec![point("f1-in", "bytes"), point("f2-out", "acks")]),
+                scene("c", vec![point("W", "W"), point("f3-out", "clock")]),
+                scene("worker", vec![point("f1-in", "bytes")])],
+            "connections": [
+                [{"instance": "a", "contact": "W"}, {"instance": "c", "contact": "W"}],
+                flow("f1", "top", ("a", "f1-out"), ("b", "f1-in")),
+                flow("f1-worker", "b", ("b", "f1-in"), ("b/worker", "f1-in")),
+                flow("f2", "top", ("b", "f2-out"), ("a", "f2-in")),
+                flow("f3", "top", ("c", "f3-out"), ("a", "f3-in"))
+            ]
+        }))?)?)
+    }
+
+    #[test]
+    fn a_previewed_source_flow_keeps_its_badge_and_never_connects_an_electrical_net() -> Result<()> {
+        let mut projection = serde_json::to_value(flowing()?)?;
+        for connection in projection["connections"].as_array_mut().unwrap() {
+            if connection.is_array() {
+                let ends = connection.take();
+                *connection = json!({"endpoints": ends, "provenance": {
+                    "kind": "continuity", "source_preview": true, "review": "unreviewed"
+                }});
+            } else if connection["provenance"]["relation"] == "f1" {
+                connection["provenance"]["source_preview"] = json!(true);
+                connection["provenance"]["review"] = json!("unreviewed");
+            }
+        }
+        let assembly = Assembly::parse(&serde_json::to_vec(&projection)?)?;
+        assert_eq!(Topology::new(&assembly).conductor_count(), 0);
+        let (_, diagram) = overview(&assembly, "top")?;
+        assert_eq!(diagram.link_badges.iter().flatten().collect::<Vec<_>>(), [&super::Badge::UnreviewedFlow]);
+        assert_eq!(diagram.badge_counts(&assembly, "top"), [0; 3]);
+        let records = super::wire_records(&assembly, "a", "b", true);
+        assert!(records.iter().any(|record| record.relation == "f1" && !record.declared));
+        Ok(())
+    }
+
+    #[test]
+    fn one_way_flows_are_drawn_apart_from_wires_with_arrows_toward_where_they_go() -> Result<()> {
+        let assembly = flowing()?;
+        assert!(assembly.flows);
+        assert_eq!(Topology::new(&assembly).conductor_count(), 1, "flows never join a wire net");
+        let (card, drawn) = overview(&assembly, "top")?;
+        let slot = |id: &str| module(&card, id);
+        let (a, b, c) = (slot("a")?, slot("b")?, slot("c")?);
+        let flows_between = |first: usize, second: usize| {
+            drawn
+                .links
+                .iter()
+                .find(|link| link.ends == [first.min(second), first.max(second)] && link.bundle.flows.is_some())
+                .and_then(|link| link.bundle.flows.clone())
+        };
+        let wire = drawn.links.iter().find(|link| link.bundle.flows.is_none()).map(|link| link.ends);
+        assert_eq!(wire, Some([a.min(c), a.max(c)]), "the wire stays its own link");
+        let ab = flows_between(a, b).ok_or_else(|| anyhow::anyhow!("no flows between a and b"))?;
+        assert_eq!((ab.forward + ab.backward, ab.labels.clone()), (2, vec!["bytes".to_owned(), "acks".to_owned()]));
+        let ca = flows_between(a, c).ok_or_else(|| anyhow::anyhow!("no flow from c"))?;
+        assert_eq!(ca.forward + ca.backward, 1);
+        // Arrowheads point at the destination: both ends between a and b,
+        // only a's end between c and a, none on the wire.
+        for (index, link) in drawn.links.iter().enumerate() {
+            let trace = drawn
+                .plan
+                .traces
+                .iter()
+                .find(|trace| trace.pick == Pick::Link(index))
+                .ok_or_else(|| anyhow::anyhow!("no trace"))?;
+            let at = |end: usize| link.ends[end];
+            let arrows = trace.arrows;
+            match &link.bundle.flows {
+                None => assert_eq!(arrows, [false, false]),
+                Some(flows) if flows.forward > 0 && flows.backward > 0 => assert_eq!(arrows, [true, true]),
+                Some(_) => assert_eq!(arrows.iter().filter(|arrow| **arrow).count(), 1, "{} {}", at(0), at(1)),
+            }
+        }
+        let rows: Vec<(bool, String)> = Detail::new(&card, &drawn, &[Pick::Module(a)])
+            .rows
+            .iter()
+            .map(|row| (row.head, format!("{} | {}", row.name, row.note)))
+            .collect();
+        let feeds = rows.iter().position(|row| *row == (true, "Feeds | ".to_owned())).ok_or_else(|| anyhow::anyhow!("no Feeds"))?;
+        assert_eq!(rows.get(feeds + 1), Some(&(false, "b | bytes (1)".to_owned())));
+        let fed = rows.iter().position(|row| *row == (true, "Fed by | ".to_owned())).ok_or_else(|| anyhow::anyhow!("no Fed by"))?;
+        let from: Vec<&str> = rows[fed + 1..].iter().map(|(_, text)| text.as_str()).collect();
+        assert!(from.contains(&"b | acks (1)") && from.contains(&"c | clock (1)"), "{from:?}");
+        // Inside b, the flow from a enters at its worker.
+        let (_, inside) = overview(&assembly, "b")?;
+        let entering = inside.exits.iter().find_map(|exit| exit.bundle.flows.clone());
+        assert_eq!(entering.map(|flows| (flows.forward, flows.backward)), Some((0, 1)));
+        assert!(inside.has_flows());
+        Ok(())
+    }
+
+    #[test]
+    fn a_specialized_definition_shows_and_matches_as_its_base() -> Result<()> {
+        use super::super::super::super::view_file::{self, Op, Target};
+        let assembly = Assembly::parse(&serde_json::to_vec(&json!({
+            "schema": "bkpt.system-assembly.v1", "name": "Boards", "basis": "test", "root": "top",
+            "instances": [{"id": "top", "definition": "top"},
+                {"id": "a", "definition": "board@1#a", "parent": "top"},
+                {"id": "b", "definition": "board@1", "parent": "top"}],
+            "scenes": [scene("top", &[]), scene("board@1#a", &["P", "Q"]), scene("board@1", &["P"])]
+        }))?)?;
+        let topology = Topology::new(&assembly);
+        let card = Card::from_assembly(&assembly, "a", &topology).ok_or_else(|| anyhow::anyhow!("no card"))?;
+        assert_eq!(card.definition, "board@1", "the hand-edited copy is shown as its definition");
+        assert_eq!((card.position, card.copies), (1, 2), "and counted with the other copy");
+        let hidden = view_file::apply(&Default::default(), &assembly, &["top".into()], Op::Hide(vec![Target::Definition("board@1".into())]))
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let viewed = Topology::viewed(&assembly, &hidden, false);
+        assert!(viewed.is_hidden("a") && viewed.is_hidden("b"), "hiding the definition hides both copies");
+        Ok(())
+    }
+
+    #[test]
+    fn fit_shows_a_whole_layer_of_five_hundred_modules_and_never_enlarges() -> Result<()> {
+        let area = (1400., 800.);
+        for modules in [MOST_TIERS + 1, 100, 500] {
+            let (_, large) = overview(&chained(modules)?, "top")?;
+            assert!(large.aspect.is_some(), "{modules} modules are laid on a grid");
+            let (width, height) = large.size();
+            let zoom = super::fit(area, (width, height));
+            assert!(zoom > ZOOM.0, "{modules}: the lower limit was hit, so it does not fit");
+            assert!(width * zoom <= area.0 + 0.5 && height * zoom <= area.1 + 0.5, "{modules}: {width}x{height} at {zoom}");
+        }
+        assert_eq!(super::fit(area, (100., 50.)), 1., "a small layer is never enlarged");
+        Ok(())
+    }
+
+    #[test]
+    fn only_what_is_in_view_and_a_margin_round_it_is_drawn() {
+        use gpui::{point, px, size};
+        let at = |x: f32| Rect {
+            x,
+            y: 10.,
+            w: CARD.0,
+            h: CARD.1,
+        };
+        assert!(in_sight(sight(point(px(0.), px(0.)), size(px(0.), px(0.)), 1.), &at(1e6)), "unmeasured: all");
+        // At twice the size, scrolled 1000 pixels right, the view covers
+        // picture units 500 to 900.
+        let seen = sight(point(px(-1000.), px(0.)), size(px(800.), px(600.)), 2.);
+        assert!(in_sight(seen, &at(600.)));
+        assert!(in_sight(seen, &at(900. + SIGHT_MARGIN - 1.)));
+        assert!(!in_sight(seen, &at(900. + SIGHT_MARGIN + 1.)));
+        assert!(!in_sight(seen, &at(500. - SIGHT_MARGIN - CARD.0 - 1.)));
+        assert!(in_sight(seen, &bounds_of(&[(0., 20.), (2000., 20.)])), "a line across the view");
+    }
+
+    fn mesh(modules: usize) -> Result<Assembly> {
+        let ids: Vec<String> = (0..modules).map(|index| format!("m{index}")).collect();
+        let names: Vec<String> = (0..modules).map(|index| format!("P{index}")).collect();
+        let pins: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut instances = vec![json!({"id":"top","definition":"top"})];
+        let mut connections = Vec::new();
+        for (index, id) in ids.iter().enumerate() {
+            instances.push(json!({"id":id,"definition":"node","parent":"top"}));
+            for (other, peer) in ids.iter().enumerate().skip(index + 1) {
+                connections.push(wire(
+                    (id.as_str(), pins[other]),
+                    (peer.as_str(), pins[index]),
+                ));
+            }
+        }
+        Assembly::parse(&serde_json::to_vec(&json!({
+            "schema":"bkpt.system-assembly.v1","name":"Mesh","basis":"test","root":"top",
+            "instances":instances,
+            "scenes":[scene("top", &[]), scene("node", &pins)],
+            "connections":connections
+        }))?)
+    }
+
+    #[test]
+    fn every_module_wired_to_every_other_keeps_labels_and_lines_apart() -> Result<()> {
+        let (_, four) = overview(&mesh(4)?, "top")?;
+        assert_eq!((four.links.len(), four.plan.chips.len()), (6, 6));
+        assert_labels_clear(&four);
+        assert_lines_clear(&four);
+        // A fully wired layer of eight is too dense for every label to have
+        // its own place. Its lines must still stay out of the modules.
+        let (_, eight) = overview(&mesh(8)?, "top")?;
+        assert_eq!(eight.links.len(), 28);
+        assert_lines_clear(&eight);
+        Ok(())
+    }
+
+    #[test]
+    fn a_label_with_no_room_on_the_upright_moves_along_its_line() -> Result<()> {
+        // Five and six fully wired modules put several nearly level lines in
+        // one gap. Their labels cannot all sit on a short upright part.
+        for modules in [5, 6] {
+            let (_, dense) = overview(&mesh(modules)?, "top")?;
+            assert_labels_clear(&dense);
+            assert_lines_clear(&dense);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn long_labels_on_nearly_level_lines_in_one_gap_stay_apart() -> Result<()> {
+        // The shape of a real board layer: two modules in one column wired
+        // to three in the next by lines that are almost level, some with a
+        // long name, and three unwired marks. Not every label fits on its line.
+        let modules = [
+            "processor", "support", "mark2", "mark3", "mark4", "boot", "module", "target", "usb",
+        ];
+        // Module pairs and the name each wire carries, sized like the real labels.
+        let pairs = [
+            (0, 1, "U1_C26_ABC"),
+            (0, 6, "U1_R8_ABCD"),
+            (0, 8, "U1"),
+            (5, 6, "J4_J6_ABC"),
+            (6, 7, "J1_J2_A"),
+            (6, 8, "J1_C34_ABC"),
+            (1, 5, "C19.1 | DV3P3_CH569_RAIL"),
+            (1, 8, "C34.1 | DV5P"),
+            (1, 6, "U2"),
+        ];
+        let pins: Vec<String> = pairs.iter().map(|(_, _, name)| (*name).to_owned()).collect();
+        let names: Vec<&str> = pins.iter().map(String::as_str).collect();
+        let mut instances = vec![json!({"id":"top","definition":"top"})];
+        for id in modules {
+            instances.push(json!({"id":id,"definition":"node","parent":"top"}));
+        }
+        let connections: Vec<Value> = pairs
+            .iter()
+            .enumerate()
+            .map(|(index, (first, second, _))| {
+                wire((modules[*first], names[index]), (modules[*second], names[index]))
+            })
+            .collect();
+        let assembly = Assembly::parse(&serde_json::to_vec(&json!({
+            "schema":"bkpt.system-assembly.v1","name":"Board","basis":"test","root":"top",
+            "instances":instances,
+            "scenes":[scene("top", &[]), scene("node", &names)],
+            "connections":connections
+        }))?)?;
+        let (_, layer) = overview(&assembly, "top")?;
+        assert_eq!(layer.links.len(), pairs.len());
+        assert_labels_clear(&layer);
+        assert_lines_clear(&layer);
+        Ok(())
+    }
+
+    #[test]
+    fn a_lead_on_a_box_offers_its_points_and_on_a_chip_the_wires_it_carries() -> Result<()> {
+        use super::{Endpoint, candidates, ends_inside};
+        let assembly = gateway(Vec::new())?;
+        let (card, overview) = overview(&assembly, "board")?;
+        let topology = Topology::new(&assembly);
+        let names = |pick: Pick| -> Vec<String> {
+            candidates(&card, &overview, &topology, &assembly, pick)
+                .into_iter()
+                .map(|end| format!("{}/{}", end.instance, end.contact))
+                .collect()
+        };
+        let cm = module(&card, "cm")?;
+        let module_points = names(Pick::Module(cm));
+        // Only points on the module itself: its ends of the serial, UART,
+        // rail and boot wires, then its unwired SPARE pin, each once.
+        assert_eq!(module_points.len(), 10, "{module_points:?}");
+        assert!(module_points.iter().all(|point| point.starts_with("cm/")));
+        assert!(module_points.contains(&"cm/BOOT".to_owned()));
+        assert!(!module_points.contains(&"board/TP_BOOT".to_owned()));
+        assert_eq!(module_points.last().map(String::as_str), Some("cm/SPARE"));
+        let ot = module(&card, "ot")?;
+        let serial = link_between(&overview, cm, ot)?;
+        let serial_points = names(Pick::Link(serial));
+        // Both ends of each wire, the first module's ends first.
+        let mut first = serial_points.get(..2).map(<[String]>::to_vec).unwrap_or_default();
+        first.sort();
+        let mut second = serial_points.get(2..).map(<[String]>::to_vec).unwrap_or_default();
+        second.sort();
+        assert_eq!(first, ["cm/SER_RX", "cm/SER_TX"]);
+        assert_eq!(second, ["ot/SER_RX", "ot/SER_TX"]);
+        let rail = overview
+            .nets
+            .iter()
+            .position(|net| net.name.as_ref() == "+5V_LOGIC")
+            .ok_or_else(|| anyhow::anyhow!("no +5V_LOGIC net"))?;
+        assert_eq!(names(Pick::Net(rail)), ["cm/VCC", "x1/VCC", "x2/VCC"]);
+        assert!(names(Pick::Net(overview.nets.len())).is_empty());
+        // A wire with no end in the module offers nothing there.
+        let serial_wire = Endpoint {
+            instance: "cm".into(),
+            contact: "SER_TX".into(),
+        };
+        assert_eq!(ends_inside(&topology, &serial_wire, "x1").count(), 0);
+        // The points chips offer the layer's own points.
+        let unwired = names(Pick::Points { wired: false });
+        assert_eq!(unwired.first().map(String::as_str), Some("board/J10_1"));
+        assert!(unwired.iter().all(|point| point.starts_with("board/")));
+        let wired = names(Pick::Points { wired: true });
+        assert!(wired.contains(&"board/TP_BOOT".to_owned()));
+        assert!(wired.iter().all(|point| point.starts_with("board/")));
+        Ok(())
+    }
+
+    fn link_between(overview: &Overview, first: usize, second: usize) -> Result<usize> {
+        overview
+            .links
+            .iter()
+            .position(|link| link.ends == [first.min(second), first.max(second)])
+            .ok_or_else(|| anyhow::anyhow!("no link {first} {second}"))
+    }
+
+    #[test]
+    fn wires_between_selected_modules_light_the_modules_they_run_through() -> Result<()> {
+        let assembly = gateway(vec![
+            wire(("ot", "SPARE"), ("cm", "UART1_TX")),
+            wire(("ot", "OPT_RX"), ("cm", "UART1_DE")),
+        ])?;
+        let (card, overview) = overview(&assembly, "board")?;
+        let (cm, ot, x1, x2) = (
+            module(&card, "cm")?,
+            module(&card, "ot")?,
+            module(&card, "x1")?,
+            module(&card, "x2")?,
+        );
+        let (tx, de) = (contact(&card, "UART1_TX")?, contact(&card, "UART1_DE")?);
+        let found = between(&overview, &[ot, x1]);
+        let wires: Vec<usize> = found.wires.iter().map(|(wire, _)| *wire).collect();
+        assert!(wires.contains(&tx) && wires.contains(&de), "{wires:?}");
+        assert_eq!(found.modules, [cm]);
+        for (first, second) in [(cm, ot), (cm, x1)] {
+            assert!(
+                found
+                    .links
+                    .contains(&link_between(&overview, first, second)?)
+            );
+        }
+        assert!(!found.links.contains(&link_between(&overview, cm, x2)?));
+        assert!(found.chains.is_empty());
+        assert_eq!(found.shade(Tone::Related, Pick::Module(cm)), Tone::Between);
+        assert_eq!(
+            found.shade(Tone::Selected, Pick::Module(ot)),
+            Tone::Selected
+        );
+        assert_eq!(
+            found.shade(Tone::Related, Pick::Link(link_between(&overview, cm, x2)?)),
+            Tone::Related
+        );
+        let detail = Detail::new(&card, &overview, &[Pick::Module(ot), Pick::Module(x1)]);
+        assert!(detail.rows.iter().any(|row| {
+            row.head
+                && row
+                    .name
+                    .starts_with("Wires that run between the selected modules (")
+        }));
+        assert_eq!(detail.stops, ["ot", "x1"]);
+        assert_eq!(detail.between.wires.len(), found.wires.len());
+        Ok(())
+    }
+
+    #[test]
+    fn modules_that_share_only_a_rail_are_joined_by_its_chip_not_by_links() -> Result<()> {
+        let assembly = gateway(Vec::new())?;
+        let (card, overview) = overview(&assembly, "board")?;
+        let (x1, x2) = (module(&card, "x1")?, module(&card, "x2")?);
+        let found = between(&overview, &[x1, x2]);
+        assert!(found.links.is_empty() && found.modules.is_empty());
+        let rails: Vec<&str> = found
+            .nets
+            .iter()
+            .filter_map(|net| overview.nets.get(*net))
+            .map(|net| net.name.as_ref())
+            .collect();
+        assert_eq!(rails, ["+5V_LOGIC", "GND_LOGIC"]);
+        assert_eq!(found.wires.len(), 2);
+        // No link carries a wire between them, so the way from one to the
+        // other through the compute module is offered as a chain of links.
+        assert_eq!(found.chains, [vec![x1, module(&card, "cm")?, x2]]);
+        Ok(())
+    }
+
+    #[test]
+    fn with_no_wire_between_them_the_shortest_chain_of_links_is_shown_weaker() -> Result<()> {
+        let mut assembly = gateway(Vec::new())?;
+        assembly.connections.retain(|edge| {
+            !edge.ends().iter().any(|end| {
+                matches!(
+                    end.contact.as_str(),
+                    "GND" | "GND_LOGIC" | "VCC" | "+5V_LOGIC"
+                )
+            })
+        });
+        let (card, overview) = overview(&assembly, "board")?;
+        let (cm, ot, x1) = (
+            module(&card, "cm")?,
+            module(&card, "ot")?,
+            module(&card, "x1")?,
+        );
+        let found = between(&overview, &[ot, x1]);
+        assert!(found.wires.is_empty());
+        assert_eq!(found.chains, [vec![ot, cm, x1]]);
+        let first = link_between(&overview, cm, ot)?;
+        assert_eq!(found.shade(Tone::Related, Pick::Link(first)), Tone::Chain);
+        assert_eq!(found.shade(Tone::Idle, Pick::Module(cm)), Tone::Chain);
+        let detail = Detail::new(&card, &overview, &[Pick::Module(ot), Pick::Module(x1)]);
+        assert!(detail.rows.iter().any(|row| {
+            row.head
+                && row
+                    .name
+                    .starts_with("No single wire runs between them. Shortest chain of links: ")
+        }));
+        Ok(())
+    }
+    #[test]
+    fn modules_joined_only_by_a_rail_also_show_the_chain_of_links_between_them() -> Result<()> {
+        let assembly = gateway(Vec::new())?;
+        let (card, overview) = overview(&assembly, "board")?;
+        let (cm, x1, x2) = (
+            module(&card, "cm")?,
+            module(&card, "x1")?,
+            module(&card, "x2")?,
+        );
+        let found = between(&overview, &[x1, x2]);
+        let rail = overview
+            .nets
+            .iter()
+            .position(|net| net.name.as_ref() == "GND_LOGIC")
+            .ok_or_else(|| anyhow::anyhow!("no ground chip"))?;
+        assert_eq!(found.shade(Tone::Idle, Pick::Net(rail)), Tone::Between);
+        assert_eq!(found.chains, [vec![x1, cm, x2]]);
+        for (first, second) in [(cm, x1), (cm, x2)] {
+            let link = link_between(&overview, first, second)?;
+            assert_eq!(found.shade(Tone::Related, Pick::Link(link)), Tone::Chain);
+        }
+        assert_eq!(found.shade(Tone::Related, Pick::Module(cm)), Tone::Chain);
+        let detail = Detail::new(&card, &overview, &[Pick::Module(x1), Pick::Module(x2)]);
+        let heads: Vec<&str> = detail
+            .rows
+            .iter()
+            .filter(|row| row.head)
+            .map(|row| row.name.as_ref())
+            .collect();
+        assert!(
+            heads.contains(&"Only shared nets run between them (2)"),
+            "{heads:?}"
+        );
+        assert!(
+            heads
+                .iter()
+                .any(|head| head.starts_with("Shortest chain of links: ")),
+            "{heads:?}"
+        );
+        let chained: Vec<Option<Go>> = detail
+            .rows
+            .iter()
+            .skip_while(|row| !row.name.starts_with("Shortest chain of links: "))
+            .skip(1)
+            .take(2)
+            .map(|row| row.go)
+            .collect();
+        assert_eq!(
+            chained,
+            [
+                Some(Go::Pick(Pick::Link(link_between(&overview, cm, x1)?))),
+                Some(Go::Pick(Pick::Link(link_between(&overview, cm, x2)?))),
+            ]
+        );
+        Ok(())
+    }
+
+    /// Three modules of one part on a deck. `a` and `b` are each wired to
+    /// `c`, and the deck's own point `P` only reaches `a`.
+    fn deck() -> Result<Assembly> {
+        Ok(Assembly::parse(&serde_json::to_vec(&json!({
+            "schema":"bkpt.system-assembly.v1","name":"Deck","basis":"test","root":"root",
+            "instances":[
+                {"id":"root","definition":"top"},
+                {"id":"a","definition":"mod","parent":"root"},
+                {"id":"b","definition":"mod","parent":"root"},
+                {"id":"c","definition":"mod","parent":"root"}
+            ],
+            "scenes":[scene("top", &["P"]), scene("mod", &["X", "Y"])],
+            "connections":[
+                wire(("a","X"),("c","X")), wire(("b","X"),("c","Y")), wire(("root","P"),("a","Y"))
+            ]
+        }))?)?)
+    }
+
+    fn viewed(
+        assembly: &Assembly,
+        view: &super::super::super::super::view_file::ViewFile,
+        layer: &str,
+    ) -> Result<(Card, Overview, Topology)> {
+        let topology = Topology::viewed(assembly, view, false);
+        let card = Card::from_assembly(assembly, layer, &topology)
+            .ok_or_else(|| anyhow::anyhow!("Missing {layer}"))?;
+        let overview = Overview::new(&card, &topology, None, 1.6);
+        Ok((card, overview, topology))
+    }
+
+    fn edited(
+        assembly: &Assembly,
+        op: super::super::super::super::view_file::Op,
+    ) -> Result<super::super::super::super::view_file::ViewFile> {
+        super::super::super::super::view_file::apply(
+            &Default::default(),
+            assembly,
+            &["root".into()],
+            op,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    fn endpoints(card: &Card, wires: &[usize]) -> Vec<String> {
+        let mut named: Vec<String> = wires
+            .iter()
+            .filter_map(|wire| card.contacts.get(*wire))
+            .map(|entry| format!("{:?}", entry.id))
+            .collect();
+        named.sort();
+        named
+    }
+
+    #[test]
+    fn a_group_card_holds_its_members_and_its_link_carries_their_wires() -> Result<()> {
+        use super::super::super::super::view_file::Op;
+        let a = deck()?;
+        let view = edited(
+            &a,
+            Op::Group {
+                members: vec!["a".into(), "b".into()],
+                name: "Pair".into(),
+            },
+        )?;
+        let (recorded_card, recorded, _) = viewed(&a, &Default::default(), "root")?;
+        let third = module(&recorded_card, "c")?;
+        let before: Vec<usize> = recorded
+            .links
+            .iter()
+            .filter(|link| link.ends.contains(&third))
+            .flat_map(|link| link.bundle.wires.iter().copied())
+            .collect();
+        let (card, overview, topology) = viewed(&a, &view, "root")?;
+        let node = card
+            .children
+            .iter()
+            .find(|child| child.group)
+            .map(|child| child.id.clone())
+            .ok_or_else(|| anyhow::anyhow!("no group"))?;
+        let group_card = Card::from_assembly(&a, &node, &topology)
+            .ok_or_else(|| anyhow::anyhow!("no group card"))?;
+        assert_eq!(
+            group_card.children.iter().map(|child| child.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert!(group_card.contacts.iter().all(|entry| match &entry.id {
+            super::NodeId::Contact(endpoint) => a.scene(&endpoint.instance).is_some(),
+            _ => false,
+        }));
+        let (slot, third) = (module(&card, &node)?, module(&card, "c")?);
+        let links: Vec<_> = overview
+            .links
+            .iter()
+            .filter(|link| link.ends.contains(&third))
+            .collect();
+        assert_eq!(links.len(), 1);
+        assert!(links.iter().all(|link| link.ends.contains(&slot)));
+        let after: Vec<usize> = links
+            .iter()
+            .flat_map(|link| link.bundle.wires.iter().copied())
+            .collect();
+        assert_eq!(endpoints(&card, &after), endpoints(&recorded_card, &before));
+        assert_eq!(after.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_point_wired_only_to_a_hidden_module_is_not_unwired() -> Result<()> {
+        use super::super::super::super::view_file::{Op, Target};
+        let a = deck()?;
+        let view = edited(&a, Op::Hide(vec![Target::Occurrence("a".into())]))?;
+        let (card, overview, _) = viewed(&a, &view, "root")?;
+        let own = contact(&card, "P")?;
+        assert!(!overview.unwired.contains(&own));
+        // P only reaches a; a.X runs to c through nothing visible but c, so
+        // it is listed as a wire to a hidden module, not as leaving.
+        assert!(overview.hidden_only.contains(&own));
+        assert_eq!(overview.hidden_only.len(), 2);
+        assert!(overview.exits.is_empty());
+        assert_eq!(overview.links.len(), 1, "only b to c, both shown");
+        assert!(card.children.iter().all(|child| child.id != "a"));
+        let detail = Detail::new(&card, &overview, &[]);
+        assert!(
+            detail
+                .rows
+                .iter()
+                .any(|row| row.name.as_ref() == "To hidden modules (2)")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_side_panel_names_the_recorded_name_of_a_renamed_layer_and_module() -> Result<()> {
+        use super::super::super::super::view_file::{Op, apply};
+        let a = deck()?;
+        let renamed = edited(
+            &a,
+            Op::Alias {
+                occurrence: "a".into(),
+                name: "Alpha".into(),
+            },
+        )?;
+        let renamed = apply(
+            &renamed,
+            &a,
+            &["root".into()],
+            Op::Alias {
+                occurrence: "root".into(),
+                name: "Deck top".into(),
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (card, overview, _) = viewed(&a, &renamed, "root")?;
+        assert_eq!(card.title, "Deck top");
+        let layer = Detail::new(&card, &overview, &[]);
+        assert_eq!(
+            layer.recorded.as_ref().map(|text| text.to_string()),
+            Some("Recorded name: top [root]".to_owned())
+        );
+        let slot = module(&card, "a")?;
+        let module_detail = Detail::new(&card, &overview, &[Pick::Module(slot)]);
+        assert_eq!(
+            module_detail.recorded.as_ref().map(|text| text.to_string()),
+            Some("Recorded name: a · mod [a]".to_owned())
+        );
+        assert_eq!(card.children.get(slot).map(|child| child.title.as_str()), Some("Alpha"));
+        Ok(())
+    }
+
+    #[test]
+    fn hiding_the_middle_of_a_pass_through_draws_no_stretch_across_it() -> Result<()> {
+        use super::super::super::super::view_file::{Op, Target};
+        let a = Assembly::parse(&serde_json::to_vec(&json!({
+            "schema":"bkpt.system-assembly.v1","name":"Chain","basis":"test","root":"root",
+            "instances":[
+                {"id":"root","definition":"top"},
+                {"id":"a","definition":"mod","parent":"root"},
+                {"id":"b","definition":"mod","parent":"root"},
+                {"id":"c","definition":"mod","parent":"root"}
+            ],
+            "scenes":[scene("top", &["P"]), scene("mod", &["X", "Y"])],
+            "connections":[wire(("a","X"),("b","X")), wire(("b","X"),("c","X"))]
+        }))?)?;
+        let (_, recorded, _) = viewed(&a, &Default::default(), "root")?;
+        assert_eq!(recorded.links.len(), 2);
+        let view = edited(&a, Op::Hide(vec![Target::Occurrence("b".into())]))?;
+        let (card, overview, _) = viewed(&a, &view, "root")?;
+        let (left, right) = (module(&card, "a")?, module(&card, "c")?);
+        assert!(
+            overview.links.iter().all(|link| link.ends != [left.min(right), left.max(right)]),
+            "no a to c stretch across hidden b"
+        );
+        assert!(overview.exits.is_empty(), "a wire to a hidden module does not leave the layer");
+        assert_eq!(overview.hidden_only.len(), 1);
+        Ok(())
+    }
+
+    /// A hub wired to five leaves by separate wires, and a module wired to nothing.
+    fn star() -> Result<Assembly> {
+        let leaves = ["l1", "l2", "l3", "l4", "l5"];
+        let mut instances = vec![json!({"id":"root","definition":"top"}), json!({"id":"hub","definition":"hub","parent":"root"}), json!({"id":"lone","definition":"leaf","parent":"root"})];
+        let mut connections = Vec::new();
+        for (index, leaf) in leaves.iter().enumerate() {
+            instances.push(json!({"id": leaf, "definition": "leaf", "parent": "root"}));
+            connections.push(wire(("hub", ["P1", "P2", "P3", "P4", "P5"].get(index).copied().unwrap_or("P1")), (leaf, "X")));
+        }
+        Ok(Assembly::parse(&serde_json::to_vec(&json!({
+            "schema":"bkpt.system-assembly.v1","name":"Star","basis":"test","root":"root",
+            "instances": instances,
+            "scenes":[scene("top", &["T"]), scene("hub", &["P1","P2","P3","P4","P5"]), scene("leaf", &["X"])],
+            "connections": connections
+        }))?)?)
+    }
+
+    #[test]
+    fn chains_are_sought_between_every_unjoined_pair_and_a_large_selection_says_so() -> Result<()> {
+        let a = star()?;
+        let (card, overview) = overview(&a, "root")?;
+        let slot = |id: &str| module(&card, id);
+        let (hub, lone, first, second) = (slot("hub")?, slot("lone")?, slot("l1")?, slot("l2")?);
+        let found = between(&overview, &[lone, first, second]);
+        assert!(found.chains.contains(&vec![first, hub, second]), "{:?}", found.chains);
+        assert!(!found.too_many);
+        let stops = Detail::new(&card, &overview, &[Pick::Module(first), Pick::Module(second)]).stops;
+        assert_eq!(stops, ["l1", "l2", "hub"], "the chain's middle module is a stop too");
+        let five: Vec<usize> = ["l1", "l2", "l3", "l4", "l5"].iter().filter_map(|id| slot(id).ok()).collect();
+        let found = between(&overview, &five);
+        assert!(found.too_many && found.chains.is_empty());
+        let picks: Vec<Pick> = five.iter().map(|module| Pick::Module(*module)).collect();
+        let detail = Detail::new(&card, &overview, &picks);
+        let heads: Vec<&str> = detail.rows.iter().filter(|row| row.head).map(|row| row.name.as_ref()).collect();
+        assert!(heads.iter().any(|head| head.starts_with("Chains of links are looked for between at most 4")), "{heads:?}");
+        assert!(!heads.iter().any(|head| head.starts_with("No ")), "{heads:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn only_wires_with_a_lit_stretch_count_as_running_between() -> Result<()> {
+        let assembly = gateway(vec![wire(("ot", "SPARE"), ("cm", "UART1_TX"))])?;
+        let (card, overview) = overview(&assembly, "board")?;
+        let (ot, cm) = (module(&card, "ot")?, module(&card, "cm")?);
+        let found = between(&overview, &[ot, cm]);
+        assert!(!found.lit.is_empty());
+        let detail = Detail::new(&card, &overview, &[Pick::Module(ot), Pick::Module(cm)]);
+        let heading = detail
+            .rows
+            .iter()
+            .find(|row| row.head && row.name.starts_with("Wires that run between the selected modules ("))
+            .map(|row| row.name.to_string())
+            .ok_or_else(|| anyhow::anyhow!("no wires heading"))?;
+        assert_eq!(heading, format!("Wires that run between the selected modules ({})", found.lit.len()));
+        if found.wires.len() > found.lit.len() {
+            assert!(detail.rows.iter().any(|row| row.head && row.name.starts_with("Also on shared nets only (")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dead_ends_are_peeled_from_a_long_pass_through() {
+        use super::between_modules;
+        let ends: Vec<[usize; 2]> = (0..400).map(|module| [module, module + 1]).collect();
+        assert_eq!(between_modules(&ends, &[200, 201]), [200, 201]);
+        assert_eq!(between_modules(&ends, &[0, 400]).len(), 401);
+        assert_eq!(between_modules(&ends, &[3, 7]), [3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn a_press_that_moves_past_the_threshold_pans_and_a_still_one_clicks() {
+        use super::{PAN_START, is_pan, panned};
+        use gpui::{point, px};
+        let press = point(px(100.), px(100.));
+        let threshold = px(PAN_START);
+        assert!(!is_pan(press, press, threshold));
+        assert!(!is_pan(press, point(px(103.), px(102.)), threshold), "a shaky click stays a click");
+        assert!(is_pan(press, point(px(105.), px(100.)), threshold));
+        assert!(is_pan(press, point(px(97.), px(96.)), threshold));
+        let max = point(px(500.), px(300.));
+        let from = point(px(-200.), px(-100.));
+        assert_eq!(panned(from, press, point(px(130.), px(80.)), max), point(px(-170.), px(-120.)));
+        assert_eq!(panned(from, press, point(px(900.), px(-900.)), max), point(px(0.), px(-300.)), "stays in range");
+    }
+
+    /// Modules under `top`, each its own definition on a slot named after it,
+    /// joined by one-way flows given as (from, to). `display` goes on the top
+    /// definition and `kinds` on the modules' own.
+    fn piped(modules: &[&str], flows: &[(&str, &str)], display: Value, kinds: &[(&str, &str)]) -> Result<Assembly> {
+        let point = |id: String| json!({"id": id, "label": id, "signal": "", "at": [0, 0, 0], "kind": "net"});
+        let mut instances = vec![json!({"id": "top", "definition": "top"})];
+        let mut scenes = Vec::new();
+        for module in modules {
+            instances.push(json!({"id": module, "definition": module, "parent": "top", "mount": format!("slot-{module}")}));
+            let mut contacts = Vec::new();
+            for (index, (from, to)) in flows.iter().enumerate() {
+                if from == module {
+                    contacts.push(point(format!("out{index}")));
+                }
+                if to == module {
+                    contacts.push(point(format!("in{index}")));
+                }
+            }
+            let mut definition = json!({"id": module, "name": module, "parts": [], "links": [], "contacts": contacts});
+            if let Some((_, kind)) = kinds.iter().find(|(id, _)| id == module) {
+                definition["display"] = json!({"kind": kind});
+            }
+            scenes.push(definition);
+        }
+        let connections: Vec<Value> = flows
+            .iter()
+            .enumerate()
+            .map(|(index, (from, to))| {
+                json!({"endpoints": [{"instance": from, "contact": format!("out{index}")}, {"instance": to, "contact": format!("in{index}")}],
+                    "provenance": {"directed": true, "kind": "functional_transfer", "occurrence": "top", "relation": format!("f{index}")}})
+            })
+            .collect();
+        let parts: Vec<Value> = modules
+            .iter()
+            .map(|module| json!({"id": format!("slot-{module}"), "label": module, "shape": "board", "at": [0, 0, 0], "size": [1, 1, 1]}))
+            .collect();
+        let mut top = json!({"id": "top", "name": "top", "parts": parts, "links": [], "contacts": []});
+        if !display.is_null() {
+            top["display"] = display;
+        }
+        scenes.push(top);
+        Assembly::parse(&serde_json::to_vec(&json!({
+            "schema": "bkpt.system-assembly.v1", "name": "Pipe", "basis": "test", "root": "top",
+            "instances": instances, "scenes": scenes, "connections": connections
+        }))?)
+    }
+
+    /// The band whose stripe holds the whole box of `module`.
+    fn band_of(overview: &Overview, module: usize) -> Option<usize> {
+        let rect = overview.plan.blocks.get(module)?.rect;
+        overview
+            .plan
+            .bands
+            .iter()
+            .position(|band| rect.y >= band.rect.y && rect.y + rect.h <= band.rect.y + band.rect.h)
+    }
+
+    /// The module a link's flows go to.
+    fn destination(overview: &Overview, link: usize) -> Result<usize> {
+        let link = &overview.links[link];
+        let flows = link.bundle.flows.as_ref().ok_or_else(|| anyhow::anyhow!("not a flow"))?;
+        Ok(if flows.forward > 0 { link.ends[1] } else { link.ends[0] })
+    }
+
+    #[test]
+    fn one_way_flows_run_down_from_their_source_with_the_arrow_at_the_destination() -> Result<()> {
+        let assembly = piped(&["sink", "middle", "source"], &[("source", "middle"), ("middle", "sink")], Value::Null, &[])?;
+        let (card, drawn) = overview(&assembly, "top")?;
+        let (source, middle, sink) = (module(&card, "source")?, module(&card, "middle")?, module(&card, "sink")?);
+        let top = |module: usize| drawn.plan.blocks[module].rect.y;
+        assert!(top(source) < top(middle) && top(middle) < top(sink));
+        for index in 0..drawn.links.len() {
+            let to = destination(&drawn, index)?;
+            let trace = drawn
+                .plan
+                .traces
+                .iter()
+                .find(|trace| trace.pick == Pick::Link(index))
+                .ok_or_else(|| anyhow::anyhow!("no trace"))?;
+            let ends = [trace.points[0], trace.points[trace.points.len() - 1]];
+            let into = |point: (f32, f32)| on_edge(point, laid(&drawn, to));
+            assert_eq!(trace.arrows, [into(ends[0]), into(ends[1])]);
+            assert_eq!(trace.arrows.iter().filter(|arrow| **arrow).count(), 1);
+            // The arrow enters its destination from above.
+            let tip = if trace.arrows[1] { ends[1] } else { ends[0] };
+            assert!((tip.1 - top(to)).abs() < 0.01, "{tip:?}");
+        }
+        assert_eq!(drawn.layout_report()["tangle"], json!({"against": 0, "skipping": 0, "cycles": 0}));
+        assert_labels_clear(&drawn);
+        assert_lines_clear(&drawn);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cycle_of_flows_draws_one_link_against_the_order_and_says_so() -> Result<()> {
+        let assembly = piped(&["a", "b", "c"], &[("a", "b"), ("b", "c"), ("c", "a")], Value::Null, &[])?;
+        let (_, drawn) = overview(&assembly, "top")?;
+        let mut against = 0;
+        for (index, link) in drawn.links.iter().enumerate() {
+            let to = destination(&drawn, index)?;
+            let from = if link.ends[0] == to { link.ends[1] } else { link.ends[0] };
+            against += usize::from(drawn.plan.blocks[from].rect.y > drawn.plan.blocks[to].rect.y);
+        }
+        assert_eq!(against, 1);
+        assert_eq!((drawn.tangle.against, drawn.tangle.cycles), (1, 1));
+        assert_eq!(drawn.layout_report()["tangle"]["against"], 1);
+        assert_lines_clear(&drawn);
+        Ok(())
+    }
+
+    #[test]
+    fn declared_stages_are_the_bands_and_each_staged_module_sits_in_its_own() -> Result<()> {
+        let display = json!({
+            "stages": [{"id": "capture", "label": "Capture"}, {"id": "store", "label": "Store"}, {"id": "show", "label": "Show"}],
+            "stage_of": {"slot-screen": "show", "slot-sensor": "capture", "slot-disk": "store", "slot-spare": "nowhere"}
+        });
+        let assembly = piped(&["screen", "sensor", "disk", "spare"], &[("screen", "sensor")], display, &[("disk", "store")])?;
+        let (card, drawn) = overview(&assembly, "top")?;
+        assert_eq!(card.stages, ["Capture", "Store", "Show"]);
+        let labels: Vec<&str> = drawn.plan.bands.iter().map(|band| band.label.as_ref()).collect();
+        assert_eq!(labels, ["Capture", "Store", "Show", "Other"]);
+        for (id, stage) in [("sensor", 0), ("disk", 1), ("screen", 2), ("spare", 3)] {
+            assert_eq!(band_of(&drawn, module(&card, id)?), Some(stage), "{id}");
+        }
+        // The flow from the screen back to the sensor goes against the stages.
+        assert_eq!((drawn.tangle.against, drawn.tangle.skipping), (1, 1));
+        let report = drawn.layout_report();
+        assert_eq!(report["bands"][0], json!({"kind": "declared", "number": 1, "label": "Capture", "modules": ["sensor"]}));
+        assert_eq!(report["bands"][3], json!({"kind": "other", "number": null, "label": "Other", "modules": ["spare"]}));
+        assert_eq!(report["grid"], false);
+        let disk = &drawn.plan.blocks[module(&card, "disk")?];
+        assert_eq!(disk.meta.as_ref(), "store · 0 points");
+        assert_labels_clear(&drawn);
+        assert_lines_clear(&drawn);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unstaged_layer_is_numbered_from_one_and_unlinked_modules_are_not_connected() -> Result<()> {
+        let (card, drawn) = overview(&star()?, "root")?;
+        assert!(card.stages.is_empty());
+        let report = drawn.layout_report();
+        let bands = report["bands"].as_array().ok_or_else(|| anyhow::anyhow!("no bands"))?;
+        let (last, derived) = bands.split_last().ok_or_else(|| anyhow::anyhow!("no bands"))?;
+        for (index, band) in derived.iter().enumerate() {
+            assert_eq!((band["kind"].as_str(), band["number"].as_u64()), (Some("derived"), Some(index as u64 + 1)));
+            assert_eq!(band["label"], "");
+        }
+        assert_eq!(*last, json!({"kind": "not_connected", "number": null, "label": "Not connected", "modules": ["lone"]}));
+        assert_eq!(drawn.plan.bands.last().map(|band| band.label.as_ref()), Some("Not connected"));
+        assert_eq!(report["grid"], false);
+        assert_labels_clear(&drawn);
+        assert_lines_clear(&drawn);
+        Ok(())
+    }
+
+    #[test]
+    fn a_derived_chain_of_more_tiers_than_fit_goes_on_the_grid() -> Result<()> {
+        let (_, tiered) = overview(&chained(MOST_TIERS)?, "top")?;
+        let report = tiered.layout_report();
+        assert_eq!(report["grid"], false);
+        assert_eq!(report["bands"].as_array().map(Vec::len), Some(MOST_TIERS));
+        let (card, long) = overview(&chained(MOST_TIERS + 1)?, "top")?;
+        assert_eq!(long.layout_report()["grid"], true);
+        assert!(long.plan.bands.is_empty() && long.aspect.is_some());
+        assert_eq!(long.plan.blocks.len(), card.children.len());
+        Ok(())
+    }
+
+    #[test]
+    fn a_scene_with_presentation_hints_parses_and_one_without_is_unchanged() -> Result<()> {
+        use super::super::super::super::model::Stage;
+        let hinted = piped(
+            &["a"],
+            &[],
+            json!({"kind": "thread", "stages": [{"id": "s", "label": "S"}], "stage_of": {"slot-a": "s"}, "later": true}),
+            &[],
+        )?;
+        let display = hinted
+            .scene("top")
+            .and_then(|scene| scene.display.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("no hints"))?;
+        assert_eq!(display.kind.as_deref(), Some("thread"));
+        assert_eq!(display.stages, [Stage { id: "s".into(), label: "S".into() }]);
+        assert_eq!((display.stage_index("slot-a"), display.stage_index("slot-b")), (Some(0), None));
+        // A hint that does not parse is dropped, never an error.
+        let odd = piped(&["a"], &[], json!({"stages": "not a list"}), &[])?;
+        assert!(odd.scene("top").and_then(|scene| scene.display.as_ref()).is_none());
+        // Without hints nothing is read and nothing is written back.
+        let plain = chained(2)?;
+        let scene = plain.scene("top").ok_or_else(|| anyhow::anyhow!("no top"))?;
+        assert!(scene.display.is_none());
+        assert!(serde_json::to_value(scene)?.get("display").is_none());
+        Ok(())
+    }
+
+
+    #[test]
+    fn a_module_that_leaves_the_layer_is_laid_out_taller_with_its_dock_clear() -> Result<()> {
+        let (card, drawn) = overview(&gateway(Vec::new())?, "board")?;
+        let (cm, ot) = (module(&card, "cm")?, module(&card, "ot")?);
+        let block = drawn.plan.blocks[ot].rect;
+        let dock = drawn
+            .plan
+            .chips
+            .iter()
+            .find(|chip| chip.pick == Pick::Exit(ot))
+            .map(|chip| chip.rect)
+            .ok_or_else(|| anyhow::anyhow!("no dock"))?;
+        assert!(dock.x == block.x && dock.y >= block.y + block.h);
+        for other in &drawn.plan.blocks {
+            assert!(!other.rect.overlaps(&dock, 0.), "{} covers the dock", other.title);
+        }
+        // The next tier starts below the dock, and the line down to it
+        // leaves from under the dock, not through it.
+        assert!(drawn.plan.blocks[cm].rect.y > dock.y + dock.h);
+        let link = link_between(&drawn, cm, ot)?;
+        let trace = drawn
+            .plan
+            .traces
+            .iter()
+            .find(|trace| trace.pick == Pick::Link(link))
+            .ok_or_else(|| anyhow::anyhow!("no trace"))?;
+        assert!(
+            trace
+                .points
+                .iter()
+                .any(|(x, y)| (y - (dock.y + dock.h)).abs() < 0.01 && *x > block.x && *x < block.right()),
+            "{:?}",
+            trace.points
+        );
+        assert_labels_clear(&drawn);
+        assert_lines_clear(&drawn);
+        Ok(())
+    }
+
+    #[test]
+    fn one_bad_hint_drops_only_itself() -> Result<()> {
+        use super::super::super::super::model::Stage;
+        let stages: Vec<Value> = (0..20).map(|index| json!({"id": format!("s{index}")})).collect();
+        let hinted = piped(&["a"], &[], json!({"kind": 7, "stages": stages, "stage_of": {"slot-a": "s3", "slot-b": 4}}), &[])?;
+        let display = hinted
+            .scene("top")
+            .and_then(|scene| scene.display.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("the good hints were dropped"))?;
+        assert_eq!(display.kind, None, "a kind that is not text is dropped alone");
+        assert_eq!(display.stages.len(), 16, "at most 16 stages");
+        assert_eq!(display.stages[0], Stage { id: "s0".into(), label: "s0".into() }, "no label: named by its ID");
+        assert_eq!(display.stage_of.len(), 1, "the slot with a stage that is not text is dropped alone");
+        assert_eq!(display.stage_index("slot-a"), Some(3));
+        Ok(())
+    }
+
+}

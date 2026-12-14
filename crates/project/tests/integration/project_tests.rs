@@ -1353,6 +1353,74 @@ async fn test_managing_project_specific_settings(cx: &mut gpui::TestAppContext) 
 }
 
 #[gpui::test]
+async fn studio_tasks_require_trust_and_reload_in_an_ignored_folder(cx: &mut gpui::TestAppContext) {
+    use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
+
+    init_test(cx);
+    TaskStore::init(None);
+    cx.update(|cx| trusted_worktrees::init(DbTrustedPaths::default(), cx));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            ".git": {},
+            ".gitignore": ".bkpt/",
+            ".bkpt": {
+                "tasks.json": r#"[{ "label": "build", "command": "echo build", "hooks": ["create_worktree"] }]"#,
+            },
+        }),
+    )
+    .await;
+
+    let project = Project::test_with_worktree_trust(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    cx.run_until_parked();
+    let store = project.read_with(cx, |project, _| project.worktree_store());
+    let id = store.read_with(cx, |store, cx| store.worktrees().next().unwrap().read(cx).id());
+    let inventory = project.read_with(cx, |project, cx| {
+        project.task_store().read(cx).task_inventory().unwrap().clone()
+    });
+    let hooks = HashSet::from_iter([task::TaskHook::CreateWorktree]);
+    let tasks = |cx: &mut gpui::TestAppContext| {
+        inventory.read_with(cx, |inventory, _| inventory.templates_with_hooks(&hooks, id))
+    };
+    assert!(tasks(cx).is_empty());
+
+    let trusted = cx.update(|cx| TrustedWorktrees::try_get_global(cx).unwrap());
+    trusted.update(cx, |trusted, cx| {
+        trusted.trust(&store, HashSet::from_iter([PathTrust::Worktree(id)]), cx);
+    });
+    cx.run_until_parked();
+    let loaded = tasks(cx);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].1.label, "build");
+
+    let current = |cx: &mut gpui::TestAppContext| {
+        inventory.read_with(cx, |inventory, _| {
+            inventory.current_worktree_tasks(id).map(|(_, task)| task.command).collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(current(cx), ["echo build"]);
+    for (json, expected) in [
+        ("[{", vec![]),
+        (r#"[{ "label": "build", "command": "echo updated", "hooks": ["create_worktree"] }]"#, vec!["echo updated"]),
+    ] {
+        fs.save(path!("/dir/.bkpt/tasks.json").as_ref(), &json.into(), Default::default()).await.unwrap();
+        cx.run_until_parked();
+        assert_eq!(current(cx), expected);
+    }
+
+    fs.save(
+        path!("/dir/.bkpt/tasks.json").as_ref(),
+        &"[]".into(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+    assert!(tasks(cx).is_empty());
+}
+
+#[gpui::test]
 async fn test_project_tasks_and_debug_scenarios_require_trust(cx: &mut gpui::TestAppContext) {
     use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
 

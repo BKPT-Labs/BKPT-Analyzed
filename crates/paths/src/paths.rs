@@ -15,7 +15,11 @@ pub const EDITORCONFIG_NAME: &str = ".editorconfig";
 /// and state directory paths.
 ///
 /// Forks should change this to avoid colliding with Zed's user data.
-pub const APP_NAME: &str = "Zed";
+pub const APP_NAME: &str = if option_env!("BKPT_LOCAL_CANDIDATE").is_some() {
+    "BKPT-Studio-Zed-Candidate"
+} else {
+    "BKPT-Studio-Zed"
+};
 
 /// Lowercased form of [`APP_NAME`], for use in XDG-style paths on
 /// Linux/FreeBSD and the macOS `~/.config` fallback.
@@ -466,8 +470,16 @@ pub fn local_settings_file_relative_path() -> &'static RelPath {
     *CACHED
 }
 
-/// Returns the relative path to a `tasks.json` file within a project.
+pub const BKPT_SETTINGS_FOLDER: &str = ".bkpt";
+
+/// Studio writes project tasks here. Zed workspaces remain readable.
 pub fn local_tasks_file_relative_path() -> &'static RelPath {
+    static CACHED: LazyLock<&'static RelPath> =
+        LazyLock::new(|| RelPath::from_unix_str(".bkpt/tasks.json").unwrap());
+    *CACHED
+}
+
+pub fn local_zed_tasks_file_relative_path() -> &'static RelPath {
     static CACHED: LazyLock<&'static RelPath> =
         LazyLock::new(|| RelPath::from_unix_str(".zed/tasks.json").unwrap());
     *CACHED

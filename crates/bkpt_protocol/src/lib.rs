@@ -1,0 +1,475 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Public wire types. No hardware, process, editor, or runtime dependencies.
+pub mod bench;
+pub mod capabilities;
+pub mod code;
+pub mod discovery;
+pub mod domain;
+pub mod dwt;
+pub mod etm;
+pub mod etm_catalog;
+pub mod etm_query;
+pub mod hardware;
+pub mod images;
+pub mod identity;
+pub mod inspection;
+pub mod ntrace;
+pub mod operations;
+pub mod recorder;
+pub mod recording;
+pub mod request_ids;
+pub mod resources;
+pub mod results;
+pub mod simulator;
+pub use operations::{operations, Operation};
+use schemars::{schema_for, JsonSchema};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+pub const PROTOCOL_MAJOR: u32 = 1;
+pub const PROTOCOL_MINOR: u32 = 0;
+pub const MAX_MESSAGE_BYTES: usize = 1_048_576;
+pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+pub const MAX_TIMEOUT_MS: u64 = 300_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub id: String,
+    pub op: String,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default)]
+    pub scope: Option<Scope>,
+    #[serde(default)]
+    pub expected_state_revision: Option<u64>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Scope {
+    pub core_id: String,
+    /// A saved register context from `context.open`. The inspection operations
+    /// that accept it then answer for that context instead of the live core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DebugConfig {
+    #[serde(default = "one")]
+    pub config_schema_version: u32,
+    pub mode: AttachMode,
+    pub on_attach: AttachState,
+    pub after: CloseState,
+    /// Session-wide native interrupt masking; auto masks only during stepping.
+    #[serde(default)]
+    pub mask_isr: MaskIsr,
+    /// Target architecture; selects the native owner and GDB. Cortex-M when
+    /// omitted, so existing configurations are unchanged.
+    #[serde(default)]
+    pub arch: Arch,
+    pub probe: ProbeConfig,
+    /// Present exactly when `probe.kind` is `simulator`: which simulator runs
+    /// the target and how. Omitted for hardware probes, so older engines that
+    /// reject unknown fields still accept hardware requests. Boxed: it is
+    /// absent from every hardware request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulator: Option<Box<SimulatorConfig>>,
+    pub cores: Vec<CoreConfig>,
+    #[serde(default)]
+    pub tools: Tools,
+    /// Port zero requests a locally available consecutive endpoint range.
+    #[serde(default)]
+    pub port: u16,
+    /// Opt-in per-connection evidence. Omit to create no session recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<SessionRecording>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRecording {
+    /// Parent directory; each target connection gets a new child directory.
+    pub directory: PathBuf,
+    /// Capture debugger-visible locals, arguments and unwound registers for each frame at pauses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_stack_frames: bool,
+    /// Capture RTOS task inventory, saved stacks and frame summaries at each halt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rtos_tasks: bool,
+    /// Retain enabled instruction trace captures in this session (ETM or N-Trace).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub instruction_trace: bool,
+}
+fn one() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachMode {
+    Attach,
+    Launch,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachState {
+    Halt,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseState {
+    Run,
+    Halt,
+}
+impl CloseState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Halt => "halt",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MaskIsr {
+    #[default]
+    Auto,
+    Off,
+    On,
+}
+impl MaskIsr {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Arch {
+    /// Arm Cortex-M through `bkpt_gdbserver` (ST-LINK, J-Link).
+    #[default]
+    CortexM,
+    /// RISC-V through `bkpt_riscv_server` (FTDI MPSSE JTAG).
+    Riscv,
+}
+impl Arch {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CortexM => "cortex-m",
+            Self::Riscv => "riscv",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeConfig {
+    pub kind: ProbeKind,
+    pub serial: String,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub jlink_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub speed_khz: Option<u32>,
+    /// Board adapter for targets whose debug transport is not directly on
+    /// the probe's JTAG pins (for example a soft core behind an FPGA TAP).
+    /// Detected by the native owner when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 64), regex(pattern = r"^[a-z0-9-]+$"))]
+    pub board: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ProbeKind {
+    Stlink,
+    Jlink,
+    /// FTDI MPSSE JTAG (FT2232H/FT4232H adapters and on-board bridges).
+    Ftdi,
+    /// An external MCU simulator that serves GDB RSP and the side channels of
+    /// a native owner. Which simulator, and how it is run, comes from
+    /// `DebugConfig.simulator`; no probe serial is involved.
+    Simulator,
+}
+impl ProbeKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Stlink => "stlink",
+            Self::Jlink => "jlink",
+            Self::Ftdi => "ftdi",
+            Self::Simulator => "simulator",
+        }
+    }
+}
+
+/// How to run an external MCU simulator for this session. Vendor specifics
+/// (command line, readiness, channel dialect) come from the provider's
+/// descriptor shipped with the engine; this block holds only what differs per
+/// machine and per project.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SimulatorConfig {
+    /// Provider descriptor id, as `simulator.providers` lists it.
+    #[schemars(length(min = 1, max = 64), regex(pattern = r"^[a-z0-9-]+$"))]
+    pub provider: String,
+    /// The simulator executable on this machine.
+    pub executable: PathBuf,
+    /// MCU model name, as the provider's model list spells it.
+    #[schemars(length(min = 1, max = 64))]
+    pub mcu: String,
+    /// Optional board/scenario file the provider wires the MCU into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<PathBuf>,
+    /// Environment the simulator needs (for example a Python library path).
+    /// Merged over the engine's environment at spawn.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Virtual seconds the simulator may run before it stops on its own.
+    /// Omitted: the provider's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 86_400))]
+    pub timeout_seconds: Option<u32>,
+    /// Address of the vector table the reset uses, for an image that holds
+    /// more than one (a bootloader with its application, Secure with
+    /// Non-secure) or whose table the engine cannot locate on its own. Word 1
+    /// there is the reset address a launch is checked against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 4_294_967_295u64))]
+    pub vector_table: Option<u64>,
+    /// The provider's launch options (`simulator.providers` lists them) by
+    /// id, on or off. An option not named here takes its descriptor default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(length(max = 16))]
+    pub options: BTreeMap<String, bool>,
+}
+impl SimulatorConfig {
+    /// The schema's bounds, checked at runtime so a malformed block is
+    /// `bad_arguments` before any provider or capability decision.
+    pub fn validate(&self) -> Result<()> {
+        simulator::provider_id(&self.provider)?;
+        simulator::executable(&self.executable)?;
+        if self.mcu.is_empty() || self.mcu.len() > 64 || self.mcu.chars().any(char::is_control) {
+            return Err(Error::new(
+                "bad_arguments",
+                "simulator.mcu must be 1..64 characters without control characters",
+            ));
+        }
+        if let Some(board) = &self.board {
+            simulator::executable(board).map_err(|_| {
+                Error::new(
+                    "bad_arguments",
+                    "simulator.board must be a path without control characters when present",
+                )
+            })?;
+        }
+        simulator::environment(&self.env)?;
+        if self
+            .vector_table
+            .is_some_and(|address| address > u64::from(u32::MAX) || address % 4 != 0)
+        {
+            return Err(Error::new(
+                "bad_arguments",
+                "simulator.vector_table must be a word-aligned 32-bit address",
+            ));
+        }
+        if self
+            .timeout_seconds
+            .is_some_and(|seconds| !(1..=86_400).contains(&seconds))
+        {
+            return Err(Error::new(
+                "bad_arguments",
+                "simulator.timeout_seconds must be 1..86400",
+            ));
+        }
+        if self.options.len() > 16 {
+            return Err(Error::new(
+                "bad_arguments",
+                "simulator.options names at most 16 options",
+            ));
+        }
+        for id in self.options.keys() {
+            simulator::provider_id(id).map_err(|_| {
+                Error::new(
+                    "bad_arguments",
+                    "simulator.options ids are 1..64 characters of a-z, 0-9 and -",
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoreConfig {
+    /// Discovered AP/SCS identity, or `default` for one SDK-selected endpoint.
+    pub id: String,
+    /// Expected CPUID from discovery, verified by the native endpoint binding.
+    /// One `default` endpoint may omit it (or give 0): the CPUID read from the
+    /// attached core is then accepted and reported as this core's identity.
+    #[serde(default)]
+    pub cpuid: u32,
+    /// Convenient single-image form; mutually exclusive with images/primary_image.
+    pub elf: Option<PathBuf>,
+    #[serde(default)]
+    #[schemars(length(max = 16))]
+    pub images: Vec<images::ImageConfig>,
+    pub primary_image: Option<String>,
+    #[serde(default)]
+    pub launch: LaunchPolicy,
+    /// Breakpoints installed on the halted core at open, before any launch runs it, so code that
+    /// runs once at boot (a secure world's main, a bootloader) can be stopped in. Each is what
+    /// `breakpoint.add` takes; the open result says per core what became of each one, and the
+    /// installed points are listed and removed like any other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 64))]
+    pub breakpoints: Vec<operations::Breakpoint>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LaunchPolicy {
+    #[default]
+    Reset,
+    Run,
+    RunTo {
+        symbol: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(length(min = 1, max = 64), regex(pattern = r"^[A-Za-z0-9_-]+$"))]
+        image_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tools {
+    pub gdb: Option<PathBuf>,
+    pub gdbserver: Option<PathBuf>,
+    pub probe: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Script {
+    pub script_version: u32,
+    pub after: CloseState,
+    pub steps: Vec<Step>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    pub op: String,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default)]
+    pub scope: Option<Scope>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub expect: Option<Expectation>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Expectation {
+    pub path: String,
+    pub equals: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Error {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+impl Error {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            details: None,
+        }
+    }
+    pub fn detail(mut self, value: Value) -> Self {
+        self.details = Some(value);
+        self
+    }
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+impl std::error::Error for Error {}
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl Request {
+    pub fn deadline_ms(&self) -> Result<u64> {
+        let ms = self.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+        if !(1..=MAX_TIMEOUT_MS).contains(&ms) {
+            return Err(Error::new(
+                "bad_arguments",
+                "timeout_ms must be between 1 and 300000",
+            ));
+        }
+        if self.id.is_empty() || self.id.len() > 128 || self.op.is_empty() {
+            return Err(Error::new(
+                "bad_arguments",
+                "A request needs an id (1..128 bytes) and an operation",
+            ));
+        }
+        Ok(ms)
+    }
+}
+
+pub fn hello() -> Value {
+    json!({"type":"hello", "protocol":{"major":PROTOCOL_MAJOR,"minor":PROTOCOL_MINOR},
+        "toolkit":env!("CARGO_PKG_VERSION"), "max_message_bytes":MAX_MESSAGE_BYTES})
+}
+
+pub fn schemas() -> Value {
+    json!({"request":schema_for!(Request),"debug_config":schema_for!(DebugConfig),
+        "script":schema_for!(Script),"error":schema_for!(Error),"response":results::envelope_schema(),
+        "hello":schema_for!(results::Hello),"events":results::event_schemas(),
+        "operations":operations(),"results":results::result_schemas()})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_unknown_config_and_modes() {
+        let base = json!({"mode":"attach","on_attach":"halt","after":"run",
+            "probe":{"kind":"stlink","serial":"p"},"cores":[]});
+        assert!(serde_json::from_value::<DebugConfig>(base.clone()).is_ok());
+        let mut launch = base.clone();
+        launch["mode"] = json!("launch");
+        assert!(serde_json::from_value::<DebugConfig>(launch.clone()).is_ok());
+        launch["mode"] = json!("invented");
+        assert!(serde_json::from_value::<DebugConfig>(launch).is_err());
+        let mut typo = base;
+        typo["corse"] = json!([]);
+        assert!(serde_json::from_value::<DebugConfig>(typo).is_err());
+    }
+    #[test]
+    fn deadlines_are_bounded_and_schema_has_core_identity() {
+        let mut r: Request = serde_json::from_value(json!({"id":"1","op":"run.pause"})).unwrap();
+        assert_eq!(r.deadline_ms().unwrap(), DEFAULT_TIMEOUT_MS);
+        r.timeout_ms = Some(0);
+        assert!(r.deadline_ms().is_err());
+        assert!(schemas().to_string().contains("cpuid"));
+    }
+}

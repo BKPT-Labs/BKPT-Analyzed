@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context as _, Result, ensure};
 use buffer_diff::BufferDiff;
 use editor::{
     Editor, EditorEvent, EditorSettings, HiddenUnstagedDiffHunkRenderer, MultiBuffer,
@@ -162,42 +162,159 @@ impl MultiDiffView {
             let (entries, common_root) = load_entries(diff_pairs, &project, cx).await?;
 
             workspace.update_in(cx, |workspace, window, cx| {
-                let multibuffer = cx.new(|cx| {
-                    let mut multibuffer = MultiBuffer::new(Capability::ReadWrite);
-                    multibuffer.set_all_diff_hunks_expanded(cx);
-                    multibuffer
-                });
-
-                let file_count = entries.len();
-                for entry in entries {
-                    register_entry(&multibuffer, entry, &common_root, context_lines, cx);
-                }
-
-                let workspace_handle = cx.entity();
-                let diff_view = cx.new(|cx| {
-                    Self::new(
-                        multibuffer.clone(),
-                        project.clone(),
-                        file_count,
-                        window,
-                        workspace_handle,
-                        cx,
-                    )
-                });
-
-                let pane = workspace.active_pane();
-                pane.update(cx, |pane, cx| {
-                    pane.add_item(Box::new(diff_view.clone()), true, true, None, window, cx);
-                });
-
-                // Hide the left dock (file explorer) for a cleaner diff view
-                workspace.left_dock().update(cx, |dock, cx| {
-                    dock.set_open(false, window, cx);
-                });
-
-                diff_view
+                let view =
+                    Self::show_entries(entries, common_root, context_lines, workspace, window, cx);
+                workspace
+                    .left_dock()
+                    .update(cx, |dock, cx| dock.set_open(false, window, cx));
+                view
             })
         })
+    }
+
+    /// Open only the supplied paths, with the same Git buffers and hunks as the branch diff.
+    pub fn open_git_files(
+        base: String,
+        paths: std::collections::BTreeSet<String>,
+        repo: Entity<project::git_store::Repository>,
+        workspace: &Workspace,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        let project = workspace.project().clone();
+        let store = project.read(cx).git_store().clone();
+        let fs = project.read(cx).fs().clone();
+        let workspace = workspace.weak_handle();
+        let context_lines = multibuffer_context_lines(cx);
+        window.spawn(cx, async move |cx| {
+            ensure!(!paths.is_empty(), "This module has no changed text files");
+            let paths = paths
+                .iter()
+                .map(git::repository::RepoPath::new)
+                .collect::<Result<Vec<_>>>()?;
+            let base = base.parse()?;
+            let blobs = repo
+                .update(cx, |repo, _| repo.blob_ids_at_commit(base, &paths))
+                .await??;
+            ensure!(
+                blobs.len() == paths.len(),
+                "Git returned an incomplete file list"
+            );
+            let mut entries = Vec::with_capacity(paths.len());
+            for (path, oid) in paths.into_iter().zip(blobs) {
+                let (project_path, new_path) = repo.read_with(cx, |repo, cx| {
+                    (
+                        repo.repo_path_to_project_path(&path, cx),
+                        repo.repo_path_to_abs_path(&path),
+                    )
+                });
+                let project_path = project_path
+                    .with_context(|| format!("{} is outside this workspace", path.as_unix_str()))?;
+                if let Some(metadata) = fs.metadata(&new_path).await? {
+                    ensure!(
+                        !metadata.is_symlink && !metadata.is_dir && !metadata.is_fifo,
+                        "{} has no regular working-tree file to display",
+                        path.as_unix_str()
+                    );
+                }
+                let new_buffer = project
+                    .update(cx, |project, cx| project.open_buffer(project_path, cx))
+                    .await?;
+                let diff = store
+                    .update(cx, |store, cx| {
+                        store.open_diff_since(oid, new_buffer.clone(), repo.clone(), cx)
+                    })
+                    .await
+                    .with_context(|| format!("Reading the text diff for {}", path.as_unix_str()))?;
+                entries.push(Entry {
+                    index: entries.len(),
+                    new_path,
+                    new_buffer,
+                    diff,
+                });
+            }
+            let root = repo.read_with(cx, |repo, _| repo.work_directory_abs_path.to_path_buf());
+            workspace.update_in(cx, |workspace, window, cx| {
+                let mut visible_entries = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let buffer = entry.new_buffer.read(cx);
+                    ensure!(
+                        !buffer.is_dirty(),
+                        "{} has unsaved edits. Save or discard them before opening its saved diff.",
+                        entry.new_path.display()
+                    );
+                    ensure!(
+                        buffer.is_empty()
+                            || buffer.file().is_some_and(|file| file.disk_state().exists()),
+                        "{} still has text in an open buffer after deletion. Close that buffer to open the saved deletion.",
+                        entry.new_path.display()
+                    );
+                    let snapshot = buffer.snapshot();
+                    if entry
+                        .diff
+                        .read(cx)
+                        .snapshot(cx)
+                        .hunks(&snapshot)
+                        .next()
+                        .is_some()
+                    {
+                        visible_entries.push(entry);
+                    }
+                }
+                ensure!(
+                    !visible_entries.is_empty(),
+                    "The selected files have no text hunks against this base after line-ending normalization. Refresh the graph if the files changed."
+                );
+                Ok(Self::show_entries(
+                    visible_entries,
+                    Some(root),
+                    context_lines,
+                    workspace,
+                    window,
+                    cx,
+                ))
+            })?
+        })
+    }
+
+    fn show_entries(
+        entries: Vec<Entry>,
+        common_root: Option<PathBuf>,
+        context_lines: u32,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Entity<Self> {
+        let project = workspace.project().clone();
+        let multibuffer = cx.new(|cx| {
+            let mut multibuffer = MultiBuffer::new(Capability::ReadWrite);
+            multibuffer.set_all_diff_hunks_expanded(cx);
+            multibuffer
+        });
+
+        let file_count = entries.len();
+        for entry in entries {
+            register_entry(&multibuffer, entry, &common_root, context_lines, cx);
+        }
+
+        let workspace_handle = cx.entity();
+        let diff_view = cx.new(|cx| {
+            Self::new(
+                multibuffer.clone(),
+                project.clone(),
+                file_count,
+                window,
+                workspace_handle,
+                cx,
+            )
+        });
+
+        let pane = workspace.active_pane();
+        pane.update(cx, |pane, cx| {
+            pane.add_item(Box::new(diff_view.clone()), true, true, None, window, cx);
+        });
+
+        diff_view
     }
 
     fn new(
@@ -400,10 +517,7 @@ mod tests {
     use util::path;
     use workspace::MultiWorkspace;
 
-    async fn test_init(
-        cx: &mut TestAppContext,
-        diff_style: DiffViewStyle,
-    ) -> Entity<MultiDiffView> {
+    fn init_test_settings(cx: &mut TestAppContext, diff_style: DiffViewStyle) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -414,7 +528,13 @@ mod tests {
             });
             theme_settings::init(theme::LoadThemes::JustBase, cx);
         });
+    }
 
+    async fn test_init(
+        cx: &mut TestAppContext,
+        diff_style: DiffViewStyle,
+    ) -> Entity<MultiDiffView> {
+        init_test_settings(cx, diff_style);
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
             path!("/test"),
@@ -464,6 +584,83 @@ mod tests {
         cx.run_until_parked();
 
         diff_view
+    }
+
+    #[gpui::test]
+    async fn test_scoped_diff_keeps_edits_beside_normalized_files(cx: &mut TestAppContext) {
+        init_test_settings(cx, DiffViewStyle::Unified);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/test"),
+            serde_json::json!({ ".git": {}, "a.txt": "old\r\n", "b.txt": "edited\r\n" }),
+        )
+        .await;
+        let base = "1".repeat(40);
+        let blob = "2".repeat(40);
+        let dot_git = Path::new(path!("/test/.git"));
+        fs.set_head_and_index_for_repo(
+            dot_git,
+            &[("a.txt", "old\n".into()), ("b.txt", "old\n".into())],
+        );
+        fs.with_git_state(dot_git, true, |state| {
+            state
+                .refs
+                .insert(format!("{base}^{{commit}}"), base.clone());
+            state.refs.insert(format!("{base}:a.txt"), blob.clone());
+            state.refs.insert(format!("{base}:b.txt"), blob.clone());
+            state.oids.insert(blob.parse().unwrap(), b"old\n".to_vec());
+        })
+        .unwrap();
+        let project = Project::test(fs, [Path::new(path!("/test"))], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let repo = project.read_with(cx, |project, cx| {
+            project.repositories(cx).values().next().unwrap().clone()
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let open = |paths, cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                MultiDiffView::open_git_files(
+                    base.clone(),
+                    paths,
+                    repo.clone(),
+                    workspace,
+                    window,
+                    cx,
+                )
+            })
+        };
+        let view = open(["a.txt".into(), "b.txt".into()].into(), cx)
+            .await
+            .unwrap();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.file_count, 1);
+            let editor = view.editor.read(cx).rhs_editor().read(cx);
+            let mut texts = Vec::new();
+            editor.buffer().read(cx).for_each_buffer(&mut |buffer| {
+                texts.push(buffer.read(cx).text());
+            });
+            assert_eq!(texts, ["edited\n"]);
+        });
+        let no_hunks = open(["a.txt".into()].into(), cx).await.err().unwrap();
+        assert!(no_hunks.to_string().contains("no text hunks"));
+        let unsaved = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/test/a.txt"), cx)
+            })
+            .await
+            .unwrap();
+        unsaved.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "unsaved")], None, cx);
+        });
+        let dirty = open(["a.txt".into(), "b.txt".into()].into(), cx)
+            .await
+            .err()
+            .unwrap();
+        assert!(dirty.to_string().contains("unsaved edits"));
     }
 
     #[gpui::test]

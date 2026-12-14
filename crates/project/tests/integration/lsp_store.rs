@@ -29,6 +29,501 @@ use util::{path, rel_path::rel_path};
 use crate::init_test;
 
 #[gpui::test]
+async fn test_options_overlay_respects_disabled_servers(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/disabled-context"), json!({"main.rs":"fn main() {}", ".zed":{"settings.json":"{\"enable_language_server\":false}"}})).await;
+    let project = Project::test(fs, [Path::new(path!("/disabled-context"))], cx).await;
+    let registry = project.read_with(cx, |project, _| project.languages().clone());
+    registry.add(rust_lang());
+    let mut servers = registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/disabled-context/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let worktree = buffer.read_with(cx, |buffer, cx| buffer.file().unwrap().worktree_id(cx));
+    let owner = project.entity_id();
+    project
+        .update(cx, |project, cx| {
+            project.set_language_server_options_overlay(
+                worktree,
+                "the-fake-language-server".into(),
+                owner,
+                Some(project::manifest_tree::LanguageServerOptionsOverlay {
+                    initialization_options: json!({"compilationDatabasePath":"/cache/disabled"}),
+                    conflicting_arguments: Vec::new(),
+                }),
+                cx,
+            )
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(servers.next().now_or_never().is_none());
+    project.read_with(cx, |project, cx| {
+        assert_eq!(
+            project
+                .lsp_store()
+                .read(cx)
+                .language_server_statuses()
+                .count(),
+            0
+        )
+    });
+}
+
+#[gpui::test]
+async fn test_options_overlay_waits_for_worktree_trust(cx: &mut TestAppContext) {
+    use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/restricted-context"),
+        json!({"main.rs":"fn main() {}"}),
+    )
+    .await;
+    let project = Project::test(fs, [Path::new(path!("/restricted-context"))], cx).await;
+    let worktrees = project.read_with(cx, |project, _| project.worktree_store());
+    let trusted = cx.update(|cx| {
+        if cx.try_global::<TrustedWorktrees>().is_some() {
+            cx.remove_global::<TrustedWorktrees>();
+        }
+        trusted_worktrees::init(DbTrustedPaths::default(), cx);
+        trusted_worktrees::track_worktree_trust(worktrees.clone(), None, None, None, cx);
+        TrustedWorktrees::try_get_global(cx).unwrap()
+    });
+    let registry = project.read_with(cx, |project, _| project.languages().clone());
+    registry.add(rust_lang());
+    let mut servers = registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/restricted-context/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let worktree = buffer.read_with(cx, |buffer, cx| buffer.file().unwrap().worktree_id(cx));
+    let owner = project.entity_id();
+    project
+        .update(cx, |project, cx| {
+            project.set_language_server_options_overlay(
+                worktree,
+                "the-fake-language-server".into(),
+                owner,
+                Some(project::manifest_tree::LanguageServerOptionsOverlay {
+                    initialization_options: json!({"compilationDatabasePath":"/cache/restricted"}),
+                    conflicting_arguments: Vec::new(),
+                }),
+                cx,
+            )
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(servers.next().now_or_never().is_none());
+    trusted.update(cx, |trusted, cx| {
+        trusted.trust(
+            &worktrees,
+            HashSet::from_iter([PathTrust::Worktree(worktree)]),
+            cx,
+        )
+    });
+    servers.next().await.unwrap();
+    cx.run_until_parked();
+    assert!(servers.next().now_or_never().is_none());
+}
+
+#[gpui::test]
+async fn test_options_overlay_rebases_only_its_worktree_and_preserves_user_settings(
+    cx: &mut TestAppContext,
+) {
+    use project::manifest_tree::LanguageServerOptionsOverlay;
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/context-a"), json!({
+        "main.rs": "fn main() {}",
+        ".zed": { "settings.json": json!({"lsp":{"the-fake-language-server":{"initialization_options":{"userChoice":true}}}}).to_string() }
+    })).await;
+    fs.insert_tree(path!("/context-b"), json!({"main.rs":"fn main() {}"}))
+        .await;
+    let project = Project::test(
+        fs,
+        [
+            Path::new(path!("/context-a")),
+            Path::new(path!("/context-b")),
+        ],
+        cx,
+    )
+    .await;
+    let registry = project.read_with(cx, |project, _| project.languages().clone());
+    registry.add(rust_lang());
+    let initialized = Arc::new(Mutex::new(HashMap::default()));
+    let mut servers = registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            name: "the-fake-language-server",
+            initialization_options: Some(json!({"adapterDefault":true})),
+            initializer: Some(Box::new({
+                let initialized = initialized.clone();
+                move |server| {
+                    let id = server.server.server_id();
+                    let initialized = initialized.clone();
+                    server.set_request_handler::<lsp::request::Initialize, _, _>(
+                        move |params, _| {
+                            initialized.lock().insert(id, params.initialization_options);
+                            async move { Ok(lsp::InitializeResult::default()) }
+                        },
+                    );
+                }
+            })),
+            ..Default::default()
+        },
+    );
+    let (buffer_a, _handle_a) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/context-a/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let server_a = servers.next().await.unwrap().server.server_id();
+    let (_buffer_b, _handle_b) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/context-b/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let server_b = servers.next().await.unwrap().server.server_id();
+    cx.run_until_parked();
+    assert_ne!(server_a, server_b);
+    let worktree = buffer_a.read_with(cx, |buffer, cx| buffer.file().unwrap().worktree_id(cx));
+    let owner = project.entity_id();
+    let overlay = LanguageServerOptionsOverlay {
+        initialization_options: json!({"compilationDatabasePath":"/cache/cm7", "userChoice":false}),
+        conflicting_arguments: vec!["--compile-commands-dir".into()],
+    };
+    project
+        .update(cx, |project, cx| {
+            project.set_language_server_options_overlay(
+                worktree,
+                "the-fake-language-server".into(),
+                owner,
+                Some(overlay.clone()),
+                cx,
+            )
+        })
+        .unwrap();
+    let mut replacement = servers.next().await.unwrap();
+    let replacement_id = replacement.server.server_id();
+    cx.run_until_parked();
+    assert_eq!(
+        initialized.lock()[&replacement_id],
+        Some(
+            json!({"adapterDefault":true, "userChoice":true, "compilationDatabasePath":"/cache/cm7"})
+        )
+    );
+    assert_ne!(replacement_id, server_a);
+    project.read_with(cx, |project, cx| {
+        let store = project.lsp_store();
+        let ids: HashSet<_> = store
+            .read(cx)
+            .language_server_statuses()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, HashSet::from_iter([replacement_id, server_b]));
+    });
+    assert_eq!(
+        replacement
+            .receive_notification::<lsp::notification::DidOpenTextDocument>()
+            .now_or_never()
+            .unwrap()
+            .text_document
+            .uri,
+        Uri::from_file_path(path!("/context-a/main.rs")).unwrap()
+    );
+    // A replacement owner can keep the same options without restarting, while
+    // a late release from the old view cannot remove the new owner's context.
+    let next_owner = buffer_a.entity_id();
+    project
+        .update(cx, |project, cx| {
+            project.set_language_server_options_overlay(
+                worktree,
+                "the-fake-language-server".into(),
+                next_owner,
+                Some(overlay),
+                cx,
+            )
+        })
+        .unwrap();
+    project
+        .update(cx, |project, cx| {
+            project.set_language_server_options_overlay(
+                worktree,
+                "the-fake-language-server".into(),
+                owner,
+                None,
+                cx,
+            )
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(servers.next().now_or_never().is_none());
+    project
+        .update(cx, |project, cx| {
+            project.set_language_server_options_overlay(
+                worktree,
+                "the-fake-language-server".into(),
+                next_owner,
+                None,
+                cx,
+            )
+        })
+        .unwrap();
+    let restored = servers.next().await.unwrap().server.server_id();
+    cx.run_until_parked();
+    assert_eq!(
+        initialized.lock()[&restored],
+        Some(json!({"adapterDefault":true, "userChoice":true}))
+    );
+    project.read_with(cx, |project, cx| {
+        assert!(
+            project
+                .lsp_store()
+                .read(cx)
+                .language_server_statuses()
+                .any(|(id, _)| id == server_b)
+        )
+    });
+
+    // Sharing drops machine-local defaults before publishing server state.
+    let overlay = LanguageServerOptionsOverlay {
+        initialization_options: json!({"compilationDatabasePath":"/cache/private"}),
+        conflicting_arguments: Vec::new(),
+    };
+    project
+        .update(cx, |project, cx| {
+            project.set_language_server_options_overlay(
+                worktree,
+                "the-fake-language-server".into(),
+                owner,
+                Some(overlay.clone()),
+                cx,
+            )
+        })
+        .unwrap();
+    servers.next().await.unwrap();
+    cx.run_until_parked();
+    project
+        .update(cx, |project, cx| project.shared(42, cx))
+        .unwrap();
+    let shared_id = servers.next().await.unwrap().server.server_id();
+    cx.run_until_parked();
+    assert_eq!(
+        initialized.lock()[&shared_id],
+        Some(json!({"adapterDefault":true, "userChoice":true}))
+    );
+    assert!(
+        project
+            .update(cx, |project, cx| project
+                .set_language_server_options_overlay(
+                    worktree,
+                    "the-fake-language-server".into(),
+                    owner,
+                    Some(overlay),
+                    cx
+                ))
+            .is_err()
+    );
+}
+
+#[gpui::test]
+async fn test_options_overlay_outside_worktree_keeps_explicit_context(cx: &mut TestAppContext) {
+    use project::manifest_tree::LanguageServerOptionsOverlay;
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    for root in [
+        path!("/visible-a"),
+        path!("/visible-b"),
+        path!("/outside-context"),
+    ] {
+        fs.insert_tree(root, json!({"main.rs":"fn main() {}"}))
+            .await;
+    }
+    let project = Project::test(
+        fs,
+        [
+            Path::new(path!("/visible-a")),
+            Path::new(path!("/visible-b")),
+        ],
+        cx,
+    )
+    .await;
+    let registry = project.read_with(cx, |project, _| project.languages().clone());
+    registry.add(rust_lang());
+    let initialized = Arc::new(Mutex::new(HashMap::default()));
+    let mut servers = registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            initializer: Some(Box::new({
+                let initialized = initialized.clone();
+                move |server| {
+                    let id = server.server.server_id();
+                    let initialized = initialized.clone();
+                    server.set_request_handler::<lsp::request::Initialize, _, _>(
+                        move |params, _| {
+                            initialized.lock().insert(id, params.initialization_options);
+                            async move { Ok(lsp::InitializeResult::default()) }
+                        },
+                    );
+                }
+            })),
+            ..Default::default()
+        },
+    );
+    // Start with only an outside source open; bind its context explicitly.
+    let outside = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/outside-context/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let worktree = outside.read_with(cx, |buffer, cx| buffer.file().unwrap().worktree_id(cx));
+    let owner = project.entity_id();
+    project
+        .update(cx, |project, cx| {
+            project.set_language_server_options_overlay(
+                worktree,
+                "the-fake-language-server".into(),
+                owner,
+                Some(LanguageServerOptionsOverlay {
+                    initialization_options: json!({"compilationDatabasePath":"/cache/outside"}),
+                    conflicting_arguments: Vec::new(),
+                }),
+                cx,
+            )
+        })
+        .unwrap();
+    let (_, outside_handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/outside-context/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let outside_id = servers.next().await.unwrap().server.server_id();
+    cx.run_until_parked();
+    assert_eq!(
+        initialized.lock()[&outside_id],
+        Some(json!({"compilationDatabasePath":"/cache/outside"}))
+    );
+    let mut handles = vec![outside_handle];
+    for file in [path!("/visible-a/main.rs"), path!("/visible-b/main.rs")] {
+        let (_, handle) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(file, cx)
+            })
+            .await
+            .unwrap();
+        handles.push(handle);
+        servers.next().await.unwrap();
+    }
+    // A later rebase must not borrow either visible worktree's server.
+    project.update(cx, |project, cx| project.set_language_server_options_overlay(worktree, "the-fake-language-server".into(), owner, Some(LanguageServerOptionsOverlay { initialization_options:json!({"compilationDatabasePath":"/cache/outside-next"}), conflicting_arguments:Vec::new() }), cx)).unwrap();
+    let next_id = servers.next().await.unwrap().server.server_id();
+    cx.run_until_parked();
+    assert_eq!(
+        initialized.lock()[&next_id],
+        Some(json!({"compilationDatabasePath":"/cache/outside-next"}))
+    );
+    assert!(servers.next().now_or_never().is_none());
+}
+
+#[gpui::test]
+async fn test_options_overlay_sharing_during_initialization_cannot_resurrect_server(
+    cx: &mut TestAppContext,
+) {
+    use project::manifest_tree::LanguageServerOptionsOverlay;
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/starting-context"),
+        json!({"main.rs":"fn main() {}"}),
+    )
+    .await;
+    let project = Project::test(fs, [Path::new(path!("/starting-context"))], cx).await;
+    let registry = project.read_with(cx, |project, _| project.languages().clone());
+    registry.add(rust_lang());
+    let (release, wait) = futures::channel::oneshot::channel::<()>();
+    let wait = Arc::new(Mutex::new(Some(wait)));
+    let (started, start) = futures::channel::oneshot::channel();
+    let started = Arc::new(Mutex::new(Some(started)));
+    let mut servers = registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            initializer: Some(Box::new(move |server| {
+                let id = server.server.server_id();
+                let wait = wait.clone();
+                let started = started.clone();
+                server.set_request_handler::<lsp::request::Initialize, _, _>(move |params, _| {
+                    let wait = if params
+                        .initialization_options
+                        .as_ref()
+                        .is_some_and(|options| options.get("compilationDatabasePath").is_some())
+                    {
+                        started.lock().take().unwrap().send(id).unwrap();
+                        wait.lock().take()
+                    } else {
+                        None
+                    };
+                    async move {
+                        if let Some(wait) = wait {
+                            wait.await.unwrap();
+                        }
+                        Ok(lsp::InitializeResult::default())
+                    }
+                });
+            })),
+            ..Default::default()
+        },
+    );
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/starting-context/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let worktree = buffer.read_with(cx, |buffer, cx| buffer.file().unwrap().worktree_id(cx));
+    let owner = project.entity_id();
+    project.update(cx, |project, cx| project.set_language_server_options_overlay(worktree, "the-fake-language-server".into(), owner, Some(LanguageServerOptionsOverlay { initialization_options:json!({"compilationDatabasePath":"/cache/private-starting"}), conflicting_arguments:Vec::new() }), cx)).unwrap();
+    let (_, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/starting-context/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let stopped_id = start.await.unwrap();
+    project
+        .update(cx, |project, cx| project.shared(43, cx))
+        .unwrap();
+    release.send(()).unwrap();
+    let first = servers.next().await.unwrap();
+    let second = servers.next().await.unwrap();
+    let replacement_id = if first.server.server_id() == stopped_id {
+        second.server.server_id()
+    } else {
+        first.server.server_id()
+    };
+    cx.run_until_parked();
+    project.read_with(cx, |project, cx| {
+        let store = project.lsp_store();
+        let ids: HashSet<_> = store
+            .read(cx)
+            .language_server_statuses()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, HashSet::from_iter([replacement_id]));
+        assert!(store.read(cx).language_server_for_id(stopped_id).is_none());
+    });
+}
+
+#[gpui::test]
 async fn test_diagnostic_batches_skip_paths_without_worktrees(cx: &mut TestAppContext) {
     init_test(cx);
 

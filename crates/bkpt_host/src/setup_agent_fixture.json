@@ -1,0 +1,791 @@
+{
+  "build": {
+    "project": {
+      "schemaVersion": 4,
+      "id": "tankguard",
+      "label": "TankGuard",
+      "processors": [
+        {
+          "id": "core-1",
+          "label": "Cortex M33",
+          "architecture": "arm",
+          "device": "STM32G564RET3"
+        }
+      ],
+      "images": [
+        {
+          "key": {
+            "coreRole": "core-1",
+            "imageId": "app"
+          },
+          "label": "TankGuard"
+        }
+      ],
+      "configurations": [
+        {
+          "id": "debug",
+          "label": "Debug",
+          "units": [
+            {
+              "id": "firmware",
+              "label": "TankGuard firmware",
+              "sourceRoot": "firmware",
+              "provider": {
+                "id": "cmake",
+                "schemaVersion": 2,
+                "settings": {
+                  "configurePreset": "debug_GCC_NUCLEO-G564RE",
+                  "generator": null,
+                  "configuration": "debug_GCC_NUCLEO-G564RE",
+                  "cacheVariables": {}
+                }
+              },
+              "dependsOn": []
+            }
+          ],
+          "images": [
+            {
+              "image": {
+                "coreRole": "core-1",
+                "imageId": "app"
+              },
+              "unit": "firmware",
+              "artifact": "TankGuard"
+            }
+          ]
+        }
+      ]
+    },
+    "local": {
+      "schemaVersion": 1,
+      "projectId": "tankguard",
+      "tools": {
+        "cmake": "C:/Tools/stm32cube/bundles/cmake/4.0.1+st.3/bin/cmake.exe",
+        "debug/firmware/compiler_c": "C:/ST/STM32CubeCLT_1.19.0/GNU-tools-for-STM32/bin/arm-none-eabi-gcc.exe",
+        "debug/firmware/compiler_cxx": "C:/ST/STM32CubeCLT_1.19.0/GNU-tools-for-STM32/bin/arm-none-eabi-g++.exe",
+        "ninja": "C:/ST/STM32CubeCLT_1.19.0/Ninja/bin/ninja.exe"
+      },
+      "buildDirectories": {
+        "debug": {
+          "firmware": "${ROOT}/firmware/build/studio"
+        }
+      },
+      "bkptDefaultBuildLabels": {
+        "debug": {}
+      }
+    }
+  },
+  "system": {
+    "graph": "system-graph/tankguard.system.json"
+  },
+  "debug": {
+    "session": {
+      "schemaVersion": 1,
+      "cores": [
+        {
+          "role": "core-1",
+          "label": "Cortex-M33",
+          "images": [
+            {
+              "id": "app",
+              "elf": "firmware/build/studio/TankGuard.elf",
+              "bkptBuildManaged": true,
+              "label": "TankGuard",
+              "bkptBuildLabel": "TankGuard"
+            }
+          ],
+          "primaryImage": "app"
+        }
+      ],
+      "breakpoints": [],
+      "targetDiscovery": {
+        "schemaVersion": 1,
+        "scannedAtUnixMs": 1796183322069,
+        "architecture": "cortex-m",
+        "board": "",
+        "device": "STM32G564RET3",
+        "result": {
+          "probe": {
+            "kind": "stlink",
+            "serial": "FIXTURE-PROBE-0001",
+            "version": "STLINK-V3 fw J17 @ 24000 kHz ap1",
+            "vid": null,
+            "pid": null
+          },
+          "effects": {
+            "target_writes": true,
+            "halt": false,
+            "reset": false
+          },
+          "topology": {
+            "schema": 1,
+            "apStart": 0,
+            "apLimit": 8,
+            "completeWithinBounds": true,
+            "issues": 0,
+            "accessPorts": [
+              {
+                "ap": 0,
+                "state": "mem-ap",
+                "idr": "0x54770002",
+                "base": "0xe00e0003",
+                "issues": 0
+              },
+              {
+                "ap": 1,
+                "state": "mem-ap",
+                "idr": "0x84770001",
+                "base": "0xe00fe003",
+                "issues": 0
+              },
+              {
+                "ap": 2,
+                "state": "absent",
+                "idr": "0x00000000",
+                "base": "0x00000000",
+                "issues": 0
+              },
+              {
+                "ap": 3,
+                "state": "absent",
+                "idr": "0x00000000",
+                "base": "0x00000000",
+                "issues": 0
+              },
+              {
+                "ap": 4,
+                "state": "absent",
+                "idr": "0x00000000",
+                "base": "0x00000000",
+                "issues": 0
+              },
+              {
+                "ap": 5,
+                "state": "absent",
+                "idr": "0x00000000",
+                "base": "0x00000000",
+                "issues": 0
+              },
+              {
+                "ap": 6,
+                "state": "absent",
+                "idr": "0x00000000",
+                "base": "0x00000000",
+                "issues": 0
+              },
+              {
+                "ap": 7,
+                "state": "absent",
+                "idr": "0x00000000",
+                "base": "0x00000000",
+                "issues": 0
+              }
+            ],
+            "tables": [
+              {
+                "source": "rom",
+                "issues": 0,
+                "component": {
+                  "id": "ap0:0xe00e0000",
+                  "ap": 0,
+                  "base": "0xe00e0000",
+                  "parentTable": -1,
+                  "class": 1,
+                  "designer": 32,
+                  "part": 1098,
+                  "devarch": "0x00000000",
+                  "devtype": 0,
+                  "devid": "0x00000000",
+                  "affinity": null,
+                  "issues": 0
+                }
+              },
+              {
+                "source": "rom",
+                "issues": 0,
+                "component": {
+                  "id": "ap1:0xe00fe000",
+                  "ap": 1,
+                  "base": "0xe00fe000",
+                  "parentTable": -1,
+                  "class": 1,
+                  "designer": 32,
+                  "part": 1098,
+                  "devarch": "0x00000000",
+                  "devtype": 0,
+                  "devid": "0x00000000",
+                  "affinity": null,
+                  "issues": 0
+                }
+              },
+              {
+                "source": "rom",
+                "issues": 0,
+                "component": {
+                  "id": "ap1:0xe00ff000",
+                  "ap": 1,
+                  "base": "0xe00ff000",
+                  "parentTable": 1,
+                  "class": 1,
+                  "designer": 571,
+                  "part": 1225,
+                  "devarch": "0x00000000",
+                  "devtype": 0,
+                  "devid": "0x00000000",
+                  "affinity": null,
+                  "issues": 0
+                }
+              }
+            ],
+            "components": [
+              {
+                "id": "ap0:0xe00e6000",
+                "ap": 0,
+                "base": "0xe00e6000",
+                "parentTable": 0,
+                "class": 15,
+                "designer": 32,
+                "part": 0,
+                "devarch": "0x00000000",
+                "devtype": 0,
+                "devid": "0x00000000",
+                "affinity": null,
+                "issues": 0
+              },
+              {
+                "id": "ap1:0xe000e000",
+                "ap": 1,
+                "base": "0xe000e000",
+                "parentTable": 2,
+                "class": 9,
+                "designer": 571,
+                "part": 3361,
+                "devarch": "0x47702a04",
+                "devtype": 0,
+                "devid": "0x00000000",
+                "affinity": null,
+                "issues": 0
+              },
+              {
+                "id": "ap1:0xe0001000",
+                "ap": 1,
+                "base": "0xe0001000",
+                "parentTable": 2,
+                "class": 9,
+                "designer": 571,
+                "part": 3361,
+                "devarch": "0x47701a02",
+                "devtype": 0,
+                "devid": "0x00000000",
+                "affinity": null,
+                "issues": 0
+              },
+              {
+                "id": "ap1:0xe0002000",
+                "ap": 1,
+                "base": "0xe0002000",
+                "parentTable": 2,
+                "class": 9,
+                "designer": 571,
+                "part": 3361,
+                "devarch": "0x47701a03",
+                "devtype": 0,
+                "devid": "0x00000000",
+                "affinity": null,
+                "issues": 0
+              },
+              {
+                "id": "ap1:0xe0000000",
+                "ap": 1,
+                "base": "0xe0000000",
+                "parentTable": 2,
+                "class": 9,
+                "designer": 571,
+                "part": 3361,
+                "devarch": "0x47701a01",
+                "devtype": 67,
+                "devid": "0x00000000",
+                "affinity": null,
+                "issues": 0
+              },
+              {
+                "id": "ap1:0xe0041000",
+                "ap": 1,
+                "base": "0xe0041000",
+                "parentTable": 2,
+                "class": 9,
+                "designer": 571,
+                "part": 3361,
+                "devarch": "0x47724a13",
+                "devtype": 19,
+                "devid": "0x00000000",
+                "affinity": null,
+                "issues": 0
+              },
+              {
+                "id": "ap1:0xe0042000",
+                "ap": 1,
+                "base": "0xe0042000",
+                "parentTable": 2,
+                "class": 9,
+                "designer": 571,
+                "part": 3361,
+                "devarch": "0x47701a14",
+                "devtype": 20,
+                "devid": "0x00040800",
+                "affinity": null,
+                "issues": 0
+              },
+              {
+                "id": "ap1:0xe0040000",
+                "ap": 1,
+                "base": "0xe0040000",
+                "parentTable": 1,
+                "class": 9,
+                "designer": 571,
+                "part": 3361,
+                "devarch": "0x00000000",
+                "devtype": 17,
+                "devid": "0x00000ca1",
+                "affinity": null,
+                "issues": 0
+              }
+            ],
+            "cores": [
+              {
+                "id": "ap1:0xe000e000",
+                "ap": 1,
+                "scsBase": "0xe000e000",
+                "name": "Cortex-M33",
+                "component": 1,
+                "cpuid": "0x410fd214",
+                "issues": 0,
+                "identity": "access-path"
+              }
+            ]
+          },
+          "attach_candidates": [
+            {
+              "core_id": "ap1:0xe000e000",
+              "name": "Cortex-M33",
+              "cpuid": 1091555860,
+              "available": true,
+              "reason": null
+            }
+          ],
+          "capabilities": {
+            "target": {
+              "close_halt": {
+                "state": "unknown",
+                "code": "not_observed",
+                "reason": "Open a session to check the native clean halted-release contract",
+                "evidence": "unobserved",
+                "operations": [
+                  "session.close",
+                  "core.detach",
+                  "engine.exit"
+                ]
+              },
+              "close_run": {
+                "state": "supported",
+                "code": "release_and_run",
+                "reason": "Toolkit implements release-and-run; each close reports whether cleanup and final state were confirmed",
+                "evidence": "toolkit",
+                "operations": [
+                  "session.close",
+                  "core.detach",
+                  "engine.exit"
+                ]
+              },
+              "recovery": {
+                "state": "unknown",
+                "code": "not_observed",
+                "reason": "Open a session to check the native abandon contract; recovery also checks owned resources and firmware",
+                "evidence": "unobserved",
+                "operations": [
+                  "session.recover"
+                ]
+              },
+              "recovery_setup": {
+                "state": "unknown",
+                "code": "not_observed",
+                "reason": "Open a session to check clean halted release before preserving debug setup",
+                "evidence": "unobserved",
+                "operations": [
+                  "session.recover",
+                  "session.restore",
+                  "session.recovery"
+                ]
+              },
+              "reset": {
+                "state": "unknown",
+                "code": "not_observed",
+                "reason": "Open a session to check the native reset decision for the configured core scope",
+                "evidence": "unobserved",
+                "operations": [
+                  "target.restart"
+                ]
+              }
+            },
+            "cores": [
+              {
+                "core_id": "ap1:0xe000e000",
+                "features": {
+                  "attach": {
+                    "state": "supported",
+                    "code": "attach_candidate",
+                    "reason": "CPUID and a supported access path were identified during discovery",
+                    "evidence": "native_scan",
+                    "operations": [
+                      "session.open"
+                    ]
+                  },
+                  "breakpoints": {
+                    "state": "unknown",
+                    "code": "not_observed",
+                    "reason": "FPB availability and free slots have not been queried; check breakpoint allocation results after attach",
+                    "evidence": "unobserved",
+                    "operations": [
+                      "breakpoint.add",
+                      "breakpoint.condition",
+                      "breakpoint.list",
+                      "breakpoint.remove"
+                    ]
+                  },
+                  "etm": {
+                    "state": "unknown",
+                    "code": "etm_unqualified",
+                    "reason": "This core's identity or ETM catalog policy is unobserved; source presence alone does not qualify capture",
+                    "evidence": "native_scan",
+                    "operations": [
+                      "etm.discover",
+                      "etm.arm",
+                      "etm.configure",
+                      "etm.status",
+                      "etm.snapshot",
+                      "etm.disarm",
+                      "etm.decode",
+                      "etm.read",
+                      "etm.query"
+                    ]
+                  },
+                  "fault_analysis": {
+                    "state": "unknown",
+                    "code": "not_observed",
+                    "reason": "Native per-core fault support has not been reported; supported fault classes depend on the core",
+                    "evidence": "unobserved",
+                    "operations": [
+                      "fault.configure",
+                      "fault.analyze"
+                    ]
+                  },
+                  "hardware_trace": {
+                    "state": "unknown",
+                    "code": "not_observed",
+                    "reason": "ITM text, exception transitions, event counters and DWT data/address watches are implemented; trace.start checks requested feature bits, comparator ownership, route, clocks and applied readback",
+                    "evidence": "unobserved",
+                    "operations": [
+                      "trace.start"
+                    ]
+                  },
+                  "image_loading": {
+                    "state": "unknown",
+                    "code": "not_observed",
+                    "reason": "Open a session to verify its configured image set",
+                    "evidence": "unobserved",
+                    "operations": [
+                      "session.open",
+                      "source.refresh",
+                      "firmware.verify"
+                    ]
+                  },
+                  "independent_access": {
+                    "state": "supported",
+                    "code": "native_core_binding",
+                    "reason": "The native probe driver supports binding this AP; this does not prove a distinct physical CPU",
+                    "evidence": "native_scan",
+                    "operations": []
+                  },
+                  "inspection": {
+                    "state": "unknown",
+                    "code": "not_observed",
+                    "reason": "Open a session to verify this core's debug connection; memory and symbol access are checked by each request",
+                    "evidence": "unobserved",
+                    "operations": [
+                      "registers.read",
+                      "memory.read",
+                      "memory.write",
+                      "memory.disassemble",
+                      "stack.list",
+                      "frame.select",
+                      "variables.locals",
+                      "expression.read",
+                      "expression.write",
+                      "variables.children"
+                    ]
+                  },
+                  "live_memory": {
+                    "state": "unknown",
+                    "code": "not_observed",
+                    "reason": "Native per-core live memory support has not been reported",
+                    "evidence": "unobserved",
+                    "operations": [
+                      "watch.start"
+                    ]
+                  },
+                  "pc_sampling": {
+                    "state": "unknown",
+                    "code": "not_observed",
+                    "reason": "PC sampling has not been validated; a DWT component or profile endpoint alone does not prove valid samples",
+                    "evidence": "unobserved",
+                    "operations": [
+                      "profile.start"
+                    ]
+                  },
+                  "rtos": {
+                    "state": "unknown",
+                    "code": "kernel_not_evaluated",
+                    "reason": "FreeRTOS, ThreadX and Zephyr expose kernel threads; Embassy exposes DWARF-verified task pool slots. rtos.detect reports inventory and saved-context support for the loaded image",
+                    "evidence": "toolkit",
+                    "operations": [
+                      "rtos.detect",
+                      "rtos.tasks",
+                      "rtos.task.open"
+                    ]
+                  },
+                  "run_control": {
+                    "state": "unknown",
+                    "code": "not_observed",
+                    "reason": "Open a session to verify this core's debug connection",
+                    "evidence": "unobserved",
+                    "operations": [
+                      "run.continue",
+                      "run.pause",
+                      "run.step",
+                      "run.to",
+                      "run.wait"
+                    ]
+                  },
+                  "security_inspection": {
+                    "state": "unknown",
+                    "code": "not_observed",
+                    "reason": "security.read observes hardware state and accessible banked registers while halted; implementation and debug permission depend on the core",
+                    "evidence": "unobserved",
+                    "operations": [
+                      "security.read"
+                    ]
+                  },
+                  "svd": {
+                    "state": "unknown",
+                    "code": "svd_preflight_required",
+                    "reason": "SVD register watches are implemented; each request checks the supplied description and read policy. Native live-memory access and the target device remain to be verified",
+                    "evidence": "toolkit",
+                    "operations": [
+                      "watch.start"
+                    ]
+                  },
+                  "swo_itm": {
+                    "state": "unknown",
+                    "code": "not_observed",
+                    "reason": "ITM text, exception transitions, event counters and DWT data/address watches are implemented; trace.start checks requested feature bits, comparator ownership, route, clocks and applied readback",
+                    "evidence": "unobserved",
+                    "operations": [
+                      "trace.start"
+                    ]
+                  },
+                  "symbol_expressions": {
+                    "state": "unknown",
+                    "code": "not_observed",
+                    "reason": "Expression support depends on the loaded image set",
+                    "evidence": "unobserved",
+                    "operations": [
+                      "expression.read",
+                      "expression.write",
+                      "variables.children",
+                      "variables.globals"
+                    ]
+                  },
+                  "trustzone_debugging": {
+                    "state": "unknown",
+                    "code": "hardware_observation_required",
+                    "reason": "Native security inspection and GDB stack banks are implemented; security.read reports observed state and accessible banks. Multi-image functions and supported C globals can be qualified. Additional Secure exception layouts and compiler types can remain unavailable",
+                    "evidence": "toolkit",
+                    "operations": [
+                      "security.read",
+                      "registers.read",
+                      "stack.list",
+                      "fault.analyze"
+                    ]
+                  },
+                  "watchpoints": {
+                    "state": "unknown",
+                    "code": "not_observed",
+                    "reason": "DWT availability, modes and free slots have not been queried; check watchpoint allocation results after attach",
+                    "evidence": "unobserved",
+                    "operations": [
+                      "watchpoint.add",
+                      "watchpoint.list",
+                      "watchpoint.remove"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "hardware": {
+            "schema": 1,
+            "probe_swo_max_hz": 24000000,
+            "cores": [
+              {
+                "core_id": "ap1:0xe000e000",
+                "dwt": {
+                  "reason": "observed",
+                  "ctrl": 1073741825,
+                  "comparators": 4,
+                  "cycle_counter": true,
+                  "profiling_counters": true,
+                  "trace_packets": true,
+                  "external_trigger": true
+                },
+                "fpb": {
+                  "reason": "observed",
+                  "ctrl": 268435584,
+                  "revision": 1,
+                  "code_comparators": 8,
+                  "literal_comparators": 0
+                },
+                "trace_policy": {
+                  "row": null,
+                  "reason": "unmatched",
+                  "catalog_revision": 17,
+                  "swo_clock_multiplier": null,
+                  "swo_clock_divisor": null,
+                  "etm_backend": null,
+                  "etm_route_verified": null,
+                  "etm_funnel_input": null,
+                  "etm_requires_elf_reservation": null
+                }
+              }
+            ],
+            "components": [
+              {
+                "component_id": "ap0:0xe00e6000",
+                "kind": "(system)",
+                "reason": "identity_observed",
+                "capacity_bytes": null,
+                "swo_nrz": null,
+                "swo_manchester": null,
+                "etm_idr0": null,
+                "etm_idr4": null,
+                "address_comparator_pairs": null
+              },
+              {
+                "component_id": "ap1:0xe000e000",
+                "kind": "SCS",
+                "reason": "identity_observed",
+                "capacity_bytes": null,
+                "swo_nrz": null,
+                "swo_manchester": null,
+                "etm_idr0": null,
+                "etm_idr4": null,
+                "address_comparator_pairs": null
+              },
+              {
+                "component_id": "ap1:0xe0001000",
+                "kind": "DWT",
+                "reason": "identity_observed",
+                "capacity_bytes": null,
+                "swo_nrz": null,
+                "swo_manchester": null,
+                "etm_idr0": null,
+                "etm_idr4": null,
+                "address_comparator_pairs": null
+              },
+              {
+                "component_id": "ap1:0xe0002000",
+                "kind": "FPB",
+                "reason": "identity_observed",
+                "capacity_bytes": null,
+                "swo_nrz": null,
+                "swo_manchester": null,
+                "etm_idr0": null,
+                "etm_idr4": null,
+                "address_comparator_pairs": null
+              },
+              {
+                "component_id": "ap1:0xe0000000",
+                "kind": "ITM",
+                "reason": "identity_observed",
+                "capacity_bytes": null,
+                "swo_nrz": null,
+                "swo_manchester": null,
+                "etm_idr0": null,
+                "etm_idr4": null,
+                "address_comparator_pairs": null
+              },
+              {
+                "component_id": "ap1:0xe0041000",
+                "kind": "ETM",
+                "reason": "identity_observed",
+                "capacity_bytes": null,
+                "swo_nrz": null,
+                "swo_manchester": null,
+                "etm_idr0": 671090401,
+                "etm_idr4": 1130496,
+                "address_comparator_pairs": 0
+              },
+              {
+                "component_id": "ap1:0xe0042000",
+                "kind": "CTI",
+                "reason": "identity_observed",
+                "capacity_bytes": null,
+                "swo_nrz": null,
+                "swo_manchester": null,
+                "etm_idr0": null,
+                "etm_idr4": null,
+                "address_comparator_pairs": null
+              },
+              {
+                "component_id": "ap1:0xe0040000",
+                "kind": "TPIU",
+                "reason": "identity_observed",
+                "capacity_bytes": null,
+                "swo_nrz": true,
+                "swo_manchester": true,
+                "etm_idr0": null,
+                "etm_idr4": null,
+                "address_comparator_pairs": null
+              }
+            ]
+          },
+          "debug_profile": null,
+          "debug_profile_status": "unmatched",
+          "configuration": null,
+          "warnings": []
+        }
+      }
+    },
+    "sessionLocal": {
+      "schemaVersion": 1,
+      "cores": {
+        "core-1": {
+          "endpoint": "default",
+          "cpuid": 1091555860,
+          "imagePaths": {
+            "app": "${ELF}"
+          }
+        }
+      },
+      "hardware": {
+        "architecture": "cortex-m",
+        "board": "",
+        "probeKind": "stlink",
+        "simulatorOptions": {},
+        "serial": "FIXTURE-PROBE-0001",
+        "device": "STM32G564RET3",
+        "speedKhz": null,
+        "leaveHalted": true
+      }
+    }
+  }
+}

@@ -5801,6 +5801,114 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn yolo_toggle_flips_the_tool_permission_default_in_the_settings_file(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.save(
+            paths::settings_file().as_path(),
+            &"{}".into(),
+            Default::default(),
+        )
+        .await
+        .expect("seed settings file");
+        let server = cx.update(|cx| {
+            language_model::LanguageModelRegistry::test(cx);
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+            let thread_store = cx.new(|cx| ThreadStore::new(cx));
+            NativeAgentServer::new(fs.clone(), thread_store)
+        });
+        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        add_to_workspace(conversation_view, cx);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| AgentSettings::get_global(cx).tool_permissions.default),
+            settings::ToolPermissionMode::Confirm
+        );
+
+        for expected in [
+            settings::ToolPermissionMode::Allow,
+            settings::ToolPermissionMode::Confirm,
+        ] {
+            let toggle = cx.debug_bounds("agent-yolo-toggle").expect("YOLO toggle");
+            cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            let written = fs
+                .load(paths::settings_file().as_path())
+                .await
+                .expect("settings file");
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store
+                        .set_user_settings(&written, cx)
+                        .expect("written settings parse");
+                });
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                cx.update(|_, cx| AgentSettings::get_global(cx).tool_permissions.default),
+                expected,
+                "settings file after click: {written}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn yolo_toggle_is_unavailable_and_writes_nothing_when_tools_are_denied(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let denied = r#"{"agent":{"tool_permissions":{"default":"deny"}}}"#;
+        fs.save(
+            paths::settings_file().as_path(),
+            &denied.into(),
+            Default::default(),
+        )
+        .await
+        .expect("seed settings file");
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(denied, cx)
+                    .expect("seeded settings parse");
+            });
+        });
+        let server = cx.update(|cx| {
+            language_model::LanguageModelRegistry::test(cx);
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+            let thread_store = cx.new(|cx| ThreadStore::new(cx));
+            NativeAgentServer::new(fs.clone(), thread_store)
+        });
+        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        add_to_workspace(conversation_view, cx);
+        cx.run_until_parked();
+        let toggle = cx.debug_bounds("agent-yolo-toggle").expect("YOLO toggle is shown");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let written = fs
+            .load(paths::settings_file().as_path())
+            .await
+            .expect("settings file");
+        assert_eq!(written, denied, "Deny is never overwritten");
+        assert_eq!(
+            cx.update(|_, cx| AgentSettings::get_global(cx).tool_permissions.default),
+            settings::ToolPermissionMode::Deny
+        );
+    }
+
+    #[gpui::test]
+    async fn yolo_toggle_is_hidden_for_external_agents(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace(conversation_view, cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-yolo-toggle").is_none());
+    }
+
+    #[gpui::test]
     async fn test_queued_message_steer_defaults_off_and_toggles(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -10777,6 +10885,15 @@ pub(crate) mod tests {
     ) -> (Entity<ConversationView>, &mut VisualTestContext) {
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
+        setup_conversation_in_project(agent, initial_content, project, cx).await
+    }
+
+    async fn setup_conversation_in_project(
+        agent: impl AgentServer + 'static,
+        initial_content: Option<AgentInitialContent>,
+        project: Entity<Project>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<ConversationView>, &mut VisualTestContext) {
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());

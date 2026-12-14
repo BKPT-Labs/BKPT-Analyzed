@@ -784,14 +784,20 @@ pub fn read_skill_body_from_content(
 
 /// Content of the built-in `create-skill` SKILL.md, embedded at compile time.
 const CREATE_SKILL_CONTENT: &str = include_str!("builtin/create-skill/SKILL.md");
+const BKPT_DEBUG_CONTENT: &str = include_str!("builtin/bkpt-debug/SKILL.md");
+const BKPT_IMPORT_CONTENT: &str = include_str!("builtin/bkpt-import/SKILL.md");
+const BKPT_SYSTEM_GRAPH_CONTENT: &str = include_str!("builtin/bkpt-system-graph/SKILL.md");
+const BKPT_SYSTEM_ICON_CONTENT: &str = include_str!("builtin/bkpt-system-icon/SKILL.md");
+const BKPT_SETUP_CONTENT: &str = include_str!("builtin/bkpt-setup/SKILL.md");
+const BKPT_FIRMWARE_CONTENT: &str = include_str!("builtin/bkpt-firmware/SKILL.md");
+const BKPT_WORKFLOW_CONTENT: &str = include_str!("builtin/bkpt-workflow/SKILL.md");
+const BKPT_VIEWALYZER_CONTENT: &str = include_str!("builtin/bkpt-viewalyzer/SKILL.md");
+const SOFTWARE_ARCHITECTURE_CONTENT: &str = include_str!("builtin/software-architecture/SKILL.md");
+const FIRMWARE_ARCHITECTURE_CONTENT: &str = include_str!("builtin/firmware-architecture/SKILL.md");
 
 /// Returns the set of skills that are compiled into the Zed binary.
 pub fn builtin_skills() -> Vec<Skill> {
-    let mut skills = Vec::new();
-    if let Ok(skill) = parse_builtin_skill("create-skill", CREATE_SKILL_CONTENT) {
-        skills.push(skill);
-    }
-    skills
+    BUILTIN_SKILL_ENTRIES.iter().filter_map(|(name, content)| parse_builtin_skill(name, content).ok()).collect()
 }
 
 /// Parse a built-in skill from its embedded SKILL.md content. The skill
@@ -818,7 +824,19 @@ fn parse_builtin_skill(name: &str, content: &'static str) -> Result<Skill> {
 
 /// All built-in skills as `(name, raw_content)` pairs. Used by
 /// `builtin_skill_content` to serve the full SKILL.md without disk I/O.
-const BUILTIN_SKILL_ENTRIES: &[(&str, &str)] = &[("create-skill", CREATE_SKILL_CONTENT)];
+const BUILTIN_SKILL_ENTRIES: &[(&str, &str)] = &[
+    ("create-skill", CREATE_SKILL_CONTENT),
+    ("bkpt-debug", BKPT_DEBUG_CONTENT),
+    ("bkpt-import", BKPT_IMPORT_CONTENT),
+    ("bkpt-setup", BKPT_SETUP_CONTENT),
+    ("bkpt-system-graph", BKPT_SYSTEM_GRAPH_CONTENT),
+    ("bkpt-system-icon", BKPT_SYSTEM_ICON_CONTENT),
+    ("bkpt-firmware", BKPT_FIRMWARE_CONTENT),
+    ("bkpt-workflow", BKPT_WORKFLOW_CONTENT),
+    ("bkpt-viewalyzer", BKPT_VIEWALYZER_CONTENT),
+    ("software-architecture", SOFTWARE_ARCHITECTURE_CONTENT),
+    ("firmware-architecture", FIRMWARE_ARCHITECTURE_CONTENT),
+];
 
 /// Look up the full embedded content of a built-in skill by its
 /// synthetic file path. Returns `None` if the path doesn't match any
@@ -1085,6 +1103,149 @@ pub fn decode_skill_share_link(link: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workflow_routes_to_loadable_architecture_skills() {
+        let skills = super::builtin_skills();
+        let workflow = skills.iter().find(|skill| skill.name == "bkpt-workflow")
+            .and_then(|skill| skill.embedded_body)
+            .expect("embedded BKPT workflow");
+        for (name, heading) in [
+            ("software-architecture", "# Software architecture"),
+            ("firmware-architecture", "# Firmware architecture"),
+        ] {
+            assert!(workflow.contains(&format!("`{name}`")));
+            let skill = skills.iter().find(|skill| skill.name == name).expect(name);
+            assert!(!skill.disable_model_invocation);
+            let body = skill.embedded_body.expect("instructions for chat");
+            assert!(body.starts_with(heading));
+            let content = super::builtin_skill_content(&skill.skill_file_path)
+                .expect("instructions for manual invocation");
+            assert!(content.contains(body));
+        }
+    }
+
+    #[test]
+    fn system_graph_skill_is_discoverable_and_embedded() {
+        let skill = super::builtin_skills().into_iter()
+            .find(|skill| skill.name == "bkpt-system-graph")
+            .expect("system graph skill");
+        let content = super::builtin_skill_content(&skill.skill_file_path)
+            .expect("embedded instructions");
+        assert!(content.contains("bkpt.system-design.v1"));
+        assert!(!content.contains("bkpt.system-assembly.v1"), "one format only");
+        assert!(!content.contains("bkpt_graph_candidate"));
+    }
+
+    #[test]
+    fn system_icon_skill_is_discoverable_and_names_the_schema() {
+        let skill = super::builtin_skills().into_iter()
+            .find(|skill| skill.name == "bkpt-system-icon")
+            .expect("system icon skill");
+        let content = super::builtin_skill_content(&skill.skill_file_path)
+            .expect("embedded instructions");
+        assert!(content.contains("bkpt.system-icon.v1"));
+        assert!(content.contains("icons/<kebab-case-name>.icon.json"));
+        assert!(content.contains("viewBox=\"0 0 96 56\""));
+        assert!(!content.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn system_graph_skill_maps_a_workspace_into_a_design() {
+        let content = super::builtin_skill_content(
+            &super::builtin_skills().into_iter()
+                .find(|skill| skill.name == "bkpt-system-graph")
+                .expect("system graph skill")
+                .skill_file_path,
+        )
+        .expect("embedded instructions");
+        assert!(content.contains("## Map a workspace from its sources"));
+        assert!(!content.contains("## Author or extend an assembly"));
+        assert!(content.contains("bkpt-system validate --design"));
+        assert!(content.contains("kicad-cli sch export netlist --format kicadxml"));
+        let update = content.find("### Update a graph that has a generator").expect("generator update steps");
+        assert!(update < content.find("### Software graph views").expect("software views"), "read before the steps for a new map");
+        assert!(content.contains("Do not read a generator from top to bottom"));
+        assert!(content.contains("Run each generator's check mode"));
+        assert!(content.contains("use `bkpt_system` `changes` and its `unmapped` section"));
+        assert!(content.contains("Stop and ask the engineer before going further when the generator's input document looks out of date"));
+        assert!(content.contains("Record where code and documents belong with `links_import` from the document or index they were read in, instead of writing paths into descriptions."));
+        assert!(content.contains("First decide from the sources what kind of system this is, and say so: hardware, firmware on a board, software only, or a mix."));
+        assert!(content.contains("For a software-only system, the layers are the product, then its subsystems (workspace crates, packages, services and apps), then the components inside them (modules, panels, commands and pipelines)."));
+        assert!(content.contains("Connections are one-way data or control flows (`functional_transfer`), each labelled with what flows."));
+        assert!(content.contains("Place a module that several others use once, in the layer that owns it, and connect each user to it with flows; never copy it under each user."));
+        assert!(content.contains("Use hardware words such as boards, pins, nets and probes only where the sources have them."));
+        assert!(content.contains("Share one evidence record per source and review state where a per-item locator is not needed, and keep long prose out of `display.description`."));
+    }
+
+    #[test]
+    fn system_graph_skill_starts_a_module_question_with_context() {
+        let content = super::builtin_skill_content(
+            &super::builtin_skills().into_iter()
+                .find(|skill| skill.name == "bkpt-system-graph")
+                .expect("system graph skill")
+                .skill_file_path,
+        )
+        .expect("embedded instructions");
+        assert!(content.contains("For a question about a named module, call `context` first"));
+        assert!(content.contains("Add `peer` when the question names two modules"));
+        assert!(content.contains("`instance`, `peer` and `contact` take an ID or an exact name"));
+        assert!(content.contains("the first call for a module the engineer names is `context` with that name"));
+        assert!(content.contains("Read the files it lists before searching"));
+        assert!(content.contains("begins \"Selected in System Graph:\" names what the engineer has selected, each item with the arguments `context` takes for it"));
+        assert!(content.contains("Studio sends it when the selection changes, so it holds until the next such line"));
+        assert!(content.contains("call `context` for a selected item only when the question needs them, and do not call it again for an item you already read unless the design changed"));
+        assert!(content.contains("`state: \"changed\"`"));
+        assert!(content.contains("`coverage_detail`"));
+        assert!(content.contains("Propose a link with `link_add` only from something you actually read in a file"));
+        assert!(content.contains("Propose a hand edit with `edit_propose` (a module, a point, a wire or a dispute of a recorded wire) only from something you read in a source"));
+        assert!(content.contains("Proposed is an agent's edit waiting for review"));
+        assert!(content.contains("Do not edit the links file (`*.system.links.json`) or the view file (`*.system.view.json`)"));
+        assert!(!content.contains('\u{2014}'));
+        let workflow = super::builtin_skill_content(
+            &super::builtin_skills().into_iter()
+                .find(|skill| skill.name == "bkpt-workflow")
+                .expect("workflow skill")
+                .skill_file_path,
+        )
+        .expect("embedded instructions");
+        assert!(workflow.contains("`bkpt_system` operation `context`"));
+    }
+
+    #[test]
+    fn viewalyzer_skill_orders_a_capture_and_says_what_the_agent_cannot_do() {
+        let skills = super::builtin_skills();
+        let skill = skills.iter().find(|skill| skill.name == "bkpt-viewalyzer").expect("ViewAlyzer skill");
+        assert!(!skill.disable_model_invocation);
+        let content = super::builtin_skill_content(&skill.skill_file_path).expect("embedded instructions");
+        assert!(content.contains("three views: ViewAlyzer Traces,\nViewAlyzer Timeline and ViewAlyzer Log"));
+        assert!(content.contains("The engineer selects\nit under Setup > Tools and turns on Enable ViewAlyzer in the Views menu."));
+        let order = ["1. Call `status`.", "call `set_config`", "3. Call `start`.", "5. Call `stop`.", "6. Call `status` again."]
+            .map(|step| content.find(step).expect(step));
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "a capture is status, set_config, start, stop, status");
+        assert!(content.contains("Call `open_recording` with the `.vadb` path."));
+        assert!(content.contains("the debugger owns the probe and\nthe recorder is drained at each breakpoint or pause"));
+        assert!(content.contains("The `bkpt-debug` skill describes the debugger side."));
+        assert!(content.contains("\"Enable ViewAlyzer in Views first\""));
+        assert!(content.contains("\"Choose capture settings first\""));
+        assert!(content.contains("When a task needs one\nof these, ask the engineer to do it in the view."));
+        assert!(content.contains("Open and arrange views with `bkpt_views`."));
+        assert!(content.contains("can end with 0 events"));
+        assert!(content.contains("Read `log` with `source` `system`\n   until it reports events"));
+        assert!(content.contains("`stop` is refused until it is false"));
+        assert!(content.contains("`hold` and `follow` apply only while a capture runs"));
+        assert!(content.contains("When Follow agent is on in\nthe Views menu, `start` shows ViewAlyzer Traces"));
+        assert!(!content.contains("Stopping is always allowed"));
+        assert!(!content.contains('\u{2014}'));
+        let workflow = skills.iter().find(|skill| skill.name == "bkpt-workflow")
+            .and_then(|skill| super::builtin_skill_content(&skill.skill_file_path))
+            .expect("workflow skill");
+        assert!(workflow.contains("| `bkpt_viewalyzer` | `bkpt-viewalyzer` |"));
+        assert!(workflow.contains("| `bkpt_views` |"));
+        assert!(workflow.contains("cannot split a view to an edge of the window"));
+        assert!(workflow.contains("closing Instruments or Traces stops their watches"));
+        assert!(!workflow.contains('\u{2014}'));
+    }
+
     use super::*;
     use fs::FakeFs;
     use gpui::TestAppContext;

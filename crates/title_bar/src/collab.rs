@@ -1,3 +1,4 @@
+#[cfg(feature = "call-media")]
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -5,11 +6,13 @@ use call::{ActiveCall, Room};
 use channel::ChannelStore;
 use client::{User, proto::PeerId};
 use gpui::{
-    AnyElement, Empty, Hsla, IntoElement, MouseButton, PathBuilder, ScreenCaptureSource, Styled,
-    TaskExt, WeakEntity, canvas, point,
+    AnyElement, Empty, Hsla, IntoElement, MouseButton, PathBuilder, Styled, TaskExt, canvas, point,
 };
-use gpui::{App, Task, Window};
+use gpui::{App, Window};
+#[cfg(feature = "call-media")]
+use gpui::{ScreenCaptureSource, Task, WeakEntity};
 use icons::IconName;
+#[cfg(feature = "call-media")]
 use livekit_client::ConnectionQuality;
 use project::WorktreeSettings;
 use remote_connection::RemoteConnectionModal;
@@ -17,16 +20,21 @@ use rpc::proto::{self};
 use settings::{Settings as _, SettingsLocation};
 use theme::ActiveTheme;
 use ui::{
-    Avatar, AvatarAudioStatusIndicator, ContextMenu, ContextMenuItem, Divider, DividerColor,
-    Facepile, KeyBinding, PopoverMenu, SplitButton, SplitButtonStyle, TintColor, Tooltip,
+    Avatar, AvatarAudioStatusIndicator, Divider, DividerColor, Facepile, TintColor, Tooltip,
     prelude::*,
 };
+#[cfg(feature = "call-media")]
+use ui::{ContextMenu, ContextMenuItem, KeyBinding, PopoverMenu, SplitButton, SplitButtonStyle};
 use util::rel_path::RelPath;
-use workspace::{ParticipantLocation, notifications::DetachAndPromptErr};
+use workspace::ParticipantLocation;
+#[cfg(feature = "call-media")]
+use workspace::notifications::DetachAndPromptErr;
+#[cfg(feature = "call-media")]
 use zed_actions::ShowCallStats;
 
 use crate::TitleBar;
 
+#[cfg(feature = "call-media")]
 fn format_stat<T>(value: Option<T>, format: impl Fn(T) -> String) -> String {
     match value {
         Some(v) => format(v),
@@ -34,6 +42,7 @@ fn format_stat<T>(value: Option<T>, format: impl Fn(T) -> String) -> String {
     }
 }
 
+#[cfg(feature = "call-media")]
 pub fn toggle_screen_sharing(
     screen: anyhow::Result<Option<Rc<dyn ScreenCaptureSource>>>,
     window: &mut Window,
@@ -90,6 +99,7 @@ pub fn toggle_screen_sharing(
     toggle_screen_sharing.detach_and_prompt_err("Sharing Screen Failed", window, cx, |e, _, _| Some(format!("{:?}\n\nPlease check that you have given Zed permissions to record your screen in Settings.", e)));
 }
 
+#[cfg(feature = "call-media")]
 pub fn toggle_mute(cx: &mut App) {
     let call = ActiveCall::global(cx).read(cx);
     if let Some(room) = call.room().cloned() {
@@ -110,6 +120,7 @@ pub fn toggle_mute(cx: &mut App) {
     }
 }
 
+#[cfg(feature = "call-media")]
 pub fn toggle_deafen(cx: &mut App) {
     if let Some(room) = ActiveCall::global(cx).read(cx).room().cloned() {
         room.update(cx, |room, cx| room.toggle_deafen(cx));
@@ -338,7 +349,7 @@ impl TitleBar {
 
     pub(crate) fn render_call_controls(
         &self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(room) = ActiveCall::global(cx).read(cx).room().cloned() else {
@@ -358,14 +369,21 @@ impl TitleBar {
         let project = self.project.read(cx);
         let is_local = project.is_local() || project.is_via_remote_server();
         let is_shared = is_local && project.is_shared();
+        #[cfg(feature = "call-media")]
         let is_muted = room.is_muted();
+        #[cfg(feature = "call-media")]
         let muted_by_user = room.muted_by_user();
+        #[cfg(feature = "call-media")]
         let is_deafened = room.is_deafened().unwrap_or(false);
+        #[cfg(feature = "call-media")]
         let is_screen_sharing = room.is_sharing_screen();
+        #[cfg(feature = "call-media")]
         let can_use_microphone = room.can_use_microphone();
         let can_share_projects = room.can_share_projects();
+        #[cfg(feature = "call-media")]
         let screen_sharing_supported = cx.is_screen_capture_supported();
 
+        #[cfg(feature = "call-media")]
         let stats = room
             .diagnostics()
             .map(|d| d.read(cx).stats().clone())
@@ -376,10 +394,12 @@ impl TitleBar {
             .channel_id()
             .and_then(|channel_id| channel_store.read(cx).channel_for_id(channel_id).cloned());
 
+        #[cfg(feature = "call-media")]
         let effective_quality = stats
             .effective_quality
             .map(|inner| inner.0)
             .unwrap_or(ConnectionQuality::Lost);
+        #[cfg(feature = "call-media")]
         let (signal_icon, signal_color, quality_label) = match effective_quality {
             ConnectionQuality::Excellent => {
                 (IconName::SignalHigh, Some(Color::Success), "Excellent")
@@ -389,26 +409,26 @@ impl TitleBar {
             ConnectionQuality::Lost => (IconName::SignalLow, Some(Color::Error), "Lost"),
         };
 
+        #[cfg(feature = "call-media")]
         let quality_label: SharedString = quality_label.into();
 
-        h_flex()
-            .gap_1()
-            .pr_1p5()
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        IconButton::new("leave-call", IconName::Exit)
-                            .tooltip(Tooltip::text("Leave Call"))
-                            .icon_size(IconSize::Small)
-                            .on_click(move |_, _window, cx| {
-                                ActiveCall::global(cx)
-                                    .update(cx, |call, cx| call.hang_up(cx))
-                                    .detach_and_log_err(cx);
-                            }),
-                    )
-                    .child(Divider::vertical().color(DividerColor::Border)),
-            )
+        let controls = h_flex().gap_1().pr_1p5().child(
+            h_flex()
+                .gap_1()
+                .child(
+                    IconButton::new("leave-call", IconName::Exit)
+                        .tooltip(Tooltip::text("Leave Call"))
+                        .icon_size(IconSize::Small)
+                        .on_click(move |_, _window, cx| {
+                            ActiveCall::global(cx)
+                                .update(cx, |call, cx| call.hang_up(cx))
+                                .detach_and_log_err(cx);
+                        }),
+                )
+                .child(Divider::vertical().color(DividerColor::Border)),
+        );
+        #[cfg(feature = "call-media")]
+        let controls = controls
             .child(
                 IconButton::new("call-quality", signal_icon)
                     .icon_size(IconSize::Small)
@@ -521,177 +541,176 @@ impl TitleBar {
                     }
                 })
                 .on_click(move |_, _, cx| toggle_deafen(cx)),
-            )
-            .when(
-                is_local && can_share_projects && !is_connecting_to_project,
-                |this| {
-                    let is_sharing_disabled =
-                        channel.is_some_and(|channel| match channel.visibility {
-                            proto::ChannelVisibility::Public => {
-                                project.visible_worktrees(cx).any(|worktree| {
-                                    let worktree_id = worktree.read(cx).id();
+            );
+        let controls = controls.when(
+            is_local && can_share_projects && !is_connecting_to_project,
+            |this| {
+                let is_sharing_disabled = channel.is_some_and(|channel| match channel.visibility {
+                    proto::ChannelVisibility::Public => {
+                        project.visible_worktrees(cx).any(|worktree| {
+                            let worktree_id = worktree.read(cx).id();
 
-                                    let settings_location = Some(SettingsLocation {
-                                        worktree_id,
-                                        path: RelPath::empty(),
-                                    });
+                            let settings_location = Some(SettingsLocation {
+                                worktree_id,
+                                path: RelPath::empty(),
+                            });
 
-                                    WorktreeSettings::get(settings_location, cx)
-                                        .prevent_sharing_in_public_channels
-                                })
-                            }
-                            proto::ChannelVisibility::Members => false,
-                        });
-
-                    let icon = if is_shared {
-                        IconName::FolderShared
-                    } else {
-                        IconName::FolderShare
-                    };
-
-                    let folder_names = project
-                        .visible_worktrees(cx)
-                        .filter_map(|worktree| {
-                            worktree
-                                .read(cx)
-                                .root_name()
-                                .file_name()
-                                .map(|name| name.to_string())
+                            WorktreeSettings::get(settings_location, cx)
+                                .prevent_sharing_in_public_channels
                         })
-                        .collect::<Vec<_>>();
-                    let folder_list = folder_names.join(", ");
+                    }
+                    proto::ChannelVisibility::Members => false,
+                });
 
-                    let unshare_meta: SharedString = if folder_list.is_empty() {
-                        "Stop sharing project with call participants".into()
-                    } else {
-                        format!("Stop sharing {folder_list} with call participants").into()
-                    };
-                    let share_meta: SharedString = if folder_list.is_empty() {
-                        "Share active project with call participants".into()
-                    } else {
-                        format!("Share {folder_list} with call participants").into()
-                    };
-
-                    this.child(
-                        IconButton::new("toggle_sharing", icon)
-                            .icon_size(IconSize::Small)
-                            .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                            .toggle_state(is_shared)
-                            .map(|this| {
-                                if is_shared {
-                                    this.tooltip(move |_, cx| {
-                                        Tooltip::with_meta(
-                                            "Unshare Project",
-                                            None,
-                                            unshare_meta.clone(),
-                                            cx,
-                                        )
-                                    })
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.unshare_project(window, cx);
-                                        },
-                                    ))
-                                } else if is_sharing_disabled {
-                                    this.disabled(true).tooltip(Tooltip::text(
-                                        "This project may not be shared in a public channel.",
-                                    ))
-                                } else {
-                                    this.tooltip(move |_, cx| {
-                                        Tooltip::with_meta(
-                                            "Share Project",
-                                            None,
-                                            share_meta.clone(),
-                                            cx,
-                                        )
-                                    })
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.share_project(cx);
-                                        },
-                                    ))
-                                }
-                            }),
-                    )
-                },
-            )
-            .when(can_use_microphone && screen_sharing_supported, |parent| {
-                #[cfg(target_os = "linux")]
-                let is_wayland = gpui::guess_compositor() == "Wayland";
-                #[cfg(not(target_os = "linux"))]
-                let is_wayland = false;
-
-                let trigger = IconButton::new("screen-share", IconName::Screen)
-                    .style(ButtonStyle::Subtle)
-                    .icon_size(IconSize::Small)
-                    .toggle_state(is_screen_sharing)
-                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .tooltip(Tooltip::text(if is_screen_sharing {
-                        "Stop Sharing Screen"
-                    } else {
-                        "Share Screen"
-                    }))
-                    .on_click(move |_, window, cx| {
-                        let should_share = ActiveCall::global(cx)
-                            .read(cx)
-                            .room()
-                            .is_some_and(|room| !room.read(cx).is_sharing_screen());
-
-                        #[cfg(target_os = "linux")]
-                        {
-                            if is_wayland
-                                && let Some(room) = ActiveCall::global(cx).read(cx).room().cloned()
-                            {
-                                let task = room.update(cx, |room, cx| {
-                                    if should_share {
-                                        room.share_screen_wayland(cx)
-                                    } else {
-                                        room.unshare_screen(true, cx)
-                                            .map(|()| Task::ready(Ok(())))
-                                            .unwrap_or_else(|e| Task::ready(Err(e)))
-                                    }
-                                });
-                                task.detach_and_prompt_err(
-                                    "Sharing Screen Failed",
-                                    window,
-                                    cx,
-                                    |e, _, _| Some(format!("{e:?}")),
-                                );
-                            }
-                        }
-                        if !is_wayland {
-                            window
-                                .spawn(cx, async move |cx| {
-                                    let screen = if should_share {
-                                        cx.update(|_, cx| pick_default_screen(cx))?.await
-                                    } else {
-                                        Ok(None)
-                                    };
-                                    cx.update(|window, cx| {
-                                        toggle_screen_sharing(screen, window, cx)
-                                    })?;
-
-                                    Result::<_, anyhow::Error>::Ok(())
-                                })
-                                .detach();
-                        }
-                    });
-
-                if is_wayland {
-                    parent.child(trigger)
+                let icon = if is_shared {
+                    IconName::FolderShared
                 } else {
-                    parent.child(
-                        SplitButton::new(
-                            trigger.render(window, cx),
-                            self.render_screen_list().into_any_element(),
-                        )
-                        .style(SplitButtonStyle::Transparent),
+                    IconName::FolderShare
+                };
+
+                let folder_names = project
+                    .visible_worktrees(cx)
+                    .filter_map(|worktree| {
+                        worktree
+                            .read(cx)
+                            .root_name()
+                            .file_name()
+                            .map(|name| name.to_string())
+                    })
+                    .collect::<Vec<_>>();
+                let folder_list = folder_names.join(", ");
+
+                let unshare_meta: SharedString = if folder_list.is_empty() {
+                    "Stop sharing project with call participants".into()
+                } else {
+                    format!("Stop sharing {folder_list} with call participants").into()
+                };
+                let share_meta: SharedString = if folder_list.is_empty() {
+                    "Share active project with call participants".into()
+                } else {
+                    format!("Share {folder_list} with call participants").into()
+                };
+
+                this.child(
+                    IconButton::new("toggle_sharing", icon)
+                        .icon_size(IconSize::Small)
+                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                        .toggle_state(is_shared)
+                        .map(|this| {
+                            if is_shared {
+                                this.tooltip(move |_, cx| {
+                                    Tooltip::with_meta(
+                                        "Unshare Project",
+                                        None,
+                                        unshare_meta.clone(),
+                                        cx,
+                                    )
+                                })
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.unshare_project(window, cx);
+                                    },
+                                ))
+                            } else if is_sharing_disabled {
+                                this.disabled(true).tooltip(Tooltip::text(
+                                    "This project may not be shared in a public channel.",
+                                ))
+                            } else {
+                                this.tooltip(move |_, cx| {
+                                    Tooltip::with_meta(
+                                        "Share Project",
+                                        None,
+                                        share_meta.clone(),
+                                        cx,
+                                    )
+                                })
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.share_project(cx);
+                                    },
+                                ))
+                            }
+                        }),
+                )
+            },
+        );
+        #[cfg(feature = "call-media")]
+        let controls = controls.when(can_use_microphone && screen_sharing_supported, |parent| {
+            #[cfg(target_os = "linux")]
+            let is_wayland = gpui::guess_compositor() == "Wayland";
+            #[cfg(not(target_os = "linux"))]
+            let is_wayland = false;
+
+            let trigger = IconButton::new("screen-share", IconName::Screen)
+                .style(ButtonStyle::Subtle)
+                .icon_size(IconSize::Small)
+                .toggle_state(is_screen_sharing)
+                .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                .tooltip(Tooltip::text(if is_screen_sharing {
+                    "Stop Sharing Screen"
+                } else {
+                    "Share Screen"
+                }))
+                .on_click(move |_, window, cx| {
+                    let should_share = ActiveCall::global(cx)
+                        .read(cx)
+                        .room()
+                        .is_some_and(|room| !room.read(cx).is_sharing_screen());
+
+                    #[cfg(target_os = "linux")]
+                    {
+                        if is_wayland
+                            && let Some(room) = ActiveCall::global(cx).read(cx).room().cloned()
+                        {
+                            let task = room.update(cx, |room, cx| {
+                                if should_share {
+                                    room.share_screen_wayland(cx)
+                                } else {
+                                    room.unshare_screen(true, cx)
+                                        .map(|()| Task::ready(Ok(())))
+                                        .unwrap_or_else(|e| Task::ready(Err(e)))
+                                }
+                            });
+                            task.detach_and_prompt_err(
+                                "Sharing Screen Failed",
+                                window,
+                                cx,
+                                |e, _, _| Some(format!("{e:?}")),
+                            );
+                        }
+                    }
+                    if !is_wayland {
+                        window
+                            .spawn(cx, async move |cx| {
+                                let screen = if should_share {
+                                    cx.update(|_, cx| pick_default_screen(cx))?.await
+                                } else {
+                                    Ok(None)
+                                };
+                                cx.update(|window, cx| toggle_screen_sharing(screen, window, cx))?;
+
+                                Result::<_, anyhow::Error>::Ok(())
+                            })
+                            .detach();
+                    }
+                });
+
+            if is_wayland {
+                parent.child(trigger)
+            } else {
+                parent.child(
+                    SplitButton::new(
+                        trigger.render(_window, cx),
+                        self.render_screen_list().into_any_element(),
                     )
-                }
-            })
-            .into_any_element()
+                    .style(SplitButtonStyle::Transparent),
+                )
+            }
+        });
+        controls.into_any_element()
     }
 
+    #[cfg(feature = "call-media")]
     fn render_screen_list(&self) -> impl IntoElement {
         PopoverMenu::new("screen-share-screen-list")
             .with_handle(self.screen_share_popover_handle.clone())
@@ -769,6 +788,7 @@ impl TitleBar {
 }
 
 /// Picks the screen to share when clicking on the main screen sharing button.
+#[cfg(feature = "call-media")]
 fn pick_default_screen(cx: &App) -> Task<anyhow::Result<Option<Rc<dyn ScreenCaptureSource>>>> {
     let source = cx.screen_capture_sources();
     cx.spawn(async move |_| {

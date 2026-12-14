@@ -1,6 +1,20 @@
 [workspace]
 resolver = "2"
+exclude = ["vendor/viewalyzer"]
 members = [
+    "crates/bkpt_agent",
+    "crates/bkpt_build",
+    "crates/bkpt_process",
+    "crates/bkpt_host",
+    "crates/bkpt_debug_ui",
+    "crates/bkpt_ui_kit",
+    "vendor/gpui-component",
+    "crates/bkpt_toolkit_client",
+    "crates/bkpt_firmware_client",
+    "crates/bkpt_client",
+    "crates/bkpt_protocol",
+    "crates/bkpt_debug_model",
+    "crates/bkpt_debug_runtime",
     "crates/acp_thread",
     "crates/acp_tools",
     "crates/action_log",
@@ -282,6 +296,21 @@ publish = false
 edition = "2024"
 
 [workspace.dependencies]
+bkpt_agent = { path = "crates/bkpt_agent" }
+bkpt-debug-ui = { path = "crates/bkpt_debug_ui" }
+va-presentation = { path = "vendor/viewalyzer/va-presentation" }
+va-view-session = { path = "vendor/viewalyzer/va-view-session" }
+va-gpui-kit = { path = "crates/bkpt_ui_kit" }
+gpui-component = { path = "vendor/gpui-component" }
+bkpt_host = { path = "crates/bkpt_host" }
+bkpt_build = { path = "crates/bkpt_build" }
+bkpt_process = { path = "crates/bkpt_process" }
+bkpt_toolkit_client = { path = "crates/bkpt_toolkit_client" }
+bkpt_firmware_client = { path = "crates/bkpt_firmware_client" }
+bkpt-client = { path = "crates/bkpt_client" }
+bkpt-protocol = { path = "crates/bkpt_protocol" }
+bkpt-debug-model = { path = "crates/bkpt_debug_model" }
+bkpt-debug-runtime = { path = "crates/bkpt_debug_runtime" }
 
 #
 # Workspace member crates
@@ -1046,6 +1075,7 @@ features = [
 ]
 
 [patch.crates-io]
+gpui = { path = "crates/gpui" }
 cpal = { git = "https://github.com/RustAudio/cpal", rev = "e1612d5d98152f8dc2a62e1b51ef7cbf4f7f26b7" }
 # Unify `tree_sitter_language::LanguageFn` between crates.io grammar crates and
 # the git tree-sitter above; two instances of the crate would make grammar
@@ -1101,6 +1131,26 @@ debug = "full"
 debug = "full"
 
 [profile.dev.package]
+# Studio RS optimizes its dependencies in development. These are workspace
+# crates here, so they do not inherit a wildcard dependency override.
+gpui = { opt-level = 2 }
+gpui_platform = { opt-level = 2 }
+gpui_windows = { opt-level = 2 }
+gpui_macos = { opt-level = 2 }
+gpui_linux = { opt-level = 2 }
+gpui_wgpu = { opt-level = 2 }
+gpui-component = { opt-level = 2 }
+editor = { opt-level = 2 }
+multi_buffer = { opt-level = 2 }
+text = { opt-level = 2 }
+rope = { opt-level = 2 }
+sum_tree = { opt-level = 2 }
+language = { opt-level = 2 }
+bkpt-debug-ui = { opt-level = 1 }
+bkpt-debug-runtime = { opt-level = 1 }
+bkpt-debug-model = { opt-level = 1 }
+bkpt_host = { opt-level = 1 }
+va-gpui-kit = { opt-level = 2 }
 # proc-macros start
 gpui_macros = { opt-level = 3 }
 derive_refineable = { opt-level = 3 }

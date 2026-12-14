@@ -5,12 +5,14 @@ name = "zed"
 version = "1.31.0"
 publish.workspace = true
 license = "GPL-3.0-or-later"
-default-run = "zed"
+default-run = "bkpt-analyzed-studio"
 
 [lints]
 workspace = true
 
 [features]
+call-media = ["collab_ui/call-media", "settings_ui/call-media", "gpui_platform/screen-capture"]
+bkpt-automation = ["bkpt_host/automation", "gpui_platform/test-support"]
 tracy = ["ztracing/tracy"]
 # LEAK_BACKTRACE=1 cargo run --features zed/track-project-leak --profile release-fast
 track-project-leak = ["gpui/leak-detection"]
@@ -24,7 +26,6 @@ test-support = [
     "terminal_view/test-support",
     "image_viewer/test-support",
     "recent_projects/test-support",
-    "repl/test-support",
     "title_bar/test-support",
 ]
 visual-tests = [
@@ -54,7 +55,7 @@ visual-tests = [
 ]
 
 [[bin]]
-name = "zed"
+name = "bkpt-analyzed-studio"
 path = "src/main.rs"
 
 [[bin]]
@@ -63,6 +64,8 @@ path = "src/visual_test_runner.rs"
 required-features = ["visual-tests"]
 
 [dependencies]
+bkpt_host.workspace = true
+bkpt_agent.workspace = true
 acp_thread.workspace = true
 acp_tools.workspace = true
 action_log = { workspace = true, optional = true }
@@ -122,7 +125,6 @@ git_ui_core.workspace = true
 go_to_line.workspace = true
 gpui = { workspace = true, features = ["profiler", "stacker"] }
 gpui_platform = { workspace = true, features = [
-    "screen-capture",
     "font-kit",
     "wayland",
     "x11",
@@ -183,7 +185,6 @@ proto.workspace = true
 recent_projects.workspace = true
 release_channel.workspace = true
 remote.workspace = true
-repl.workspace = true
 reqwest = { workspace = true, features = ["multipart"] }
 reqwest_client.workspace = true
 rope.workspace = true
@@ -283,7 +284,6 @@ workspace = { workspace = true, features = ["test-support"] }
 image.workspace = true
 agent_ui = { workspace = true, features = ["test-support"] }
 search = { workspace = true, features = ["test-support"] }
-repl = { workspace = true, features = ["test-support"] }
 
 
 [package.metadata.bundle-dev]

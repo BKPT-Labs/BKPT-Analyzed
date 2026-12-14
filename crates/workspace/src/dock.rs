@@ -1323,6 +1323,14 @@ impl Render for Dock {
                 }
             };
 
+            let workspace = self.workspace.upgrade();
+            let frame = workspace.as_ref().and_then(|ws| ws.read(cx).dock_frame.as_ref());
+            let panel = entry.panel.to_any().cached(StyleRefinement::default().v_flex().size_full());
+            let content = match frame {
+                Some(frame) => frame(panel.into_any_element(), cx),
+                None => div().size_full().child(panel).into_any_element(),
+            };
+
             div()
                 .id("dock-panel")
                 .key_context(dispatch_context)
@@ -1338,24 +1346,12 @@ impl Render for Dock {
                     Axis::Horizontal => this.w_full().h_full().flex_row(),
                     Axis::Vertical => this.h_full().w_full().flex_col(),
                 })
-                .map(|this| match self.position() {
+                .when(frame.is_none(), |this| match self.position() {
                     DockPosition::Left => this.border_r_1(),
                     DockPosition::Right => this.border_l_1(),
                     DockPosition::Bottom => this.border_t_1(),
                 })
-                .child(
-                    div()
-                        .map(|this| match self.position().axis() {
-                            Axis::Horizontal => this.w_full().h_full(),
-                            Axis::Vertical => this.h_full().w_full(),
-                        })
-                        .child(
-                            entry
-                                .panel
-                                .to_any()
-                                .cached(StyleRefinement::default().v_flex().size_full()),
-                        ),
-                )
+                .child(content)
                 .when(self.resizable(cx), |this| {
                     this.child(create_resize_handle())
                 })
@@ -1543,7 +1539,7 @@ impl Render for PanelButtons {
                                     })
                                 });
 
-                            div().relative().child(button).when_some(
+                            div().debug_selector(move || format!("dock-button-{name}")).relative().child(button).when_some(
                                 icon_label
                                     .clone()
                                     .filter(|_| !is_active_button)

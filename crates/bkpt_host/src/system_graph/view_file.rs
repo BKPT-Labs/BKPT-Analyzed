@@ -1,0 +1,2209 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::{
+    icon::{self, IconRef},
+    model::Assembly,
+    topology::Topology,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    path::{Path, PathBuf},
+};
+
+pub(super) const SCHEMA: &str = "bkpt.system-view.v1";
+const SCHEMA_FAMILY: &str = "bkpt.system-view.v";
+const MAX_BYTES: usize = 1024 * 1024;
+const MAX_GROUPS: usize = 256;
+const MAX_MEMBERS: usize = 512;
+const MAX_ALIASES: usize = 2048;
+const MAX_HIDDEN: usize = 2048;
+const MAX_ICONS: usize = 2048;
+const MAX_TEST_POINTS: usize = 1024;
+const MAX_ASSIGNMENTS: usize = 1024;
+const MAX_REMEMBERED: usize = 64;
+const MAX_NAME_BYTES: usize = 128;
+
+/// The engineer's own names, groups and hidden items for one graph. It never
+/// changes the recorded graph; `resolve` matches it against the graph and the
+/// writer serializes this model, so entries that no longer match stay in the
+/// file.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(super) struct ViewFile {
+    pub(super) schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) graph: Option<String>,
+    #[serde(default)]
+    pub(super) aliases: Vec<Entry<Alias>>,
+    #[serde(default)]
+    pub(super) groups: Vec<Entry<Group>>,
+    #[serde(default)]
+    pub(super) hidden: Vec<Entry<Hidden>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) icons: Vec<Entry<IconChoice>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) test_points: Vec<Entry<TestPoint>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) assignments: Vec<Entry<Assignment>>,
+    /// Instruments with a channel on a test point, kept so they show while
+    /// they are not found on the bench.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) bench_instruments: Vec<Entry<RememberedInstrument>>,
+    #[serde(flatten)]
+    pub(super) rest: Map<String, Value>,
+    /// The file name of a sidecar Studio could not read or that a newer
+    /// Studio wrote. Edits are refused so that file is never overwritten.
+    #[serde(skip)]
+    pub(super) locked: Option<String>,
+}
+
+impl Default for ViewFile {
+    fn default() -> Self {
+        Self {
+            schema: SCHEMA.to_owned(),
+            graph: None,
+            aliases: Vec::new(),
+            groups: Vec::new(),
+            hidden: Vec::new(),
+            icons: Vec::new(),
+            test_points: Vec::new(),
+            assignments: Vec::new(),
+            bench_instruments: Vec::new(),
+            rest: Map::new(),
+            locked: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(untagged)]
+pub(super) enum Entry<T> {
+    Known(T),
+    /// An entry in a form this version does not know, re-emitted unchanged.
+    Opaque(Value),
+}
+
+impl<T> Entry<T> {
+    fn known(&self) -> Option<&T> {
+        match self {
+            Self::Known(value) => Some(value),
+            Self::Opaque(_) => None,
+        }
+    }
+
+    fn known_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Self::Known(value) => Some(value),
+            Self::Opaque(_) => None,
+        }
+    }
+}
+
+/// Exactly one key. An extra or unknown key fails to parse, which turns the
+/// whole entry opaque.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Target {
+    Occurrence(String),
+    Group(String),
+    Definition(String),
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub(super) struct Recorded {
+    #[serde(default)]
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) definition: String,
+    #[serde(flatten)]
+    pub(super) rest: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(super) struct Alias {
+    pub(super) target: Target,
+    pub(super) name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) recorded: Option<Recorded>,
+    #[serde(flatten)]
+    pub(super) rest: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(super) struct Group {
+    pub(super) id: String,
+    pub(super) name: String,
+    #[serde(rename = "in")]
+    pub(super) parent: Target,
+    #[serde(default)]
+    pub(super) members: Vec<Entry<Member>>,
+    #[serde(flatten)]
+    pub(super) rest: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(super) struct Member {
+    pub(super) target: Target,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) recorded: Option<Recorded>,
+    #[serde(flatten)]
+    pub(super) rest: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(super) struct Hidden {
+    pub(super) target: Target,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) recorded: Option<Recorded>,
+    #[serde(flatten)]
+    pub(super) rest: Map<String, Value>,
+}
+
+impl ViewFile {
+    pub(super) fn locked(file: String) -> Self {
+        Self {
+            locked: Some(file),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.aliases.is_empty()
+            && self.groups.is_empty()
+            && self.hidden.is_empty()
+            && self.icons.is_empty()
+            && self.test_points.is_empty()
+            && self.assignments.is_empty()
+            && self.bench_instruments.is_empty()
+            && self.rest.is_empty()
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Unreadable {
+    Newer(String),
+    Broken(String),
+}
+
+impl Unreadable {
+    pub(super) fn warning(&self, file: &str) -> String {
+        match self {
+            Self::Newer(schema) => format!(
+                "This view file was written by a newer BKPT Studio ({schema}). It is left untouched and view edits are off for this graph."
+            ),
+            Self::Broken(error) => format!(
+                "The view file {file} could not be read ({error}). The graph opens as recorded and view edits are off until that file is fixed or removed."
+            ),
+        }
+    }
+}
+
+pub(super) fn parse(bytes: &[u8]) -> Result<ViewFile, Unreadable> {
+    let broken = |error: String| Unreadable::Broken(error);
+    if bytes.len() > MAX_BYTES {
+        return Err(broken("it exceeds 1 MiB".into()));
+    }
+    let value: Value = serde_json::from_slice(bytes).map_err(|error| broken(error.to_string()))?;
+    let schema = value
+        .get("schema")
+        .and_then(Value::as_str)
+        .ok_or_else(|| broken("it has no schema".into()))?;
+    if schema != SCHEMA {
+        return Err(if schema.starts_with(SCHEMA_FAMILY) {
+            Unreadable::Newer(schema.to_owned())
+        } else {
+            broken(format!("unknown schema {schema}"))
+        });
+    }
+    let view: ViewFile = serde_json::from_value(value).map_err(|error| broken(error.to_string()))?;
+    let members = view
+        .groups
+        .iter()
+        .filter_map(Entry::known)
+        .all(|group| group.members.len() <= MAX_MEMBERS);
+    if view.groups.len() > MAX_GROUPS
+        || !members
+        || view.aliases.len() > MAX_ALIASES
+        || view.hidden.len() > MAX_HIDDEN
+        || view.icons.len() > MAX_ICONS
+        || view.test_points.len() > MAX_TEST_POINTS
+        || view.assignments.len() > MAX_ASSIGNMENTS
+        || view.bench_instruments.len() > MAX_REMEMBERED
+    {
+        return Err(broken(format!(
+            "it holds more than {MAX_GROUPS} groups, {MAX_MEMBERS} members in a group, {MAX_ALIASES} names or {MAX_HIDDEN} hidden items"
+        )));
+    }
+    Ok(view)
+}
+
+/// The names alone. The Tree and layout tabs show the recorded
+/// structure: a group or a hidden module never moves a wire there.
+pub(super) fn names_only(view: &ViewFile) -> ViewFile {
+    ViewFile {
+        groups: Vec::new(),
+        hidden: Vec::new(),
+        ..view.clone()
+    }
+}
+
+pub(super) fn to_bytes(view: &ViewFile) -> serde_json::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(view)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+pub(super) fn view_path(graph: &Path) -> PathBuf {
+    graph.with_extension("view.json")
+}
+
+pub(super) fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// The view tree id of a group. `~` cannot occur in a generated occurrence
+/// path, so it never collides with an occurrence id.
+pub(super) fn group_node(key: &str) -> String {
+    format!("~{key}")
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_BYTES
+        && !name.chars().any(|character| {
+            character.is_control()
+                || ('\u{202A}'..='\u{202E}').contains(&character)
+                || ('\u{2066}'..='\u{2069}').contains(&character)
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Section {
+    Icon,
+    Alias,
+    Group,
+    Hidden,
+}
+
+/// One entry of the file, for the report's Forget button. `member` names a
+/// member of a group entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct EntryRef {
+    pub(super) section: Section,
+    pub(super) index: usize,
+    pub(super) member: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Issue {
+    pub(super) entry: EntryRef,
+    pub(super) text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ResolvedGroup {
+    pub(super) key: String,
+    pub(super) name: String,
+    pub(super) parent: String,
+    pub(super) members: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Resolved {
+    pub(super) aliases: Vec<(String, String)>,
+    pub(super) groups: Vec<ResolvedGroup>,
+    /// Occurrence ids and group nodes.
+    pub(super) hidden: HashSet<String>,
+    /// The chosen picture of a view node, with its entry for the report.
+    pub(super) icons: Vec<(String, IconRef, usize)>,
+    pub(super) issues: Vec<Issue>,
+}
+
+fn hint(recorded: Option<&Recorded>, id: &str) -> String {
+    match recorded.filter(|recorded| !recorded.name.is_empty()) {
+        Some(recorded) => format!("{} [{id}]", recorded.name),
+        None => format!("[{id}]"),
+    }
+}
+
+const OPAQUE: &str = "uses a form this BKPT Studio does not know. It is kept unchanged in the view file and not applied.";
+
+pub(super) fn resolve(view: &ViewFile, assembly: &Assembly) -> Resolved {
+    let mut resolved = Resolved::default();
+    if view.locked.is_some() {
+        return resolved;
+    }
+    let instances: HashMap<&str, &super::model::Instance> = assembly
+        .instances
+        .iter()
+        .map(|instance| (instance.id.as_str(), instance))
+        .collect();
+    let issue = |section, index, member, text: String| Issue {
+        entry: EntryRef {
+            section,
+            index,
+            member,
+        },
+        text,
+    };
+
+    let mut aliased = HashSet::new();
+    for (index, entry) in view.aliases.iter().enumerate() {
+        let Entry::Known(alias) = entry else {
+            resolved
+                .issues
+                .push(issue(Section::Alias, index, None, format!("A name {OPAQUE}")));
+            continue;
+        };
+        let text = match &alias.target {
+            Target::Occurrence(id) if instances.contains_key(id.as_str()) => {
+                if !valid_name(alias.name.trim()) {
+                    format!(
+                        "The name for {} is not plain text of at most 128 bytes, so it is not used.",
+                        hint(alias.recorded.as_ref(), id)
+                    )
+                } else if aliased.insert(id.as_str()) {
+                    resolved
+                        .aliases
+                        .push((id.clone(), alias.name.trim().to_owned()));
+                    continue;
+                } else {
+                    format!(
+                        "\"{}\" is a second name for {}. The first name in the file is used.",
+                        alias.name,
+                        hint(alias.recorded.as_ref(), id)
+                    )
+                }
+            }
+            Target::Occurrence(id) => format!(
+                "The name \"{}\" is for {}, which is no longer in the graph.",
+                alias.name,
+                hint(alias.recorded.as_ref(), id)
+            ),
+            Target::Group(_) | Target::Definition(_) => {
+                format!("The name \"{}\" {OPAQUE}", alias.name)
+            }
+        };
+        resolved
+            .issues
+            .push(issue(Section::Alias, index, None, text));
+    }
+
+    let mut keys = HashSet::new();
+    let mut taken: HashMap<&str, &str> = HashMap::new();
+    for (index, entry) in view.groups.iter().enumerate() {
+        let Entry::Known(group) = entry else {
+            resolved
+                .issues
+                .push(issue(Section::Group, index, None, format!("A group {OPAQUE}")));
+            continue;
+        };
+        let refuse = |text: String| issue(Section::Group, index, None, text);
+        let node = group_node(&group.id);
+        if instances.contains_key(group.id.as_str()) || instances.contains_key(node.as_str()) {
+            resolved.issues.push(refuse(format!(
+                "The group \"{}\" has the id {}, which is also a part of the graph, so it is not shown.",
+                group.name, group.id
+            )));
+            continue;
+        }
+        if !keys.insert(group.id.as_str()) {
+            resolved.issues.push(refuse(format!(
+                "The group \"{}\" repeats the id {} of an earlier group, so it is not shown.",
+                group.name, group.id
+            )));
+            continue;
+        }
+        if !valid_name(group.name.trim()) {
+            resolved.issues.push(refuse(format!(
+                "The group {} has a name that is not plain text of at most 128 bytes, so it is not shown.",
+                group.id
+            )));
+            continue;
+        }
+        let parent = match &group.parent {
+            Target::Occurrence(id) if instances.contains_key(id.as_str()) => id.as_str(),
+            Target::Occurrence(id) => {
+                resolved.issues.push(refuse(format!(
+                    "The group \"{}\" is in the layer [{id}], which is no longer in the graph, so it is not shown.",
+                    group.name
+                )));
+                continue;
+            }
+            Target::Group(_) | Target::Definition(_) => {
+                resolved
+                    .issues
+                    .push(refuse(format!("The group \"{}\" {OPAQUE}", group.name)));
+                continue;
+            }
+        };
+        let mut members = Vec::new();
+        let mut member_issues = Vec::new();
+        for (member_index, member) in group.members.iter().enumerate() {
+            let member_issue =
+                |text: String| issue(Section::Group, index, Some(member_index), text);
+            let Entry::Known(member) = member else {
+                member_issues.push(member_issue(format!(
+                    "A member of the group \"{}\" {OPAQUE}",
+                    group.name
+                )));
+                continue;
+            };
+            let Target::Occurrence(id) = &member.target else {
+                member_issues.push(member_issue(format!(
+                    "A member of the group \"{}\" {OPAQUE}",
+                    group.name
+                )));
+                continue;
+            };
+            let named = hint(member.recorded.as_ref(), id);
+            let Some(instance) = instances.get(id.as_str()) else {
+                member_issues.push(member_issue(format!(
+                    "{named} in the group \"{}\" is no longer in the graph.",
+                    group.name
+                )));
+                continue;
+            };
+            if instance.parent.as_deref() != Some(parent) {
+                member_issues.push(member_issue(format!(
+                    "{named} is no longer in the layer of the group \"{}\", so it is left out.",
+                    group.name
+                )));
+                continue;
+            }
+            if let Some(other) = taken.get(id.as_str()) {
+                member_issues.push(member_issue(format!(
+                    "{named} is already in the group \"{other}\" earlier in the file, so it is left out of \"{}\".",
+                    group.name
+                )));
+                continue;
+            }
+            members.push(id.as_str());
+        }
+        if members.is_empty() {
+            resolved.issues.push(refuse(format!(
+                "The group \"{}\" has no members left in the graph, so it is not shown.",
+                group.name
+            )));
+            continue;
+        }
+        resolved.issues.extend(member_issues);
+        for member in &members {
+            taken.insert(member, group.name.as_str());
+        }
+        resolved.groups.push(ResolvedGroup {
+            key: group.id.clone(),
+            name: group.name.trim().to_owned(),
+            parent: parent.to_owned(),
+            members: members.into_iter().map(str::to_owned).collect(),
+        });
+    }
+
+    for (index, entry) in view.hidden.iter().enumerate() {
+        let Entry::Known(hidden) = entry else {
+            resolved
+                .issues
+                .push(issue(Section::Hidden, index, None, format!("A hidden item {OPAQUE}")));
+            continue;
+        };
+        let text = match &hidden.target {
+            Target::Occurrence(id) if *id == assembly.root => {
+                "The top layer cannot be hidden, so that entry does nothing.".to_owned()
+            }
+            Target::Occurrence(id) if instances.contains_key(id.as_str()) => {
+                resolved.hidden.insert(id.clone());
+                continue;
+            }
+            Target::Occurrence(id) => format!(
+                "The hidden item {} is no longer in the graph.",
+                hint(hidden.recorded.as_ref(), id)
+            ),
+            Target::Group(key) if resolved.groups.iter().any(|group| group.key == *key) => {
+                resolved.hidden.insert(group_node(key));
+                continue;
+            }
+            Target::Group(key) => format!(
+                "The hidden group {} is not shown any more.",
+                hint(hidden.recorded.as_ref(), key)
+            ),
+            Target::Definition(definition) => {
+                let mut matched = false;
+                for instance in &assembly.instances {
+                    if instance.kind() == definition.as_str() && instance.id != assembly.root {
+                        matched = true;
+                        resolved.hidden.insert(instance.id.clone());
+                    }
+                }
+                if matched {
+                    continue;
+                }
+                format!(
+                    "No part of the graph uses {definition} any more, so the rule that hides all of them does nothing."
+                )
+            }
+        };
+        resolved
+            .issues
+            .push(issue(Section::Hidden, index, None, text));
+    }
+
+    let mut pictured = HashSet::new();
+    for (index, entry) in view.icons.iter().enumerate() {
+        let Entry::Known(choice) = entry else {
+            resolved
+                .issues
+                .push(issue(Section::Icon, index, None, format!("An icon choice {OPAQUE}")));
+            continue;
+        };
+        let node = match &choice.target {
+            Target::Occurrence(id) if instances.contains_key(id.as_str()) => Some(id.clone()),
+            Target::Group(key) if resolved.groups.iter().any(|group| group.key == *key) => {
+                Some(group_node(key))
+            }
+            Target::Occurrence(_) | Target::Group(_) | Target::Definition(_) => None,
+        };
+        let text = match (node, icon::reference(&choice.icon)) {
+            (None, _) => format!(
+                "The icon \"{}\" is for something no longer in the graph, so it is not shown.",
+                choice.icon
+            ),
+            (Some(_), None) => format!(
+                "\"{}\" is not a built-in icon or a file in the icons folder, so the default picture is shown.",
+                choice.icon
+            ),
+            (Some(node), Some(_)) if !pictured.insert(node.clone()) => format!(
+                "A second icon for {node} is ignored; the first one in the file is used."
+            ),
+            (Some(node), Some(reference)) => {
+                resolved.icons.push((node, reference, index));
+                continue;
+            }
+        };
+        resolved.issues.push(issue(Section::Icon, index, None, text));
+    }
+    resolved
+}
+
+/// The picture chosen for a layer or group: a built-in icon by name, or a
+/// file in the icons folder beside the view file.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(super) struct IconChoice {
+    pub(super) target: Target,
+    pub(super) icon: String,
+    #[serde(flatten)]
+    pub(super) rest: Map<String, Value>,
+}
+
+pub(super) enum Op {
+    Alias { occurrence: String, name: String },
+    Unalias { occurrence: String },
+    /// Occurrence ids of one layer.
+    Group { members: Vec<String>, name: String },
+    /// Groups are named by their view node (`~g-...`).
+    RenameGroup { group: String, name: String },
+    Ungroup { group: String },
+    /// Several members at once are one edit and one undo step.
+    RemoveMember { group: String, occurrences: Vec<String> },
+    Hide(Vec<Target>),
+    /// View node ids: occurrences and group nodes.
+    Unhide(Vec<String>),
+    /// Drops the rule that hides every occurrence of a definition.
+    ShowKind(String),
+    /// Drops every hidden entry this version applies.
+    ShowAll,
+    /// The picture of a view node: a built-in name, `icons/<file>.icon.json`,
+    /// or `None` for the default picture.
+    SetIcon { target: String, icon: Option<String> },
+    Forget(EntryRef),
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Refusal {
+    TooFewMembers,
+    AcrossLayers,
+    AlreadyGrouped { member: String, group: String },
+    ContainsGroup { group: String },
+    EmptyGroupName,
+    DuplicateName { name: String },
+    EmptyAlias,
+    SiblingShownAs { name: String },
+    InvalidName,
+    HideOpen,
+    HideTop,
+    Locked { file: String },
+    TooLarge,
+    UnknownIcon,
+    Gone,
+    EmptyLabel,
+    Unassigned,
+    Assigned,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooFewMembers => formatter.write_str(
+                "Select two or more modules of this layer (Ctrl+click), then choose Group as…",
+            ),
+            Self::AcrossLayers => formatter.write_str(
+                "These modules are in different layers. A group holds modules of one layer.",
+            ),
+            Self::AlreadyGrouped { member, group } => write!(
+                formatter,
+                "\"{member}\" is already in the group \"{group}\". Ungroup it or remove it from that group first."
+            ),
+            Self::ContainsGroup { group } => write!(
+                formatter,
+                "A group cannot contain another group. Ungroup \"{group}\" first."
+            ),
+            Self::EmptyGroupName => formatter.write_str("Type a name for the group."),
+            Self::DuplicateName { name } => write!(
+                formatter,
+                "\"{name}\" is already the name of something in this layer. Choose a different name."
+            ),
+            Self::EmptyAlias => formatter
+                .write_str("Type a name, or choose Use recorded name to remove the alias."),
+            Self::SiblingShownAs { name } => write!(
+                formatter,
+                "Another module in this layer is already shown as \"{name}\". Choose a different name."
+            ),
+            Self::InvalidName => formatter.write_str("A name is at most 128 bytes of plain text."),
+            Self::HideOpen => formatter.write_str(
+                "The open layer and the layers around it cannot be hidden. Open a different layer first.",
+            ),
+            Self::HideTop => formatter.write_str("The top layer cannot be hidden."),
+            Self::Locked { file } => write!(
+                formatter,
+                "View edits are off because {file} could not be read. Fix or remove that file, then reopen the graph."
+            ),
+            Self::TooLarge => write!(
+                formatter,
+                "The view file would grow past its limits (1 MiB, {MAX_GROUPS} groups, {MAX_MEMBERS} modules in a group, {MAX_ALIASES} names, {MAX_HIDDEN} hidden items). The edit was not made."
+            ),
+            Self::UnknownIcon => formatter.write_str(
+                "Choose a built-in icon, or an .icon.json file directly inside the icons folder beside the graph.",
+            ),
+            Self::Gone => formatter.write_str(
+                "That item is no longer in the graph or the view. Reopen the layer and try again.",
+            ),
+            Self::EmptyLabel => formatter.write_str("Type a label for the test point."),
+            Self::Unassigned => formatter
+                .write_str("Choose a test point for this channel before its reference."),
+            Self::Assigned => formatter.write_str(
+                "This channel is already on a test point. Only the engineer moves or removes a lead, in Instruments.",
+            ),
+        }
+    }
+}
+
+fn recorded_hint(assembly: &Assembly, topology: &Topology, id: &str) -> Option<Recorded> {
+    let instance = assembly.instances.iter().find(|i| i.id == id)?;
+    Some(Recorded {
+        name: topology.recorded_label(id).to_owned(),
+        definition: instance.kind().to_owned(),
+        rest: Map::new(),
+    })
+}
+
+/// The entry of the group the view shows at `node`, and its id. Only the
+/// view knows what is a group; a recorded id may also begin with `~`.
+fn group_index(view: &ViewFile, topology: &Topology, node: &str) -> Result<(usize, String), Refusal> {
+    let key = topology.group(node).ok_or(Refusal::Gone)?.key.clone();
+    view.groups
+        .iter()
+        .position(|entry| entry.known().is_some_and(|group| group.id == key))
+        .map(|index| (index, key))
+        .ok_or(Refusal::Gone)
+}
+
+/// Drops the group entry at `index` and the hidden entries that name it.
+fn remove_group(next: &mut ViewFile, index: usize) {
+    if index >= next.groups.len() {
+        return;
+    }
+    let removed = next.groups.remove(index);
+    if let Entry::Known(group) = removed {
+        next.hidden.retain(|entry| {
+            entry
+                .known()
+                .is_none_or(|hidden| hidden.target != Target::Group(group.id.clone()))
+        });
+        next.icons.retain(|entry| {
+            entry
+                .known()
+                .is_none_or(|choice| choice.target != Target::Group(group.id.clone()))
+        });
+    }
+}
+
+/// Whether the file stays within what `parse` accepts, so every accepted
+/// edit reopens.
+fn within_limits(view: &ViewFile) -> bool {
+    view.groups.len() <= MAX_GROUPS
+        && view.aliases.len() <= MAX_ALIASES
+        && view.hidden.len() <= MAX_HIDDEN
+        && view.icons.len() <= MAX_ICONS
+        && view.test_points.len() <= MAX_TEST_POINTS
+        && view.assignments.len() <= MAX_ASSIGNMENTS
+        && view.bench_instruments.len() <= MAX_REMEMBERED
+        && view
+            .groups
+            .iter()
+            .filter_map(Entry::known)
+            .all(|group| group.members.len() <= MAX_MEMBERS)
+        && to_bytes(view).is_ok_and(|bytes| bytes.len() <= MAX_BYTES)
+}
+
+/// Whether `name` collides, ignoring case, with the shown name of a child of
+/// `parent` other than those in `except`.
+fn name_taken(topology: &Topology, parent: &str, name: &str, except: &[&str]) -> bool {
+    let name = name.to_lowercase();
+    topology
+        .branches(parent)
+        .iter()
+        .filter(|child| !except.contains(&child.as_str()))
+        .any(|child| topology.layer_label(child).to_lowercase() == name)
+}
+
+fn checked_name(name: &str, empty: Refusal) -> Result<&str, Refusal> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(empty);
+    }
+    if !valid_name(name) {
+        return Err(Refusal::InvalidName);
+    }
+    Ok(name)
+}
+
+fn fresh_group_key(view: &ViewFile, assembly: &Assembly) -> String {
+    loop {
+        let key = format!("g-{:08x}", (uuid::Uuid::new_v4().as_u128() >> 96) as u32);
+        let used = view
+            .groups
+            .iter()
+            .filter_map(Entry::known)
+            .any(|group| group.id == key)
+            || assembly
+                .instances
+                .iter()
+                .any(|instance| instance.id == key || instance.id == group_node(&key));
+        if !used {
+            return key;
+        }
+    }
+}
+
+/// One view edit, checked against the topology the view shows now.
+#[cfg(test)]
+pub(super) fn apply(
+    view: &ViewFile,
+    assembly: &Assembly,
+    open_route: &[String],
+    op: Op,
+) -> Result<ViewFile, Refusal> {
+    apply_in(
+        view,
+        assembly,
+        &Topology::viewed(assembly, view, true),
+        open_route,
+        op,
+    )
+}
+
+/// One view edit. `topology` is the view of `view` over `assembly`, built
+/// by the caller once. `open_route` is the view path of the open layer, so
+/// the open layer and the layers around it are never hidden.
+pub(super) fn apply_in(
+    view: &ViewFile,
+    assembly: &Assembly,
+    topology: &Topology,
+    open_route: &[String],
+    op: Op,
+) -> Result<ViewFile, Refusal> {
+    let next = applied(view, assembly, topology, open_route, op)?;
+    if !within_limits(&next) {
+        return Err(Refusal::TooLarge);
+    }
+    Ok(next)
+}
+
+fn applied(
+    view: &ViewFile,
+    assembly: &Assembly,
+    topology: &Topology,
+    open_route: &[String],
+    op: Op,
+) -> Result<ViewFile, Refusal> {
+    if let Some(file) = &view.locked {
+        return Err(Refusal::Locked { file: file.clone() });
+    }
+    let mut next = view.clone();
+    match op {
+        Op::Alias { occurrence, name } => {
+            if topology.group(&occurrence).is_some() {
+                return applied(
+                    view,
+                    assembly,
+                    topology,
+                    open_route,
+                    Op::RenameGroup {
+                        group: occurrence,
+                        name,
+                    },
+                );
+            }
+            let name = checked_name(&name, Refusal::EmptyAlias)?;
+            if !assembly.instances.iter().any(|i| i.id == occurrence) {
+                return Err(Refusal::Gone);
+            }
+            let existing = next.aliases.iter().position(|entry| {
+                entry.known().is_some_and(|alias| {
+                    alias.target == Target::Occurrence(occurrence.clone())
+                })
+            });
+            if name == topology.recorded_label(&occurrence) {
+                if let Some(index) = existing {
+                    next.aliases.remove(index);
+                }
+                return Ok(next);
+            }
+            if let Some(parent) = topology.parent(&occurrence)
+                && name_taken(topology, parent, name, &[occurrence.as_str()])
+            {
+                return Err(Refusal::SiblingShownAs { name: name.to_owned() });
+            }
+            match existing.and_then(|index| next.aliases.get_mut(index)?.known_mut()) {
+                Some(alias) => alias.name = name.to_owned(),
+                None => next.aliases.push(Entry::Known(Alias {
+                    target: Target::Occurrence(occurrence.clone()),
+                    name: name.to_owned(),
+                    recorded: recorded_hint(assembly, topology, &occurrence),
+                    rest: Map::new(),
+                })),
+            }
+        }
+        Op::Unalias { occurrence } => {
+            next.aliases.retain(|entry| {
+                entry
+                    .known()
+                    .is_none_or(|alias| alias.target != Target::Occurrence(occurrence.clone()))
+            });
+        }
+        Op::Group { members, name } => {
+            let mut unique: Vec<String> = Vec::new();
+            for member in members {
+                if !unique.contains(&member) {
+                    unique.push(member);
+                }
+            }
+            if unique.len() < 2 {
+                return Err(Refusal::TooFewMembers);
+            }
+            if let Some(group) = unique.iter().find_map(|id| topology.group(id)) {
+                return Err(Refusal::ContainsGroup {
+                    group: group.name.clone(),
+                });
+            }
+            for member in &unique {
+                if let Some(group) = topology
+                    .parent(member)
+                    .and_then(|parent| topology.group(parent))
+                {
+                    return Err(Refusal::AlreadyGrouped {
+                        member: topology.layer_label(member).to_owned(),
+                        group: group.name.clone(),
+                    });
+                }
+            }
+            let parents: Vec<Option<&String>> = unique
+                .iter()
+                .map(|id| {
+                    assembly
+                        .instances
+                        .iter()
+                        .find(|instance| instance.id == *id)
+                        .and_then(|instance| instance.parent.as_ref())
+                })
+                .collect();
+            let Some(Some(parent)) = parents.first().copied() else {
+                return Err(Refusal::Gone);
+            };
+            if parents.iter().any(|other| *other != Some(parent)) {
+                return Err(Refusal::AcrossLayers);
+            }
+            let name = checked_name(&name, Refusal::EmptyGroupName)?;
+            let except: Vec<&str> = unique.iter().map(String::as_str).collect();
+            if name_taken(topology, parent, name, &except) {
+                return Err(Refusal::DuplicateName { name: name.to_owned() });
+            }
+            let key = fresh_group_key(view, assembly);
+            next.groups.push(Entry::Known(Group {
+                id: key,
+                name: name.to_owned(),
+                parent: Target::Occurrence(parent.clone()),
+                members: unique
+                    .iter()
+                    .map(|id| {
+                        Entry::Known(Member {
+                            target: Target::Occurrence(id.clone()),
+                            recorded: recorded_hint(assembly, topology, id),
+                            rest: Map::new(),
+                        })
+                    })
+                    .collect(),
+                rest: Map::new(),
+            }));
+        }
+        Op::RenameGroup { group, name } => {
+            let (index, _) = group_index(view, topology, &group)?;
+            let name = checked_name(&name, Refusal::EmptyGroupName)?;
+            let node = group;
+            if let Some(parent) = topology.parent(&node)
+                && name_taken(topology, parent, name, &[node.as_str()])
+            {
+                return Err(Refusal::DuplicateName { name: name.to_owned() });
+            }
+            if let Some(entry) = next.groups.get_mut(index).and_then(Entry::known_mut) {
+                entry.name = name.to_owned();
+            }
+        }
+        Op::Ungroup { group } => {
+            let (index, _) = group_index(view, topology, &group)?;
+            remove_group(&mut next, index);
+        }
+        Op::RemoveMember { group, occurrences } => {
+            let (index, _) = group_index(view, topology, &group)?;
+            // A group of one is no group; it dissolves as Ungroup would.
+            let dissolve = match next.groups.get_mut(index).and_then(Entry::known_mut) {
+                Some(entry) => {
+                    entry.members.retain(|member| {
+                        member.known().is_none_or(|member| match &member.target {
+                            Target::Occurrence(id) => !occurrences.contains(id),
+                            Target::Group(_) | Target::Definition(_) => true,
+                        })
+                    });
+                    entry.members.iter().filter(|member| member.known().is_some()).count() < 2
+                }
+                None => false,
+            };
+            if dissolve {
+                remove_group(&mut next, index);
+            }
+        }
+        Op::Hide(targets) => {
+            for target in targets {
+                let covered: Vec<String> = match &target {
+                    Target::Occurrence(id) => vec![id.clone()],
+                    Target::Group(key) => vec![group_node(key)],
+                    Target::Definition(definition) => assembly
+                        .instances
+                        .iter()
+                        .filter(|instance| instance.kind() == definition.as_str())
+                        .map(|instance| instance.id.clone())
+                        .collect(),
+                };
+                if covered.contains(&assembly.root) {
+                    return Err(Refusal::HideTop);
+                }
+                if covered.iter().any(|id| open_route.contains(id)) {
+                    return Err(Refusal::HideOpen);
+                }
+                if covered.is_empty()
+                    || covered.iter().any(|id| topology.path(id).is_none())
+                {
+                    return Err(Refusal::Gone);
+                }
+                let present = next
+                    .hidden
+                    .iter()
+                    .any(|entry| entry.known().is_some_and(|hidden| hidden.target == target));
+                if present {
+                    continue;
+                }
+                let recorded = match &target {
+                    Target::Occurrence(id) => recorded_hint(assembly, topology, id),
+                    Target::Group(key) => topology.group(&group_node(key)).map(|group| Recorded {
+                        name: group.name.clone(),
+                        ..Recorded::default()
+                    }),
+                    Target::Definition(_) => None,
+                };
+                next.hidden.push(Entry::Known(Hidden {
+                    target,
+                    recorded,
+                    rest: Map::new(),
+                }));
+            }
+        }
+        Op::Unhide(nodes) => {
+            let definitions: HashSet<&str> = assembly
+                .instances
+                .iter()
+                .filter(|instance| nodes.contains(&instance.id))
+                .map(|instance| instance.kind())
+                .collect();
+            let ruled: HashSet<String> = next
+                .hidden
+                .iter()
+                .filter_map(Entry::known)
+                .filter_map(|hidden| match &hidden.target {
+                    Target::Definition(definition) if definitions.contains(definition.as_str()) => {
+                        Some(definition.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            next.hidden.retain(|entry| {
+                entry.known().is_none_or(|hidden| match &hidden.target {
+                    Target::Occurrence(id) => !nodes.contains(id),
+                    Target::Group(key) => topology
+                        .group(&group_node(key))
+                        .is_none_or(|_| !nodes.contains(&group_node(key))),
+                    Target::Definition(definition) => !ruled.contains(definition),
+                })
+            });
+            // Showing one copy of a part hidden by kind keeps the others hidden.
+            let listed: HashSet<String> = next
+                .hidden
+                .iter()
+                .filter_map(Entry::known)
+                .filter_map(|hidden| match &hidden.target {
+                    Target::Occurrence(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .collect();
+            for instance in &assembly.instances {
+                if ruled.contains(instance.kind())
+                    && instance.id != assembly.root
+                    && !nodes.contains(&instance.id)
+                    && !listed.contains(&instance.id)
+                {
+                    next.hidden.push(Entry::Known(Hidden {
+                        target: Target::Occurrence(instance.id.clone()),
+                        recorded: recorded_hint(assembly, topology, &instance.id),
+                        rest: Map::new(),
+                    }));
+                }
+            }
+        }
+        Op::ShowKind(definition) => {
+            next.hidden.retain(|entry| {
+                entry
+                    .known()
+                    .is_none_or(|hidden| hidden.target != Target::Definition(definition.clone()))
+            });
+        }
+        Op::ShowAll => {
+            next.hidden.retain(|entry| entry.known().is_none());
+        }
+        Op::SetIcon { target, icon } => {
+            if icon.as_deref().is_some_and(|icon| icon::reference(icon).is_none()) {
+                return Err(Refusal::UnknownIcon);
+            }
+            if topology.path(&target).is_none() {
+                return Err(Refusal::Gone);
+            }
+            let target = match topology.group(&target) {
+                Some(group) => Target::Group(group.key.clone()),
+                None => Target::Occurrence(target),
+            };
+            let mut slot = None;
+            let mut index = 0;
+            next.icons.retain(|entry| {
+                let same = entry.known().is_some_and(|choice| choice.target == target);
+                if same && slot.is_none() {
+                    slot = Some(index);
+                }
+                index += 1;
+                !same
+            });
+            if let Some(icon) = icon {
+                let choice = Entry::Known(IconChoice {
+                    target,
+                    icon,
+                    rest: Map::new(),
+                });
+                match slot {
+                    Some(at) if at <= next.icons.len() => next.icons.insert(at, choice),
+                    _ => next.icons.push(choice),
+                }
+            }
+        }
+        Op::Forget(entry) => {
+            let removed = match (entry.section, entry.member) {
+                (Section::Alias, _) => remove(&mut next.aliases, entry.index),
+                (Section::Hidden, _) => remove(&mut next.hidden, entry.index),
+                (Section::Icon, _) => remove(&mut next.icons, entry.index),
+                (Section::Group, None) if entry.index < next.groups.len() => {
+                    remove_group(&mut next, entry.index);
+                    true
+                }
+                (Section::Group, None) => false,
+                (Section::Group, Some(member)) => next
+                    .groups
+                    .get_mut(entry.index)
+                    .and_then(Entry::known_mut)
+                    .is_some_and(|group| remove(&mut group.members, member)),
+            };
+            if !removed {
+                return Err(Refusal::Gone);
+            }
+        }
+    }
+    Ok(next)
+}
+
+/// One thing the view hides, for the Hidden menu.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct HiddenRow {
+    pub(super) label: String,
+    /// The layers it sits in, from the top, as shown.
+    pub(super) location: String,
+    /// What shows it again.
+    pub(super) show: HiddenShow,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum HiddenShow {
+    Node(String),
+    Kind(String),
+}
+
+impl HiddenShow {
+    pub(super) fn op(&self) -> Op {
+        match self {
+            Self::Node(node) => Op::Unhide(vec![node.clone()]),
+            Self::Kind(definition) => Op::ShowKind(definition.clone()),
+        }
+    }
+}
+
+/// Everything the view hides anywhere in the graph, in file order: one row
+/// per hidden occurrence or group with where it is, and one per by-kind rule
+/// with how many occurrences it hides. Entries that apply to nothing are
+/// left to the report.
+pub(super) fn hidden_rows(view: &ViewFile, assembly: &Assembly, topology: &Topology) -> Vec<HiddenRow> {
+    let mut rows = Vec::new();
+    let mut listed = HashSet::new();
+    let location = |node: &str| {
+        topology
+            .path(node)
+            .map(|path| {
+                path.iter()
+                    .take(path.len().saturating_sub(1))
+                    .map(|id| topology.layer_label(id))
+                    .collect::<Vec<_>>()
+                    .join(" › ")
+            })
+            .unwrap_or_default()
+    };
+    for hidden in view.hidden.iter().filter_map(Entry::known) {
+        let node = match &hidden.target {
+            Target::Occurrence(id) => id.clone(),
+            Target::Group(key) => group_node(key),
+            Target::Definition(definition) => {
+                let count = assembly
+                    .instances
+                    .iter()
+                    .filter(|instance| instance.kind() == definition.as_str() && instance.id != assembly.root)
+                    .count();
+                if count == 0 || !listed.insert(format!("kind {definition}")) {
+                    continue;
+                }
+                let part = assembly
+                    .scenes
+                    .iter()
+                    .find(|scene| scene.id == *definition)
+                    .map(|scene| scene.name.as_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(definition);
+                rows.push(HiddenRow {
+                    label: format!("All {count} × {part}"),
+                    location: definition.clone(),
+                    show: HiddenShow::Kind(definition.clone()),
+                });
+                continue;
+            }
+        };
+        if !topology.is_hidden(&node) || !listed.insert(node.clone()) {
+            continue;
+        }
+        rows.push(HiddenRow {
+            label: topology.layer_label(&node).to_owned(),
+            location: location(&node),
+            show: HiddenShow::Node(node),
+        });
+    }
+    rows
+}
+
+/// A contact on one occurrence. `net` says the contact is a net rather than
+/// a physical pin or pad.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+pub(crate) struct Place {
+    pub(super) occurrence: String,
+    pub(super) contact: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) net: bool,
+}
+
+/// A named point where a probe lead can touch. Without `at` it is a label
+/// only, typed by the engineer for a point the graph does not hold.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(super) struct TestPoint {
+    pub(super) id: String,
+    pub(super) label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) at: Option<Place>,
+    /// The engineer's own words, when the agent recorded this point from them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stated_to_agent: Option<String>,
+    #[serde(flatten)]
+    pub(super) rest: Map<String, Value>,
+}
+
+/// An instrument as discovery last named it, with its channels.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(crate) struct RememberedInstrument {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    #[serde(default)]
+    pub(crate) model: String,
+    #[serde(default)]
+    pub(crate) serial: String,
+    #[serde(default)]
+    pub(crate) channels: Vec<String>,
+    #[serde(flatten)]
+    pub(crate) rest: Map<String, Value>,
+}
+
+/// One instrument channel on one test point, with the test point its
+/// reference lead clips to.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(super) struct Assignment {
+    pub(super) instrument: String,
+    pub(super) channel: String,
+    pub(super) test_point: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reference: Option<String>,
+    /// The engineer's own words, when the agent recorded this hookup from
+    /// them. An edit by the engineer makes the hookup theirs and clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stated_to_agent: Option<String>,
+    #[serde(flatten)]
+    pub(super) rest: Map<String, Value>,
+}
+
+impl ViewFile {
+    pub(super) fn test_point(&self, id: &str) -> Option<&TestPoint> {
+        self.test_points
+            .iter()
+            .filter_map(Entry::known)
+            .find(|point| point.id == id)
+    }
+
+    /// The point on exactly this place: a pin and a net on the same contact
+    /// are different points.
+    pub(super) fn test_point_at(&self, place: &Place) -> Option<&TestPoint> {
+        self.known_test_points()
+            .find(|point| point.at.as_ref() == Some(place))
+    }
+
+    /// The first point on a contact, whether it is a pin or a net.
+    pub(super) fn test_point_on(&self, occurrence: &str, contact: &str) -> Option<&TestPoint> {
+        self.known_test_points().find(|point| {
+            point
+                .at
+                .as_ref()
+                .is_some_and(|at| at.occurrence == occurrence && at.contact == contact)
+        })
+    }
+
+    pub(super) fn assignment(&self, instrument: &str, channel: &str) -> Option<&Assignment> {
+        self.assignments
+            .iter()
+            .filter_map(Entry::known)
+            .find(|assignment| assignment.instrument == instrument && assignment.channel == channel)
+    }
+
+    pub(super) fn known_test_points(&self) -> impl Iterator<Item = &TestPoint> {
+        self.test_points.iter().filter_map(Entry::known)
+    }
+
+    pub(super) fn known_assignments(&self) -> impl Iterator<Item = &Assignment> {
+        self.assignments.iter().filter_map(Entry::known)
+    }
+
+    pub(super) fn remembered_instruments(&self) -> impl Iterator<Item = &RememberedInstrument> {
+        self.bench_instruments.iter().filter_map(Entry::known)
+    }
+}
+
+/// An edit of the test points and of which channel is on them. None needs
+/// the graph, so a label-only point works with no graph open.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TestPointOp {
+    Add { label: String, at: Option<Place> },
+    /// A typed label that a channel is put on at once: one edit, one undo step.
+    AddAssigned {
+        label: String,
+        instrument: String,
+        channel: String,
+        remember: Option<RememberedInstrument>,
+    },
+    Remove { id: String },
+    /// `None` takes the channel off whatever test point it was on.
+    /// `remember` names the instrument, so it shows while it is not found.
+    Assign {
+        instrument: String,
+        channel: String,
+        test_point: Option<String>,
+        remember: Option<RememberedInstrument>,
+    },
+    Reference {
+        instrument: String,
+        channel: String,
+        reference: Option<String>,
+    },
+    /// A point the agent recorded from the engineer's statement. A point
+    /// already on `at` is kept as it is.
+    AddStated {
+        label: String,
+        at: Option<Place>,
+        statement: String,
+    },
+    /// A channel the agent put on a point, with its reference, from the
+    /// engineer's statement. It never moves a channel that is on a point.
+    AssignStated {
+        instrument: String,
+        channel: String,
+        test_point: String,
+        reference: Option<String>,
+        remember: Option<RememberedInstrument>,
+        statement: String,
+    },
+}
+
+fn fresh_test_point_id(view: &ViewFile) -> String {
+    loop {
+        let id = format!("tp-{:08x}", (uuid::Uuid::new_v4().as_u128() >> 96) as u32);
+        if view.test_point(&id).is_none() {
+            return id;
+        }
+    }
+}
+
+fn remember(next: &mut ViewFile, instrument: &str, remember: Option<RememberedInstrument>) {
+    if let Some(remember) = remember.filter(|remember| remember.id == instrument) {
+        next.bench_instruments
+            .retain(|entry| entry.known().is_none_or(|kept| kept.id != remember.id));
+        next.bench_instruments.push(Entry::Known(remember));
+    }
+}
+
+fn assign(next: &mut ViewFile, instrument: &str, channel: &str, test_point: Option<String>) {
+    let existing = next.assignments.iter().position(|entry| {
+        entry
+            .known()
+            .is_some_and(|assignment| assignment.instrument == instrument && assignment.channel == channel)
+    });
+    match (existing, test_point) {
+        (Some(index), None) => {
+            next.assignments.remove(index);
+        }
+        (Some(index), Some(id)) => {
+            if let Some(assignment) = next.assignments.get_mut(index).and_then(Entry::known_mut) {
+                assignment.test_point = id;
+                assignment.stated_to_agent = None;
+            }
+        }
+        (None, Some(id)) => next.assignments.push(Entry::Known(Assignment {
+            instrument: instrument.to_owned(),
+            channel: channel.to_owned(),
+            test_point: id,
+            reference: None,
+            stated_to_agent: None,
+            rest: Map::new(),
+        })),
+        (None, None) => {}
+    }
+}
+
+/// Applies one edit without the size check, so a batch checks once.
+fn apply_unchecked(next: &mut ViewFile, op: TestPointOp) -> Result<Option<String>, Refusal> {
+    match op {
+        TestPointOp::Add { label, at } => {
+            let label = checked_name(&label, Refusal::EmptyLabel)?.to_owned();
+            if let Some(existing) = at.as_ref().and_then(|place| next.test_point_at(place)) {
+                return Ok(Some(existing.id.clone()));
+            }
+            let id = fresh_test_point_id(next);
+            next.test_points.push(Entry::Known(TestPoint {
+                id: id.clone(),
+                label,
+                at,
+                stated_to_agent: None,
+                rest: Map::new(),
+            }));
+            Ok(Some(id))
+        }
+        TestPointOp::AddStated { label, at, statement } => {
+            if let Some(existing) = at.as_ref().and_then(|place| next.test_point_at(place)) {
+                return Ok(Some(existing.id.clone()));
+            }
+            let added = apply_unchecked(next, TestPointOp::Add { label, at })?;
+            if let Some(point) = next
+                .test_points
+                .iter_mut()
+                .filter_map(Entry::known_mut)
+                .find(|point| Some(&point.id) == added.as_ref())
+            {
+                point.stated_to_agent = Some(statement);
+            }
+            Ok(added)
+        }
+        TestPointOp::AssignStated {
+            instrument,
+            channel,
+            test_point,
+            reference,
+            remember: kept,
+            statement,
+        } => {
+            let gone = |id: &String| next.test_point(id).is_none();
+            if gone(&test_point) || reference.as_ref().is_some_and(gone) {
+                return Err(Refusal::Gone);
+            }
+            if next.assignment(&instrument, &channel).is_some() {
+                return Err(Refusal::Assigned);
+            }
+            remember(next, &instrument, kept);
+            next.assignments.push(Entry::Known(Assignment {
+                instrument,
+                channel,
+                test_point,
+                reference,
+                stated_to_agent: Some(statement),
+                rest: Map::new(),
+            }));
+            Ok(None)
+        }
+        TestPointOp::AddAssigned {
+            label,
+            instrument,
+            channel,
+            remember: kept,
+        } => {
+            let id = apply_unchecked(next, TestPointOp::Add { label, at: None })?;
+            remember(next, &instrument, kept);
+            assign(next, &instrument, &channel, id.clone());
+            Ok(id)
+        }
+        TestPointOp::Remove { id } => {
+            let before = next.test_points.len();
+            next.test_points
+                .retain(|entry| entry.known().is_none_or(|point| point.id != id));
+            if next.test_points.len() == before {
+                return Err(Refusal::Gone);
+            }
+            next.assignments
+                .retain(|entry| entry.known().is_none_or(|assignment| assignment.test_point != id));
+            for assignment in next.assignments.iter_mut().filter_map(Entry::known_mut) {
+                if assignment.reference.as_deref() == Some(id.as_str()) {
+                    assignment.reference = None;
+                }
+            }
+            Ok(None)
+        }
+        TestPointOp::Assign {
+            instrument,
+            channel,
+            test_point,
+            remember: kept,
+        } => {
+            if test_point.as_ref().is_some_and(|id| next.test_point(id).is_none()) {
+                return Err(Refusal::Gone);
+            }
+            remember(next, &instrument, kept);
+            assign(next, &instrument, &channel, test_point);
+            Ok(None)
+        }
+        TestPointOp::Reference {
+            instrument,
+            channel,
+            reference,
+        } => {
+            if reference.as_ref().is_some_and(|id| next.test_point(id).is_none()) {
+                return Err(Refusal::Gone);
+            }
+            let assignment = next
+                .assignments
+                .iter_mut()
+                .filter_map(Entry::known_mut)
+                .find(|assignment| assignment.instrument == instrument && assignment.channel == channel)
+                .ok_or(Refusal::Unassigned)?;
+            if assignment.reference != reference {
+                assignment.reference = reference;
+                assignment.stated_to_agent = None;
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// An instrument is remembered only while one of its channels is on a test point.
+fn forget_unassigned(next: &mut ViewFile) {
+    let assigned: HashSet<String> = next
+        .known_assignments()
+        .map(|assignment| assignment.instrument.clone())
+        .collect();
+    next.bench_instruments
+        .retain(|entry| entry.known().is_none_or(|kept| assigned.contains(&kept.id)));
+}
+
+/// One test point edit, refused like a view edit when the file is locked or
+/// would grow past its limits. Adding a point where one already is returns
+/// the file unchanged.
+pub(super) fn apply_test_points(view: &ViewFile, op: TestPointOp) -> Result<ViewFile, Refusal> {
+    if let Some(file) = &view.locked {
+        return Err(Refusal::Locked { file: file.clone() });
+    }
+    let mut next = view.clone();
+    apply_unchecked(&mut next, op)?;
+    forget_unassigned(&mut next);
+    if !within_limits(&next) {
+        return Err(Refusal::TooLarge);
+    }
+    Ok(next)
+}
+
+/// The label-only points of a view no graph held, with the channels on them
+/// and their instruments, carried into the view of a graph opened after
+/// them. A channel the graph's view already puts somewhere keeps that.
+pub(super) fn carry_labels(from: &ViewFile, into: &ViewFile) -> Result<ViewFile, Refusal> {
+    let mut next = into.clone();
+    if let Some(file) = &next.locked {
+        return Err(Refusal::Locked { file: file.clone() });
+    }
+    for point in from.known_test_points().filter(|point| point.at.is_none()) {
+        if next.test_point(&point.id).is_none() {
+            next.test_points.push(Entry::Known(point.clone()));
+        }
+        for assignment in from.known_assignments().filter(|assignment| assignment.test_point == point.id) {
+            if next.assignment(&assignment.instrument, &assignment.channel).is_none() {
+                next.assignments.push(Entry::Known(assignment.clone()));
+                if let Some(kept) = from.remembered_instruments().find(|kept| kept.id == assignment.instrument) {
+                    remember(&mut next, &assignment.instrument, Some(kept.clone()));
+                }
+            }
+        }
+    }
+    // A view past its limits would not open again: the labels stay where they are.
+    if !within_limits(&next) {
+        return Err(Refusal::TooLarge);
+    }
+    Ok(next)
+}
+
+fn remove<T>(entries: &mut Vec<T>, index: usize) -> bool {
+    if index < entries.len() {
+        entries.remove(index);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use anyhow::Result;
+    use serde_json::json;
+
+    /// root holds three modules and a nested layer; `Service_IO` holds a
+    /// switch, a connector and a fiducial whose part also sits on root.
+    pub(in super::super) fn assembly() -> Result<Assembly> {
+        let contact = |id: &str| json!({"id": id, "label": id, "signal": id, "at": [0, 0, 0]});
+        Ok(Assembly::parse(&serde_json::to_vec(&json!({
+            "schema": "bkpt.system-assembly.v1", "name": "Board", "basis": "test", "root": "root",
+            "instances": [
+                {"id": "root", "definition": "sheet.root"},
+                {"id": "root/CH569_MCU", "definition": "sheet.mcu", "parent": "root"},
+                {"id": "root/Service_IO", "definition": "sheet.io", "parent": "root"},
+                {"id": "root/FID1", "definition": "part.fid", "parent": "root"},
+                {"id": "root/Service_IO/SW2", "definition": "part.switch", "parent": "root/Service_IO"},
+                {"id": "root/Service_IO/J6", "definition": "part.connector", "parent": "root/Service_IO"},
+                {"id": "root/Service_IO/FID2", "definition": "part.fid", "parent": "root/Service_IO"}
+            ],
+            "scenes": [
+                {"id": "sheet.root", "name": "BKPT1", "parts": [], "links": [], "contacts": [contact("GND")]},
+                {"id": "sheet.mcu", "name": "CH569 MCU", "parts": [], "links": [], "contacts": [contact("PA1"), contact("PA2")]},
+                {"id": "sheet.io", "name": "Service IO", "parts": [], "links": [], "contacts": [contact("BTN")]},
+                {"id": "part.fid", "name": "Fiducial", "parts": [], "links": [], "contacts": []},
+                {"id": "part.switch", "name": "SW2", "parts": [], "links": [], "contacts": [contact("1"), contact("2")]},
+                {"id": "part.connector", "name": "J6", "parts": [], "links": [], "contacts": [contact("1"), contact("2")]}
+            ],
+            "connections": [
+                [{"instance": "root/CH569_MCU", "contact": "PA1"}, {"instance": "root/Service_IO/SW2", "contact": "1"}],
+                [{"instance": "root/CH569_MCU", "contact": "PA2"}, {"instance": "root/Service_IO/J6", "contact": "1"}],
+                [{"instance": "root/Service_IO/SW2", "contact": "2"}, {"instance": "root/Service_IO/J6", "contact": "2"}],
+                [{"instance": "root/Service_IO", "contact": "BTN"}, {"instance": "root/Service_IO/SW2", "contact": "2"}]
+            ]
+        }))?)?)
+    }
+
+    pub(in super::super) fn grouped(assembly: &Assembly) -> Result<ViewFile> {
+        apply(
+            &ViewFile::default(),
+            assembly,
+            &["root".into()],
+            Op::Group {
+                members: vec!["root/Service_IO/SW2".into(), "root/Service_IO/J6".into()],
+                name: "User Controls".into(),
+            },
+        )
+        .map_err(|refusal| anyhow::anyhow!("{refusal}"))
+    }
+
+    #[test]
+    fn round_trip_keeps_unknown_fields_and_opaque_entries_in_place() -> Result<()> {
+        let a = assembly()?;
+        let text = json!({
+            "schema": SCHEMA,
+            "graph": "board.system.json",
+            "aliases": [
+                {"target": {"occurrence": "root/FID1"}, "name": "Mark", "note": "kept"},
+                {"target": {"occurrence": "root/Service_IO", "part": "SW2"}, "name": "Future"}
+            ],
+            "groups": [],
+            "hidden": [],
+            "declared": {"zeta": 1, "alpha": [2, 3]}
+        });
+        let view = parse(&serde_json::to_vec(&text)?).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert!(matches!(view.aliases.get(1), Some(Entry::Opaque(_))));
+        let edited = apply(
+            &view,
+            &a,
+            &["root".into()],
+            Op::Alias {
+                occurrence: "root/CH569_MCU".into(),
+                name: "Probe MCU".into(),
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let written: Value = serde_json::from_slice(&to_bytes(&edited)?)?;
+        let mut expected = text.clone();
+        if let Some(aliases) = expected["aliases"].as_array_mut() {
+            aliases.push(json!({
+                "target": {"occurrence": "root/CH569_MCU"}, "name": "Probe MCU",
+                "recorded": {"name": "CH569 MCU", "definition": "sheet.mcu"}
+            }));
+        }
+        assert_eq!(written, expected);
+        let keys = |value: &Value| -> Vec<String> {
+            value
+                .as_object()
+                .map(|object| object.keys().cloned().collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(keys(&written), keys(&expected));
+        assert_eq!(keys(&written["declared"]), ["zeta", "alpha"]);
+        assert_eq!(keys(&written["aliases"][0]), ["target", "name", "note"]);
+        assert_eq!(written["aliases"][1], text["aliases"][1]);
+        let resolved = resolve(&edited, &a);
+        assert_eq!(resolved.aliases.len(), 2);
+        assert_eq!(resolved.issues.len(), 1);
+        assert_eq!(
+            resolved.issues.first().map(|issue| issue.entry),
+            Some(EntryRef {
+                section: Section::Alias,
+                index: 1,
+                member: None
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_newer_schema_is_neither_applied_nor_writable() {
+        let newer = br#"{"schema": "bkpt.system-view.v2", "aliases": [{"target": {"occurrence": "root"}, "name": "X"}]}"#;
+        assert_eq!(
+            parse(newer),
+            Err(Unreadable::Newer("bkpt.system-view.v2".into()))
+        );
+        assert!(matches!(parse(b"{not json"), Err(Unreadable::Broken(_))));
+        assert!(matches!(parse(br#"{"schema": "other"}"#), Err(Unreadable::Broken(_))));
+    }
+
+    #[test]
+    fn every_refusal_has_its_case() -> Result<()> {
+        let a = assembly()?;
+        let user_controls = grouped(&a)?;
+        let open = ["root".to_owned(), "root/Service_IO".to_owned()];
+        let group_node = {
+            let topology = Topology::viewed(&a, &user_controls, true);
+            topology
+                .branches("root/Service_IO")
+                .iter()
+                .find(|id| id.starts_with('~'))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("group missing"))?
+        };
+        let empty = ViewFile::default();
+        let cases: Vec<(&ViewFile, Op, Refusal)> = vec![
+            (
+                &empty,
+                Op::Group { members: vec!["root/FID1".into()], name: "One".into() },
+                Refusal::TooFewMembers,
+            ),
+            (
+                &empty,
+                Op::Group {
+                    members: vec!["root/FID1".into(), "root/Service_IO/J6".into()],
+                    name: "Mixed".into(),
+                },
+                Refusal::AcrossLayers,
+            ),
+            (
+                &user_controls,
+                Op::Group {
+                    members: vec!["root/Service_IO/SW2".into(), "root/Service_IO/FID2".into()],
+                    name: "Again".into(),
+                },
+                Refusal::AlreadyGrouped { member: "SW2".into(), group: "User Controls".into() },
+            ),
+            (
+                &user_controls,
+                Op::Group {
+                    members: vec![group_node.clone(), "root/Service_IO/FID2".into()],
+                    name: "Outer".into(),
+                },
+                Refusal::ContainsGroup { group: "User Controls".into() },
+            ),
+            (
+                &empty,
+                Op::Group {
+                    members: vec!["root/FID1".into(), "root/CH569_MCU".into()],
+                    name: "  ".into(),
+                },
+                Refusal::EmptyGroupName,
+            ),
+            (
+                &empty,
+                Op::Group {
+                    members: vec!["root/FID1".into(), "root/CH569_MCU".into()],
+                    name: "service io".into(),
+                },
+                Refusal::DuplicateName { name: "service io".into() },
+            ),
+            (
+                &empty,
+                Op::Alias { occurrence: "root/FID1".into(), name: " ".into() },
+                Refusal::EmptyAlias,
+            ),
+            (
+                &empty,
+                Op::Alias { occurrence: "root/FID1".into(), name: "ch569 mcu".into() },
+                Refusal::SiblingShownAs { name: "ch569 mcu".into() },
+            ),
+            (
+                &empty,
+                Op::Alias { occurrence: "root/FID1".into(), name: "x".repeat(129) },
+                Refusal::InvalidName,
+            ),
+            (
+                &empty,
+                Op::Alias { occurrence: "root/FID1".into(), name: "a\u{202E}b".into() },
+                Refusal::InvalidName,
+            ),
+            (
+                &empty,
+                Op::Hide(vec![Target::Occurrence("root/Service_IO".into())]),
+                Refusal::HideOpen,
+            ),
+            (
+                &empty,
+                Op::Hide(vec![Target::Occurrence("root".into())]),
+                Refusal::HideTop,
+            ),
+        ];
+        for (view, op, expected) in cases {
+            let message = expected.to_string();
+            assert_eq!(apply(view, &a, &open, op).err(), Some(expected), "{message}");
+        }
+        let locked = ViewFile::locked("board.system.view.json".into());
+        let refusal = apply(&locked, &a, &open, Op::Unalias { occurrence: "root".into() }).err();
+        assert_eq!(
+            refusal.map(|refusal| refusal.to_string()),
+            Some("View edits are off because board.system.view.json could not be read. Fix or remove that file, then reopen the graph.".into())
+        );
+        let renamed = apply(
+            &user_controls,
+            &a,
+            &open,
+            Op::RenameGroup { group: group_node, name: "fid2".into() },
+        )
+        .err();
+        assert_eq!(renamed, None, "FID2's shown name is \"Fiducial\"; \"fid2\" is free");
+        Ok(())
+    }
+
+    #[test]
+    fn an_alias_equal_to_the_recorded_name_removes_the_entry() -> Result<()> {
+        let a = assembly()?;
+        let open = ["root".to_owned()];
+        let alias = |view: &ViewFile, name: &str| {
+            apply(
+                view,
+                &a,
+                &open,
+                Op::Alias { occurrence: "root/CH569_MCU".into(), name: name.into() },
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))
+        };
+        let named = alias(&ViewFile::default(), "Probe MCU")?;
+        assert_eq!(named.aliases.len(), 1);
+        let renamed = alias(&named, "Probe chip")?;
+        assert_eq!(renamed.aliases.len(), 1);
+        assert_eq!(alias(&renamed, " CH569 MCU ")?.aliases.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn view_paths_sit_beside_the_graph() {
+        assert_eq!(
+            view_path(Path::new("x/bkpt1-rev1.system.json")),
+            Path::new("x/bkpt1-rev1.system.view.json")
+        );
+        assert_eq!(
+            view_path(Path::new(".bkpt/system-assembly.json")),
+            Path::new(".bkpt/system-assembly.view.json")
+        );
+        assert_eq!(view_path(Path::new("board")), Path::new("board.view.json"));
+    }
+
+    #[test]
+    fn resolve_reports_what_regeneration_moved_or_removed() -> Result<()> {
+        let a = assembly()?;
+        let member = |id: &str, name: &str| {
+            json!({"target": {"occurrence": id}, "recorded": {"name": name, "definition": "d"}})
+        };
+        let group = |id: &str, name: &str, parent: &str, members: Vec<Value>| {
+            json!({"id": id, "name": name, "in": {"occurrence": parent}, "members": members})
+        };
+        let view: ViewFile = serde_json::from_value(json!({
+            "schema": SCHEMA,
+            "groups": [
+                group("g-00000001", "One gone", "root/Service_IO", vec![
+                    member("root/Service_IO/SW2", "SW2"), member("root/Service_IO/GONE", "Gone part")
+                ]),
+                group("g-00000002", "All gone", "root/Service_IO", vec![member("root/Service_IO/X", "X")]),
+                group("g-00000003", "Layer gone", "root/Old", vec![member("root/Old/Y", "Y")]),
+                group("g-00000004", "Moved", "root", vec![
+                    member("root/Service_IO/J6", "J6"), member("root/FID1", "Fiducial")
+                ]),
+                group("g-00000005", "Second", "root/Service_IO", vec![
+                    member("root/Service_IO/SW2", "SW2"), member("root/Service_IO/FID2", "Fiducial")
+                ]),
+                group("root/FID1", "Clash", "root", vec![member("root/CH569_MCU", "CH569 MCU")])
+            ]
+        }))?;
+        let resolved = resolve(&view, &a);
+        let shown: Vec<(&str, Vec<&str>)> = resolved
+            .groups
+            .iter()
+            .map(|group| (group.key.as_str(), group.members.iter().map(String::as_str).collect()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("g-00000001", vec!["root/Service_IO/SW2"]),
+                ("g-00000004", vec!["root/FID1"]),
+                ("g-00000005", vec!["root/Service_IO/FID2"]),
+            ]
+        );
+        let reported: Vec<(usize, Option<usize>)> = resolved
+            .issues
+            .iter()
+            .map(|issue| (issue.entry.index, issue.entry.member))
+            .collect();
+        assert_eq!(
+            reported,
+            [(0, Some(1)), (1, None), (2, None), (3, Some(0)), (4, Some(0)), (5, None)]
+        );
+        assert!(resolved.issues.iter().any(|issue| issue.text.contains("Gone part [root/Service_IO/GONE]")));
+        assert!(resolved.issues.iter().any(|issue| issue.text.contains("no longer in the layer")));
+        assert!(resolved.issues.iter().any(|issue| issue.text.contains("already in the group \"One gone\"")));
+        assert!(resolved.issues.iter().any(|issue| issue.text.contains("also a part of the graph")));
+        let written: Value = serde_json::from_slice(&to_bytes(&view)?)?;
+        assert_eq!(written["groups"].as_array().map(Vec::len), Some(6));
+        Ok(())
+    }
+
+    #[test]
+    fn an_edit_past_the_reopen_limits_is_refused_and_leaves_the_view() -> Result<()> {
+        let a = assembly()?;
+        let mut full = ViewFile::default();
+        for index in 0..MAX_ALIASES {
+            full.aliases.push(Entry::Opaque(json!({"target": {"occurrence": format!("gone/{index}")}, "name": "x"})));
+        }
+        let refusal = apply(
+            &full,
+            &a,
+            &["root".into()],
+            Op::Alias { occurrence: "root/FID1".into(), name: "Mark".into() },
+        );
+        assert_eq!(refusal.err(), Some(Refusal::TooLarge));
+        let mut heavy = ViewFile::default();
+        heavy.rest.insert("declared".into(), Value::String("y".repeat(MAX_BYTES - 200)));
+        assert!(to_bytes(&heavy)?.len() <= MAX_BYTES);
+        let refusal = apply(
+            &heavy,
+            &a,
+            &["root".into()],
+            Op::Alias { occurrence: "root/FID1".into(), name: "A much longer name than fits".into() },
+        );
+        assert_eq!(refusal.err(), Some(Refusal::TooLarge));
+        assert!(parse(&to_bytes(&heavy)?).is_ok(), "what is kept still reopens");
+        Ok(())
+    }
+
+    #[test]
+    fn showing_one_copy_of_a_part_hidden_by_kind_keeps_the_others_hidden() -> Result<()> {
+        let a = assembly()?;
+        let open = ["root".to_owned()];
+        let by_kind = apply(&ViewFile::default(), &a, &open, Op::Hide(vec![Target::Definition("part.fid".into())]))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let shown = apply(&by_kind, &a, &open, Op::Unhide(vec!["root/FID1".into()]))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let resolved = resolve(&shown, &a);
+        assert!(!resolved.hidden.contains("root/FID1"));
+        assert!(resolved.hidden.contains("root/Service_IO/FID2"), "the other copy stays hidden");
+        let reopened = parse(&to_bytes(&shown)?).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert!(resolve(&reopened, &a).hidden.contains("root/Service_IO/FID2"));
+        Ok(())
+    }
+
+    #[test]
+    fn removing_members_dissolves_a_group_of_one_with_its_hidden_entry() -> Result<()> {
+        let a = assembly()?;
+        let open = ["root".to_owned()];
+        let mut view = grouped(&a)?;
+        let node = {
+            let topology = Topology::viewed(&a, &view, true);
+            topology.branches("root/Service_IO").first().cloned().ok_or_else(|| anyhow::anyhow!("no group"))?
+        };
+        let key = Topology::viewed(&a, &view, true).group(&node).map(|g| g.key.clone()).ok_or_else(|| anyhow::anyhow!("no key"))?;
+        view = apply(&view, &a, &open, Op::Hide(vec![Target::Group(key.clone())])).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let removed = apply(
+            &view,
+            &a,
+            &open,
+            Op::RemoveMember { group: node.clone(), occurrences: vec!["root/Service_IO/J6".into()] },
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert!(removed.groups.is_empty(), "a group may not drop below two members");
+        assert!(removed.hidden.is_empty(), "the hidden entry of the group goes with it");
+        let forgotten = apply(
+            &view,
+            &a,
+            &open,
+            Op::Forget(EntryRef { section: Section::Group, index: 0, member: None }),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert!(forgotten.groups.is_empty() && forgotten.hidden.is_empty());
+        let both = apply(
+            &view,
+            &a,
+            &open,
+            Op::RemoveMember {
+                group: node,
+                occurrences: vec!["root/Service_IO/J6".into(), "root/Service_IO/SW2".into()],
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert!(both.groups.is_empty(), "several members leave in one edit");
+        Ok(())
+    }
+
+    #[test]
+    fn a_recorded_id_beginning_with_a_tilde_is_not_a_group() -> Result<()> {
+        let contact = json!({"id": "P", "label": "P", "signal": "P", "at": [0, 0, 0]});
+        let a = Assembly::parse(&serde_json::to_vec(&json!({
+            "schema": "bkpt.system-assembly.v1", "name": "Hand", "basis": "test", "root": "root",
+            "instances": [
+                {"id": "root", "definition": "top"},
+                {"id": "~sensor", "definition": "part", "parent": "root"}
+            ],
+            "scenes": [
+                {"id": "top", "name": "Top", "parts": [], "links": [], "contacts": [contact.clone()]},
+                {"id": "part", "name": "Sensor", "parts": [], "links": [], "contacts": [contact]}
+            ]
+        }))?)?;
+        let topology = Topology::viewed(&a, &ViewFile::default(), false);
+        assert!(topology.group("~sensor").is_none());
+        assert_eq!(topology.recorded_occurrence("~sensor"), "~sensor");
+        let renamed = apply(
+            &ViewFile::default(),
+            &a,
+            &["root".into()],
+            Op::Alias { occurrence: "~sensor".into(), name: "Probe".into() },
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert_eq!(renamed.aliases.len(), 1, "a rename, not a group rename");
+        let b = assembly()?;
+        let grouped_view = grouped(&b)?;
+        let topology = Topology::viewed(&b, &grouped_view, false);
+        let node = topology.children("root/Service_IO").first().cloned().ok_or_else(|| anyhow::anyhow!("no group"))?;
+        assert_eq!(topology.recorded_occurrence(&node), "root/Service_IO");
+        Ok(())
+    }
+
+    #[test]
+    fn the_hidden_menu_lists_every_hidden_thing_with_where_it_is() -> Result<()> {
+        let a = assembly()?;
+        let open = ["root".to_owned()];
+        let mut view = grouped(&a)?;
+        let key = view
+            .groups
+            .iter()
+            .filter_map(Entry::known)
+            .map(|group| group.id.clone())
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("no group"))?;
+        view = apply(
+            &view,
+            &a,
+            &open,
+            Op::Hide(vec![
+                Target::Occurrence("root/CH569_MCU".into()),
+                Target::Group(key.clone()),
+                Target::Definition("part.fid".into()),
+            ]),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let topology = Topology::viewed(&a, &view, false);
+        let rows = hidden_rows(&view, &a, &topology);
+        assert_eq!(
+            rows,
+            [
+                HiddenRow {
+                    label: "CH569 MCU".into(),
+                    location: "BKPT1".into(),
+                    show: HiddenShow::Node("root/CH569_MCU".into()),
+                },
+                HiddenRow {
+                    label: "User Controls".into(),
+                    location: "BKPT1 › Service IO".into(),
+                    show: HiddenShow::Node(group_node(&key)),
+                },
+                HiddenRow {
+                    label: "All 2 × Fiducial".into(),
+                    location: "part.fid".into(),
+                    show: HiddenShow::Kind("part.fid".into()),
+                },
+            ]
+        );
+        assert_eq!(topology.hidden_count(), 4);
+        let kind_shown = apply(&view, &a, &open, HiddenShow::Kind("part.fid".into()).op())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert_eq!(kind_shown.hidden.len(), 2, "the whole rule goes in one edit");
+        Ok(())
+    }
+
+    #[test]
+    fn show_everything_empties_the_hidden_entries_and_keeps_names_and_groups() -> Result<()> {
+        let a = assembly()?;
+        let open = ["root".to_owned()];
+        let mut view = grouped(&a)?;
+        view = apply(&view, &a, &open, Op::Alias { occurrence: "root/FID1".into(), name: "Mark".into() })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        view = apply(
+            &view,
+            &a,
+            &open,
+            Op::Hide(vec![Target::Occurrence("root/CH569_MCU".into()), Target::Definition("part.fid".into())]),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let shown = apply(&view, &a, &open, Op::ShowAll).map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert!(shown.hidden.is_empty());
+        assert_eq!(shown.aliases, view.aliases);
+        assert_eq!(shown.groups, view.groups);
+        assert_eq!(Topology::viewed(&a, &shown, false).hidden_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn an_icon_is_set_replaced_and_cleared_as_one_entry_per_target() -> Result<()> {
+        let a = assembly()?;
+        let open = ["root".to_owned()];
+        let set = |view: &ViewFile, target: &str, icon: Option<&str>| {
+            apply(view, &a, &open, Op::SetIcon { target: target.into(), icon: icon.map(str::to_owned) })
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        };
+        let powered = set(&ViewFile::default(), "root/Service_IO", Some("power"))?;
+        assert_eq!(powered.icons.len(), 1);
+        let replaced = set(&powered, "root/Service_IO", Some("icons/pump.icon.json"))?;
+        assert_eq!(replaced.icons.len(), 1);
+        let resolved = resolve(&replaced, &a);
+        assert_eq!(
+            resolved.icons,
+            [("root/Service_IO".to_owned(), IconRef::File("pump.icon.json".into()), 0)]
+        );
+        assert!(set(&replaced, "root/Service_IO", None)?.icons.is_empty(), "Default removes the choice");
+        assert_eq!(
+            apply(&powered, &a, &open, Op::SetIcon { target: "root/FID1".into(), icon: Some("icons/../x.icon.json".into()) }).err(),
+            Some(Refusal::UnknownIcon)
+        );
+        let grouped_view = grouped(&a)?;
+        let node = Topology::viewed(&a, &grouped_view, true)
+            .branches("root/Service_IO")
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no group"))?;
+        let on_group = set(&grouped_view, &node, Some("controls"))?;
+        assert!(matches!(on_group.icons.first(), Some(Entry::Known(IconChoice { target: Target::Group(_), .. }))));
+        assert_eq!(resolve(&on_group, &a).icons.first().map(|(id, _, _)| id.clone()), Some(node));
+        let locked = ViewFile::locked("board.system.view.json".into());
+        assert!(matches!(
+            apply(&locked, &a, &open, Op::SetIcon { target: "root/FID1".into(), icon: Some("led".into()) }),
+            Err(Refusal::Locked { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn icon_entries_round_trip_and_unresolved_ones_are_kept_and_reported() -> Result<()> {
+        let a = assembly()?;
+        let text = json!({
+            "schema": SCHEMA,
+            "aliases": [], "groups": [], "hidden": [],
+            "icons": [
+                {"target": {"occurrence": "root/CH569_MCU"}, "icon": "processor", "note": "kept"},
+                {"target": {"occurrence": "root/Gone"}, "icon": "power"},
+                {"target": {"occurrence": "root/FID1"}, "icon": "not-an-icon"},
+                {"target": {"occurrence": "root/FID1", "part": "x"}, "icon": "led"}
+            ]
+        });
+        let view = parse(&serde_json::to_vec(&text)?).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let written: Value = serde_json::from_slice(&to_bytes(&view)?)?;
+        assert_eq!(written["icons"], text["icons"]);
+        let resolved = resolve(&view, &a);
+        assert_eq!(resolved.icons.len(), 1);
+        let reported: Vec<usize> = resolved
+            .issues
+            .iter()
+            .filter(|issue| issue.entry.section == Section::Icon)
+            .map(|issue| issue.entry.index)
+            .collect();
+        assert_eq!(reported, [1, 2, 3]);
+        let edited = apply(&view, &a, &["root".into()], Op::Alias { occurrence: "root/FID1".into(), name: "Mark".into() })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert_eq!(edited.icons, view.icons, "an unrelated edit keeps every icon entry");
+        Ok(())
+    }
+}

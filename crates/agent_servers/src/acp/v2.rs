@@ -5,7 +5,8 @@ use super::{
     UnsupportedVersion, apply_v2_session_notification, close_undelivered_session,
     drain_foreground_queue, enqueue_notification, first_class_terminal_auth_task,
     is_disconnect_error, is_resource_not_found, map_acp_error, mcp_configurations_for_project,
-    runtime, transport, with_v2_client_ingress, work_dirs_from_session_info,
+    SessionMcpBinding, SessionMcpServer, runtime, session_mcp_server, transport,
+    with_v2_client_ingress, work_dirs_from_session_info,
 };
 use acp_thread::{
     AcpThread, AgentConnection, AgentSessionConfigOptions, AgentSessionInfo, AgentSessionList,
@@ -166,6 +167,8 @@ struct SessionOwner {
     history_loaded: bool,
     initialization: Option<SessionInitialization>,
     closing: Option<Shared<Task<Result<(), Arc<anyhow::Error>>>>>,
+    /// The guard from `SessionMcpBinding::bind`, dropped with this owner.
+    session_mcp: Option<Box<dyn Any>>,
 }
 
 impl SessionOwner {
@@ -707,6 +710,66 @@ impl AcpV2Connection {
         })
     }
 
+    /// The context's servers plus the session's own bridge server. The bridge entry
+    /// stays out of `SessionContext`, which is compared when a session reopens.
+    fn request_mcp_servers(
+        &self,
+        context: &SessionContext,
+        project: &Entity<Project>,
+        cx: &mut App,
+    ) -> (Vec<acp::McpServer>, Option<Box<dyn SessionMcpBinding>>) {
+        let mut servers = context.mcp_servers.clone();
+        let supports_stdio = self
+            .initialize_response
+            .capabilities
+            .session
+            .as_ref()
+            .and_then(|session| session.mcp.as_ref())
+            .is_some_and(|mcp| mcp.stdio.is_some());
+        if !supports_stdio {
+            return (servers, None);
+        }
+        let Some(SessionMcpServer {
+            name,
+            command,
+            args,
+            env,
+            binding,
+        }) = session_mcp_server(project, cx)
+        else {
+            return (servers, None);
+        };
+        servers.push(acp::McpServer::Stdio(
+            acp::McpServerStdio::new(name, command).args(args).env(
+                env.iter()
+                    .map(|(name, value)| acp::EnvVariable::new(name, value))
+                    .collect(),
+            ),
+        ));
+        (servers, Some(binding))
+    }
+
+    /// Binds after the session's request succeeded; the guard lives with its owner.
+    fn bind_session_mcp(
+        &self,
+        session_id: &acp::SessionId,
+        thread: &Entity<AcpThread>,
+        binding: Option<Box<dyn SessionMcpBinding>>,
+        cx: &mut AsyncApp,
+    ) {
+        let Some(binding) = binding else {
+            return;
+        };
+        let guard = cx.update(|cx| binding.bind(thread, cx));
+        let mut owners = self.session_owners.borrow_mut();
+        let previous = owners
+            .get_mut(session_id)
+            .filter(|owner| owner.thread.entity_id() == thread.entity_id())
+            .map(|owner| owner.session_mcp.replace(guard));
+        drop(owners);
+        drop(previous);
+    }
+
     fn remove_session(&self, session_id: &acp::SessionId, thread_id: gpui::EntityId) {
         let matches = self
             .sessions
@@ -816,6 +879,7 @@ impl AcpV2Connection {
                 history_loaded: true,
                 initialization: None,
                 closing: None,
+                session_mcp: None,
             },
         );
         Ok(thread)
@@ -1087,9 +1151,10 @@ impl AcpV2Connection {
             }
             self.remove_session(&session_id, thread.entity_id());
         }
+        let (mcp_servers, session_mcp) = self.request_mcp_servers(&context, &project, cx);
         let mut request = acp::ResumeSessionRequest::new(session_id.clone(), context.cwd.clone())
             .additional_directories(context.additional_directories.clone())
-            .mcp_servers(context.mcp_servers.clone());
+            .mcp_servers(mcp_servers);
         if replay_history {
             request = request.replay_from(acp::ReplayFrom::Start(acp::ReplayFromStart::new()));
         }
@@ -1162,6 +1227,7 @@ impl AcpV2Connection {
                 let session_id = session_id.clone();
                 let dispatch_tx = self.dispatch_tx.clone();
                 async move |cx| {
+                    let session_mcp = session_mcp;
                     if thread.upgrade().is_none() {
                         if let Some(this) = this.upgrade() {
                             this.remove_session(&session_id, thread.entity_id());
@@ -1178,7 +1244,7 @@ impl AcpV2Connection {
                         }
                     }
                     if let Some(this) = this.upgrade() {
-                        if response.is_ok() && thread.upgrade().is_some() {
+                        if let (true, Some(bound_thread)) = (response.is_ok(), thread.upgrade()) {
                             if let Some(owner) = this
                                 .session_owners
                                 .borrow_mut()
@@ -1187,6 +1253,7 @@ impl AcpV2Connection {
                             {
                                 owner.initialization = None;
                             }
+                            this.bind_session_mcp(&session_id, &bound_thread, session_mcp, cx);
                         } else {
                             this.remove_session(&session_id, thread.entity_id());
                         }
@@ -1388,9 +1455,10 @@ impl AgentConnection for AcpV2Connection {
             Ok(context) => context,
             Err(error) => return Task::ready(Err(error)),
         };
+        let (mcp_servers, session_mcp) = self.request_mcp_servers(&context, &project, cx);
         let mut request = acp::NewSessionRequest::new(context.cwd.clone())
             .additional_directories(context.additional_directories.clone())
-            .mcp_servers(context.mcp_servers.clone());
+            .mcp_servers(mcp_servers);
         if self.supports_initial_config_options(cx) {
             // `apply_new_session_defaults` still runs after creation, so defaults the agent
             // ignored here (for example, ones that depend on another option) get another chance.
@@ -1503,6 +1571,7 @@ impl AgentConnection for AcpV2Connection {
                 response.await?
             };
             let session_id = cx.update(|cx| thread.read(cx).session_id().clone());
+            self.bind_session_mcp(&session_id, &thread, session_mcp, cx);
             let abandoned = util::defer({
                 let this = self.clone();
                 let thread_id = thread.entity_id();
@@ -1674,9 +1743,17 @@ impl AgentConnection for AcpV2Connection {
                 }
             })
             .shared();
-        if let Some(owner) = self.session_owners.borrow_mut().get_mut(session_id) {
-            owner.closing = Some(task.clone());
-        }
+        // The session's bridge ends as close starts: an agent may wait for
+        // its outstanding tool results before it acknowledges the close.
+        let session_mcp = self
+            .session_owners
+            .borrow_mut()
+            .get_mut(session_id)
+            .and_then(|owner| {
+                owner.closing = Some(task.clone());
+                owner.session_mcp.take()
+            });
+        drop(session_mcp);
         thread.update(cx, |thread, cx| thread.prepare_session_close(cx));
         Self::observe_close(task, Some(thread), cx)
     }

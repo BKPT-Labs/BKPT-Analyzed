@@ -3847,9 +3847,113 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{
-        AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
-        TestAppContext, Window,
+        AppContext, Context, Empty, Entity, FallbackFontClass, IntoElement, MissingGlyph, Render,
+        StyleRefinement, Styled, TestAppContext, Window, div, px,
     };
+
+    #[gpui::test]
+    fn cached_view_dependencies_include_repeated_and_nested_reads(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let shared = cx.new(|_| ());
+            let outer_only = cx.new(|_| ());
+            let nested_only = cx.new(|_| ());
+            let frame_only = cx.new(|_| ());
+            cx.entities.clear_accessed();
+            shared.read(cx);
+            frame_only.read(cx);
+
+            let (((), nested), outer) = cx.detect_accessed_entities(|cx| {
+                shared.read(cx);
+                outer_only.read(cx);
+                cx.detect_accessed_entities(|cx| {
+                    shared.read(cx);
+                    nested_only.read(cx);
+                })
+            });
+            assert_eq!(
+                nested,
+                [shared.entity_id(), nested_only.entity_id()]
+                    .into_iter()
+                    .collect()
+            );
+            assert_eq!(
+                outer,
+                [
+                    shared.entity_id(),
+                    outer_only.entity_id(),
+                    nested_only.entity_id()
+                ]
+                .into_iter()
+                .collect()
+            );
+            assert_eq!(
+                cx.entities.take_accessed(),
+                [
+                    shared.entity_id(),
+                    outer_only.entity_id(),
+                    nested_only.entity_id(),
+                    frame_only.entity_id()
+                ]
+                .into_iter()
+                .collect()
+            );
+        });
+    }
+
+    struct CachedViewTestRoot {
+        child: Option<Entity<CachedViewTestChild>>,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for CachedViewTestRoot {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.child
+                .get_or_insert_with(|| cx.new(|_| CachedViewTestChild(self.renders.clone())))
+                .clone()
+                .cached(StyleRefinement::default().size(px(100.)))
+        }
+    }
+
+    struct CachedViewTestChild(Rc<Cell<usize>>);
+
+    impl Render for CachedViewTestChild {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.set(self.0.get() + 1);
+            div()
+        }
+    }
+
+    #[gpui::test]
+    fn cached_view_created_during_render_still_receives_notifications(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window(|_, _| CachedViewTestRoot {
+            child: None,
+            renders: renders.clone(),
+        });
+        cx.run_until_parked();
+        assert_eq!(renders.get(), 1);
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .expect("draw a frame that reuses the child");
+        assert_eq!(
+            renders.get(),
+            1,
+            "the idle frame must reuse the cached child"
+        );
+        window
+            .update(cx, |root, _, cx| {
+                root.child
+                    .as_ref()
+                    .expect("rendered child")
+                    .update(cx, |_, cx| cx.notify());
+            })
+            .expect("notify the cached child");
+        cx.run_until_parked();
+        assert_eq!(
+            renders.get(),
+            2,
+            "notify must invalidate the child after cache reuse"
+        );
+    }
 
     #[gpui::test]
     fn app_borrow_diagnostics(cx: &mut TestAppContext) {

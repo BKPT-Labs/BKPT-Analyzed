@@ -1,5 +1,4 @@
 mod preview;
-mod repl_menu;
 
 use agent_settings::AgentSettings;
 use editor::actions::{
@@ -323,6 +322,7 @@ impl Render for QuickActionBar {
         });
 
         let editor_focus_handle = editor.focus_handle(cx);
+        let disassembly_visible = bkpt_host::disassembly_visible(&self.workspace, cx);
         let editor = editor.downgrade();
         let editor_settings_dropdown = {
             let vim_mode_enabled = VimModeSetting::get_global(cx).0;
@@ -348,6 +348,11 @@ impl Render for QuickActionBar {
                         let focus_handle = editor_focus_handle.clone();
                         |mut menu, _, _| {
                             menu = menu.context(focus_handle);
+                            menu = menu.toggleable_entry(
+                                "Disassembly", disassembly_visible, IconPosition::Start,
+                                Some(Box::new(bkpt_host::ToggleDisassembly)),
+                                |window, cx| window.dispatch_action(Box::new(bkpt_host::ToggleDisassembly), cx),
+                            ).separator();
 
                             if supports_inlay_hints {
                                 menu = menu.toggleable_entry(
@@ -706,7 +711,6 @@ impl Render for QuickActionBar {
         h_flex()
             .id("quick action bar")
             .gap(DynamicSpacing::Base01.rems(cx))
-            .children(self.render_repl_menu(cx))
             .children(self.render_preview_button(cx))
             .children(search_button)
             .when(

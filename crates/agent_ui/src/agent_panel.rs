@@ -468,6 +468,64 @@ struct SerializedActiveThread {
     work_dirs: Option<SerializedPathList>,
 }
 
+fn setup_project_request(folder: &std::path::Path) -> String {
+    format!(
+        "Set up Build, Debug and Flash for this folder only using the bkpt-setup skill.\n{}\n\n\
+         Check bkpt_setup status and the project’s build instructions. Reuse existing tasks, CMake presets or SDK commands. Keep sources and flags in the project. Use saved paths or Studio defaults. Ask only about missing or conflicting choices.\n\n\
+         Verify the build and identify each ELF. Preserve manual firmware, tools and simulator settings. For hardware, use Studio’s permission flow for Device Scan when needed. Show me how to rebuild and report Debug and Flash readiness separately. Stop before programming, resetting or starting a debug session.",
+        folder.display()
+    )
+}
+
+fn workspace_map_request(action: &zed_actions::agent::MapBkptWorkspace) -> String {
+    let mut request = format!(
+        "Use the bkpt-system-graph skill to map this workspace as a layered system graph: {}\n\n\
+         First decide from the sources what kind of system this is and tell me: hardware, firmware on a board, software only, or a mix. A project that talks to hardware without containing any is software only. Look through the workspace and tell me which sources you found (schematics, netlists, board files, pin and peripheral configuration, firmware, manifests, docs) and which you will use, before generating anything.\n\n\
+         Start from what I would draw on a whiteboard: the product, then its boards or major functions, then the parts and signals inside each. Where a schematic or netlist exists, take the parts, pins and nets from an export, and keep every connection it records. Where only firmware exists, map the modules, peripherals and pins it uses and say that the wiring is inferred.\n\n\
+         For a new software map, generate both views by default. Start with the code-structure view. For software only, the layers are the product, then its subsystems and their components as organized in the code for this view. Generate the functional view second, naming the jobs the app can do and drilling into smaller jobs. When generating both, open the functional graph last so it is the active workspace graph. Honor a request for a single view or an update to an existing graph. Use the skill to name evidence-backed stage bands at the root and inside each relevant layer. Connections are one-way data or control flows (functional_transfer), labelled with what flows. Place each shared module once and connect its users, never copy it under each user.\n\n\
+         For hardware, group things into layers an engineer would recognise, such as power, clocks, processor, memory, each interface, user controls and connectors, and keep a wire's real endpoints when it crosses layers. For all views, use source-backed connections. Mark anything inferred as unreviewed and list what you could not determine.\n\n\
+         Save each view in its own system-graph/<short-name>.system.json in this folder, reusing the matching path on updates. Open each view before importing its memberships, then switch to the next view. Use bkpt_system schema for the format, then bkpt_system validate and bkpt_system open with the project-relative path. Opening sets system.graph in .bkpt/bkpt.json. Confirm the open reply reports workspace_graph true. Compare projection.occurrences, projection.continuity and projection.directed_flows with the expected connectivity at each major boundary. Inspect a representative source-backed path. If expected flows are missing, diagnose them and report any remaining gap before claiming completion. If linking fails, report workspace_graph_error. Finish with each file path and the active workspace graph, the layer tree, the counts of parts and connections, and the open questions. Ask me before installing anything or writing outside this folder.\n\n\
+         For a new graph or a requested membership update, record which code and documents belong to which module while that graph is open with bkpt_system links_import from the document or index you read them in, instead of writing file paths into descriptions. Preserve every documented owner, contact, symbol and role even when the same file serves multiple modules. Skip imports for a tier-label edit. Prefer exact occurrence paths, check each dropped row, retry corrected rows, and report unresolved memberships.",
+        action.project_folder.display()
+    );
+    if let Some(validator) = &action.validator {
+        request.push_str(&format!("\nValidate with: {}", validator.display()));
+    }
+    request
+}
+
+fn icon_draw_request(action: &zed_actions::agent::DrawBkptSystemIcon) -> String {
+    format!(
+        "Use the bkpt-system-icon skill to draw a layer icon for: {}\n\n\
+         Save it in {} as a new .icon.json file with a short kebab-case name, and write the preview SVG beside it. Keep to the skill's style: a flat line drawing on the 24 by 24 grid, three to eight shapes, no text. Show me the name and the preview path when you are done, and tell me how to pick it in System Graph.",
+        action.subject,
+        action.icons_folder.display()
+    )
+}
+
+/// Whether the project folder is open and trusted: `None` when it is not
+/// an open folder of a local project. Studio's agent chats use this too.
+pub fn bkpt_folder_trust(
+    project: &Entity<project::Project>,
+    folder: &std::path::Path,
+    cx: &mut App,
+) -> Option<bool> {
+    let project = project.read(cx);
+    if !project.is_local() {
+        return None;
+    }
+    let tree = project
+        .visible_worktrees(cx)
+        .find(|tree| tree.read(cx).abs_path().as_ref() == folder)?;
+    let store = project.worktree_store().clone();
+    let id = tree.read(cx).id();
+    Some(
+        project::trusted_worktrees::TrustedWorktrees::try_get_global(cx).is_some_and(|trusted| {
+            trusted.update(cx, |trusted, cx| trusted.can_trust(&store, id, cx))
+        }) && !project::trusted_worktrees::TrustedWorktrees::has_restricted_worktrees(&store, cx),
+    )
+}
+
 pub fn init(cx: &mut App) {
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
@@ -636,6 +694,121 @@ pub fn init(cx: &mut App) {
                             );
                         });
                     }
+                })
+                .register_action(|workspace, action: &zed_actions::agent::SetupBkptProject, window, cx| {
+                    let Some(trusted) = bkpt_folder_trust(workspace.project(), &action.project_folder, cx) else { return };
+                    if !trusted {
+                        struct SetupNeedsTrust;
+                        workspace.show_toast(workspace::Toast::new(
+                            workspace::notifications::NotificationId::unique::<SetupNeedsTrust>(),
+                            "Trust the project folders before starting BKPT Setup."
+                        ), cx);
+                        return;
+                    }
+                    let Some(panel) = workspace.panel::<AgentPanel>(cx) else { return };
+                    workspace.focus_panel::<AgentPanel>(window, cx);
+                    panel.update(cx, |panel, cx| {
+                        let id = panel.create_thread_with_options(CreateThreadOptions {
+                            title: Some("Set up firmware project".into()),
+                            agent: Some(Agent::NativeAgent),
+                            work_dirs: Some(PathList::new(std::slice::from_ref(&action.project_folder))),
+                            initial_content: Some(AgentInitialContent::ContentBlock {
+                                blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                                    setup_project_request(&action.project_folder)
+                                ))],
+                                auto_submit: false,
+                            }),
+                            ..Default::default()
+                        }, AgentThreadSource::AgentPanel, window, cx);
+                        panel.activate_retained_thread(id, true, window, cx);
+                        if let Some(view) = panel.active_conversation_view() {
+                            let applied = Cell::new(false);
+                            cx.subscribe(view, move |panel, view, _: &RootThreadUpdated, cx| {
+                                if !applied.get()
+                                    && !project::trusted_worktrees::TrustedWorktrees::has_restricted_worktrees(&panel.project.read(cx).worktree_store(), cx)
+                                    && let Some(thread) = view.read(cx).as_native_thread(cx) {
+                                    thread.update(cx, |thread, cx| thread.set_profile(agent_settings::AgentProfileId("bkpt".into()), cx));
+                                    applied.set(true);
+                                }
+                            }).detach();
+                        }
+                    });
+                })
+                .register_action(|workspace, action: &zed_actions::agent::MapBkptWorkspace, window, cx| {
+                    let Some(trusted) = bkpt_folder_trust(workspace.project(), &action.project_folder, cx) else { return };
+                    if !trusted {
+                        struct MapNeedsTrust;
+                        workspace.show_toast(workspace::Toast::new(
+                            workspace::notifications::NotificationId::unique::<MapNeedsTrust>(),
+                            "Trust the project folders before mapping this workspace."
+                        ), cx);
+                        return;
+                    }
+                    let Some(panel) = workspace.panel::<AgentPanel>(cx) else { return };
+                    workspace.focus_panel::<AgentPanel>(window, cx);
+                    let request = workspace_map_request(action);
+                    panel.update(cx, |panel, cx| {
+                        let id = panel.create_thread_with_options(CreateThreadOptions {
+                            title: Some("Map this workspace".into()),
+                            agent: Some(Agent::NativeAgent),
+                            work_dirs: Some(PathList::new(std::slice::from_ref(&action.project_folder))),
+                            initial_content: Some(AgentInitialContent::ContentBlock {
+                                blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(request))],
+                                auto_submit: false,
+                            }),
+                            ..Default::default()
+                        }, AgentThreadSource::AgentPanel, window, cx);
+                        panel.activate_retained_thread(id, true, window, cx);
+                        if let Some(view) = panel.active_conversation_view() {
+                            let applied = Cell::new(false);
+                            cx.subscribe(view, move |panel, view, _: &RootThreadUpdated, cx| {
+                                if !applied.get()
+                                    && !project::trusted_worktrees::TrustedWorktrees::has_restricted_worktrees(&panel.project.read(cx).worktree_store(), cx)
+                                    && let Some(thread) = view.read(cx).as_native_thread(cx) {
+                                    thread.update(cx, |thread, cx| thread.set_profile(agent_settings::AgentProfileId("bkpt".into()), cx));
+                                    applied.set(true);
+                                }
+                            }).detach();
+                        }
+                    });
+                })
+                .register_action(|workspace, action: &zed_actions::agent::DrawBkptSystemIcon, window, cx| {
+                    let Some(trusted) = bkpt_folder_trust(workspace.project(), &action.project_folder, cx) else { return };
+                    if !trusted {
+                        struct IconNeedsTrust;
+                        workspace.show_toast(workspace::Toast::new(
+                            workspace::notifications::NotificationId::unique::<IconNeedsTrust>(),
+                            "Trust the project folders before drawing a layer icon."
+                        ), cx);
+                        return;
+                    }
+                    let Some(panel) = workspace.panel::<AgentPanel>(cx) else { return };
+                    workspace.focus_panel::<AgentPanel>(window, cx);
+                    let request = icon_draw_request(action);
+                    panel.update(cx, |panel, cx| {
+                        let id = panel.create_thread_with_options(CreateThreadOptions {
+                            title: Some("Draw a layer icon".into()),
+                            agent: Some(Agent::NativeAgent),
+                            work_dirs: Some(PathList::new(std::slice::from_ref(&action.project_folder))),
+                            initial_content: Some(AgentInitialContent::ContentBlock {
+                                blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(request))],
+                                auto_submit: false,
+                            }),
+                            ..Default::default()
+                        }, AgentThreadSource::AgentPanel, window, cx);
+                        panel.activate_retained_thread(id, true, window, cx);
+                        if let Some(view) = panel.active_conversation_view() {
+                            let applied = Cell::new(false);
+                            cx.subscribe(view, move |panel, view, _: &RootThreadUpdated, cx| {
+                                if !applied.get()
+                                    && !project::trusted_worktrees::TrustedWorktrees::has_restricted_worktrees(&panel.project.read(cx).worktree_store(), cx)
+                                    && let Some(thread) = view.read(cx).as_native_thread(cx) {
+                                    thread.update(cx, |thread, cx| thread.set_profile(agent_settings::AgentProfileId("bkpt".into()), cx));
+                                    applied.set(true);
+                                }
+                            }).detach();
+                        }
+                    });
                 })
                 .register_action(|workspace, action: &ReviewBranchDiff, window, cx| {
                     let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
@@ -3394,6 +3567,57 @@ impl AgentPanel {
         let thread_id = thread.conversation_view.read(cx).thread_id;
         self.insert_retained_thread(thread_id, thread.conversation_view, cx);
         thread_id
+    }
+
+    pub fn activate_retained_thread(
+        &mut self,
+        id: ThreadId,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let conversation_view = if let Some(view) = self.remove_retained_thread(&id) {
+            self.try_make_empty_draft_ephemeral(view.clone(), cx);
+            view
+        } else if let Some(draft) = &self.draft_thread {
+            if draft.read(cx).thread_id == id {
+                draft.clone()
+            } else {
+                return;
+            }
+        } else {
+            return;
+        };
+        self.set_base_view(
+            BaseView::AgentThread { conversation_view },
+            focus,
+            window,
+            cx,
+        );
+    }
+
+    /// Shows a conversation view another Studio view holds, the same view
+    /// and not a second one of its thread, even after this panel let go of
+    /// it as an idle retained thread.
+    pub fn show_conversation_view(
+        &mut self,
+        conversation_view: Entity<ConversationView>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let thread_id = conversation_view.read(cx).thread_id;
+        if self.active_thread_id(cx) == Some(thread_id) {
+            return;
+        }
+        let is_draft = self
+            .draft_thread
+            .as_ref()
+            .is_some_and(|draft| draft.read(cx).thread_id == thread_id);
+        if !is_draft && !self.retained_threads.contains_key(&thread_id) {
+            self.insert_retained_thread(thread_id, conversation_view, cx);
+        }
+        self.activate_retained_thread(thread_id, focus, window, cx);
     }
 
     pub fn active_thread_id(&self, cx: &App) -> Option<ThreadId> {
@@ -8637,6 +8861,67 @@ mod tests {
             has_user_content,
             "a later live draft copy with content should keep the draft"
         );
+    }
+
+    #[test]
+    fn icon_draw_request_names_the_skill_subject_and_folder() {
+        let folder = std::path::PathBuf::from("/work/drone/system-graph/icons");
+        let request = icon_draw_request(&zed_actions::agent::DrawBkptSystemIcon {
+            project_folder: std::path::PathBuf::from("/work/drone"),
+            icons_folder: folder.clone(),
+            subject: "Power tree".into(),
+        });
+        assert!(request.starts_with("Use the bkpt-system-icon skill to draw a layer icon for: Power tree\n\n"));
+        assert!(request.contains(&format!("Save it in {} as a new .icon.json file", folder.display())));
+        assert!(request.ends_with("tell me how to pick it in System Graph."));
+        assert!(!request.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn setup_request_uses_the_project_build_and_stops_before_execution() {
+        let folder = std::path::Path::new("projects with spaces/firmware");
+        let request = setup_project_request(folder);
+        assert!(request.contains(&folder.display().to_string()));
+        for term in [
+            "bkpt-setup",
+            "bkpt_setup status",
+            "tasks",
+            "CMake presets",
+            "SDK commands",
+            "Studio defaults",
+            "manual firmware",
+            "Stop before programming",
+        ] {
+            assert!(request.contains(term), "Missing {term}");
+        }
+        assert!(!request.contains("Ask me for the output folder"));
+    }
+
+    #[test]
+    fn workspace_map_request_names_the_folder_skill_and_validator() {
+        let folder = std::path::PathBuf::from("/work/drone");
+        let validator = std::path::PathBuf::from("/tools/bkpt-system");
+        let without = workspace_map_request(&zed_actions::agent::MapBkptWorkspace {
+            project_folder: folder.clone(),
+            validator: None,
+        });
+        assert!(without.contains(&folder.display().to_string()));
+        assert!(without.contains("bkpt-system-graph skill"));
+        assert!(without.contains("bkpt_system links_import"));
+        assert!(without.contains("First decide from the sources what kind of system this is and tell me: hardware, firmware on a board, software only, or a mix."));
+        assert!(without.contains("For software only, the layers are the product, then its subsystems"));
+        assert!(without.contains("one-way data or control flows (functional_transfer), labelled with what flows"));
+        assert!(without.contains("never copy it under each user"));
+        assert!(!without.contains("Validate with:"));
+        assert!(without.contains("bkpt_system validate and bkpt_system open"));
+        assert!(without.contains("workspace_graph true"));
+        assert!(without.contains(".bkpt/bkpt.json"));
+        let with = workspace_map_request(&zed_actions::agent::MapBkptWorkspace {
+            project_folder: folder.clone(),
+            validator: Some(validator.clone()),
+        });
+        assert!(with.contains(&folder.display().to_string()));
+        assert!(with.ends_with(&format!("\nValidate with: {}", validator.display())));
     }
 
     #[test]

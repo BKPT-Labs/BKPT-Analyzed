@@ -80,9 +80,30 @@ pub fn global_skill_settings_kind(
     global_skill_path.map(|_| SensitiveSettingsKind::AgentSkills)
 }
 
+// Studio task files can run commands, including worktree creation hooks.
+fn is_local_settings_path(path: &Path) -> bool {
+    if path.components().any(|component| {
+        component_matches_ignore_ascii_case(component.as_os_str(), paths::local_settings_folder_name())
+    }) {
+        return true;
+    }
+
+    let mut parts = path.components().rev();
+    let Some(file) = parts.next() else {
+        return false;
+    };
+    if component_matches_ignore_ascii_case(file.as_os_str(), paths::BKPT_SETTINGS_FOLDER) {
+        return true;
+    }
+    component_matches_ignore_ascii_case(file.as_os_str(), paths::task_file_name())
+        && parts.next().is_some_and(|dir| {
+            component_matches_ignore_ascii_case(dir.as_os_str(), paths::BKPT_SETTINGS_FOLDER)
+        })
+}
+
 /// Returns the kind of sensitive settings or agent skills location this path targets, if any:
-/// either inside a `.zed/` local-settings directory, inside `.agents/skills/`, or inside
-/// the global config dir.
+/// project settings under `.zed/`, Studio's `.bkpt/tasks.json`, agent skills
+/// under `.agents/skills/`, or the global configuration directory.
 ///
 /// `canonical_worktree_roots` should be the result of
 /// [`canonicalize_worktree_roots`]; it's used to re-check the local
@@ -109,14 +130,7 @@ pub async fn sensitive_settings_kind(
     canonical_worktree_roots: &[PathBuf],
     fs: &dyn Fs,
 ) -> Option<SensitiveSettingsKind> {
-    let local_settings_folder = paths::local_settings_folder_name();
-
-    // Fast path: scan the raw path components before any I/O. Covers the
-    // common case where the agent passes a path that literally contains
-    // `.zed/` or `.agents/skills/`.
-    if path.components().any(|component| {
-        component_matches_ignore_ascii_case(component.as_os_str(), local_settings_folder)
-    }) {
+    if is_local_settings_path(path) {
         return Some(SensitiveSettingsKind::Local);
     }
 
@@ -133,9 +147,7 @@ pub async fn sensitive_settings_kind(
                 continue;
             };
 
-            if relative.components().any(|component| {
-                component_matches_ignore_ascii_case(component.as_os_str(), local_settings_folder)
-            }) {
+            if is_local_settings_path(relative) {
                 return Some(SensitiveSettingsKind::Local);
             }
             if is_agents_skills_path(relative) {
@@ -442,10 +454,7 @@ pub fn authorize_file_edit(
     // worktree, but we can short-circuit straight to the appropriate
     // SensitiveSettingsKind on these fast paths and skip the async
     // `sensitive_settings_kind` canonicalization step below.
-    let local_settings_folder = paths::local_settings_folder_name();
-    let is_local_settings = path.components().any(|component| {
-        component_matches_ignore_ascii_case(component.as_os_str(), local_settings_folder)
-    });
+    let is_local_settings = is_local_settings_path(path);
     let is_agents_skills = is_agents_skills_path(path);
 
     cx.spawn(async move |cx| {
@@ -700,6 +709,36 @@ mod tests {
     use serde_json::json;
     use settings::SettingsStore;
     use util::path;
+
+    #[test]
+    fn studio_tasks_receive_local_settings_protection() {
+        assert!(is_local_settings_path(Path::new("app/.bkpt")));
+        assert!(is_local_settings_path(Path::new("app/.bkpt/tasks.json")));
+        assert!(is_local_settings_path(Path::new(".BKPT/TASKS.JSON")));
+        assert!(is_local_settings_path(Path::new("app/.zed/tasks.json")));
+        assert!(!is_local_settings_path(Path::new("app/.bkpt/bkpt.json")));
+        assert!(!is_local_settings_path(Path::new("app/tasks.json")));
+    }
+
+    #[gpui::test]
+    async fn studio_tasks_are_protected_through_a_directory_symlink(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({ ".bkpt": { "tasks.json": "[]" } }),
+        )
+        .await;
+        fs.insert_symlink(path!("/root/alias"), PathBuf::from(".bkpt"))
+            .await;
+        let roots = [PathBuf::from(path!("/root"))];
+        let kind = sensitive_settings_kind(
+            Path::new(path!("/root/alias/tasks.json")),
+            &roots,
+            fs.as_ref(),
+        )
+        .await;
+        assert!(matches!(kind, Some(SensitiveSettingsKind::Local)));
+    }
 
     fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {

@@ -51,6 +51,76 @@ use util::path_list::PathList;
 
 const EXIT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// One extra stdio MCP server handed to a single top-level session request.
+pub struct SessionMcpServer {
+    pub name: String,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub binding: Box<dyn SessionMcpBinding>,
+}
+
+/// Receives the session's thread once its new, load or resume request has
+/// succeeded. An implementor dropped without `bind` (the request failed or was
+/// never sent) cleans up in `Drop`.
+pub trait SessionMcpBinding {
+    /// The returned guard lives in the connection's record of this session and
+    /// is dropped when that session is removed or closed.
+    fn bind(self: Box<Self>, thread: &Entity<AcpThread>, cx: &mut App) -> Box<dyn std::any::Any>;
+}
+
+pub struct SessionMcpProvider(
+    pub Rc<dyn Fn(&Entity<Project>, &mut App) -> Option<SessionMcpServer>>,
+);
+
+impl gpui::Global for SessionMcpProvider {}
+
+fn session_mcp_server(project: &Entity<Project>, cx: &mut App) -> Option<SessionMcpServer> {
+    if !project.read(cx).is_local() {
+        return None;
+    }
+    let provider = cx.try_global::<SessionMcpProvider>()?.0.clone();
+    let mut server = provider(project, cx)?;
+    let configured = mcp_configurations_for_project(project, cx)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<HashSet<_>>();
+    server.name = unused_server_name(&server.name, &configured);
+    Some(server)
+}
+
+/// The project's own servers keep their names; the session's server takes
+/// another name when its preferred one is configured.
+fn unused_server_name(preferred: &str, configured: &HashSet<String>) -> String {
+    if !configured.contains(preferred) {
+        return preferred.to_owned();
+    }
+    let base = format!("{preferred}-studio");
+    let mut name = base.clone();
+    let mut index = 2;
+    while configured.contains(&name) {
+        name = format!("{base}-{index}");
+        index += 1;
+    }
+    name
+}
+
+#[cfg(test)]
+mod session_mcp_name_tests {
+    use super::*;
+
+    #[test]
+    fn the_session_server_never_takes_a_configured_name() {
+        assert_eq!(unused_server_name("bkpt", &HashSet::default()), "bkpt");
+        let only_bkpt = ["bkpt".to_string()].into_iter().collect::<HashSet<_>>();
+        assert_eq!(unused_server_name("bkpt", &only_bkpt), "bkpt-studio");
+        let both = ["bkpt".to_string(), "bkpt-studio".to_string()]
+            .into_iter()
+            .collect::<HashSet<_>>();
+        assert_eq!(unused_server_name("bkpt", &both), "bkpt-studio-2");
+    }
+}
+
 fn mcp_configurations_for_project(
     project: &Entity<Project>,
     cx: &App,

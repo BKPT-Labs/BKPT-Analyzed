@@ -1,0 +1,17 @@
+[package]
+name = "bkpt-debug-model"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Reusable headless debugger configuration, inspection state and effects."
+
+[features]
+simulation = []
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[lib]
+path = "src/lib.rs"

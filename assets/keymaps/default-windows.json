@@ -176,14 +176,6 @@
     },
   },
   {
-    "context": "Editor && jupyter",
-    "use_key_equivalents": true,
-    "bindings": {
-      "ctrl-shift-enter": "repl::Run",
-      "ctrl-alt-enter": "repl::RunInPlace",
-    },
-  },
-  {
     "context": "Editor && !agent_diff",
     "use_key_equivalents": true,
     "bindings": {
@@ -1645,43 +1637,6 @@
     },
   },
   {
-    "context": "NotebookEditor",
-    "bindings": {
-      "shift-enter": "notebook::RunAndAdvance",
-      "ctrl-enter": "notebook::Run",
-      "ctrl-shift-enter": "notebook::RunAll",
-      "alt-up": "notebook::MoveCellUp",
-      "alt-down": "notebook::MoveCellDown",
-      "ctrl-m": "notebook::AddCodeBlock",
-      "ctrl-shift-m": "notebook::AddMarkdownBlock",
-      "ctrl-shift-r": "notebook::RestartKernel",
-      "ctrl-c": "notebook::InterruptKernel",
-    },
-  },
-  {
-    "context": "NotebookEditor && notebook_mode == command",
-    "bindings": {
-      "enter": "notebook::EnterEditMode",
-      "down": "menu::SelectNext",
-      "up": "menu::SelectPrevious",
-    },
-  },
-  {
-    "context": "NotebookEditor > Editor",
-    "bindings": {
-      "enter": "editor::Newline",
-      "shift-enter": "notebook::RunAndAdvance",
-      "ctrl-enter": "notebook::Run",
-      "ctrl-shift-enter": "notebook::RunAll",
-      "alt-up": "notebook::MoveCellUp",
-      "alt-down": "notebook::MoveCellDown",
-      "ctrl-m": "notebook::AddCodeBlock",
-      "ctrl-shift-m": "notebook::AddMarkdownBlock",
-      "ctrl-shift-r": "notebook::RestartKernel",
-      "escape": "notebook::EnterCommandMode",
-    },
-  },
-  {
     "context": "GitGraph",
     "bindings": {
       "tab": "git_graph::FocusNextTabStop",
@@ -1750,4 +1705,16 @@
       "escape": "tabular_data::ClearSelection",
     },
   },
+  {
+    "context": "Workspace",
+    "bindings": {
+      "f5": "bkpt::Continue",
+      "shift-f5": "bkpt::Stop",
+      "f6": "bkpt::Pause",
+      "f10": "bkpt::StepOver",
+      "f11": "bkpt::StepInto",
+      "shift-f11": "bkpt::StepOut",
+      "alt-f11": "bkpt::StepInstruction"
+    }
+  }
 ]

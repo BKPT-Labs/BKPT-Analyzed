@@ -1270,6 +1270,23 @@
       // The per-tool "default" also applies to MCP tools.
       // Each tool can have its own default and regex patterns.
       "tools": {
+        // BKPT System Graph keeps links, test points and change reviews beside the design.
+        // Use bkpt_system for agent edits to these sidecars.
+        "edit_file": {
+          "always_deny": [{ "pattern": "\\.(links|view|bkpt-changes)\\.json$" }],
+        },
+        "write_file": {
+          "always_deny": [{ "pattern": "\\.(links|view|bkpt-changes)\\.json$" }],
+        },
+        "delete_path": {
+          "always_deny": [{ "pattern": "\\.(links|view|bkpt-changes)\\.json$" }],
+        },
+        "move_path": {
+          "always_deny": [{ "pattern": "\\.(links|view|bkpt-changes)\\.json$" }],
+        },
+        "copy_path": {
+          "always_deny": [{ "pattern": "\\.(links|view|bkpt-changes)\\.json$" }],
+        },
         // "terminal": {
         //   "default": "confirm",
         //   "always_confirm": [
@@ -1312,6 +1329,31 @@
     "enable_feedback": true,
     "default_profile": "write",
     "profiles": {
+      "bkpt": {
+        "name": "BKPT",
+        "enable_all_context_servers": false,
+        "tools": {
+          "bkpt_system": true,
+          "bkpt_firmware": true,
+          "bkpt_setup": true,
+          "bkpt_debug": true,
+          "bkpt_bench": true,
+          "bkpt_viewalyzer": true,
+          "bkpt_views": true,
+          "skill": true,
+          "read_file": true,
+          "write_file": true,
+          "edit_file": true,
+          "create_directory": true,
+          "list_directory": true,
+          "find_path": true,
+          "grep": true,
+          "find_references": true,
+          "go_to_definition": true,
+          "diagnostics": true,
+          "terminal": true,
+        },
+      },
       "write": {
         "name": "Write",
         "enable_all_context_servers": true,
@@ -1734,9 +1776,9 @@
   // Control what info is collected by Zed.
   "telemetry": {
     // Send debug info like crash reports.
-    "diagnostics": true,
+    "diagnostics": false,
     // Send anonymized usage data like what languages you're using Zed with.
-    "metrics": true,
+    "metrics": false,
     // Allow sending requests to Anthropic models that cannot be offered with
     // Zero Data Retention
     "anthropic_retention": false,
@@ -1747,7 +1789,7 @@
   "disable_ai": false,
   // Automatically update Zed. This setting may be ignored on Linux if
   // installed through a package manager.
-  "auto_update": true,
+  "auto_update": false,
   // How to render LSP `textDocument/documentColor` colors in the editor.
   //
   // Possible values:
@@ -2375,6 +2417,7 @@
   "file_types": {
     "JSONC": [
       "**/.zed/*.json",
+      "**/.bkpt/tasks.json",
       "**/.vscode/**/*.json",
       "**/{zed,Zed}/{settings,keymap,tasks,debug}.json",
       "tsconfig*.json",
@@ -2403,7 +2446,7 @@
   // If you don't want any of these extensions, add this field to your settings
   // and change the value to `false`.
   "auto_install_extensions": {
-    "html": true,
+    "html": false,
   },
   // Whether to suggest installing extensions based on the files you open.
   "suggest_extensions": true,
@@ -2497,6 +2540,7 @@
       "language_servers": ["roslyn", "!csharp-ls", "!omnisharp", "..."],
     },
     "CSS": {
+      "enable_language_server": false,
       "prettier": {
         "allowed": true,
       },
@@ -2531,12 +2575,19 @@
       "preferred_line_length": 72,
     },
     "Go": {
+      "enable_language_server": false,
       "format_on_save": "on",
       "hard_tabs": true,
       "code_actions_on_format": {
         "source.organizeImports": true,
       },
       "debuggers": ["Delve"],
+    },
+    "Go Mod": {
+      "enable_language_server": false,
+    },
+    "Go Work": {
+      "enable_language_server": false,
     },
     "GraphQL": {
       "format_on_save": "on",
@@ -2549,6 +2600,7 @@
       "language_servers": ["elixir-ls", "!expert", "!dexter", "!next-ls", "!lexical", "..."],
     },
     "HTML": {
+      "enable_language_server": false,
       "prettier": {
         "allowed": true,
       },
@@ -2563,10 +2615,14 @@
       },
     },
     "JavaScript": {
+      "enable_language_server": false,
       "language_servers": ["!typescript-language-server", "vtsls", "..."],
       "prettier": {
         "allowed": true,
       },
+    },
+    "JSDoc": {
+      "enable_language_server": false,
     },
     "JSON": {
       "prettier": {
@@ -2668,6 +2724,7 @@
       },
     },
     "TSX": {
+      "enable_language_server": false,
       "language_servers": ["!typescript-language-server", "vtsls", "..."],
       "prettier": {
         "allowed": true,
@@ -2679,6 +2736,7 @@
       },
     },
     "TypeScript": {
+      "enable_language_server": false,
       "language_servers": ["!typescript-language-server", "vtsls", "..."],
       "prettier": {
         "allowed": true,
@@ -2873,9 +2931,9 @@
     // Default rules are viewable via the "zed: show default semantic token rules" action.
     "semantic_token_rules": [],
   },
-  // Jupyter settings
+  // Legacy Jupyter settings. The BKPT editor has no notebook execution backend.
   "jupyter": {
-    "enabled": true,
+    "enabled": false,
     "kernel_selections": {},
     // Specify the language name as the key and the kernel name as the value.
     // "kernel_selections": {
@@ -2883,7 +2941,7 @@
     //    "typescript": "deno"
     // }
   },
-  // REPL settings.
+  // Legacy output settings for the standalone REPL crate.
   "repl": {
     // Maximum number of columns to keep in REPL's scrollback buffer.
     // Clamped with [20, 512] range.

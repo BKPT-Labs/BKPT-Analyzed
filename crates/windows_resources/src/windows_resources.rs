@@ -43,13 +43,18 @@ const MANIFEST_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/resources/mani
 
 pub fn compile(manifest: bool) -> Result<(), Box<dyn std::error::Error>> {
     let channel = option_env!("RELEASE_CHANNEL").unwrap_or("dev");
-    let (icon_filename, product_name) = match channel {
-        "stable" => ("app-icon.ico", "Zed"),
-        "preview" => ("app-icon-preview.ico", "Zed Preview"),
-        "nightly" => ("app-icon-nightly.ico", "Zed Nightly"),
-        _ => ("app-icon-dev.ico", "Zed Dev"),
+    let product_name = if option_env!("BKPT_LOCAL_CANDIDATE").is_some() {
+        "BKPT-Analyzed-Studio Local Candidate"
+    } else {
+        match channel {
+            "stable" => "BKPT-Analyzed-Studio",
+            "preview" => "BKPT-Analyzed-Studio Preview",
+            "nightly" => "BKPT-Analyzed-Studio Nightly",
+            _ => "BKPT-Analyzed-Studio Dev",
+        }
     };
-    let icon = std::path::PathBuf::from(ICON_DIR).join(icon_filename);
+    let icon = std::path::PathBuf::from(ICON_DIR).join("bkpt-studio.ico");
+    println!("cargo:rerun-if-changed={}", icon.display());
     let icon_escaped = icon.to_string_lossy().replace('\\', "\\\\");
 
     let manifest_line = if manifest {
@@ -100,8 +105,8 @@ BEGIN
             VALUE "FileVersion", "{pkg_version}\0"
             VALUE "ProductName", "{product_name}\0"
             VALUE "ProductVersion", "{product_version}\0"
-            VALUE "CompanyName", "Zed Industries, Inc.\0"
-            VALUE "LegalCopyright", "Copyright 2022 - 2025 Zed Industries, Inc.\0"
+            VALUE "CompanyName", "BKPT Labs\0"
+            VALUE "LegalCopyright", "Copyright 2022 - 2025 Zed Industries, Inc.; BKPT modifications copyright 2026 BKPT Labs\0"
         END
     END
     BLOCK "VarFileInfo"

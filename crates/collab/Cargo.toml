@@ -76,11 +76,11 @@ async-channel.workspace = true
 async-trait.workspace = true
 
 buffer_diff.workspace = true
-call = { workspace = true, features = ["test-support"] }
+call = { workspace = true, features = ["test-support", "call-media"] }
 channel.workspace = true
 client = { workspace = true, features = ["test-support"] }
 collab = { workspace = true, features = ["test-support"] }
-collab_ui = { workspace = true, features = ["test-support"] }
+collab_ui = { workspace = true, features = ["test-support", "call-media"] }
 collections = { workspace = true, features = ["test-support"] }
 command_palette_hooks.workspace = true
 
@@ -125,7 +125,7 @@ sqlx.workspace = true
 task.workspace = true
 theme.workspace = true
 theme_settings = { workspace = true, features = ["test-support"] }
-title_bar = { workspace = true, features = ["test-support"] }
+title_bar = { workspace = true, features = ["test-support", "call-media"] }
 
 unindent.workspace = true
 util.workspace = true

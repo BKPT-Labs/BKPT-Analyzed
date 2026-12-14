@@ -13,6 +13,7 @@ path = "src/title_bar.rs"
 doctest = false
 
 [features]
+call-media = ["call/call-media", "dep:livekit_client"]
 default = []
 
 test-support = [
@@ -43,9 +44,9 @@ command_palette_hooks.workspace = true
 db.workspace = true
 
 git_ui_core.workspace = true
-gpui = { workspace = true, features = ["screen-capture"] }
+gpui.workspace = true
 icons.workspace = true
-livekit_client.workspace = true
+livekit_client = { workspace = true, optional = true }
 path.workspace = true
 project.workspace = true
 recent_projects.workspace = true

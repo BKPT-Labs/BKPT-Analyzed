@@ -35,6 +35,13 @@ impl Domain for KeyValueStore {
                 PRIMARY KEY(namespace, key)
             ) STRICT;
         ),
+        // Older Studio builds stored full design files under a workspace hash.
+        "
+            DELETE FROM kv_store
+            WHERE key GLOB 'bkpt.system.workspace.*'
+              AND length(key) = length('bkpt.system.workspace.') + 64
+              AND substr(key, -64) NOT GLOB '*[^0-9a-f]*';
+        ",
     ];
 }
 

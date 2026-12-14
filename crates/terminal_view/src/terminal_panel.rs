@@ -893,6 +893,25 @@ impl TerminalPanel {
         })
     }
 
+    pub fn show_output_terminal(&mut self, terminal: Entity<Terminal>, title: &str, window: &mut Window, cx: &mut Context<Self>) {
+        for pane in self.panes() {
+            let existing = pane.read(cx).items_of_type::<TerminalView>().find(|view| view.read(cx).terminal() == &terminal);
+            if let Some(view) = existing {
+                pane.update(cx, |pane, cx| { pane.add_item(Box::new(view), true, false, None, window, cx); });
+                return;
+            }
+        }
+        let Some(workspace) = self.workspace.upgrade() else { return; };
+        let project = workspace.read(cx).project().downgrade();
+        let database_id = workspace.read(cx).database_id();
+        let view = cx.new(|cx| {
+            let mut view = TerminalView::new(terminal, workspace.downgrade(), database_id, project, window, cx);
+            view.set_custom_title(Some(title.to_owned()), cx);
+            view
+        });
+        self.active_pane.update(cx, |pane, cx| { pane.add_item(Box::new(view), true, false, None, window, cx); });
+    }
+
     pub fn add_terminal_task(
         &mut self,
         task: SpawnInTerminal,

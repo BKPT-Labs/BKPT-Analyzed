@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Symbol browsing and navigation share the catalog's explicit core/image identity.
+use crate::{workspace::button, DebugWorkspace, PanelInstance, PanelKind};
+use bkpt_debug_model::{
+    self as m,
+    config::{CoreRole, ImageId},
+};
+use bkpt_debug_runtime::{Command, Symbol, SymbolContext, SymbolWatch};
+use gpui::{prelude::*, *};
+use gpui_component::{
+    button::{Button, ButtonVariants},
+    input::Input,
+    menu::{DropdownMenu, PopupMenuItem},
+    tooltip::Tooltip,
+    scroll::{Scrollbar, ScrollbarShow},
+    Disableable, IconName, Sizable,
+};
+use va_gpui_kit::theme::{sp, Palette, MONO_FONT};
+
+impl DebugWorkspace {
+    fn awaiting_firmware(&self) -> bool {
+        self.live.snapshot.connection.is_none()
+            && self.live.setup.as_ref().is_some_and(|setup| setup.has_draft_firmware())
+    }
+
+    pub(crate) fn refresh_symbols(&mut self, panel: PanelInstance, cx: &mut Context<Self>) {
+        let Some(input) = self.live.inputs.get(&panel.id) else {
+            return;
+        };
+        if self.live.snapshot.busy.is_some() || self.awaiting_firmware() {
+            return;
+        }
+        let role = input.selection.core_role.clone();
+        let filter = input.text.read(cx).value().to_string();
+        self.live.symbol_scroll.entry(panel.id).or_default().scroll_to_item(0, ScrollStrategy::Top);
+        let image = input.selection.image_id.as_ref().map(|i| i.0.clone());
+        self.live
+            .symbol_requested
+            .insert(panel.id, self.catalog_context(&role));
+        self.command(
+            Command::Symbols {
+                panel: panel.id,
+                role,
+                filter,
+                image,
+            },
+            cx,
+        );
+    }
+    pub(crate) fn catalog_context(&self, role: &CoreRole) -> SymbolContext {
+        let connection = self.live.snapshot.connection.as_ref();
+        let core = connection.and_then(|c| c.cores().get(role));
+        SymbolContext {
+            role: role.clone(),
+            session: core.and(connection).map(|c| c.session_id().into()),
+            source_revision: core.map(|c| c.source_revision),
+            identities: core.map(|c| c.artifacts.clone()).unwrap_or_default(),
+        }
+    }
+    pub(crate) fn sync_symbols(&mut self, cx: &mut Context<Self>) {
+        if self.live.snapshot.busy.is_some() {
+            return;
+        }
+        for panel in self
+            .visible_lanes()
+            .into_iter()
+            .filter(|p| p.kind == PanelKind::Symbols)
+        {
+            let Some(input) = self.live.inputs.get(&panel.id) else {
+                continue;
+            };
+            let context = self.catalog_context(&input.selection.core_role);
+            if self.live.snapshot.symbols.get(&panel.id).is_some_and(|catalog| {
+                !catalog.loading && catalog.error.is_none()
+                    && catalog.context.role == context.role
+                    && catalog.context.current(self.live.snapshot.connection.as_ref())
+            }) {
+                self.live.symbol_requested.insert(panel.id, context);
+                continue;
+            }
+            if self.live.symbol_requested.get(&panel.id) != Some(&context) {
+                self.refresh_symbols(panel, cx);
+            }
+        }
+        if self.recordings.active() { return; }
+        self.flush_pending_symbol_watches(cx);
+        let Some(connection) = self.live.snapshot.connection.as_ref() else {
+            return;
+        };
+        let session = connection.session_id().to_owned();
+        let roles: Vec<_> = connection.cores().keys().cloned().collect();
+        for role in roles {
+            if self
+                .live
+                .watch_restored
+                .insert((session.clone(), role.clone()))
+            {
+                let limit = self.core_stack_preference(&role).watch_history;
+                let current = self.live.snapshot.live_watches.get(&role).map(|watch| watch.history_limit).unwrap_or_default();
+                if current != limit {
+                    self.command(Command::SetWatchHistory { role: role.clone(), limit }, cx);
+                }
+                let watches = self.symbol_watch_intents(&role);
+                if !watches.is_empty() {
+                    self.command(Command::SetSymbolWatches { role, watches }, cx);
+                    continue;
+                }
+            }
+            if let Some(command) = self.restore_capture_command(&role) {
+                self.command(command, cx);
+            }
+        }
+    }
+    pub(crate) fn symbols_view(
+        &self,
+        panel: PanelInstance,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.awaiting_firmware() {
+            return div().w_full().min_w_0().p(sp(8.)).whitespace_normal().text_size(sp(11.5)).text_color(p.text_dim)
+                .child("Build firmware or choose an ELF in Setup > Debug > CPUs & firmware.")
+                .into_any_element();
+        }
+        let Some(input) = self.live.inputs.get(&panel.id) else {
+            return div()
+                .child("Configure ELF images in Setup.")
+                .into_any_element();
+        };
+        let mut body = div()
+            .id(("symbols", panel.id.0))
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .text_size(sp(11.5))
+            .text_color(p.text);
+        body =
+            body.child(
+                div()
+                    .flex()
+                    .gap(sp(6.))
+                    .p(sp(6.))
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(Input::new(&input.text)))
+                    .child(button(("symbol-search", panel.id.0), "Search", p).on_click(
+                        cx.listener(move |this, _, _, cx| this.refresh_symbols(panel, cx)),
+                    )),
+            );
+        let mut rows = div()
+            .id(("symbol-rows", panel.id.0))
+            .flex_1()
+            .min_h_0()
+            .px(sp(8.))
+            .pb(sp(8.))
+            .flex()
+            .flex_col()
+            .gap(sp(3.));
+        let split_role = self.presentations.views.get(&panel.kind)
+            .filter(|view| view.mode != crate::CorePresentation::Selected)
+            .map(|_| &input.selection.core_role);
+        body = body.child(div().id(("symbol-watches-scroll", panel.id.0)).max_h(sp(180.)).overflow_y_scroll().child(self.live_symbol_rows(split_role, p, cx)));
+        let Some(catalog) = self.live.snapshot.symbols.get(&panel.id) else {
+            return body
+                .child(rows.child("Loading symbols from the configured ELF images…"))
+                .into_any_element();
+        };
+        if let Some(error) = &catalog.error {
+            rows = rows.child(div().text_color(p.danger).child(error.clone()));
+        }
+        let current = catalog.context.current(self.live.snapshot.connection.as_ref());
+        let label = if catalog.loading {
+            "Reading ELF symbols…"
+        } else if !current {
+            "ELF context changed · refresh Symbols"
+        } else if catalog.context.session.is_some() {
+            "Data symbols · loaded images"
+        } else {
+            "Data symbols · configured ELF files"
+        };
+        rows = rows.child(
+            div()
+                .mt(sp(6.))
+                .mb(sp(4.))
+                .text_color(p.text_dim)
+                .child(label),
+        );
+        let count = catalog.symbols.len();
+        let generation = catalog.generation;
+        let context = catalog.context.clone();
+        let handle = self.live.symbol_scroll.get(&panel.id).cloned().unwrap_or_default();
+        let palette = *p;
+        let list = uniform_list(
+            ("symbol-rows-list", panel.id.0),
+            count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                let _timing = this.perf.scope(crate::perf::Scope::SymbolRows);
+                let Some(catalog) = this.live.snapshot.symbols.get(&panel.id)
+                    .filter(|catalog| catalog.generation == generation && catalog.context == context)
+                else { return Vec::new(); };
+                let current = catalog.context.current(this.live.snapshot.connection.as_ref());
+                let intents = this.symbol_watch_intents(&catalog.context.role);
+                let p = &palette;
+                let mut built = Vec::with_capacity(range.len());
+                for index in range {
+                    let Some(symbol) = catalog.symbols.get(index) else { continue; };
+                    let watched = intents
+                        .iter()
+                        .any(|i| i.image == symbol.image_id && i.name == symbol.name);
+                    let context = catalog.context.clone();
+                    let chosen = symbol.clone();
+                    let detail = format!(
+                        "{}\n{} · {}\n0x{:08x} · {} bytes · {}",
+                        symbol.name,
+                        this.core_label(&context.role),
+                        symbol.image_id,
+                        symbol.address,
+                        symbol.size,
+                        symbol.elf.display()
+                    );
+                    built.push(
+                        div()
+                            .id(SharedString::from(format!("symbol-{}-{index}", panel.id.0)))
+                            .debug_selector(move || format!("symbol-row-{}-{index}", panel.id.0))
+                            .w_full()
+                            .whitespace_nowrap()
+                            .flex()
+                            .items_center()
+                            .gap(sp(6.))
+                            .h(sp(44.))
+                            .flex_shrink_0()
+                            .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "symbol-watch-{}-{index}",
+                                    panel.id.0
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .label(if watched { "✓" } else { "+" })
+                                .disabled(watched || symbol.size == 0 || !current || catalog.loading)
+                                .tooltip(if symbol.size == 0 {
+                                    "Linker address: open in Memory; it is not a data object"
+                                } else {
+                                    "Watch this symbol live"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.add_symbol_watch(context.role.clone(), &chosen, cx)
+                                })),
+                            )
+                            .child(div().flex_1().min_w_0().flex().flex_col().gap(sp(2.))
+                                .child(div().w_full().overflow_hidden().text_ellipsis().text_color(p.accent).child(symbol.name.clone()))
+                                .child(div().flex().items_center().gap(sp(5.)).overflow_hidden().font_family(MONO_FONT).text_size(sp(10.)).text_color(p.text_dim)
+                                    .child(image_badge(&catalog.context.role.0, p))
+                                    .child(image_badge(&symbol.image_id, p))
+                                    .when_some(this.image_security_tag(&catalog.context.role, &symbol.image_id), |row, tag| row.child(image_badge(tag, p)))
+                                    .child(format!("0x{:08x}", symbol.address))
+                                    .child(if symbol.size == 0 { "addr".into() } else { format!("{} B", symbol.size) })))
+                            .child(this.symbol_menu(
+                                panel,
+                                index,
+                                symbol,
+                                &catalog.context,
+                                current && !catalog.loading,
+                                p,
+                                cx,
+                            )),
+                    );
+                }
+                this.perf.count(crate::perf::Counter::SymbolRows, built.len() as u64);
+                built
+            }),
+        ).track_scroll(&handle).size_full();
+        let list = div().id(("symbol-list-viewport", panel.id.0)).debug_selector(move || format!("symbol-list-{}", panel.id.0)).relative().flex_1().min_h_0().pr(Scrollbar::width()).child(list)
+            .child(div().absolute().inset_0().child(
+                Scrollbar::vertical(&handle).id(("symbol-scrollbar", panel.id.0))
+                    .scrollbar_show(ScrollbarShow::Always)
+            ));
+        if catalog.truncated {
+            rows = rows.child(
+                div()
+                    .text_color(p.text_dim)
+                    .child("First 1000 symbols per catalog · narrow the search to find more."),
+            );
+        }
+        if !catalog.loading && catalog.symbols.is_empty() && catalog.error.is_none() {
+            rows = rows.child("No data symbols match this search.");
+        }
+        body.child(rows.flex_initial()).child(list).into_any_element()
+    }
+    fn symbol_menu(
+        &self,
+        panel: PanelInstance,
+        index: usize,
+        symbol: &Symbol,
+        context: &SymbolContext,
+        current: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let stored = symbol.clone();
+        let symbol = SymbolWatch::from_symbol(symbol);
+        let context = context.clone();
+        let weak = cx.weak_entity();
+        Button::new(SharedString::from(format!(
+            "symbol-actions-{}-{index}",
+            panel.id.0
+        )))
+        .ghost()
+        .xsmall()
+        .icon(IconName::Settings)
+        .text_color(p.text_dim)
+        .disabled(!current)
+        .tooltip("Show memory or set a watchpoint")
+        .dropdown_menu(move |mut menu, _, _| {
+            for (action, label) in [
+                ("memory", if stored.size == 0 { "Browse address in Memory" } else { "Send to Memory View" }),
+                ("write", "Break on write"),
+                ("read", "Break on read"),
+                ("read_write", "Break on read or write"),
+            ] {
+                let weak = weak.clone();
+                let symbol = symbol.clone();
+                let stored = stored.clone();
+                let context = context.clone();
+                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if action == "memory" {
+                            this.pin_memory_symbol(&context, &stored, window, cx);
+                        } else {
+                            this.command(
+                                Command::SymbolWatchpoint {
+                                    context: context.clone(),
+                                    symbol: symbol.clone(),
+                                    access: action.into(),
+                                },
+                                cx,
+                            );
+                        }
+                    });
+                }));
+            }
+            menu
+        })
+        .into_any_element()
+    }
+    pub(crate) fn symbol_memory(
+        &mut self,
+        role: &CoreRole,
+        symbol: &SymbolWatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if symbol.peripheral.is_none() {
+            let matched = self.live.snapshot.symbols.values().filter(|catalog| catalog.context.role == *role && !catalog.loading
+                && catalog.context.current(self.live.snapshot.connection.as_ref())).find_map(|catalog| {
+                    let mut rows = catalog.symbols.iter().filter(|s| s.size > 0 && s.name == symbol.name && s.image_id == symbol.image && s.elf == symbol.elf);
+                    let first = rows.next()?;
+                    rows.next().is_none().then(|| (catalog.context.clone(), first.clone()))
+                });
+            if let Some((context, stored)) = matched { self.pin_memory_symbol(&context, &stored, window, cx); return; }
+        }
+        self.browse_memory(role,&symbol.image,symbol.name.clone(),window,cx);
+    }
+    pub(super) fn browse_memory(&mut self,role: &CoreRole,image: &str,address: String,window: &mut Window,cx: &mut Context<Self>) {
+        self.reveal_panel(PanelKind::Memory, cx);
+        self.inputs(window, cx);
+        let Some(view) = self.presentations.views.get_mut(&PanelKind::Memory) else {
+            return;
+        };
+        view.selected = Some(role.clone());
+        let Some((_, panel)) = view.slots.iter().find(|(r, _)| r == role) else {
+            return;
+        };
+        let panel = *panel;
+        if let Some(input) = self.live.inputs.get_mut(&panel.id) {
+            input.selection = m::Selection {
+                core_role: role.clone(),
+                image_id: Some(ImageId(image.into())),
+                frame: 0,
+                saved_context: None,
+            };
+            input.allow_side_effects = true;
+            input.text.update(cx, |input, cx| {
+                input.set_value(address, window, cx)
+            });
+        }
+        self.refresh(panel, cx);
+    }
+}
+pub(crate) fn image_badge(image: &str, p: &Palette) -> Div {
+    div()
+        .px(sp(4.))
+        .rounded(sp(2.))
+        .border_1()
+        .border_color(p.border)
+        .text_color(p.text_dim)
+        .text_size(sp(10.))
+        .child(image.to_owned())
+}

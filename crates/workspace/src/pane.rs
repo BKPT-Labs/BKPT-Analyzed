@@ -329,6 +329,7 @@ pub enum Event {
     ActivateItem {
         local: bool,
         focus_changed: bool,
+        reveal_item: bool,
     },
     Remove {
         focus_on_pane: Option<Entity<Pane>>,
@@ -1475,6 +1476,18 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.activate_item_internal(index, activate_pane, focus_item, true, window, cx);
+    }
+
+    fn activate_item_internal(
+        &mut self,
+        index: usize,
+        activate_pane: bool,
+        focus_item: bool,
+        reveal_item: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use NavigationMode::{GoingBack, GoingForward};
         if index < self.items.len() {
             let prev_active_item_ix = mem::replace(&mut self.active_item_index, index);
@@ -1495,6 +1508,7 @@ impl Pane {
             cx.emit(Event::ActivateItem {
                 local: activate_pane,
                 focus_changed: focus_item,
+                reveal_item,
             });
 
             self.update_active_tab(index);
@@ -2169,10 +2183,11 @@ impl Pane {
             if self.items.len() == 1 && should_activate {
                 self.focus_handle.focus(window, cx);
             } else {
-                self.activate_item(
+                self.activate_item_internal(
                     index_to_activate,
                     should_activate,
                     should_activate,
+                    false,
                     window,
                     cx,
                 );

@@ -3358,7 +3358,13 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
 
     fn cancel(&self, session_id: &acp_v2::SessionId, cx: &mut App) -> Result<()> {
         log::info!("Cancelling on session: {}", session_id);
-        self.0.update(cx, |agent, _cx| {
+        self.0.update(cx, |agent, cx| {
+            // Stop can arrive during preparation, before a model turn exists.
+            if let Some(session) = agent.sessions.get(session_id) {
+                session
+                    .thread
+                    .update(cx, |_, cx| cx.emit(CancellationStarted));
+            }
             agent.cancel_session(session_id);
         });
         Ok(())
@@ -5082,6 +5088,63 @@ mod internal_tests {
                 if idle.stop_reason == Some(acp_v2::StopReason::EndTurn))
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_native_host_cancel_stops_prompt_preparation(cx: &mut TestAppContext) {
+        let fake = init_test(cx);
+        let (connection, agent, project, acp_thread) = setup_native_agent_session(cx).await;
+        let mut requests = setup_native_prompt_server(&project, cx);
+        let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let thread = cx.update(|cx| native_thread_for_session(&agent, &session_id, cx));
+        thread.update(cx, |thread, cx| thread.set_model(fake.model("fake"), cx));
+        let (receipt, completion) = cx.update(|cx| {
+            connection.submit_native(
+                session_id,
+                Some(vec!["/native-prompts.prepare".into()]),
+                cx,
+            )
+        });
+        receipt.await.expect("prompt accepted");
+        let pending_preparation = requests.next().await.expect("preparation is in flight");
+        assert!(thread.read_with(cx, |thread, _| thread.is_turn_complete()));
+
+        thread.update(cx, |thread, cx| thread.request_cancel(cx)).await;
+        cx.run_until_parked();
+        assert_eq!(
+            completion
+                .now_or_never()
+                .expect("host cancellation must stop preparation without its response")
+                .expect("driver settled")
+                .expect("cancelled"),
+            acp_v2::StopReason::Cancelled
+        );
+        assert!(fake.pending_completions().is_empty());
+        pending_preparation
+            .send(json!({"messages": [{"role": "user", "content": {"type": "text", "text": "late preparation"}}]}))
+            .expect("finish the fake server request after cancellation settled");
+        cx.run_until_parked();
+        assert!(fake.pending_completions().is_empty(), "late preparation must not restart the model");
+    }
+
+    #[gpui::test]
+    async fn test_native_cancel_emits_interruption_before_model_turn(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (connection, agent, _project, acp_thread) = setup_native_agent_session(cx).await;
+        let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let thread = cx.update(|cx| native_thread_for_session(&agent, &session_id, cx));
+        let interruptions = Rc::new(std::cell::Cell::new(0));
+        let _subscription = cx.update(|cx| {
+            let interruptions = interruptions.clone();
+            cx.subscribe(&thread, move |_, _: &CancellationStarted, _| {
+                interruptions.set(interruptions.get() + 1);
+            })
+        });
+
+        assert!(thread.read_with(cx, |thread, _| thread.is_turn_complete()));
+        cx.update(|cx| connection.cancel(&session_id, cx)).expect("explicit Stop succeeds");
+        cx.run_until_parked();
+        assert_eq!(interruptions.get(), 1);
     }
 
     #[gpui::test]

@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Build routing and candidate provenance regressions; no compiler or signer required."""
+
+import importlib.util
+from contextlib import redirect_stdout, redirect_stderr
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import build_app
+
+spec = importlib.util.spec_from_file_location('packager', ROOT / 'script/package-bkpt-windows.py')
+packager = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(packager)
+
+
+class BuildTests(unittest.TestCase):
+    def test_default_candidate_preserves_previous_on_failure_and_refuses_foreign_files(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(packager, 'ROOT', Path(tmp)):
+            output = Path(tmp) / 'dist/win/current'
+            for value in ('first', 'second'):
+                with packager.candidate_output(output) as incoming:
+                    (incoming / 'archive').write_text(value)
+                    manifest = incoming / 'BUILD-INFO.json'
+                    manifest.write_text(json.dumps({'kind': 'bkpt-studio-windows-local-candidate-v1'}))
+                    files = [manifest, incoming / 'archive']
+                    (incoming / 'SHA256SUMS').write_text(''.join(f'{packager.digest(p)}  {p.name}\n' for p in files))
+                self.assertEqual((output / 'archive').read_text(), value)
+                with self.assertRaises(RuntimeError), packager.candidate_output(output):
+                    raise RuntimeError('simulated packaging failure')
+                self.assertEqual(list(output.parent.iterdir()), [output])
+            (output / 'keep').write_text('manual file')
+            with self.assertRaisesRegex(ValueError, 'changed'), packager.candidate_output(output):
+                self.fail('Unexpected replacement of a modified candidate')
+            self.assertTrue((output / 'keep').exists())
+
+    def test_killed_packager_recovers_its_partial_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(packager, 'ROOT', Path(tmp)):
+            output = Path(tmp) / 'dist/win/current'
+            script = """
+import importlib.util, os, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('packager', sys.argv[1])
+packager = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(packager)
+packager.ROOT = Path(sys.argv[2])
+with packager.candidate_output(packager.ROOT / 'dist/win/current') as stage:
+    (stage / 'unfinished').write_text('partial archive')
+    os._exit(9)
+"""
+            result = subprocess.run([sys.executable, '-B', '-c', script, packager.__file__, tmp])
+            self.assertEqual(result.returncode, 9)
+            with self.assertRaises(RuntimeError), packager.candidate_output(output) as stage:
+                self.assertEqual(list(stage.iterdir()), [])
+                raise RuntimeError('stop after recovery')
+            self.assertEqual(list(output.parent.iterdir()), [])
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows cmd.exe bootstrap')
+    def test_vcvars_bootstrap_handles_spaces_without_a_developer_shell(self):
+        with tempfile.TemporaryDirectory(prefix='bkpt vcvars ') as temporary:
+            script = Path(temporary) / 'vcvars64.bat'
+            script.write_text('@echo off\nset BKPT_VCVARS_TEST=works\n')
+            env = {key.upper(): value for key, value in os.environ.items()}
+            for key in ('VCTOOLSINSTALLDIR', 'INCLUDE', 'LIB'):
+                env.pop(key, None)
+            env['BKPT_VCVARS'] = str(script)
+            self.assertEqual(build_app.windows_environment(env)['BKPT_VCVARS_TEST'], 'works')
+
+    def test_default_build_targets_editor_and_cli_without_launch(self):
+        command = build_app.cargo_arguments([])
+        self.assertEqual(command[2], 'build')
+        self.assertIn('bkpt-analyzed-studio', command)
+        self.assertIn('cli', command)
+        self.assertNotIn('--release', command)
+
+    def test_shared_view_boundary_rejects_engine_and_redirected_dependencies(self):
+        import shutil
+        spec = importlib.util.spec_from_file_location('boundary', ROOT / 'script/check-bkpt-boundary.py')
+        boundary = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(boundary)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            for name in ('va-view-assets', 'va-view-data', 'va-presentation', 'va-view-session'):
+                directory = root / name
+                directory.mkdir(parents=True)
+                shutil.copyfile(ROOT / 'vendor/viewalyzer' / name / 'Cargo.toml', directory / 'Cargo.toml')
+            boundary.check_view_sources(root)
+            (root / 'va-view-assets/assets.rs').write_bytes(b'// unexpected license\n')
+            with self.assertRaisesRegex(ValueError, 'license header'):
+                boundary.check_view_sources(root)
+            (root / 'va-view-assets/assets.rs').write_bytes(b'// SPDX-License-Identifier: GPL-3.0-or-later\n')
+            manifest = root / 'va-presentation/Cargo.toml'
+            original = manifest.read_text(encoding='utf-8')
+            for edited in (original.replace('[dependencies]', '[dependencies]\nva-engine = "1"'),
+                           original.replace('../va-view-data', '../different-crate')):
+                manifest.write_text(edited, encoding='utf-8')
+                with self.assertRaises(ValueError):
+                    boundary.check_view_sources(root)
+        name = 'va-presentation'
+        views = ROOT / 'vendor/viewalyzer'
+        for replacement in ({'source': 'registry+https://example.invalid'}, {'path': str(ROOT / 'crates' / name)},
+                            {'path': str(ROOT.parent / 'ViewAlyzer-RS/crates' / name)}):
+            deps = [dict(name=name, **replacement), dict(name='va-view-session', path=str(views / 'va-view-session'))]
+            metadata = {'workspace_root': str(ROOT), 'packages': [{'name': 'bkpt_host', 'dependencies': deps}]}
+            with patch.object(sys, 'stdin', io.StringIO(json.dumps(metadata))), redirect_stderr(io.StringIO()):
+                self.assertEqual(boundary.main(), 1)
+
+    def test_explicit_cargo_selection_and_test_flags_are_preserved(self):
+        for args in [['test', '-p', 'bkpt-debug-ui', '--lib'],
+                     ['check', '--workspace'], ['build', '--package=cli', '--release']]:
+            self.assertEqual(build_app.cargo_arguments(args)[2:], args)
+        self.assertIn('release-fast', build_app.cargo_arguments(['build', '--profile', 'release-fast']))
+
+    def test_failed_mac_build_names_missing_metal_toolchain(self):
+        failure = build_app.subprocess.CalledProcessError(101, ['cargo'])
+        for host, problem, expected in [('mac', 'Run: xcodebuild -downloadComponent MetalToolchain', ValueError),
+                                        ('mac', None, build_app.subprocess.CalledProcessError),
+                                        ('linux', 'unused', build_app.subprocess.CalledProcessError),
+                                        ('win', 'unused', build_app.subprocess.CalledProcessError)]:
+            with self.subTest(host=host, problem=problem), patch.object(build_app, 'HOST', host), \
+                 patch.object(build_app, 'local_config', return_value={}), \
+                 patch.object(build_app, 'build_environment', return_value={}), \
+                 patch.object(build_app, 'run', side_effect=failure), \
+                 patch.object(build_app, 'metal_toolchain_problem', return_value=problem) as check, \
+                 self.assertRaises(expected) as result:
+                build_app.main(['build'])
+            self.assertEqual(check.called, host == 'mac')
+            if problem and host == 'mac':
+                self.assertIn('MetalToolchain', str(result.exception))
+
+    def test_metal_check_reports_xcrun_failure_with_next_step(self):
+        missing = build_app.subprocess.CompletedProcess([], 1, '', "error: cannot execute tool 'metal'")
+        with patch.object(build_app.subprocess, 'run', return_value=missing):
+            problem = build_app.metal_toolchain_problem({})
+        self.assertIn('xcodebuild -downloadComponent MetalToolchain', problem)
+        self.assertIn("cannot execute tool 'metal'", problem)
+        with patch.object(build_app.subprocess, 'run', return_value=build_app.subprocess.CompletedProcess([], 0)):
+            self.assertIsNone(build_app.metal_toolchain_problem({}))
+        with patch.object(build_app.subprocess, 'run', side_effect=FileNotFoundError('xcrun')):
+            self.assertIn('xcode-select', build_app.metal_toolchain_problem({}))
+
+    def test_help_needs_no_compiler_on_any_host(self):
+        for host in ('win', 'linux', 'mac'):
+            for arguments in (['--help'], ['help'], ['help', 'build'], ['build', '--help'],
+                              ['dist', '--help'], ['help', 'dist'], ['doctor', '--help'],
+                              ['run', '-h'], ['test', '--help'], ['check', '--help']):
+                with self.subTest(host=host, arguments=arguments), patch.object(build_app, 'HOST', host), \
+                     patch.object(build_app, 'local_config', return_value={}), \
+                     patch.object(build_app, 'build_environment', side_effect=AssertionError('Help required compiler')), \
+                     redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as result:
+                    build_app.main(arguments)
+                self.assertEqual(result.exception.code, 0)
+                self.assertIn('usage:', output.getvalue())
+
+    def test_help_shows_configured_outputs_and_complete_commands_on_each_host(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for host, suffix in [('win', '.exe'), ('linux', ''), ('mac', '')]:
+                config = {'target_dir': 'local-cache', 'env': {'CARGO_TARGET_DIR': 'configured-cache'}}
+                with self.subTest(host=host), patch.object(build_app, 'ROOT', root), \
+                     patch.object(build_app, 'HOST', host), patch.object(build_app, 'local_config', return_value=config), \
+                     patch.dict(os.environ, {'CARGO_TARGET_DIR': 'shell-cache'}, clear=True), \
+                     patch.object(build_app, 'build_environment', side_effect=AssertionError('Help required compiler')), \
+                     redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as result:
+                    build_app.main(['--help'])
+                self.assertEqual(result.exception.code, 0)
+                help_text = output.getvalue()
+                for profile in ('debug', 'release-fast', 'release'):
+                    self.assertIn(str(root / 'configured-cache' / profile / ('bkpt-analyzed-studio' + suffix)), help_text)
+                self.assertIn(str(root / 'dist/win/current'), help_text)
+                self.assertIn('python build_app.py build --profile release-fast', help_text)
+                self.assertIn('"fast" refers to building it, not a faster app', help_text)
+                self.assertNotIn('shell-cache', help_text)
+
+    def test_help_remains_available_with_invalid_local_configuration(self):
+        with patch.object(build_app, 'local_config', side_effect=ValueError('Invalid JSON')), \
+             patch.object(build_app, 'build_environment', side_effect=AssertionError('Help required compiler')), \
+             redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as result:
+            build_app.main(['--help'])
+        self.assertEqual(result.exception.code, 0)
+        self.assertIn('Local settings could not be read', output.getvalue())
+        self.assertIn('python build_app.py build', output.getvalue())
+
+    def test_application_help_after_separator_is_forwarded(self):
+        with patch.object(build_app, 'local_config', return_value={}), \
+             patch.object(build_app, 'build_environment', return_value={}), patch.object(build_app, 'run') as run:
+            build_app.main(['run', '--', '--help'])
+            self.assertEqual(run.call_args.args[0][-2:], ['--', '--help'])
+
+    def test_toolkit_defaults_follow_repository_and_host_without_local_settings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'Studio'
+            for host, machine, suffix in [('win', 'AMD64', 'win-x64'), ('linux', 'x86_64', 'linux-x64'),
+                                          ('linux', 'aarch64', 'linux-arm64'), ('mac', 'arm64', 'mac-arm64')]:
+                with self.subTest(host=host, machine=machine), patch.object(build_app, 'ROOT', root), \
+                     patch.object(build_app, 'HOST', host), patch.object(build_app.platform, 'machine', return_value=machine):
+                    self.assertEqual(build_app.toolkit_package({}, {}), root.parent / 'BKPT-Toolkit/dist' / suffix)
+                    staged = root / '.build/toolkit' / suffix
+                    staged.mkdir(parents=True)
+                    self.assertEqual(build_app.toolkit_package({}, {}), staged)
+
+    def test_build_and_run_stage_the_toolkit_package_beside_the_app(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary = Path(temporary).resolve()
+            suffix = '.exe' if build_app.HOST == 'win' else ''
+            package, toolkit = temporary / 'package', temporary / 'BKPT-Toolkit'
+            (package / 'licenses').mkdir(parents=True)
+            (package / 'BUILD-INFO.json').write_text(json.dumps({'native': {'revision': 'pin-a'}}))
+            (package / f'bkpt{suffix}').write_text('packaged')
+            (package / f'bkpt_gdbserver{suffix}').write_text('native')
+            (package / 'licenses' / 'notice.txt').write_text('notice')
+            older = time.time() - 100
+            os.utime(package / f'bkpt{suffix}', (older, older))
+            release = toolkit / 'target' / build_app.HOST / 'release'
+            release.mkdir(parents=True)
+            (toolkit / 'native-pin.json').write_text(json.dumps({'revision': 'pin-a'}))
+            (release / f'bkpt{suffix}').write_text('source build')
+            config, env = {'toolkit_package': str(package)}, {'CARGO_TARGET_DIR': str(temporary / 'target')}
+            bins = temporary / 'target' / 'release-fast' / 'resources' / 'bins'
+            stage = lambda *arguments: build_app.stage_toolkit(list(arguments), config, env)
+            with patch.object(build_app, 'ROOT', temporary / 'Studio'), redirect_stdout(io.StringIO()):
+                stage('build', '--profile', 'release-fast')
+                # A newer source build with the same native pin replaces the
+                # package's Toolkit; native helpers and notices come from the package.
+                self.assertEqual((bins / f'bkpt{suffix}').read_text(), 'source build')
+                self.assertEqual((bins / f'bkpt_gdbserver{suffix}').read_text(), 'native')
+                self.assertTrue((bins / 'licenses' / 'notice.txt').is_file())
+                (bins / 'stale.txt').write_text('left over')
+                (toolkit / 'native-pin.json').write_text(json.dumps({'revision': 'pin-b'}))
+                stage('run', '--profile=release-fast')
+                self.assertEqual((bins / f'bkpt{suffix}').read_text(), 'packaged')
+                self.assertFalse((bins / 'stale.txt').exists())
+                for arguments in (['test', '-p', 'bkpt-debug-ui'], ['check'], ['build', '-p', 'zed']):
+                    stage(*arguments)
+                self.assertFalse((temporary / 'target' / 'debug').exists())
+                build_app.stage_toolkit(['build'], config, {})
+
+    def test_firmware_bundle_is_staged_whole_and_only_when_named(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary = Path(temporary).resolve()
+            tool = 'bin/bkpt-fw.exe' if build_app.HOST == 'win' else 'bin/bkpt-fw'
+            contents = {tool: b'tool', 'routes.json': b'{}', 'catalogs/pack.sqlite': b'catalog'}
+            bundle = temporary / 'bundle'
+            for relative, data in contents.items():
+                (bundle / relative).parent.mkdir(parents=True, exist_ok=True)
+                (bundle / relative).write_bytes(data)
+            (bundle / 'bundle.json').write_text(json.dumps({'schema': 1, 'id': 'test', 'files': [
+                {'path': relative, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
+                for relative, data in contents.items()]}))
+            env = {'CARGO_TARGET_DIR': str(temporary / 'target')}
+            staged = temporary / 'target' / 'debug' / 'resources' / 'firmware'
+            output = io.StringIO()
+            with patch.object(build_app, 'ROOT', temporary / 'Studio'), redirect_stdout(output):
+                # No bundle named: nothing is created, exactly as before bundles existed.
+                build_app.stage_firmware(['build'], {}, env)
+                self.assertFalse(staged.exists())
+                config = {'firmware_bundle': str(bundle)}
+                build_app.stage_firmware(['test', '-p', 'bkpt_host'], config, env)
+                self.assertFalse(staged.exists())
+                build_app.stage_firmware(['build'], config, env)
+                self.assertEqual((staged / 'catalogs' / 'pack.sqlite').read_bytes(), b'catalog')
+                build_app.stage_firmware(['build'], config, env)
+                self.assertIn('already staged', output.getvalue())
+                # A damaged staged copy is replaced even though its manifest matches.
+                (staged / 'catalogs' / 'pack.sqlite').write_bytes(b'damaged')
+                (staged / 'extra.txt').write_text('left over')
+                build_app.stage_firmware(['build'], config, env)
+                self.assertEqual((staged / 'catalogs' / 'pack.sqlite').read_bytes(), b'catalog')
+                self.assertFalse((staged / 'extra.txt').exists())
+                # A bundle that fails its own inventory never replaces a good staged one.
+                (bundle / 'catalogs' / 'pack.sqlite').write_bytes(b'changed at the source')
+                build_app.stage_firmware(['build'], config, env)
+                self.assertIn('was not staged', output.getvalue())
+                self.assertEqual((staged / 'catalogs' / 'pack.sqlite').read_bytes(), b'catalog')
+
+    def test_toolkit_overrides_keep_precedence_and_relative_path_semantics(self):
+        # Resolved: macOS temp dirs live behind the /var -> /private/var symlink.
+        with tempfile.TemporaryDirectory() as temporary, patch.object(build_app, 'ROOT', Path(temporary).resolve()):
+            temporary = Path(temporary).resolve()
+            config, env = {'toolkit_package': 'local-package'}, {'BKPT_TOOLKIT_PACKAGE': 'env-package'}
+            self.assertEqual(build_app.toolkit_package(config, env), Path(temporary) / 'local-package')
+            self.assertEqual(build_app.toolkit_package({}, env), Path(temporary) / 'env-package')
+            self.assertEqual(build_app.toolkit_package(config, env, 'cli-package'), Path('cli-package').resolve())
+            self.assertEqual(build_app.toolkit_package({}, {}, '~/my-toolkit'), Path.home() / 'my-toolkit')
+
+    def test_dist_missing_default_reports_resolved_location_before_compiling(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(build_app, 'ROOT', Path(temporary)), \
+             patch.object(build_app, 'HOST', 'win'), patch.object(build_app.platform, 'machine', return_value='AMD64'), \
+             patch.object(build_app, 'run') as run, redirect_stderr(io.StringIO()) as output:
+            with self.assertRaises(SystemExit) as result:
+                build_app.dist([], {}, {})
+            self.assertEqual(result.exception.code, 2)
+            self.assertIn('BKPT-Toolkit', output.getvalue())
+            self.assertIn('win-x64', output.getvalue())
+            run.assert_not_called()
+
+    def test_dist_forwards_profile_and_signer_without_installing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / 'toolkit').mkdir()
+            (directory / 'toolkit/BUILD-INFO.json').write_text('{}')
+            with patch.object(build_app, 'HOST', 'win'), patch.object(build_app.platform, 'machine', return_value='AMD64'), \
+                 patch.object(build_app, 'find_inno', return_value=directory / 'iscc.exe'), patch.object(build_app, 'run') as run:
+                build_app.dist(['--profile', 'release-fast', '--toolkit-package', str(directory / 'toolkit'),
+                                '--windows-signer', str(directory / 'sign.py')], {}, {'CARGO_TARGET_DIR': str(directory / 'target')})
+                command = [str(part) for part in run.call_args.args[0]]
+                self.assertIn('release-fast', command)
+                self.assertIn('--windows-signer', command)
+                self.assertNotIn('--unsigned', command)
+                self.assertNotIn('--skip-build', command)
+                self.assertEqual(Path(command[1]).name, 'package-bkpt-windows.py')
+
+    def test_dist_automatically_uses_staged_toolkit_or_explicitly_omits_it(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            package = root / '.build/toolkit/win-x64'
+            package.mkdir(parents=True)
+            (package / 'BUILD-INFO.json').write_text('{}')
+            with patch.object(build_app, 'ROOT', root), patch.object(build_app, 'HOST', 'win'), \
+                 patch.object(build_app.platform, 'machine', return_value='AMD64'), \
+                 patch.object(build_app, 'find_inno', return_value=root / 'iscc.exe'), patch.object(build_app, 'run') as run:
+                for arguments in ([], ['--editor-only']):
+                    build_app.dist(arguments, {}, {'CARGO_TARGET_DIR': str(root / 'target')})
+                    command = run.call_args.args[0]
+                    self.assertEqual('--toolkit-dir' in command, not arguments)
+                    if not arguments:
+                        self.assertEqual(command[command.index('--toolkit-dir') + 1], package)
+                    self.assertIn('--unsigned', command)
+
+    def test_build_outputs_cannot_overlap_source_or_each_other(self):
+        root = packager.ROOT
+        packager.validate_directories(root / 'dist/win/run', root / 'target/win')
+        for output, target in [(root, root / 'target'), (root / 'crates/output', root / 'target'),
+                               (root / 'dist', root / 'dist/target'), (root.parent, root / 'target')]:
+            with self.assertRaises(ValueError):
+                packager.validate_directories(output, target)
+
+    def test_reuse_rejects_changed_source_profile_notices_or_binary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            notices, binary = directory / 'notices', directory / 'app.exe'
+            notices.write_bytes(b'licenses')
+            binary.write_bytes(b'app')
+            stamp = {'revision': 'commit', 'profile': 'release', 'debug_assertions': False,
+                     'licenses_sha256': packager.digest(notices), 'binaries': {'app.exe': packager.digest(binary)}}
+            def verify(value):
+                packager.verify_build_stamp(value, 'commit', 'release', notices, {'app.exe': binary})
+            verify(stamp)
+            for key, value in [('revision', 'old'), ('profile', 'release-fast'), ('debug_assertions', True),
+                               ('licenses_sha256', 'stale'), ('binaries', {})]:
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    verify(dict(stamp, **{key: value}))
+            binary.write_bytes(b'changed')
+            with self.assertRaises(ValueError):
+                verify(stamp)
+
+    def test_packaging_rejects_environment_compiler_flag_overrides(self):
+        with patch.dict(os.environ, {'RUSTFLAGS': '-C debug-assertions=yes'}, clear=True):
+            with self.assertRaises(ValueError):
+                packager.release_environment(Path('target'), 'revision', '1.0.0', Path('fxc.exe'))
+
+
+if __name__ == '__main__':
+    unittest.main()

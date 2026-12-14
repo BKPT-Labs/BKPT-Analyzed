@@ -263,7 +263,7 @@ pub(crate) fn add_compliance_steps(
     }
 
     let upload_step = upload_artifact(COMPLIANCE_REPORT_ARTIFACT_PATH)
-        .if_condition(Expression::new("always()"))
+        .if_condition(Expression::new("${{ false }}"))
         .when(
             matches!(context, ComplianceContext::Release { .. }),
             |step| step.overwrite(true),
@@ -286,10 +286,10 @@ pub(crate) fn add_compliance_steps(
     let script = formatdoc! {r#"
         if [ "$COMPLIANCE_OUTCOME" == "success" ]; then
             STATUS="{success_prefix} for $COMPLIANCE_TAG"
-            MESSAGE=$(printf "%s\n\nReport: %s" "$STATUS" "$ARTIFACT_URL")
+            MESSAGE=$(printf "%s\n\nRun: %s" "$STATUS" "$RUN_URL")
         else
             STATUS="{failure_prefix} for $COMPLIANCE_TAG"
-            MESSAGE=$(printf "%s\n\nReport: %s\nPRs needing review: %s" "$STATUS" "$ARTIFACT_URL" "{NEEDS_REVIEW_PULLS_URL}")
+            MESSAGE=$(printf "%s\n\nRun: %s\nPRs needing review: %s" "$STATUS" "$RUN_URL" "{NEEDS_REVIEW_PULLS_URL}")
         fi
 
         curl -X POST -H 'Content-type: application/json' \
@@ -325,10 +325,7 @@ pub(crate) fn add_compliance_steps(
                 ComplianceContext::Scheduled { tag_source } => tag_source.to_string(),
             },
         ))
-        .add_env((
-            "ARTIFACT_URL",
-            format!("{CURRENT_ACTION_RUN_URL}#artifacts"),
-        ));
+        .add_env(("RUN_URL", CURRENT_ACTION_RUN_URL));
 
     let (compliance_step, check_result) = run_compliance_check(&context);
 

@@ -1,4 +1,5 @@
 pub mod project_panel_settings;
+pub mod build_membership;
 mod undo;
 mod utils;
 
@@ -859,6 +860,8 @@ impl ProjectPanel {
             })
             .detach();
 
+            cx.observe_global::<build_membership::Cache>(|_, cx| cx.notify()).detach();
+
             let mut project_panel_settings = *ProjectPanelSettings::get_global(cx);
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
                 let new_settings = *ProjectPanelSettings::get_global(cx);
@@ -953,18 +956,18 @@ impl ProjectPanel {
                             let entry_id = entry.id;
                             let is_via_ssh = project.read(cx).is_via_remote_server();
 
-                            workspace
-                                .open_path_preview(
-                                    ProjectPath {
-                                        worktree_id,
-                                        path: file_path.clone(),
-                                    },
-                                    None,
-                                    focus_opened_item,
-                                    allow_preview,
-                                    true,
-                                    window, cx,
-                                )
+                            let open = workspace.open_path_preview(
+                                ProjectPath {
+                                    worktree_id,
+                                    path: file_path.clone(),
+                                },
+                                None,
+                                focus_opened_item,
+                                allow_preview,
+                                true,
+                                window, cx,
+                            );
+                            open
                                 .detach_and_prompt_err("Failed to open file", window, cx, move |e, _, _| {
                                     match e.error_code() {
                                         ErrorCode::Disconnected => if is_via_ssh {
@@ -1005,17 +1008,16 @@ impl ProjectPanel {
                 } => {
                     if let Some(worktree) = project.read(cx).worktree_for_entry(entry_id, cx)
                         && let Some(entry) = worktree.read(cx).entry_for_id(entry_id) {
-                            workspace
-                                .split_path_preview(
-                                    ProjectPath {
-                                        worktree_id: worktree.read(cx).id(),
-                                        path: entry.path.clone(),
-                                    },
-                                    allow_preview,
-                                    split_direction,
-                                    window, cx,
-                                )
-                                .detach_and_log_err(cx);
+                            let open = workspace.split_path_preview(
+                                ProjectPath {
+                                    worktree_id: worktree.read(cx).id(),
+                                    path: entry.path.clone(),
+                                },
+                                allow_preview,
+                                split_direction,
+                                window, cx,
+                            );
+                            open.detach_and_log_err(cx);
                         }
                 }
 
@@ -1189,8 +1191,39 @@ impl ProjectPanel {
             };
 
             let has_pasteable_content = self.has_pasteable_content(cx);
+            let build_action = build_membership::action(self.project.entity_id(), &worktree.abs_path().join(entry.path.as_std_path()), cx);
+            let build_targets = build_membership::targets(self.project.entity_id(), &worktree.abs_path().join(entry.path.as_std_path()), cx);
+            let include_actions = build_membership::include_actions(self.project.entity_id(), cx);
+            let include_path = worktree.abs_path().join(entry.path.as_std_path());
+            let include_path = if is_dir { Some(include_path) } else if include_path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| ["h", "hh", "hpp", "hxx", "inc"].contains(&extension)) { include_path.parent().map(Path::to_path_buf) } else { None };
             let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
-                menu.context(self.focus_handle.clone()).map(|menu| {
+                menu.context(self.focus_handle.clone()).when_some(build_action, |menu, (label, entry, edit)| {
+                    if !is_read_only && !build_targets.is_empty() {
+                        return menu.header("Build targets");
+                    }
+                    let menu = menu.header(format!("Build · {label}"));
+                    if let Some(edit) = edit.filter(|_| !is_read_only) {
+                        let include = entry.status == build_membership::Status::Excluded;
+                        menu.entry(if include { "Include in selected target" } else { "Exclude from selected target" }, None, move |window,cx| edit(entry.relative.clone(),include,window,cx)).separator()
+                    } else { menu.header("Build membership is read-only for this item").separator() }
+                }).map(|mut menu| {
+                    if !is_read_only && !build_targets.is_empty() {
+                        for (label, path, edit) in &build_targets {
+                            let include_path = path.clone(); let include = edit.clone();
+                            let exclude_path = path.clone(); let exclude = edit.clone();
+                            menu = menu.entry(format!("Compile sources for {label}"), None, move |window, cx| include(include_path.clone(), true, window, cx))
+                                .entry(format!("Exclude from {label} build"), None, move |window, cx| exclude(exclude_path.clone(), false, window, cx));
+                        }
+                        menu = menu.separator();
+                    }
+                    if !is_read_only && let Some(path) = &include_path && !include_actions.is_empty() {
+                        menu = menu.header(if is_dir { "Add as include directory" } else { "Add containing include directory" });
+                        for (label, action) in &include_actions {
+                            let path = path.clone(); let action = action.clone();
+                            menu = menu.entry(label.clone(), None, move |window, cx| action(path.clone(), window, cx));
+                        }
+                        menu = menu.separator();
+                    }
                     if is_read_only {
                         menu.when(is_markdown, |menu| {
                             menu.action("Open Markdown Preview", Box::new(OpenMarkdownPreview))
@@ -6159,6 +6192,8 @@ impl ProjectPanel {
         let canonical_path = details.canonical_path.clone();
         let path_style = self.project.read(cx).path_style(cx);
         let path = details.path.clone();
+        let build_membership = self.project.read(cx).worktree_for_id(details.worktree_id,cx)
+            .and_then(|tree| build_membership::entry(self.project.entity_id(), &tree.read(cx).abs_path().join(details.path.as_std_path()),cx));
 
         let depth = details.depth;
         let worktree_id = details.worktree_id;
@@ -6263,6 +6298,9 @@ impl ProjectPanel {
 
         div()
             .id(id.clone())
+            .when(kind.is_file(), |row| {
+                row.debug_selector(|| format!("project-panel-file-{}", entry_id.to_proto()))
+            })
             .relative()
             .group(GROUP_NAME)
             .when_some(
@@ -6649,7 +6687,7 @@ impl ProjectPanel {
                     .when(
                         canonical_path.is_some()
                             || diagnostic_count.is_some()
-                            || git_indicator.is_some(),
+                            || git_indicator.is_some() || build_membership.is_some(),
                         |this| {
                             let symlink_element = canonical_path.map(|path| {
                                 div()
@@ -6673,6 +6711,16 @@ impl ProjectPanel {
                                     .gap_1()
                                     .flex_none()
                                     .pr_3()
+                                    .when_some(build_membership, |this, membership| {
+                                        let icon = match membership.status {
+                                            build_membership::Status::Compiled => IconName::Check,
+                                            build_membership::Status::Excluded => IconName::SquareMinus,
+                                            build_membership::Status::Listed => IconName::File,
+                                            build_membership::Status::Partial => IconName::FileMultiple,
+                                            build_membership::Status::Unknown => IconName::CircleHelp,
+                                        };
+                                        this.child(div().id("build-membership").tooltip(Tooltip::text(membership.description)).child(Icon::new(icon).size(IconSize::Indicator).color(Color::Muted)))
+                                    })
                                     .when_some(diagnostic_count, |this, count| {
                                         this.when(count.error_count > 0, |this| {
                                             this.child(

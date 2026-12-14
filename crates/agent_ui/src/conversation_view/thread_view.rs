@@ -44,7 +44,7 @@ use language_model::{
 };
 use notifications::status_toast::StatusToast;
 use project::ResolvedPath;
-use settings::update_settings_file_with_completion;
+use settings::{ToolPermissionMode, update_settings_file, update_settings_file_with_completion};
 use ui::{
     ButtonLike, CalloutBorderPosition, Checkbox, Indicator, SpinnerLabel, SpinnerVariant,
     SplitButton, SplitButtonStyle, Tab, ToggleState,
@@ -731,6 +731,7 @@ impl PermissionSelection {
 }
 
 pub struct ThreadView {
+    dismissed_graph_chips: (Option<u64>, HashSet<SharedString>),
     pub(crate) root_thread_id: ThreadId,
     pub session_id: acp_v2::SessionId,
     pub parent_session_id: Option<acp_v2::SessionId>,
@@ -1281,6 +1282,7 @@ impl ThreadView {
             .map(|(submission_id, _)| submission_id)
             .collect();
         let mut this = Self {
+            dismissed_graph_chips: Default::default(),
             root_thread_id,
             session_id,
             parent_session_id,
@@ -1521,7 +1523,88 @@ impl ThreadView {
                 .get(thread.profile())
                 .is_some_and(|profile| profile.tools.is_empty())
         });
-        message_editor.update(cx, |message_editor, cx| message_editor.contents(expand, cx))
+        let message = message_editor.update(cx, |editor, cx| editor.contents(expand, cx));
+        if message_editor != &self.message_editor || self.editing_message.is_some() {
+            return message;
+        }
+        let Some(mut selection) = self.graph_selection(cx) else {
+            return message;
+        };
+        let text = message_editor.read(cx).text(cx);
+        if let Some(command) =
+            leading_native_command(&text, self.session_capabilities.read().available_commands())
+        {
+            if strip_leading_command(&text, &command).is_empty() {
+                return message;
+            }
+            // The rest is queued behind the command's own turn.
+            selection.deferred = true;
+        }
+        let Some(provider) = cx.try_global::<crate::graph_context::GraphContextProvider>() else {
+            return message;
+        };
+        let resolve = provider.resolve;
+        let evidence = resolve(&self.workspace, self.root_thread_id, &selection, cx);
+        let buffer = message_editor.read(cx).editor().read(cx).buffer().clone();
+        let edit_count = buffer.read(cx).snapshot(cx).edit_count();
+        cx.spawn(async move |cx| {
+            let (mut blocks, buffers) = message.await?;
+            if !blocks.is_empty() {
+                let context = evidence.await?;
+                if !context.is_empty() {
+                    let unchanged = buffer.read_with(cx, |buffer, cx| buffer.snapshot(cx).edit_count() == edit_count);
+                    anyhow::ensure!(unchanged, "Your draft changed while Studio was reading graph context. Send the updated draft when ready.");
+                    blocks.push(selection.attachment(context));
+                }
+            }
+            Ok((blocks, buffers))
+        })
+    }
+
+    fn graph_selection(&self, cx: &App) -> Option<crate::graph_context::GraphSelection> {
+        if self.is_subagent() {
+            return None;
+        }
+        let provider = cx.try_global::<crate::graph_context::GraphContextProvider>()?;
+        let mut selection = (provider.selection)(&self.workspace, cx)?;
+        if self.dismissed_graph_chips.0 == Some(selection.revision) {
+            selection
+                .chips
+                .retain(|(id, _)| !self.dismissed_graph_chips.1.contains(id));
+        }
+        (!selection.chips.is_empty()).then_some(selection)
+    }
+
+    fn graph_chips(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let selection = self.graph_selection(cx)?;
+        let revision = selection.revision;
+        let mut row = h_flex().flex_wrap().gap_1();
+        for (id, label) in selection.chips {
+            let close_id = SharedString::from(format!("remove-graph-context-{id}"));
+            row = row.child(
+                h_flex()
+                    .min_w_0()
+                    .gap_1()
+                    .px_1()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(cx.theme().colors().border)
+                    .child(Icon::new(IconName::GitBranch).size(IconSize::Small))
+                    .child(Label::new(label).size(LabelSize::Small).truncate())
+                    .child(
+                        IconButton::new(close_id, IconName::Close)
+                            .tooltip(Tooltip::text("Remove from this chat"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.dismissed_graph_chips.0 != Some(revision) {
+                                    this.dismissed_graph_chips = (Some(revision), Default::default());
+                                }
+                                this.dismissed_graph_chips.1.insert(id.clone());
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        Some(row.into_any_element())
     }
 
     pub fn current_model_id(&self, cx: &App) -> Option<String> {
@@ -1907,7 +1990,8 @@ impl ThreadView {
                 )
                 .then(|| record.content.to_vec())
             });
-        if let Some(content) = content {
+        if let Some(mut content) = content {
+            crate::graph_context::restore_user_blocks(&mut content);
             if !content.iter().all(acp_thread::content::can_convert_to_v1) {
                 self.handle_thread_error(
                     anyhow!(
@@ -2332,7 +2416,13 @@ impl ThreadView {
         self.editing_message.take();
 
         cx.spawn_in(window, async move |this, cx| {
-            let (mut content, tracked_buffers) = contents.await?;
+            let (mut content, tracked_buffers) = match contents.await {
+                Ok(message) => message,
+                Err(error) => {
+                    this.update(cx, |this, cx| this.handle_thread_error(error, cx))?;
+                    return anyhow::Ok(());
+                }
+            };
 
             cx.update(|window, cx| {
                 message_editor.update(cx, |message_editor, cx| {
@@ -2937,22 +3027,41 @@ impl ThreadView {
             return;
         }
 
+        let tracks_graph = self.graph_selection(cx).is_some();
+        if tracks_graph {
+            self.is_loading_contents = true;
+            cx.notify();
+        }
         let contents = self.resolve_message_contents(&message_editor, cx);
 
         cx.spawn_in(window, async move |this, cx| {
-            let (content, tracked_buffers) = contents.await?;
-
-            if content.is_empty() {
-                return Ok::<(), anyhow::Error>(());
-            }
-
+            let resolved = contents.await;
             this.update_in(cx, |this, window, cx| {
+                if tracks_graph {
+                    this.is_loading_contents = false;
+                    cx.notify();
+                }
+                let (content, tracked_buffers) = match resolved {
+                    Ok(message) => message,
+                    Err(error) => {
+                        this.handle_thread_error(error, cx);
+                        return;
+                    }
+                };
+                if content.is_empty() {
+                    return;
+                }
                 this.add_to_queue(content, tracked_buffers, window, cx);
                 message_editor.update(cx, |message_editor, cx| {
                     message_editor.clear(window, cx);
                 });
+                if tracks_graph && this.thread.read(cx).status() == ThreadStatus::Idle {
+                    let first_focused = this.message_queue.first()
+                        .is_some_and(|entry| entry.editor.focus_handle(cx).is_focused(window));
+                    this.send_queued_message_after_generation_stopped(first_focused, window, cx);
+                }
             })?;
-            Ok(())
+            anyhow::Ok(())
         })
         .detach_and_log_err(cx);
     }
@@ -2984,7 +3093,7 @@ impl ThreadView {
                 cx,
             );
             editor.set_read_only(true, cx);
-            editor.set_source_message(content.clone(), window, cx);
+            editor.set_source_message(crate::graph_context::queued_preview(&content), window, cx);
             editor
         });
 
@@ -3042,6 +3151,11 @@ impl ThreadView {
         let Some(entry) = self.message_queue.entry_by_id(id) else {
             return;
         };
+        // A queued graph selection belongs to the submitted message. The read-only
+        // preview cannot round-trip its metadata. Typing moves it into the live composer.
+        if entry.content.iter().any(|block| crate::graph_context::attachment_folder(block).is_some()) {
+            return;
+        }
         if !entry
             .content
             .iter()
@@ -3100,7 +3214,7 @@ impl ThreadView {
             // Only a "steering" front message ends the turn at the next boundary.
             let end_at_boundary = self.message_queue.front_wants_steer()
                 && self.message_queue.first().is_some_and(|entry| {
-                    self.thread
+                    self.graph_attachments_trusted(&entry.content, cx) && self.thread
                         .read(cx)
                         .validate_prompt_content(&entry.content)
                         .is_ok()
@@ -3111,10 +3225,22 @@ impl ThreadView {
         }
     }
 
+    fn graph_attachments_trusted(&self, content: &[acp_v2::ContentBlock], cx: &mut App) -> bool {
+        content.iter().filter_map(crate::graph_context::attachment_folder).all(|folder| {
+            !project::DisableAiSettings::get_global(cx).disable_ai && self.project.upgrade().is_some_and(|project| {
+                crate::bkpt_folder_trust(&project, folder, cx) == Some(true)
+            })
+        })
+    }
+
     fn validate_queued_entry(&mut self, id: QueueEntryId, cx: &mut Context<Self>) -> bool {
         let Some(entry) = self.message_queue.entry_by_id(id) else {
             return false;
         };
+        if !self.graph_attachments_trusted(&entry.content, cx) {
+            self.handle_thread_error(anyhow!("Open and trust the graph workspace to send its queued context."), cx);
+            return false;
+        }
         if let Err(error) = self.thread.read(cx).validate_prompt_content(&entry.content) {
             self.handle_thread_error(error, cx);
             return false;
@@ -3263,7 +3389,9 @@ impl ThreadView {
         let Some(queued_message) = self.remove_from_queue(id, cx) else {
             return false;
         };
-        let queued_content = queued_message.content;
+        let mut queued_content = queued_message.content;
+        // Returning to the live composer restores its current, removable selection.
+        crate::graph_context::restore_user_blocks(&mut queued_content);
         let message_editor = self.message_editor.clone();
 
         window.focus(&message_editor.focus_handle(cx), cx);
@@ -3938,6 +4066,13 @@ impl ThreadView {
     }
 
     // thread stuff
+
+    pub fn thread_error_message(&self) -> Option<String> {
+        self.thread_error.as_ref().map(|error| match error {
+            ThreadError::Other { message, .. } => message.to_string(),
+            error => format!("{error:?}"),
+        })
+    }
 
     pub fn clear_thread_error(&mut self, cx: &mut Context<Self>) {
         self.thread_error = None;
@@ -5687,6 +5822,9 @@ impl ThreadView {
                             .when(fills_container, |this| this.flex_1())
                             .pt_1()
                             .pr_2p5()
+                            .when(!composer_is_read_only && self.editing_message.is_none(), |composer| {
+                                composer.children(self.graph_chips(cx))
+                            })
                             .child(self.message_editor.clone())
                             .when(has_messages, |this| {
                                 this.child(
@@ -5751,6 +5889,7 @@ impl ThreadView {
                                     .children(self.render_activity_status_label(cx))
                                     .children(discard_draft_button)
                                     .children(self.render_token_usage(cx))
+                                    .children(self.render_yolo_toggle(cx))
                                     .children(self.render_thread_only_indicator(cx))
                                     .children(self.profile_selector.clone())
                                     .map(|this| match self.config_options_view.clone() {
@@ -5792,8 +5931,8 @@ impl ThreadView {
                                 .child(Label::new("Thread-Only Mode"))
                                 .child(
                                     Label::new(
-                                        "Changes to the model, profile and other options in \
-                                         this thread aren't saved as your defaults.",
+                                        "Your choices of model, profile, thinking settings and response speed \
+                                         apply to this thread.",
                                     )
                                     .color(Color::Muted),
                                 )
@@ -7165,6 +7304,70 @@ impl ThreadView {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.toggle_following(window, cx);
             }))
+    }
+
+    fn render_yolo_toggle(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        // External agents enforce their own permissions; Zed's tool permission setting only governs the native agent.
+        self.as_native_thread(cx)?;
+        let current = AgentSettings::get_global(cx).tool_permissions.default;
+        let enabled = current == ToolPermissionMode::Allow;
+        let denied = current == ToolPermissionMode::Deny;
+        let tooltip = match current {
+            ToolPermissionMode::Allow => {
+                "YOLO is on for all native-agent chats. Tools run without asking unless a tool rule requires it. Click to turn off."
+            }
+            ToolPermissionMode::Confirm => {
+                "YOLO is off. Tools ask before they act, except where a rule or the tool itself says otherwise. Click to enable YOLO for all native-agent chats."
+            }
+            ToolPermissionMode::Deny => "Tools are set to Deny in Settings. YOLO is unavailable.",
+        };
+        Some(
+            div().debug_selector(|| "agent-yolo-toggle".into()).child(
+                Button::new("agent-yolo-toggle", "YOLO")
+                    .label_size(LabelSize::Small)
+                    .toggle_state(enabled)
+                    .disabled(denied)
+                    .selected_style(ButtonStyle::Tinted(TintColor::Warning))
+                    .selected_label_color(Color::Warning)
+                    .tooltip(Tooltip::text(tooltip))
+                    .on_click(|_, _window, cx| {
+                        let effective = AgentSettings::get_global(cx).tool_permissions.default;
+                        // Decided from the file inside the serialized update, so a
+                        // second click toggles what the first one wrote.
+                        update_settings_file(<dyn fs::Fs>::global(cx), cx, move |settings, _| {
+                            toggle_yolo_in_file(settings, effective);
+                        });
+                    }),
+            ),
+        )
+    }
+}
+
+/// The global tool permission default the YOLO button writes next, or
+/// `None` for Deny, which the button never overwrites.
+fn next_yolo_permission_mode(current: ToolPermissionMode) -> Option<ToolPermissionMode> {
+    match current {
+        ToolPermissionMode::Allow => Some(ToolPermissionMode::Confirm),
+        ToolPermissionMode::Confirm => Some(ToolPermissionMode::Allow),
+        ToolPermissionMode::Deny => None,
+    }
+}
+
+/// One YOLO click applied to the user's settings file as it is now. A file
+/// without the setting uses `effective`, the value in force at the click.
+fn toggle_yolo_in_file(settings: &mut settings::SettingsContent, effective: ToolPermissionMode) {
+    let in_file = settings
+        .agent
+        .as_ref()
+        .and_then(|agent| agent.tool_permissions.as_ref())
+        .and_then(|permissions| permissions.default);
+    if let Some(next) = next_yolo_permission_mode(in_file.unwrap_or(effective)) {
+        settings
+            .agent
+            .get_or_insert_default()
+            .tool_permissions
+            .get_or_insert_default()
+            .default = Some(next);
     }
 }
 
@@ -14902,6 +15105,34 @@ mod tests {
     use util::path;
     use util::paths::PathStyle;
     use workspace::MultiWorkspace;
+
+    fn yolo_in_file(settings: &settings::SettingsContent) -> Option<ToolPermissionMode> {
+        settings.agent.as_ref()?.tool_permissions.as_ref()?.default
+    }
+
+    #[test]
+    fn yolo_never_overwrites_deny() {
+        assert_eq!(next_yolo_permission_mode(ToolPermissionMode::Deny), None);
+        let mut settings = settings::SettingsContent::default();
+        settings.agent.get_or_insert_default().tool_permissions.get_or_insert_default().default =
+            Some(ToolPermissionMode::Deny);
+        toggle_yolo_in_file(&mut settings, ToolPermissionMode::Deny);
+        assert_eq!(yolo_in_file(&settings), Some(ToolPermissionMode::Deny));
+        // A file without the setting while Deny is in force elsewhere stays without it.
+        let mut empty = settings::SettingsContent::default();
+        toggle_yolo_in_file(&mut empty, ToolPermissionMode::Deny);
+        assert_eq!(yolo_in_file(&empty), None);
+    }
+
+    #[test]
+    fn two_quick_yolo_clicks_turn_it_on_and_off_again() {
+        // Both clicks saw Confirm in force; each update reads what the file holds by then.
+        let mut settings = settings::SettingsContent::default();
+        toggle_yolo_in_file(&mut settings, ToolPermissionMode::Confirm);
+        assert_eq!(yolo_in_file(&settings), Some(ToolPermissionMode::Allow));
+        toggle_yolo_in_file(&mut settings, ToolPermissionMode::Confirm);
+        assert_eq!(yolo_in_file(&settings), Some(ToolPermissionMode::Confirm), "never Allow twice");
+    }
 
     #[test]
     fn submission_preview_and_copy_separate_attachments_but_not_adjacent_text() {

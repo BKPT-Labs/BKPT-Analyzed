@@ -41,14 +41,16 @@ use ui::{
 };
 use util::{ResultExt, TryFutureExt, maybe};
 use workspace::{
-    AutoWatch, CopyRoomId, Deafen, LeaveCall, MultiWorkspace, Mute, OpenChannelNotes,
-    OpenChannelNotesById, ScreenShare, ShareProject, Workspace,
+    AutoWatch, LeaveCall, MultiWorkspace, OpenChannelNotes, OpenChannelNotesById, ShareProject,
+    Workspace,
     dock::{DockPosition, Panel, PanelEvent},
     notifications::{
         DetachAndPromptErr, Notification as WorkspaceNotification, NotificationId, NotifyResultExt,
         SuppressEvent,
     },
 };
+#[cfg(feature = "call-media")]
+use workspace::{CopyRoomId, Deafen, Mute, ScreenShare};
 
 const FILTER_OCCUPIED_CHANNELS_KEY: &str = "filter_occupied_channels";
 const FAVORITE_CHANNELS_KEY: &str = "favorite_channels";
@@ -143,11 +145,14 @@ pub fn init(cx: &mut App) {
         });
         // TODO: make it possible to bind this one to a held key for push to talk?
         // how to make "toggle_on_modifiers_press" contextual?
+        #[cfg(feature = "call-media")]
         workspace.register_action(|_, _: &Mute, _, cx| title_bar::collab::toggle_mute(cx));
+        #[cfg(feature = "call-media")]
         workspace.register_action(|_, _: &Deafen, _, cx| title_bar::collab::toggle_deafen(cx));
         workspace.register_action(|_, _: &LeaveCall, window, cx| {
             CollabPanel::leave_call(window, cx);
         });
+        #[cfg(feature = "call-media")]
         workspace.register_action(|workspace, _: &CopyRoomId, window, cx| {
             use workspace::notifications::{NotificationId, NotifyTaskExt as _};
 
@@ -192,6 +197,7 @@ pub fn init(cx: &mut App) {
             });
         });
         // TODO(jk): Is this action ever triggered?
+        #[cfg(feature = "call-media")]
         workspace.register_action(|_, _: &ScreenShare, window, cx| {
             let room = ActiveCall::global(cx).read(cx).room().cloned();
             if let Some(room) = room {
@@ -1201,7 +1207,7 @@ impl CollabPanel {
                 .into_any_element()
         } else if role == proto::ChannelRole::Guest {
             Label::new("Guest").color(Color::Muted).into_any_element()
-        } else if role == proto::ChannelRole::Talker {
+        } else if cfg!(feature = "call-media") && role == proto::ChannelRole::Talker {
             Label::new("Mic only")
                 .color(Color::Muted)
                 .into_any_element()
@@ -1410,6 +1416,7 @@ impl CollabPanel {
         }
 
         let context_menu = ContextMenu::build(window, cx, |mut context_menu, window, _| {
+            #[cfg(feature = "call-media")]
             if role == proto::ChannelRole::Guest {
                 context_menu = context_menu.entry(
                     "Grant Mic Access",
@@ -1464,8 +1471,9 @@ impl CollabPanel {
                     }),
                 );
             }
-            if role == proto::ChannelRole::Member || role == proto::ChannelRole::Talker {
-                let label = if role == proto::ChannelRole::Talker {
+            if role == proto::ChannelRole::Member || role == proto::ChannelRole::Talker
+            {
+                let label = if cfg!(feature = "call-media") && role == proto::ChannelRole::Talker {
                     "Mute"
                 } else {
                     "Revoke Access"
@@ -3014,35 +3022,41 @@ impl CollabPanel {
                                 .tooltip_label("Copy Channel Link"),
                         )
                     })
-                    .child(
-                        IconButton::new(
-                            "auto-watch-screens",
-                            if is_auto_watching {
-                                IconName::Eye
-                            } else {
-                                IconName::EyeOff
-                            },
+                    .when(cfg!(feature = "call-media"), |row| {
+                        row.child(
+                            IconButton::new(
+                                "auto-watch-screens",
+                                if is_auto_watching {
+                                    IconName::Eye
+                                } else {
+                                    IconName::EyeOff
+                                },
+                            )
+                            .icon_size(IconSize::Small)
+                            .toggle_state(is_auto_watching)
+                            .selected_style(match auto_watch_state {
+                                AutoWatch::Paused => ButtonStyle::Tinted(TintColor::Warning),
+                                _ => ButtonStyle::Tinted(TintColor::Accent),
+                            })
+                            .when(!is_auto_watching, |this| {
+                                this.visible_on_hover("section-header")
+                            })
+                            .tooltip(Tooltip::text(match auto_watch_state {
+                                AutoWatch::Paused => "Auto Watch Screens (paused while sharing)",
+                                AutoWatch::Active { .. } => "Stop Auto Watching Screens",
+                                AutoWatch::Off => "Auto Watch Screens",
+                            }))
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.workspace
+                                        .update(cx, |workspace, cx| {
+                                            workspace.toggle_auto_watch(window, cx)
+                                        })
+                                        .ok();
+                                },
+                            )),
                         )
-                        .icon_size(IconSize::Small)
-                        .toggle_state(is_auto_watching)
-                        .selected_style(match auto_watch_state {
-                            AutoWatch::Paused => ButtonStyle::Tinted(TintColor::Warning),
-                            _ => ButtonStyle::Tinted(TintColor::Accent),
-                        })
-                        .when(!is_auto_watching, |this| {
-                            this.visible_on_hover("section-header")
-                        })
-                        .tooltip(Tooltip::text(match auto_watch_state {
-                            AutoWatch::Paused => "Auto Watch Screens (paused while sharing)",
-                            AutoWatch::Active { .. } => "Stop Auto Watching Screens",
-                            AutoWatch::Off => "Auto Watch Screens",
-                        }))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.workspace
-                                .update(cx, |workspace, cx| workspace.toggle_auto_watch(window, cx))
-                                .ok();
-                        })),
-                    )
+                    })
                     .into_any_element(),
             ),
             Section::Contacts => Some(

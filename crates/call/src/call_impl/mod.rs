@@ -1,3 +1,4 @@
+#[cfg(feature = "call-media")]
 pub mod diagnostics;
 pub mod participant;
 pub mod room;
@@ -8,8 +9,8 @@ use client::{ChannelId, Client, TypedEnvelope, User, UserStore, ZED_ALWAYS_ACTIV
 use collections::HashSet;
 use futures::{Future, FutureExt, channel::oneshot, future::Shared};
 use gpui::{
-    AnyView, App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Subscription, Task,
-    TaskExt, WeakEntity, Window,
+    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Subscription, Task, TaskExt,
+    WeakEntity, Window,
 };
 use postage::watch;
 use project::Project;
@@ -18,13 +19,16 @@ use settings::Settings;
 use std::sync::Arc;
 use workspace::{
     ActiveCallEvent, AnyActiveCall, GlobalAnyActiveCall, MultiWorkspace, MultiWorkspaceEvent, Pane,
-    RemoteCollaborator, SharedScreen, Workspace,
+    RemoteCollaborator, Workspace,
 };
 
+#[cfg(feature = "call-media")]
 pub use livekit_client::{RemoteVideoTrack, RemoteVideoTrackView, RemoteVideoTrackViewEvent};
 pub use room::Room;
 
 use crate::call_settings::CallSettings;
+#[cfg(feature = "call-media")]
+use {gpui::AnyView, workspace::SharedScreen};
 
 pub fn init(client: Arc<Client>, user_store: Entity<UserStore>, cx: &mut App) {
     let active_call = cx.new(|cx| ActiveCall::new(client, user_store, cx));
@@ -256,6 +260,18 @@ impl AnyActiveCall for ActiveCallEntity {
         )
     }
 
+    #[cfg(not(feature = "call-media"))]
+    fn create_shared_screen(
+        &self,
+        _: client::proto::PeerId,
+        _: &Entity<Pane>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<Entity<workspace::SharedScreen>> {
+        None
+    }
+
+    #[cfg(feature = "call-media")]
     fn create_shared_screen(
         &self,
         peer_id: client::proto::PeerId,
@@ -391,6 +407,7 @@ pub struct IncomingCall {
 /// Singleton global maintaining the user's participation in a room across workspaces.
 pub struct ActiveCall {
     room: Option<(Entity<Room>, Vec<Subscription>)>,
+    #[cfg(feature = "call-media")]
     last_call_diagnostics: Option<Entity<diagnostics::CallDiagnostics>>,
     pending_room_creation: Option<Shared<Task<Result<Entity<Room>, Arc<anyhow::Error>>>>>,
     location: Option<WeakEntity<Project>>,
@@ -411,6 +428,7 @@ impl ActiveCall {
     fn new(client: Arc<Client>, user_store: Entity<UserStore>, cx: &mut Context<Self>) -> Self {
         Self {
             room: None,
+            #[cfg(feature = "call-media")]
             last_call_diagnostics: None,
             pending_room_creation: None,
             location: None,
@@ -692,6 +710,7 @@ impl ActiveCall {
         Audio::end_call(cx);
 
         let channel_id = self.channel_id(cx);
+        #[cfg(feature = "call-media")]
         self.retain_room_diagnostics(cx);
         if let Some((room, _)) = self.room.take() {
             cx.emit(Event::RoomLeft { channel_id });
@@ -747,6 +766,7 @@ impl ActiveCall {
             Task::ready(Ok(()))
         } else {
             cx.notify();
+            #[cfg(feature = "call-media")]
             self.retain_room_diagnostics(cx);
             if let Some(room) = room {
                 if room.read(cx).status().is_offline() {
@@ -783,6 +803,7 @@ impl ActiveCall {
         self.room.as_ref().map(|(room, _)| room)
     }
 
+    #[cfg(feature = "call-media")]
     pub fn call_diagnostics(&self, cx: &App) -> Option<Entity<diagnostics::CallDiagnostics>> {
         self.room()
             .and_then(|room| room.read(cx).diagnostics())
@@ -790,6 +811,7 @@ impl ActiveCall {
             .or_else(|| self.last_call_diagnostics.clone())
     }
 
+    #[cfg(feature = "call-media")]
     fn retain_room_diagnostics(&mut self, cx: &App) {
         if let Some(diagnostics) = self
             .room()

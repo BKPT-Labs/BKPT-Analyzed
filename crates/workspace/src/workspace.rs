@@ -1561,6 +1561,8 @@ pub enum Event {
         item: Box<dyn ItemHandle>,
     },
     ActiveItemChanged,
+    /// A file was opened for display, including an already-active item.
+    ProjectFileOpened,
     ItemRemoved {
         item_id: EntityId,
     },
@@ -1595,6 +1597,15 @@ pub enum OpenVisible {
     OnlyFiles,
     /// Only make opened directories visible, not files.
     OnlyDirectories,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileActivation {
+    Background,
+    /// Select the tab. A focused activation also reveals the editor surface.
+    SelectTab,
+    /// Display the editor surface even if the initiating picker retains focus.
+    Reveal,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1658,6 +1669,8 @@ pub struct Workspace {
     zoomed_position: Option<DockPosition>,
     maximized_pane: Option<WeakEntity<Pane>>,
     center: PaneGroup,
+    center_surface: Option<AnyView>,
+    dock_frame: Option<Box<dyn Fn(AnyElement, &App) -> AnyElement>>,
     left_dock: Entity<Dock>,
     bottom_dock: Entity<Dock>,
     right_dock: Entity<Dock>,
@@ -2158,6 +2171,8 @@ impl Workspace {
             maximized_pane: None,
             previous_dock_drag_coordinates: None,
             center,
+            center_surface: None,
+            dock_frame: None,
             panes: vec![center_pane.clone()],
             panes_by_item: Default::default(),
             active_pane: center_pane.clone(),
@@ -2974,6 +2989,10 @@ impl Workspace {
 
     pub fn is_restoring(&self) -> bool {
         self.restoring_workspace.get()
+    }
+
+    fn is_restoring_layout(&self) -> bool {
+        self.is_restoring() || self.restoring_from.borrow().is_some()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -5257,7 +5276,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<anyhow::Result<Box<dyn ItemHandle>>> {
-        self.open_path_preview(path, pane, focus_item, false, true, window, cx)
+        self.open_path_in_pane(path.into(), pane, focus_item, false, FileActivation::SelectTab, window, cx)
     }
 
     pub fn open_path_preview(
@@ -5267,6 +5286,20 @@ impl Workspace {
         focus_item: bool,
         allow_preview: bool,
         activate: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Box<dyn ItemHandle>>> {
+        let activation = if activate { FileActivation::Reveal } else { FileActivation::Background };
+        self.open_path_in_pane(path.into(), pane, focus_item, allow_preview, activation, window, cx)
+    }
+
+    fn open_path_in_pane(
+        &mut self,
+        project_path: ProjectPath,
+        pane: Option<WeakEntity<Pane>>,
+        focus_item: bool,
+        allow_preview: bool,
+        activation: FileActivation,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<anyhow::Result<Box<dyn ItemHandle>>> {
@@ -5281,7 +5314,6 @@ impl Workspace {
         });
 
         let workspace = self.weak_self.clone();
-        let project_path = path.into();
         let task = self.load_path(project_path.clone(), window, cx);
         window.spawn(cx, async move |cx| {
             let (project_entry_id, build_item) = task.await?;
@@ -5303,19 +5335,29 @@ impl Workspace {
                 requested_pane
             };
 
-            pane.update_in(cx, |pane, window, cx| {
+            let item = pane.update_in(cx, |pane, window, cx| {
                 pane.open_item(
                     project_entry_id,
                     project_path,
                     focus_item,
                     allow_preview,
-                    activate,
+                    activation != FileActivation::Background,
                     None,
                     window,
                     cx,
                     build_item,
                 )
-            })
+            })?;
+            if activation == FileActivation::Reveal || (focus_item && activation == FileActivation::SelectTab) {
+                workspace.update(cx, |workspace, cx| {
+                    // Focused opens normally emit from the pane. During restore the pane
+                    // cannot distinguish user opens from tabs reactivated by the loader.
+                    if !focus_item || workspace.is_restoring_layout() {
+                        cx.emit(Event::ProjectFileOpened);
+                    }
+                })?;
+            }
+            Ok(item)
         })
     }
 
@@ -6399,12 +6441,24 @@ impl Workspace {
             pane::Event::ActivateItem {
                 local,
                 focus_changed,
+                reveal_item,
             } => {
                 window.invalidate_character_coordinates();
 
                 pane.update(cx, |pane, _| {
                     pane.track_alternate_file_items();
                 });
+                if *reveal_item
+                    && *local
+                    && *focus_changed
+                    && !self.is_restoring_layout()
+                    && self.panes.contains(pane)
+                    && pane.read(cx).active_item().is_some_and(|item| {
+                        item.project_path(cx).is_some() || item.buffer_kind(cx) == ItemBufferKind::Singleton
+                    })
+                {
+                    cx.emit(Event::ProjectFileOpened);
+                }
                 if *local {
                     self.unfollow_in_pane(pane, window, cx);
                 }
@@ -9285,6 +9339,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement {
+        if let Some(surface) = &self.center_surface {
+            return div().size_full().child(surface.clone()).into_any_element();
+        }
         div()
             .id("editor-region")
             .role(gpui::Role::Main)
@@ -9300,6 +9357,31 @@ impl Workspace {
                 window,
                 cx,
             ))
+            .into_any_element()
+    }
+
+    /// Mount a workbench around the native editor pane group, without adding an editor item.
+    pub fn set_center_surface(&mut self, surface: Option<AnyView>, cx: &mut Context<Self>) {
+        self.center_surface = surface;
+        cx.notify();
+    }
+
+    /// Apply the workbench frame to native panels in normal and zoomed docks.
+    pub fn set_dock_frame(
+        &mut self,
+        frame: impl Fn(AnyElement, &App) -> AnyElement + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.dock_frame = Some(Box::new(frame));
+        cx.notify();
+    }
+
+    pub fn editor_surface(&self, cx: &mut Context<Self>) -> Entity<EditorSurface> {
+        let workspace = cx.entity();
+        cx.new(|cx| EditorSurface {
+            workspace: workspace.downgrade(),
+            _subscription: cx.observe(&workspace, |_, _, cx| cx.notify()),
+        })
     }
 
     pub fn for_window(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
@@ -9824,6 +9906,10 @@ fn open_items(
         if let Some(restored_items) = restored_items {
             let restored_items = restored_items.await?;
 
+            // A CLI request can reuse an already-restored tab without activating it again.
+            if restored_items.iter().any(Option::is_some) {
+                workspace.update(cx, |_, cx| cx.emit(Event::ProjectFileOpened))?;
+            }
             let restored_project_paths = restored_items
                 .iter()
                 .filter_map(|item| {
@@ -10573,6 +10659,11 @@ impl Render for Workspace {
                                         })
                                         .into_any_element(),
                                 };
+                                let framed_dock = self.dock_frame.is_some() && self.zoomed_position.is_some();
+                                let zoomed_element = match (&self.dock_frame, self.zoomed_position) {
+                                    (Some(frame), Some(_)) => frame(zoomed_element, cx),
+                                    _ => zoomed_element,
+                                };
                                 let overlay = div()
                                     .occlude()
                                     .absolute()
@@ -10581,16 +10672,16 @@ impl Render for Workspace {
                                     .bg(colors.background)
                                     .child(zoomed_element)
                                     .inset_0()
-                                    .shadow_lg();
+                                    .when(!framed_dock, |overlay| overlay.shadow_lg());
 
                                 if !WorkspaceSettings::get_global(cx).zoomed_padding {
                                     return Some(overlay);
                                 }
 
                                 Some(match self.zoomed_position {
-                                    Some(DockPosition::Left) => overlay.right_2().border_r_1(),
-                                    Some(DockPosition::Right) => overlay.left_2().border_l_1(),
-                                    Some(DockPosition::Bottom) => overlay.top_2().border_t_1(),
+                                    Some(DockPosition::Left) => overlay.right_2().when(!framed_dock, |overlay| overlay.border_r_1()),
+                                    Some(DockPosition::Right) => overlay.left_2().when(!framed_dock, |overlay| overlay.border_l_1()),
+                                    Some(DockPosition::Bottom) => overlay.top_2().when(!framed_dock, |overlay| overlay.border_t_1()),
                                     None => {
                                         overlay.top_2().bottom_2().left_2().right_2().border_1()
                                     }
@@ -21441,6 +21532,10 @@ mod tests {
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
 
         let (zoomed_panel, sibling_panel) = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_dock_frame(|panel, _| {
+                div().size_full().debug_selector(|| "workbench-dock-frame".into())
+                    .child(panel).into_any_element()
+            }, cx);
             workspace.register_action(|workspace, _: &ToggleSecondTestPanel, window, cx| {
                 workspace.toggle_panel_focus::<SecondTestPanel>(window, cx);
             });
@@ -21454,11 +21549,16 @@ mod tests {
             workspace.toggle_panel_focus::<TestPanel>(window, cx);
             (zoomed_panel, sibling_panel)
         });
+        cx.run_until_parked();
+        let regular = cx.debug_bounds("workbench-dock-frame").expect("normal dock frame");
         zoomed_panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
         cx.run_until_parked();
         workspace.read_with(cx, |workspace, _| {
             assert_eq!(workspace.zoomed_position, Some(DockPosition::Bottom));
         });
+
+        let zoomed = cx.debug_bounds("workbench-dock-frame").expect("zoomed dock frame");
+        assert!(zoomed.size.height > regular.size.height);
 
         let sibling_button = cx
             .debug_bounds("ICON-Terminal")
@@ -21495,6 +21595,7 @@ mod tests {
             assert!(!workspace.bottom_dock().read(cx).is_open());
             assert_eq!(workspace.zoomed_position, None);
         });
+        assert!(cx.debug_bounds("workbench-dock-frame").is_none());
     }
 
     actions!(test_only, [ToggleSecondTestPanel]);
@@ -21566,5 +21667,43 @@ mod tests {
         fn set_zoomed(&mut self, zoomed: bool, _: &mut Window, _: &mut Context<Self>) {
             self.zoomed = zoomed;
         }
+    }
+}
+
+/// An embeddable view of the existing document panes; the Workspace retains ownership.
+pub struct EditorSurface {
+    workspace: WeakEntity<Workspace>,
+    _subscription: Subscription,
+}
+impl Render for EditorSurface {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.workspace
+            .upgrade()
+            .map(|workspace| {
+                workspace.update(cx, |workspace, cx| {
+                    let render_context = PaneRenderContext {
+                        follower_states: &workspace.follower_states,
+                        active_call: workspace.active_call(),
+                        active_pane: &workspace.active_pane,
+                        app_state: &workspace.app_state,
+                        project: &workspace.project,
+                        workspace: &workspace.weak_self,
+                    };
+                    div()
+                        .id("native-editor-surface")
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(workspace.center.render(
+                            workspace.zoomed.as_ref(),
+                            workspace.maximized_pane.as_ref(),
+                            &render_context,
+                            window,
+                            cx,
+                        ))
+                        .into_any_element()
+                })
+            })
+            .unwrap_or_else(|| div().into_any_element())
     }
 }

@@ -1,8 +1,10 @@
 use gpui::{Action as _, App};
 use itertools::Itertools as _;
+#[cfg(feature = "call-media")]
+use settings::AudioInputDeviceName;
 use settings::{
-    AudioInputDeviceName, AudioOutputDeviceName, EditPredictionDataCollectionChoice,
-    LanguageSettingsContent, SemanticTokens, SettingsContent,
+    AudioOutputDeviceName, EditPredictionDataCollectionChoice, LanguageSettingsContent,
+    SemanticTokens, SettingsContent,
 };
 use std::sync::{Arc, OnceLock};
 use strum::{EnumMessage, IntoDiscriminant as _, VariantArray};
@@ -13,9 +15,9 @@ use crate::{
     ActionLink, DynamicItem, PROJECT, SettingField, SettingItem, SettingsFieldMetadata,
     SettingsPage, SettingsPageItem, SubPageLink, USER, active_language, all_language_names,
     pages::{
-        open_audio_test_window, render_edit_prediction_setup_page, render_external_agents_page,
-        render_llm_providers_page, render_mcp_servers_page, render_sandbox_settings_page,
-        render_skills_setup_page, render_tool_permissions_setup_page,
+        render_edit_prediction_setup_page, render_external_agents_page, render_llm_providers_page,
+        render_mcp_servers_page, render_sandbox_settings_page, render_skills_setup_page,
+        render_tool_permissions_setup_page,
     },
 };
 
@@ -26,7 +28,9 @@ const DEFAULT_EMPTY_STRING: Option<&String> = Some(&DEFAULT_STRING);
 
 const DEFAULT_AUDIO_OUTPUT: AudioOutputDeviceName = AudioOutputDeviceName(None);
 const DEFAULT_EMPTY_AUDIO_OUTPUT: Option<&AudioOutputDeviceName> = Some(&DEFAULT_AUDIO_OUTPUT);
+#[cfg(feature = "call-media")]
 const DEFAULT_AUDIO_INPUT: AudioInputDeviceName = AudioInputDeviceName(None);
+#[cfg(feature = "call-media")]
 const DEFAULT_EMPTY_AUDIO_INPUT: Option<&AudioInputDeviceName> = Some(&DEFAULT_AUDIO_INPUT);
 
 macro_rules! concat_sections {
@@ -8996,10 +9000,14 @@ fn version_control_page() -> SettingsPage {
     }
 }
 
+#[cfg(feature = "call-media")]
+use crate::pages::open_audio_test_window;
+
 fn collaboration_page() -> SettingsPage {
-    fn calls_section() -> [SettingsPageItem; 3] {
-        [
+    fn calls_section() -> Vec<SettingsPageItem> {
+        vec![
             SettingsPageItem::SectionHeader("Calls"),
+            #[cfg(feature = "call-media")]
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Mute On Join",
                 description: "Whether the microphone should be muted when joining a channel or a call.",
@@ -9033,8 +9041,9 @@ fn collaboration_page() -> SettingsPage {
         ]
     }
 
-    fn audio_settings() -> [SettingsPageItem; 3] {
-        [
+    fn audio_settings() -> Vec<SettingsPageItem> {
+        vec![
+            #[cfg(feature = "call-media")]
             SettingsPageItem::ActionLink(ActionLink {
                 title: "Test Audio".into(),
                 description: Some("Test your microphone and speaker setup".into()),
@@ -9068,6 +9077,7 @@ fn collaboration_page() -> SettingsPage {
                 metadata: None,
                 files: USER,
             }),
+            #[cfg(feature = "call-media")]
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Input Audio Device",
                 description: "Select input audio device",

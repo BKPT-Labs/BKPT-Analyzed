@@ -445,7 +445,8 @@ pub fn all_schema_file_associations(
         {
             "fileMatch": [
                 schema_file_match(paths::tasks_file()),
-                paths::local_tasks_file_relative_path()
+                paths::local_tasks_file_relative_path(),
+                paths::local_zed_tasks_file_relative_path()
             ],
             "url": format!("{SCHEMA_URI_PREFIX}tasks"),
         },

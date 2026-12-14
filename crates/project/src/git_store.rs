@@ -9930,6 +9930,38 @@ impl Repository {
         })
     }
 
+    /// Resolve only the paths needed for a local review against an immutable commit.
+    pub fn blob_ids_at_commit(
+        &mut self,
+        commit: Oid,
+        paths: &[RepoPath],
+    ) -> oneshot::Receiver<Result<Vec<Option<Oid>>>> {
+        let mut revisions = vec![format!("{commit}^{{commit}}")];
+        revisions.extend(
+            paths
+                .iter()
+                .map(|path| format!("{commit}:{}", path.as_unix_str())),
+        );
+        self.send_job("blob_ids_at_commit", None, move |state, _| async move {
+            let RepositoryState::Local(local) = state else {
+                bail!("Opening a scoped revision diff requires a local repository");
+            };
+            let mut values = local.backend.revparse_batch(revisions).await?.into_iter();
+            anyhow::ensure!(
+                values
+                    .next()
+                    .flatten()
+                    .context("The review base no longer exists")?
+                    .parse::<Oid>()?
+                    == commit,
+                "The review base changed"
+            );
+            values
+                .map(|value| value.map(|oid| oid.parse()).transpose())
+                .collect()
+        })
+    }
+
     pub fn diff_tree(
         &mut self,
         diff_type: DiffTreeType,

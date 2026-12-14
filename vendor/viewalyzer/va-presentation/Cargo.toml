@@ -1,0 +1,17 @@
+[package]
+name = "va-presentation"
+version = "0.2.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "ViewAlyzer native presentation shared by standalone and embedded hosts"
+
+[dependencies]
+va-view-assets = { version = "=0.1.1", path = "../va-view-assets" }
+va-view-data = { path = "../va-view-data", version = "=0.1.1" }
+gpui = { version = "=0.2.2", default-features = false }
+serde = { version = "1", features = ["derive"] }
+
+[features]
+perf = []
+automation = []

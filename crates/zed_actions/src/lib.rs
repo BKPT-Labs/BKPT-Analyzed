@@ -616,6 +616,36 @@ pub mod agent {
         pub agent: String,
     }
 
+    /// Opens a project setup conversation for a local workspace folder.
+    #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = agent)]
+    #[serde(deny_unknown_fields)]
+    pub struct SetupBkptProject {
+        pub project_folder: std::path::PathBuf,
+    }
+
+    /// Opens a conversation that asks the agent to map a local workspace folder as a layered system graph.
+    #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = agent)]
+    #[serde(deny_unknown_fields)]
+    pub struct MapBkptWorkspace {
+        pub project_folder: std::path::PathBuf,
+        /// The design engine that validates the generated graph, when it is installed.
+        #[serde(default)]
+        pub validator: Option<std::path::PathBuf>,
+    }
+
+    /// Opens a conversation that asks the agent to draw a System Graph layer icon into a graph's icons folder.
+    #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = agent)]
+    #[serde(deny_unknown_fields)]
+    pub struct DrawBkptSystemIcon {
+        pub project_folder: std::path::PathBuf,
+        pub icons_folder: std::path::PathBuf,
+        /// What the icon stands for, such as the layer's name.
+        pub subject: String,
+    }
+
     /// Opens a new agent thread with the provided branch diff for review.
     #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
     #[action(namespace = agent)]

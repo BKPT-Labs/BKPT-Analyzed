@@ -12,7 +12,7 @@ use std::{
 };
 
 use collections::IndexMap;
-use gpui::{App, Entity};
+use gpui::{App, Entity, EntityId};
 use language::{
     CachedLspAdapter, LanguageName, LanguageRegistry, ManifestDelegate, ManifestName, Toolchain,
     language_settings::AllLanguageSettings,
@@ -42,6 +42,85 @@ pub struct LanguageServerTree {
     pub(crate) instances: BTreeMap<WorktreeId, ServersForWorktree>,
     languages: Arc<LanguageRegistry>,
     toolchains: Entity<LocalToolchainStore>,
+    options_overlays:
+        BTreeMap<(WorktreeId, LanguageServerName), (EntityId, LanguageServerOptionsOverlay)>,
+}
+
+/// Ephemeral defaults owned by a project view. User configuration keeps priority;
+/// changes participate in the existing server-tree rebase rather than a global restart.
+/// The last owner to set defaults wins. Only that owner may clear them; callers
+/// must clear their defaults when released and bind outside worktrees explicitly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LanguageServerOptionsOverlay {
+    pub initialization_options: serde_json::Value,
+    pub conflicting_arguments: Vec<String>,
+}
+
+impl LanguageServerOptionsOverlay {
+    fn apply(&self, settings: &mut LspSettings) {
+        if settings
+            .binary
+            .as_ref()
+            .and_then(|binary| binary.arguments.as_ref())
+            .is_some_and(|arguments| {
+                arguments.iter().any(|argument| {
+                    self.conflicting_arguments.iter().any(|flag| {
+                        argument == flag
+                            || argument
+                                .strip_prefix(flag)
+                                .is_some_and(|suffix| suffix.starts_with('='))
+                    })
+                })
+            })
+        {
+            return;
+        }
+        let mut options = self.initialization_options.clone();
+        if let Some(user) = &settings.initialization_options {
+            util::merge_json_value_into(user.clone(), &mut options);
+        }
+        settings.initialization_options = Some(options);
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn user_options_and_binary_arguments_take_precedence() {
+        let overlay = LanguageServerOptionsOverlay {
+            initialization_options: serde_json::json!({"compilationDatabasePath":"/cache/generated", "nested":{"value":false, "default":true}}),
+            conflicting_arguments: vec!["--compile-commands-dir".into()],
+        };
+        let mut settings = LspSettings {
+            initialization_options: Some(
+                serde_json::json!({"compilationDatabasePath":"/user/db", "nested":{"value":true}}),
+            ),
+            ..Default::default()
+        };
+        overlay.apply(&mut settings);
+        assert_eq!(
+            settings.initialization_options,
+            Some(
+                serde_json::json!({"compilationDatabasePath":"/user/db", "nested":{"value":true,"default":true}})
+            )
+        );
+        for arguments in [
+            vec!["--compile-commands-dir=/user/db".into()],
+            vec!["--compile-commands-dir".into(), "/user/db".into()],
+        ] {
+            let mut settings = LspSettings {
+                binary: Some(crate::project_settings::BinarySettings {
+                    arguments: Some(arguments),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            overlay.apply(&mut settings);
+            assert!(settings.initialization_options.is_none());
+        }
+    }
 }
 
 /// A node in language server tree represents either:
@@ -135,7 +214,55 @@ impl LanguageServerTree {
             instances: Default::default(),
             languages,
             toolchains,
+            options_overlays: Default::default(),
         }
+    }
+
+    pub(crate) fn set_options_overlay(
+        &mut self,
+        worktree: WorktreeId,
+        server: LanguageServerName,
+        owner: EntityId,
+        overlay: Option<LanguageServerOptionsOverlay>,
+    ) -> bool {
+        let key = (worktree, server);
+        match overlay {
+            Some(overlay) => {
+                let changed = self
+                    .options_overlays
+                    .get(&key)
+                    .is_none_or(|(_, old)| old != &overlay);
+                self.options_overlays.insert(key, (owner, overlay));
+                changed
+            }
+            None => {
+                if self
+                    .options_overlays
+                    .get(&key)
+                    .is_some_and(|(current_owner, _)| *current_owner == owner)
+                {
+                    self.options_overlays.remove(&key);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub(crate) fn remove_worktree(&mut self, worktree: WorktreeId) {
+        self.instances.remove(&worktree);
+        self.options_overlays.retain(|(id, _), _| *id != worktree);
+    }
+
+    pub(crate) fn has_options_overlay(&self, worktree: WorktreeId) -> bool {
+        self.options_overlays.keys().any(|(id, _)| *id == worktree)
+    }
+
+    pub(crate) fn clear_options_overlays(&mut self) -> bool {
+        let changed = !self.options_overlays.is_empty();
+        self.options_overlays.clear();
+        changed
     }
 
     /// Get all initialized language server IDs for a given path.
@@ -286,13 +413,19 @@ impl LanguageServerTree {
                 } else {
                     None
                 }?;
-                let adapter_settings = crate::lsp_store::language_server_settings_for(
+                let mut adapter_settings = crate::lsp_store::language_server_settings_for(
                     settings_location,
                     &adapter.name,
                     cx,
                 )
                 .cloned()
                 .unwrap_or_default();
+                if let Some((_, overlay)) = self
+                    .options_overlays
+                    .get(&(manifest_location.worktree_id, adapter.name()))
+                {
+                    overlay.apply(&mut adapter_settings);
+                }
                 Some((adapter.name(), (adapter_settings, adapter)))
             })
             .collect::<IndexMap<_, _>>();
@@ -388,11 +521,12 @@ impl ServerTreeRebase {
                 })
             })
             .collect();
-        let new_tree = LanguageServerTree::new(
+        let mut new_tree = LanguageServerTree::new(
             old_tree.manifest_tree.clone(),
             old_tree.languages.clone(),
             old_tree.toolchains.clone(),
         );
+        new_tree.options_overlays = old_tree.options_overlays.clone();
         Self {
             old_contents,
             all_server_ids,

@@ -48,9 +48,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use theme::ActiveTheme;
+#[cfg(feature = "call-media")]
+use ui::PopoverMenuHandle;
 use ui::{
     Avatar, ButtonLike, ContextMenu, ContextMenuEntry, IconWithIndicator, Indicator, PopoverMenu,
-    PopoverMenuHandle, TintColor, Tooltip, prelude::*, utils::platform_title_bar_height,
+    TintColor, Tooltip, prelude::*, utils::platform_title_bar_height,
 };
 use update_version::UpdateVersion;
 use util::ResultExt;
@@ -226,7 +228,9 @@ pub struct TitleBar {
     _subscriptions: Vec<Subscription>,
     banner: Option<Entity<OnboardingBanner>>,
     update_version: Entity<UpdateVersion>,
+    #[cfg(feature = "call-media")]
     screen_share_popover_handle: PopoverMenuHandle<ContextMenu>,
+    #[cfg(feature = "call-media")]
     _diagnostics_subscription: Option<gpui::Subscription>,
 }
 
@@ -540,7 +544,7 @@ impl TitleBar {
 
         let banner = None;
 
-        let mut this = Self {
+        let this = Self {
             platform_titlebar,
             application_menu,
             workspace: workspace.weak_handle(),
@@ -551,11 +555,18 @@ impl TitleBar {
             _subscriptions: subscriptions,
             banner,
             update_version,
+            #[cfg(feature = "call-media")]
             screen_share_popover_handle: PopoverMenuHandle::default(),
+            #[cfg(feature = "call-media")]
             _diagnostics_subscription: None,
         };
 
-        this.observe_diagnostics(cx);
+        #[cfg(feature = "call-media")]
+        let this = {
+            let mut this = this;
+            this.observe_diagnostics(cx);
+            this
+        };
 
         this
     }
@@ -1131,10 +1142,12 @@ impl TitleBar {
     }
 
     fn active_call_changed(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "call-media")]
         self.observe_diagnostics(cx);
         cx.notify();
     }
 
+    #[cfg(feature = "call-media")]
     fn observe_diagnostics(&mut self, cx: &mut Context<Self>) {
         let diagnostics = ActiveCall::global(cx)
             .read(cx)

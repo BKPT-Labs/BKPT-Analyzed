@@ -1,0 +1,13 @@
+[package]
+name = "va-view-data"
+version = "0.1.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Bounded ViewAlyzer presentation data and recording session messages"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[features]
+automation = []

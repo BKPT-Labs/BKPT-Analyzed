@@ -1537,6 +1537,12 @@ impl ToolCall {
         self.authorization
     }
 
+    /// Whether this thread's own cancel path cancelled the call. A pending
+    /// authorization keeps [`Self::status`] at `WaitingForConfirmation`.
+    pub fn cancelled_locally(&self) -> bool {
+        matches!(self.local_status, Some(ToolCallStatus::Canceled))
+    }
+
     /// Whether Zed may stop this tool call with `tool_call/cancel`: the agent advertises it
     /// and the tool call hasn't finished.
     pub fn can_cancel(&self) -> bool {
@@ -3859,6 +3865,9 @@ pub struct AcpThread {
     plans: HashMap<PlanIdentity, Plan>,
     visible_plan: Option<PlanIdentity>,
     plan_change_count: u64,
+    /// Explicit `cancel` requests, so observers see every stop request
+    /// whatever state the turn was in.
+    cancel_requests: u64,
     project: Entity<Project>,
     action_log: Entity<ActionLog>,
     shared_buffers: HashMap<Entity<Buffer>, BufferSnapshot>,
@@ -4208,6 +4217,7 @@ impl AcpThread {
             plans: HashMap::default(),
             visible_plan: None,
             plan_change_count: 0,
+            cancel_requests: 0,
             provisional_title: None,
             project,
             running_turn: None,
@@ -7907,10 +7917,19 @@ impl AcpThread {
 
     /// Receipt sessions wait for reported Idle without withdrawing pending prompt RPCs.
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
-        match self.request_cancellation(RequestPermissionOutcome::Cancelled, cx) {
+        self.cancel_requests += 1;
+        let task = match self.request_cancellation(RequestPermissionOutcome::Cancelled, cx) {
             Ok(task) => task,
             Err(error) => Task::ready(Err(error)),
-        }
+        };
+        // Not every state emits an event on this path.
+        cx.emit(AcpThreadEvent::StatusChanged);
+        task
+    }
+
+    /// How many times `cancel` was called on this thread.
+    pub fn cancel_requests(&self) -> u64 {
+        self.cancel_requests
     }
 
     /// Asks the agent to stop one tool call, without cancelling the rest of the session's work.

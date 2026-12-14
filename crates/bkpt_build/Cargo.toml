@@ -1,0 +1,53 @@
+[package]
+name = "bkpt_build"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+license = "GPL-3.0-or-later"
+
+[lib]
+path = "src/bkpt_build.rs"
+
+[lints]
+workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+bkpt_process.workspace = true
+anyhow.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "process", "io-util", "time", "sync", "macros"] }
+log.workspace = true
+sha2.workspace = true
+shlex.workspace = true
+quick-xml.workspace = true
+object = { version = "0.39.1", default-features = false, features = ["read_core", "elf", "std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
+
+[[bin]]
+name = "bkpt-build-worker"
+path = "src/worker_main.rs"
+
+[[bin]]
+name = "bkpt-stalled-worker-fixture"
+path = "tests/tools/stalled_worker.rs"
+required-features = ["test-support"]
+
+[[bin]]
+name = "bkpt-cube-fixture"
+path = "tests/tools/cube_fixture.rs"
+required-features = ["test-support"]
+
+[[bin]]
+name = "bkpt-original-fixture"
+path = "tests/tools/original_fixture.rs"
+required-features = ["test-support"]

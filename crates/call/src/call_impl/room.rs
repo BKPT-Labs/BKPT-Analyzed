@@ -1,7 +1,6 @@
-use crate::{
-    call_settings::CallSettings,
-    participant::{LocalParticipant, RemoteParticipant},
-};
+#[cfg(feature = "call-media")]
+use crate::call_settings::CallSettings;
+use crate::participant::{LocalParticipant, RemoteParticipant};
 use anyhow::{Context as _, Result, anyhow};
 use audio::{Audio, Sound};
 use client::{
@@ -9,25 +8,38 @@ use client::{
     proto::{self, PeerId},
 };
 use collections::{BTreeMap, HashMap, HashSet};
+#[cfg(feature = "call-media")]
 use feature_flags::FeatureFlagAppExt;
 use fs::Fs;
 use futures::StreamExt;
 use gpui::{
-    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FutureExt as _,
-    ScreenCaptureSource, ScreenCaptureStream, Task, TaskExt, Timeout, WeakEntity,
+    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FutureExt as _, Task, TaskExt,
+    Timeout, WeakEntity,
 };
+#[cfg(feature = "call-media")]
+use gpui::{ScreenCaptureSource, ScreenCaptureStream};
+#[cfg(feature = "call-media")]
 use gpui_tokio::Tokio;
 use language::LanguageRegistry;
+#[cfg(feature = "call-media")]
 use livekit::{LocalTrackPublication, ParticipantIdentity, RoomEvent};
+#[cfg(feature = "call-media")]
 use livekit_client::{self as livekit, AudioStream, TrackSid};
 use postage::{sink::Sink, stream::Stream, watch};
 use project::{CURRENT_PROJECT_FEATURES, Project};
+#[cfg(feature = "call-media")]
 use settings::Settings as _;
+#[cfg(feature = "call-media")]
+use std::rc::Rc;
+#[cfg(feature = "call-media")]
 use std::sync::atomic::AtomicU64;
-use std::{future::Future, mem, rc::Rc, sync::Arc, time::Duration, time::Instant};
+use std::{future::Future, mem, sync::Arc, time::Duration, time::Instant};
+#[cfg(feature = "call-media")]
+use util::post_inc;
 
+#[cfg(feature = "call-media")]
 use super::diagnostics::CallDiagnostics;
-use util::{ResultExt, TryFutureExt, paths::PathStyle, post_inc};
+use util::{ResultExt, TryFutureExt, paths::PathStyle};
 use workspace::ParticipantLocation;
 
 pub const RECONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -43,6 +55,7 @@ pub enum Event {
     RemoteVideoTracksChanged {
         participant_id: proto::PeerId,
     },
+    #[cfg(feature = "call-media")]
     RemoteVideoTrackUnsubscribed {
         sid: TrackSid,
     },
@@ -73,7 +86,9 @@ pub enum Event {
 pub struct Room {
     id: u64,
     channel_id: Option<ChannelId>,
+    #[cfg(feature = "call-media")]
     live_kit: Option<LiveKitRoom>,
+    #[cfg(feature = "call-media")]
     diagnostics: Option<Entity<CallDiagnostics>>,
     status: RoomStatus,
     shared_projects: HashSet<WeakEntity<Project>>,
@@ -107,6 +122,7 @@ impl Room {
         !self.shared_projects.is_empty()
     }
 
+    #[cfg(feature = "call-media")]
     pub fn is_connected(&self, _: &App) -> bool {
         if let Some(live_kit) = self.live_kit.as_ref() {
             live_kit.room.connection_state() == livekit::ConnectionState::Connected
@@ -118,11 +134,14 @@ impl Room {
     fn new(
         id: u64,
         channel_id: Option<ChannelId>,
-        livekit_connection_info: Option<proto::LiveKitConnectionInfo>,
+        #[cfg(feature = "call-media")] livekit_connection_info: Option<
+            proto::LiveKitConnectionInfo,
+        >,
         client: Arc<Client>,
         user_store: Entity<UserStore>,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(feature = "call-media")]
         spawn_room_connection(livekit_connection_info, cx);
 
         let maintain_connection = cx.spawn({
@@ -141,7 +160,9 @@ impl Room {
         Self {
             id,
             channel_id,
+            #[cfg(feature = "call-media")]
             live_kit: None,
+            #[cfg(feature = "call-media")]
             diagnostics: None,
             status: RoomStatus::Online,
             shared_projects: Default::default(),
@@ -184,6 +205,7 @@ impl Room {
                 let mut room = Self::new(
                     room_proto.id,
                     None,
+                    #[cfg(feature = "call-media")]
                     response.live_kit_connection_info,
                     client,
                     user_store,
@@ -274,6 +296,7 @@ impl Room {
         }
     }
 
+    #[cfg(feature = "call-media")]
     pub fn mute_on_join(cx: &App) -> bool {
         CallSettings::get_global(cx).mute_on_join || client::IMPERSONATE_LOGIN.is_some()
     }
@@ -289,6 +312,7 @@ impl Room {
             Self::new(
                 room_proto.id,
                 response.channel_id.map(ChannelId),
+                #[cfg(feature = "call-media")]
                 response.live_kit_connection_info,
                 client,
                 user_store,
@@ -313,6 +337,7 @@ impl Room {
 
     pub(crate) fn leave(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
         cx.notify();
+        #[cfg(feature = "call-media")]
         self.emit_video_track_unsubscribed_events(cx);
         self.leave_internal(cx)
     }
@@ -356,12 +381,15 @@ impl Room {
         self.pending_participants.clear();
         self.participant_user_ids.clear();
         self.client_subscriptions.clear();
+        #[cfg(feature = "call-media")]
         self.live_kit.take();
+        #[cfg(feature = "call-media")]
         self.diagnostics.take();
         self.pending_room_update.take();
         self.maintain_connection.take();
     }
 
+    #[cfg(feature = "call-media")]
     fn emit_video_track_unsubscribed_events(&self, cx: &mut Context<Self>) {
         for participant in self.remote_participants.values() {
             for sid in participant.video_tracks.keys() {
@@ -538,7 +566,10 @@ impl Room {
     pub fn id(&self) -> u64 {
         self.id
     }
+}
 
+#[cfg(feature = "call-media")]
+impl Room {
     pub fn room_id(&self) -> impl Future<Output = Option<String>> + 'static {
         let room = self.live_kit.as_ref().map(|lk| lk.room.clone());
         async move {
@@ -584,7 +615,9 @@ impl Room {
             .map(|lk| lk.room.local_participant().connection_quality())
             .unwrap_or(livekit::ConnectionQuality::Lost)
     }
+}
 
+impl Room {
     pub fn status(&self) -> RoomStatus {
         self.status
     }
@@ -765,6 +798,7 @@ impl Room {
                                 }
                             }
                             this.local_participant.projects.clear();
+                            #[cfg(feature = "call-media")]
                             if let Some(livekit_room) = &mut this.live_kit {
                                 livekit_room.stop_publishing(cx);
                             }
@@ -783,6 +817,7 @@ impl Room {
                     this.local_participant.projects.clear();
                 }
 
+                #[cfg(feature = "call-media")]
                 let livekit_participants = this
                     .live_kit
                     .as_ref()
@@ -867,9 +902,11 @@ impl Room {
                                     projects: participant.projects,
                                     location,
                                     role,
-                                    muted: true,
+                                    muted: cfg!(feature = "call-media"),
                                     speaking: false,
+                                    #[cfg(feature = "call-media")]
                                     video_tracks: Default::default(),
+                                    #[cfg(feature = "call-media")]
                                     audio_tracks: Default::default(),
                                 },
                             );
@@ -886,6 +923,7 @@ impl Room {
                                 }
                             }
 
+                            #[cfg(feature = "call-media")]
                             if let Some(livekit_participants) = &livekit_participants
                                 && let Some(livekit_participant) = livekit_participants
                                     .get(&ParticipantIdentity(user.legacy_id.to_string()))
@@ -918,9 +956,11 @@ impl Room {
                                     project_id: project.id,
                                 });
                             }
+                            #[cfg(feature = "call-media")]
                             for sid in participant.video_tracks.keys() {
                                 cx.emit(Event::RemoteVideoTrackUnsubscribed { sid: sid.clone() });
                             }
+                            #[cfg(feature = "call-media")]
                             if !participant.video_tracks.is_empty() {
                                 cx.emit(Event::RemoteVideoTracksChanged {
                                     participant_id: participant.peer_id,
@@ -982,6 +1022,7 @@ impl Room {
         })
     }
 
+    #[cfg(feature = "call-media")]
     fn livekit_room_updated(&mut self, event: RoomEvent, cx: &mut Context<Self>) -> Result<()> {
         log::trace!(
             "client {:?}. livekit event: {:?}",
@@ -1319,7 +1360,10 @@ impl Room {
             Ok(())
         })
     }
+}
 
+#[cfg(feature = "call-media")]
+impl Room {
     pub fn is_sharing_screen(&self) -> bool {
         self.live_kit
             .as_ref()
@@ -1367,6 +1411,23 @@ impl Room {
             Guest | Banned => false,
         }
     }
+}
+
+impl Room {
+    #[cfg(not(feature = "call-media"))]
+    pub fn is_sharing_screen(&self) -> bool {
+        false
+    }
+
+    #[cfg(not(feature = "call-media"))]
+    pub fn is_speaking(&self) -> bool {
+        false
+    }
+
+    #[cfg(not(feature = "call-media"))]
+    pub fn is_muted(&self) -> bool {
+        false
+    }
 
     pub fn can_share_projects(&self) -> bool {
         use proto::ChannelRole::*;
@@ -1375,7 +1436,10 @@ impl Room {
             Guest | Banned | Talker => false,
         }
     }
+}
 
+#[cfg(feature = "call-media")]
+impl Room {
     #[track_caller]
     pub fn share_microphone(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
         if self.status.is_offline() {
@@ -1730,6 +1794,7 @@ impl Room {
     }
 }
 
+#[cfg(feature = "call-media")]
 fn spawn_room_connection(
     livekit_connection_info: Option<proto::LiveKitConnectionInfo>,
     cx: &mut Context<Room>,
@@ -1789,6 +1854,7 @@ fn spawn_room_connection(
     }
 }
 
+#[cfg(feature = "call-media")]
 struct LiveKitRoom {
     room: Rc<livekit::Room>,
     screen_track: LocalTrack<dyn ScreenCaptureStream>,
@@ -1804,6 +1870,7 @@ struct LiveKitRoom {
     _handle_updates: Task<()>,
 }
 
+#[cfg(feature = "call-media")]
 impl LiveKitRoom {
     fn stop_publishing(&mut self, cx: &mut Context<Room>) {
         let mut tracks_to_unpublish = Vec::new();
@@ -1835,6 +1902,7 @@ impl LiveKitRoom {
 }
 
 #[derive(Default)]
+#[cfg(feature = "call-media")]
 enum LocalTrack<Stream: ?Sized> {
     #[default]
     None,

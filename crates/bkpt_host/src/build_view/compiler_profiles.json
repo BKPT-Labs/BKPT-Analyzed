@@ -1,0 +1,127 @@
+{
+  "license": "SPDX-License-Identifier: GPL-3.0-or-later",
+  "profiles": [
+    {
+      "architecture": "arm",
+      "label": "Cortex-M0",
+      "flags": [
+        "-mcpu=cortex-m0",
+        "-mthumb"
+      ]
+    },
+    {
+      "architecture": "arm",
+      "label": "Cortex-M0+",
+      "flags": [
+        "-mcpu=cortex-m0plus",
+        "-mthumb"
+      ]
+    },
+    {
+      "architecture": "arm",
+      "label": "Cortex-M3",
+      "flags": [
+        "-mcpu=cortex-m3",
+        "-mthumb"
+      ]
+    },
+    {
+      "architecture": "arm",
+      "label": "Cortex-M4",
+      "flags": [
+        "-mcpu=cortex-m4",
+        "-mthumb"
+      ]
+    },
+    {
+      "architecture": "arm",
+      "label": "Cortex-M7",
+      "flags": [
+        "-mcpu=cortex-m7",
+        "-mthumb"
+      ]
+    },
+    {
+      "architecture": "arm",
+      "label": "Cortex-M23",
+      "flags": [
+        "-mcpu=cortex-m23",
+        "-mthumb"
+      ]
+    },
+    {
+      "architecture": "arm",
+      "label": "Cortex-M33",
+      "flags": [
+        "-mcpu=cortex-m33",
+        "-mthumb"
+      ]
+    },
+    {
+      "architecture": "arm",
+      "label": "Cortex-M55",
+      "flags": [
+        "-mcpu=cortex-m55",
+        "-mthumb"
+      ]
+    },
+    {
+      "architecture": "riscv",
+      "label": "RV32IMAC / ILP32",
+      "flags": [
+        "-march=rv32imac_zicsr_zifencei",
+        "-mabi=ilp32"
+      ]
+    },
+    {
+      "architecture": "riscv",
+      "label": "RV32IMAFDC / ILP32D",
+      "flags": [
+        "-march=rv32imafdc_zicsr_zifencei",
+        "-mabi=ilp32d"
+      ]
+    },
+    {
+      "architecture": "riscv",
+      "label": "RV64GC / LP64D",
+      "flags": [
+        "-march=rv64gc",
+        "-mabi=lp64d"
+      ]
+    },
+    {
+      "architecture": "x86",
+      "label": "Compiler default",
+      "flags": []
+    }
+  ],
+  "compilerFamilies": [
+    {
+      "architecture": "arm",
+      "label": "ARM GCC",
+      "prefixes": [
+        "arm-none-eabi-",
+        "arm-none-linux-",
+        "arm-linux-gnueabi"
+      ]
+    },
+    {
+      "architecture": "riscv",
+      "label": "RISC-V GCC",
+      "prefixes": [
+        "riscv32-",
+        "riscv64-",
+        "riscv-none-"
+      ]
+    },
+    {
+      "architecture": "x86",
+      "label": "x86 GCC",
+      "prefixes": [
+        "x86_64-",
+        "i686-",
+        "i386-"
+      ]
+    }
+  ]
+}

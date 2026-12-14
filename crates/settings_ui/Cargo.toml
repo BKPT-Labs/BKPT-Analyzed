@@ -13,6 +13,7 @@ path = "src/settings_ui.rs"
 doctest = false
 
 [features]
+call-media = ["audio/call-media"]
 default = []
 test-support = []
 

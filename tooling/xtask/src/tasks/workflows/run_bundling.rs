@@ -116,7 +116,10 @@ pub(crate) fn bundle_mac(
 
 pub fn upload_artifact(path: &str) -> UploadArtifactStep {
     let name = Path::new(path).file_name().unwrap().to_str().unwrap();
-    steps::upload_artifact(name, path).if_no_files_found(IfNoFilesFound::Error)
+    // PR bundle checks do not feed a release; avoid storing their installers.
+    steps::upload_artifact(name, path)
+        .if_no_files_found(IfNoFilesFound::Error)
+        .if_condition(Expression::new("github.workflow != 'run_bundling'"))
 }
 
 pub(crate) fn build_static_bwrap(arch: Arch, deps: &[&NamedJob]) -> NamedJob {

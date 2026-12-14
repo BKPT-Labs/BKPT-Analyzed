@@ -45,6 +45,7 @@ pub struct Inventory {
     last_scheduled_task_id: Option<TaskId>,
     last_scheduled_scenarios: VecDeque<(DebugScenario, DebugScenarioContext)>,
     templates_from_settings: InventoryFor<TaskTemplate>,
+    invalid_task_files: HashSet<(WorktreeId, Arc<RelPath>)>,
     scenarios_from_settings: InventoryFor<DebugScenario>,
 }
 
@@ -317,6 +318,7 @@ impl Inventory {
             last_scheduled_task_id: None,
             last_scheduled_scenarios: VecDeque::default(),
             templates_from_settings: InventoryFor::default(),
+            invalid_task_files: HashSet::default(),
             scenarios_from_settings: InventoryFor::default(),
         })
     }
@@ -747,6 +749,18 @@ impl Inventory {
         self.scenarios_from_settings.worktree_scenarios(worktree)
     }
 
+    /// Direct launchers should never run a cached command from a malformed file.
+    /// The task picker keeps its existing history and last valid templates.
+    pub fn current_worktree_tasks(
+        &self,
+        worktree: WorktreeId,
+    ) -> impl '_ + Iterator<Item = (TaskSourceKind, TaskTemplate)> {
+        self.worktree_templates_from_settings(worktree).filter(move |(source, _)| {
+            matches!(source, TaskSourceKind::Worktree { directory_in_worktree, .. }
+                if !self.invalid_task_files.contains(&(worktree, directory_in_worktree.clone())))
+        })
+    }
+
     fn worktree_templates_from_settings(
         &self,
         worktree: WorktreeId,
@@ -763,9 +777,16 @@ impl Inventory {
         location: TaskSettingsLocation<'_>,
         raw_tasks_json: Option<&str>,
     ) -> Result<(), InvalidSettingsError> {
-        let raw_tasks = match parse_json_with_comments::<Vec<serde_json::Value>>(
-            raw_tasks_json.unwrap_or("[]"),
-        ) {
+        let parsed = parse_json_with_comments::<Vec<serde_json::Value>>(raw_tasks_json.unwrap_or("[]"));
+        if let TaskSettingsLocation::Worktree(source) = &location {
+            let key = (source.worktree_id, Arc::from(source.path));
+            if parsed.is_err() {
+                self.invalid_task_files.insert(key);
+            } else {
+                self.invalid_task_files.remove(&key);
+            }
+        }
+        let raw_tasks = match parsed {
             Ok(tasks) => tasks,
             Err(e) => {
                 return Err(InvalidSettingsError::Tasks {

@@ -1,11 +1,15 @@
 use client::{ParticipantIndex, User, proto};
+#[cfg(feature = "call-media")]
 use collections::HashMap;
 use gpui::WeakEntity;
+#[cfg(feature = "call-media")]
 use livekit_client::AudioStream;
 use project::Project;
 use std::sync::Arc;
 
+#[cfg(feature = "call-media")]
 pub use livekit_client::TrackSid;
+#[cfg(feature = "call-media")]
 pub use livekit_client::{RemoteAudioTrack, RemoteVideoTrack};
 
 #[derive(Clone, Default)]
@@ -33,13 +37,22 @@ pub struct RemoteParticipant {
     pub participant_index: ParticipantIndex,
     pub muted: bool,
     pub speaking: bool,
+    #[cfg(feature = "call-media")]
     pub video_tracks: HashMap<TrackSid, RemoteVideoTrack>,
+    #[cfg(feature = "call-media")]
     pub audio_tracks: HashMap<TrackSid, (RemoteAudioTrack, AudioStream)>,
 }
 
 impl RemoteParticipant {
     pub fn has_video_tracks(&self) -> bool {
-        !self.video_tracks.is_empty()
+        #[cfg(feature = "call-media")]
+        {
+            !self.video_tracks.is_empty()
+        }
+        #[cfg(not(feature = "call-media"))]
+        {
+            false
+        }
     }
 
     pub fn can_write(&self) -> bool {

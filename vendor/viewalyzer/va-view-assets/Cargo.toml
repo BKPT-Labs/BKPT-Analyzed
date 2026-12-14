@@ -1,0 +1,13 @@
+[package]
+name = "va-view-assets"
+version = "0.1.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Namespaced ViewAlyzer SVG assets for native hosts"
+
+[lib]
+path = "assets.rs"
+
+[dependencies]
+gpui = { version = "=0.2.2", default-features = false }
