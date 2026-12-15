@@ -1,3 +1,4 @@
+// BKPT modified this file on 2026-12-14 to isolate Analyzed credentials on Windows.
 use std::sync::OnceLock;
 
 use gpui_util::ResultExt;
@@ -83,7 +84,7 @@ pub(crate) unsafe fn set_window_long(
 }
 
 pub(crate) fn windows_credentials_target_name(url: &str) -> String {
-    format!("zed:url={}", url)
+    format!("bkpt-analyzed:url={url}")
 }
 
 pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
@@ -168,4 +169,21 @@ pub(crate) fn system_appearance() -> Result<WindowAppearance> {
 #[inline(always)]
 fn is_color_light(color: &Color) -> bool {
     ((5 * color.G as u32) + (2 * color.R as u32) + color.B as u32) > (8 * 128)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_credentials_target_name;
+
+    #[test]
+    fn analyzed_credential_targets_preserve_account_and_provider_urls() {
+        assert_eq!(
+            windows_credentials_target_name("https://zed.dev"),
+            "bkpt-analyzed:url=https://zed.dev"
+        );
+        assert_eq!(
+            windows_credentials_target_name("https://provider.example/v1"),
+            "bkpt-analyzed:url=https://provider.example/v1"
+        );
+    }
 }
