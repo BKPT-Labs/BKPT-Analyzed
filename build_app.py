@@ -167,6 +167,7 @@ def argument_parser():
             command.add_argument('--out', type=Path, metavar='DIR', help='New/empty output directory; default dist/win/current in this repo.')
             command.add_argument('--target-dir', type=Path, metavar='DIR', help='Cargo build cache; default CARGO_TARGET_DIR, local target_dir setting, then target/<os>-<machine>.')
             command.add_argument('--toolkit-package', '--toolkit-dir', type=Path, metavar='DIR', help='Override automatic lookup with a complete built Toolkit package, including BUILD-INFO.json.')
+            command.add_argument('--viewalyzer-installer', type=Path, metavar='EXE', help='Offer the independent ViewAlyzer setup from its Windows distribution folder.')
             command.add_argument('--editor-only', action='store_true', help='Explicitly omit Toolkit and its backend tools from the installer.')
             command.add_argument('--stable', action='store_true', help='Use the stable Studio installation and profile. The default is a separate local candidate.')
             command.add_argument('--source-archive', type=Path, metavar='PATH', help='Original Studio source tar.gz for an unsigned --editor-only rebuild without Git history.')
@@ -557,6 +558,8 @@ def dist(arguments, config, env):
         parser.error('Installer packaging currently supports Windows x64; build/check/test/run work on all host platforms')
     if args.editor_only and args.toolkit_package:
         parser.error('--editor-only cannot be combined with --toolkit-package')
+    if args.editor_only and args.viewalyzer_installer:
+        parser.error('--editor-only cannot include ViewAlyzer')
     if args.source_archive and (not args.editor_only or args.windows_signer):
         parser.error('--source-archive requires an unsigned --editor-only build')
     toolkit = None if args.editor_only else toolkit_package(config, env, args.toolkit_package)
@@ -573,6 +576,8 @@ def dist(arguments, config, env):
         command.append('--stable')
     if args.source_archive:
         command += ['--source-archive', args.source_archive.expanduser().resolve()]
+    if args.viewalyzer_installer:
+        command += ['--viewalyzer-installer', args.viewalyzer_installer.expanduser().resolve()]
     if toolkit:
         command += ['--toolkit-dir', local_path(toolkit)]
         if not args.toolkit_package:

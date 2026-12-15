@@ -100,7 +100,7 @@ def verify_toolkit(directory):
     return info
 
 
-def verify_signatures(directory):
+def verify_signatures(directory, *, bkpt_only=False):
     script = r'''
 $ErrorActionPreference = 'Stop'
 $files = Get-ChildItem -LiteralPath $env:BKPT_VERIFY_PATH -Recurse -File | Where-Object { $_.Extension -in '.exe','.dll' }
@@ -109,14 +109,59 @@ foreach ($file in $files) {
   $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
   if ($signature.Status -ne 'Valid') { throw ('Invalid signature: ' + $file.FullName + ': ' + $signature.Status) }
   if (!$signature.TimeStamperCertificate) { throw ('Missing timestamp: ' + $file.FullName) }
+  if ($env:BKPT_REQUIRE_PUBLISHER -eq '1' -and
+      $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'BKPT, Inc.') {
+    throw ('Expected BKPT, Inc. as publisher of ' + $file.FullName)
+  }
   Write-Output ($file.Name + ': Valid; ' + $signature.SignerCertificate.Subject)
 }
 '''
-    env = dict(os.environ, BKPT_VERIFY_PATH=str(directory))
+    env = dict(os.environ, BKPT_VERIFY_PATH=str(directory), BKPT_REQUIRE_PUBLISHER='1' if bkpt_only else '0')
     for name in list(env):
         if name.casefold() == 'psmodulepath':
             del env[name]
     run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], env=env)
+
+
+def viewalyzer_setup(installer, signed):
+    """Validate the companion before starting a lengthy editor build."""
+    installer = installer.resolve(strict=True)
+    cli = installer.parent / 'stage/viewalyzer-cli.exe'
+    if not cli.is_file() or not installer.is_file():
+        raise ValueError('Use ViewAlyzer-Setup-<version>.exe beside its original stage directory')
+    manifest = installer.parent / 'work/studio-install.json'
+    if not manifest.is_file():
+        raise ValueError('Repackage ViewAlyzer with Studio inspection support before bundling it')
+    record = json.loads(manifest.read_text(encoding='utf-8'))
+    if record['sha256'] != digest(installer) or record['cli_sha256'] != digest(cli):
+        raise ValueError('ViewAlyzer installer and CLI must come from the same packaging run')
+    if signed:
+        for binary in (installer, cli):
+            verify_signatures(binary, bkpt_only=True)
+    identity = json.loads(subprocess.check_output([cli, '--headless', 'version', '--json'], timeout=10))
+    version = identity.get('version', '')
+    if (identity.get('app') != 'ViewAlyzer' or identity.get('core') != 'rust'
+            or (signed and identity.get('dev_keys') is not False)
+            or not re.fullmatch(r'\d+\.\d+\.\d+', version)
+            or record['version'] != version or installer.name != f'ViewAlyzer-Setup-{version}.exe'):
+        raise ValueError('ViewAlyzer setup and CLI identities must match')
+    # Two different 1.4.0 builds report the same app version and different capabilities.
+    wire = (ROOT / 'vendor/viewalyzer/va-view-data/src/wire.rs').read_text(encoding='utf-8')
+    minimum, maximum = (int(re.search(rf'pub const {key}: u32 = (\d+);', wire)[1])
+                        for key in ('MIN_VERSION', 'VERSION'))
+    request = {'id': 1, 'command': {'op': 'hello', 'min_version': minimum, 'max_version': maximum}}
+    probe = subprocess.run([cli, '--headless', 'inspect'], input=json.dumps(request) + '\n',
+                           text=True, capture_output=True, timeout=10)
+    if probe.returncode or not probe.stdout.strip():
+        raise ValueError('ViewAlyzer does not support Studio recording inspection')
+    reply = json.loads(probe.stdout)
+    hello = reply.get('result', {}).get('Ok', {})
+    if (reply.get('id') != 1 or hello.get('kind') != 'hello'
+            or type(record['protocol']) is not int
+            or record['protocol'] != hello.get('version')
+            or hello.get('version') not in range(minimum, maximum + 1)):
+        raise ValueError('Incompatible ViewAlyzer recording inspection protocol')
+    return {key: record[key] for key in ('version', 'protocol', 'sha256', 'cli_sha256')}
 
 
 def generate_notices(cargo):
@@ -340,6 +385,7 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--target-dir', type=Path, required=True)
     parser.add_argument('--toolkit-dir', type=Path)
+    parser.add_argument('--viewalyzer-installer', type=Path)
     parser.add_argument('--source-archive', type=Path)
     parser.add_argument('--auto-toolkit', action='store_true', help='refresh a package from the release sources when needed')
     parser.add_argument('--windows-signer', type=Path)
@@ -365,6 +411,7 @@ def main():
 
 
 def assemble(args, output, target_dir, snapshot):
+    companion = viewalyzer_setup(args.viewalyzer_installer, not args.unsigned) if args.viewalyzer_installer else None
     if args.toolkit_dir:
         args.toolkit_dir = prepare_toolkit(ROOT, snapshot, preferred=args.toolkit_dir.resolve(),
                                            explicit=not args.auto_toolkit, signer=args.windows_signer,
@@ -477,12 +524,22 @@ def assemble(args, output, target_dir, snapshot):
                 'conpty': {'url': CONPTY_URL, 'archive_sha256': digest(conpty_zip)},
                 'source_archive': source_name, 'source_sha256': source_hash,
                 'files': inventory(payload)}
+        if companion:
+            info['optional_viewalyzer_setup'] = companion
         (payload / 'BUILD-INFO.json').write_text(json.dumps(info, indent=2) + '\n', encoding='utf-8')
         suffix = ('-stable' if args.stable else '') + ('-unsigned' if args.unsigned else '')
         definitions = {'Version': version, 'OutputDir': output, 'Payload': payload,
                        'SourceRoot': ROOT, 'PackageSuffix': suffix,
                        'Stable': '1' if args.stable else '0', 'SignedBuild': '0' if args.unsigned else '1',
                        'IncludeToolkit': '1' if args.toolkit_dir else '0'}
+        if companion:
+            setup = temporary / 'ViewAlyzer-Setup.exe'
+            shutil.copyfile(args.viewalyzer_installer, setup)
+            if digest(setup) != companion['sha256']:
+                raise ValueError('ViewAlyzer installer changed during packaging')
+            definitions.update(ViewAlyzerSetup=setup, ViewAlyzerVersion=companion['version'],
+                               ViewAlyzerProtocol=companion['protocol'],
+                               ViewAlyzerCliHash=companion['cli_sha256'])
         if toolkit_info:
             manifest = temporary / 'TOOLKIT-SHA256SUMS'
             manifest.write_text(toolkit_manifest(inventory(payload / 'resources/bins')), encoding='ascii')

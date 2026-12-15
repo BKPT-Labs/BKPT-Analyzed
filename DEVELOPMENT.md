@@ -52,9 +52,12 @@ dependencies. Test fixtures use temporary local Git repositories.
 
 ## Packaging
 
-The editor and CLI build does not include the separate Toolkit or ViewAlyzer
-services. Configure installed tools in **Setup > Tools**. Some debugging and
-recording features require those services.
+The editor and CLI build independently of Toolkit and ViewAlyzer. A Windows
+installer may offer ViewAlyzer as a separate, optional setup. Studio detects
+compatible registered installations. Enable ViewAlyzer under **Views**.
+An explicit project path in **Setup > Tools** takes precedence over an IDE
+path, which takes precedence over discovery. Removing Studio leaves ViewAlyzer
+installed. Editor-only rebuilds and portable ZIPs omit the additional installer.
 
 ### Unsigned Windows x64 installer and portable ZIP
 

@@ -39,6 +39,7 @@ WizardStyle=modern
 WizardSmallImageFile={#SourceRoot}\crates\zed\resources\bkpt-app-icon.png
 WizardImageFile=
 DisableProgramGroupPage=yes
+UsePreviousTasks=no
 CloseApplications=no
 RestartApplications=no
 Uninstallable=yes
@@ -64,7 +65,15 @@ Name: "editor"; Description: "BKPT Studio editor"; Types: editor custom; Flags: 
 Name: "toolkit"; Description: "Separate proprietary BKPT Toolkit programs"; Types: full
 #endif
 
+#ifdef ViewAlyzerSetup
+[Tasks]
+Name: "viewalyzer"; Description: "Install ViewAlyzer {#ViewAlyzerVersion} for trace capture and replay (separate setup)"; GroupDescription: "Optional BKPT applications"; Flags: unchecked; Check: OfferViewAlyzer
+#endif
+
 [Files]
+#ifdef ViewAlyzerSetup
+Source: "{#ViewAlyzerSetup}"; DestDir: "{tmp}"; DestName: "ViewAlyzer-Setup.exe"; Tasks: viewalyzer; Flags: deleteafterinstall ignoreversion
+#endif
 Source: "{#Payload}\*"; DestDir: "{app}"; Excludes: "resources\bins\*"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: editor
 #if IncludeToolkit == "1"
 Source: "{#Payload}\resources\bins\*"; DestDir: "{app}\resources\bins"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: toolkit
@@ -146,14 +155,48 @@ begin
   end;
 end;
 
-procedure CurStepChanged(CurStep: TSetupStep);
+#ifdef ViewAlyzerSetup
+const
+  { ViewAlyzer.iss has two literal closing braces in its AppId. }
+  Registration = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F2A3B4C-7E91-4D62-9A8F-1B3C5D7E2F11}}_is1';
+
+function OfferViewAlyzer: Boolean;
+begin
+  Result := not RegKeyExists(HKCU64, Registration) and not RegKeyExists(HKLM64, Registration);
+end;
+
+procedure InstallViewAlyzer;
+var
+  Code: Integer;
+  Params, Cli: String;
+begin
+  if not WizardIsTaskSelected('viewalyzer') or not OfferViewAlyzer then Exit;
+  Code := -1;
+  Params := '/CURRENTUSER /NORESTART';
+  if WizardSilent then
+    Params := Params + ' /VERYSILENT /SUPPRESSMSGBOXES /NOICONS /TASKS=""';
+  if ExecAsOriginalUser(ExpandConstant('{tmp}\ViewAlyzer-Setup.exe'), Params, '', SW_SHOWNORMAL,
+          ewWaitUntilTerminated, Code) and (Code = 0) then begin
+    if RegQueryStringValue(HKCU64, 'Software\BKPT\ViewAlyzer', 'InspectionCli{#ViewAlyzerProtocol}', Cli) and
+        FileExists(Cli) and (CompareText(GetSHA256OfFile(Cli), '{#ViewAlyzerCliHash}') = 0) then begin
+      Log('ViewAlyzer installed and verified.');
+      Exit;
+    end;
+  end;
+  Log(Format('ViewAlyzer setup did not complete or verify (code %d).', [Code]));
+  SuppressibleMsgBox('Studio is installed. ViewAlyzer setup was canceled or could not be verified. ' +
+    'Install ViewAlyzer separately or choose its executable in Setup > Tools.', mbInformation, MB_OK, IDOK);
+end;
+#endif
+
+procedure FinishToolkit;
 var
   Root, Manifest, Name, FileName: String;
   CurrentToolkit: TArrayOfString;
   I: Integer;
   InstallingToolkit: Boolean;
 begin
-  if (CurStep <> ssPostInstall) or (GetArrayLength(PreviousToolkit) = 0) then Exit;
+  if GetArrayLength(PreviousToolkit) = 0 then Exit;
   Manifest := ExpandConstant('{app}\TOOLKIT-SHA256SUMS');
 #if IncludeToolkit == "1"
   InstallingToolkit := WizardIsComponentSelected('toolkit');
@@ -176,4 +219,13 @@ begin
     RemoveDir(Root + 'licenses');
     RemoveDir(Root);
   end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep <> ssPostInstall then Exit;
+  FinishToolkit;
+#ifdef ViewAlyzerSetup
+  InstallViewAlyzer;
+#endif
 end;

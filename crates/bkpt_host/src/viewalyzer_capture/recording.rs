@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bind one installed engine to a project's native recording views.
 use super::{CaptureControls, ShowTimeline, ShowTraces, connection::Attachment};
-use bkpt_debug_runtime::app_settings::AppSettings;
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{prelude::*, *};
 use std::{path::PathBuf, sync::Arc};
@@ -130,7 +129,7 @@ impl CaptureControls {
             let result:Result<(),String>=async {
                 let requested=path.clone();
                 let (engine,(opened,os,lanes,channels))=cx.background_spawn(async move{
-                    let binary=AppSettings::load(&super::super::preferences::path())?.for_project(root.as_deref()).viewalyzer_path.ok_or("Choose ViewAlyzer in Setup under Tools")?;
+                    let binary = super::capture_executable(root.as_deref()).map_err(|e| e.to_string())?;
                     let engine=Attachment::join(&binary,&path)?;
                     let data=catalog(&engine).await?;
                     Ok::<_,String>((engine,data))

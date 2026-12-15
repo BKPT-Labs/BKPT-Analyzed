@@ -16,7 +16,13 @@ use va_gpui_kit::theme::{current_palette, sp};
 
 /// Visibility of the optional ViewAlyzer tools across Studio windows.
 #[derive(Default)]
-pub struct ViewAlyzerTools { enabled: bool, configured: bool, projects: BTreeSet<PathBuf>, saving: bool }
+pub struct ViewAlyzerTools {
+    enabled: bool,
+    configured: bool,
+    installed: Option<PathBuf>,
+    projects: BTreeSet<PathBuf>,
+    saving: bool,
+}
 impl Global for ViewAlyzerTools {}
 impl ViewAlyzerTools {
     pub fn configured(cx: &App) -> bool { cx.try_global::<Self>().is_some_and(|v| v.configured) }
@@ -24,7 +30,7 @@ impl ViewAlyzerTools {
         cx.try_global::<Self>().is_some_and(|tools| tools.configured || root.is_some_and(|root| tools.projects.contains(&AppSettings::project_key(root))))
     }
     fn update_paths(&mut self, settings: &AppSettings, root: Option<&Path>) {
-        self.configured = settings.viewalyzer_path.is_some();
+        self.configured = settings.viewalyzer_path.is_some() || self.installed.is_some();
         if let Some(root) = root {
             self.projects.remove(root);
             if settings.project_tools.get(root).is_some_and(|tools| tools.paths.contains_key("viewalyzerPath")) {
@@ -582,7 +588,16 @@ impl Render for SettingsView {
                 } else { "Studio checks project and environment overrides, the app bundle and PATH." })))
             .when_some(viewalyzer.filter(|_| !bkpt), |body, input| body
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("ViewAlyzer"))
-                .child(div().text_color(p.text_dim).child("Choose the installed ViewAlyzer app or CLI. Clear a project path to use the IDE default."))
+                .child(div().text_color(p.text_dim).child(
+                    if let Some(cli) = cx.try_global::<ViewAlyzerTools>()
+                        .and_then(|tools| tools.installed.as_ref())
+                        .filter(|_| self.saved.viewalyzer_path.is_none())
+                    {
+                        format!("Detected {}. Choose a different executable below to override it.", cli.display())
+                    } else {
+                        "Choose the ViewAlyzer app or CLI. Clear the path to use the default.".to_string()
+                    }
+                ))
                 .child(self.scope("viewalyzerPath", cx))
                 .child(div().flex().gap(sp(8.))
                     .child(div().id("viewalyzer-path-field").debug_selector(|| "viewalyzer-path-field".into()).flex_1().min_w_0().child(Input::new(&input).disabled(self.saving)))
@@ -613,20 +628,16 @@ impl DebugWorkspace {
         let mut view = SettingsView::from_settings(path.clone(), loaded);
         view.workspace = Some(cx.weak_entity());
         if !cx.has_global::<ViewAlyzerTools>() {
-            cx.set_global(ViewAlyzerTools { enabled: view.saved.viewalyzer_enabled, ..Default::default() });
+            cx.set_global(ViewAlyzerTools {
+                enabled: view.saved.viewalyzer_enabled,
+                installed: bkpt_debug_runtime::viewalyzer::installed_cli(),
+                ..Default::default()
+            });
         }
         view.root = root.clone();
-        let ide_viewalyzer = view.saved.viewalyzer_path.is_some();
+        cx.global_mut::<ViewAlyzerTools>().update_paths(&view.saved, root.as_deref());
         view.saved = view.saved.apply_project_tools(root.as_deref());
         if let Some(message) = &view.saved.tool_notice { view.error = Some(message.clone()); }
-        let visibility = cx.global_mut::<ViewAlyzerTools>();
-        visibility.configured = ide_viewalyzer;
-        if let Some(root) = &root {
-            visibility.projects.remove(root);
-            if view.saved.project_tools.get(root).is_some_and(|tools| tools.paths.contains_key("viewalyzerPath")) {
-                visibility.projects.insert(root.clone());
-            }
-        }
         if let Some(overrides) = root.as_ref().and_then(|root| view.saved.project_tools.get(root)) {
             view.project_fields.extend(overrides.paths.keys().cloned());
         }

@@ -25,6 +25,69 @@ packager = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(packager)
 
 
+class ViewAlyzerInstallerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.setup = root / 'ViewAlyzer-Setup-1.4.0.exe'
+        self.setup.write_bytes(b'installer')
+        self.cli = root / 'stage/viewalyzer-cli.exe'
+        self.cli.parent.mkdir()
+        self.cli.write_bytes(b'cli')
+        self.manifest = root / 'work/studio-install.json'
+        self.manifest.parent.mkdir()
+        self.record = dict(version='1.4.0', protocol=4, sha256=packager.digest(self.setup),
+                           cli_sha256=packager.digest(self.cli))
+        self.manifest.write_text(json.dumps(self.record))
+
+    def test_same_version_mixed_installer_or_cli_is_rejected_before_execution(self):
+        for binary in [self.setup, self.cli]:
+            original = binary.read_bytes()
+            binary.write_bytes(b'other 1.4.0')
+            with self.assertRaisesRegex(ValueError, 'same packaging run'):
+                packager.viewalyzer_setup(self.setup, True)
+            binary.write_bytes(original)
+        self.manifest.unlink()
+        with self.assertRaisesRegex(ValueError, 'Repackage'):
+            packager.viewalyzer_setup(self.setup, False)
+
+    def test_inspection_is_required_even_when_version_and_publisher_match(self):
+        identity = b'{"app":"ViewAlyzer","core":"rust","version":"1.4.0","dev_keys":false}'
+        with patch.object(packager, 'verify_signatures') as signatures, \
+             patch.object(subprocess, 'check_output', return_value=identity), \
+             patch.object(subprocess, 'run') as inspect:
+            inspect.return_value = subprocess.CompletedProcess([], 1, 'no transport selected')
+            with self.assertRaisesRegex(ValueError, 'recording inspection'):
+                packager.viewalyzer_setup(self.setup, True)
+            signatures.assert_any_call(self.setup.resolve(), bkpt_only=True)
+            signatures.assert_any_call(self.cli.resolve(), bkpt_only=True)
+            for version in (3, 4):
+                answer = {'id': 1, 'result': {'Ok': {'kind': 'hello', 'version': version}}}
+                inspect.return_value = subprocess.CompletedProcess([], 0, json.dumps(answer))
+                if version == 3:
+                    with self.assertRaisesRegex(ValueError, 'protocol'):
+                        packager.viewalyzer_setup(self.setup, False)
+                else:
+                    self.assertEqual(packager.viewalyzer_setup(self.setup, False), self.record)
+            self.assertEqual(inspect.call_args.args[0][1:], ['--headless', 'inspect'])
+            self.assertEqual(json.loads(inspect.call_args.kwargs['input'])['command']['op'], 'hello')
+
+    def test_offer_is_optional_and_excluded_from_editor_only(self):
+        package = self.cli.parent
+        (package / 'BUILD-INFO.json').write_text('{}')
+        with patch.object(build_app, 'HOST', 'win'), \
+             patch.object(build_app.platform, 'machine', return_value='AMD64'), \
+             patch.object(build_app, 'find_inno', return_value='iscc'), patch.object(build_app, 'run') as run:
+            args = ['--viewalyzer-installer', str(self.setup)]
+            env = {'CARGO_TARGET_DIR': str(package.parent / 'target')}
+            build_app.dist([*args, '--toolkit-package', str(package)], {}, env)
+            command = run.call_args.args[0]
+            self.assertEqual(command[command.index(args[0]) + 1], self.setup.resolve())
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                build_app.dist([*args, '--editor-only'], {}, env)
+
+
 class RecipientNoticeTests(unittest.TestCase):
     def test_windows_credits_retain_non_cargo_notices(self):
         assets = ('themes/LICENSES', 'icons/LICENSES',

@@ -719,7 +719,9 @@ fn capture_serial(kind: &str, configured: &str, hardware: Option<&bkpt_debug_run
 
 fn capture_executable(root: Option<&Path>) -> Result<PathBuf> {
     AppSettings::load(&super::preferences::path()).map_err(anyhow::Error::msg)?.for_project(root)
-        .viewalyzer_path.context("Choose the ViewAlyzer executable in Setup under Tools")
+        .viewalyzer_path
+        .or_else(bkpt_debug_runtime::viewalyzer::installed_cli)
+        .context("Install ViewAlyzer or choose its executable in Setup under Tools")
 }
 
 fn capture_command(executable: &Path, directory: &Path, arguments: Vec<String>) -> CommandSpec {
