@@ -25,10 +25,23 @@ pub(crate) fn source_breakpoint_message(local: Option<&str>, outcome: Option<Str
 /// other sources. Say so and what to do instead of echoing the debugger.
 pub(crate) fn bind_failure(source: &str, error: &str) -> String {
     if error.contains("No source file named") {
-        format!("Could not bind · the firmware has no line information for {source}. Build it with debug information (-g), such as a Debug build, or choose the ELF built from this source")
-    } else {
-        format!("Could not bind · {error}")
+        return format!("Could not bind · the firmware has no line information for {source}. Build it with debug information (-g), such as a Debug build, or choose the ELF built from this source");
     }
+    // GDB can repeat the same refusal for every inlined copy of one source line.
+    let error = error.strip_prefix("native_tool_failed: ").unwrap_or(error);
+    if error.contains("Cannot insert hardware breakpoint")
+        && error.contains("You may have requested too many hardware breakpoints")
+    {
+        return "Could not bind · Check breakpoint limits".into();
+    }
+    let mut reasons = error.lines().map(str::trim)
+        .filter(|line| !line.is_empty() && *line != "Warning:")
+        .collect::<Vec<_>>();
+    reasons.dedup();
+    if reasons.is_empty() {
+        return "Could not bind".into();
+    }
+    format!("Could not bind · {}", reasons.join(" · "))
 }
 
 pub(crate) struct SavedPointRow {
@@ -706,6 +719,26 @@ mod tests {
         assert!(!same_source_location(&left, &SourceLocation { path: "../src/main.c".into(), line: 219 }));
         #[cfg(windows)]
         assert!(same_source_location(&left, &SourceLocation { path: "src\\main.c".into(), line: 219 }));
+    }
+
+    #[test]
+    fn inlined_breakpoint_failure_shows_the_reason_once() {
+        let mut error = String::from("native_tool_failed: Warning:\r\n");
+        error.push_str(&"Cannot insert hardware breakpoint 4.\r\n".repeat(80));
+        error.push_str("Could not insert hardware breakpoints:\r\nYou may have requested too many hardware breakpoints/watchpoints.\r\n");
+        assert_eq!(
+            bind_failure("cmsis_gcc_m.h", &error),
+            "Could not bind · Check breakpoint limits"
+        );
+    }
+
+    #[test]
+    fn other_bind_failures_keep_distinct_details_on_one_line() {
+        let error = "native_tool_failed: Warning:\nTarget refused the request.\nTarget refused the request.\nAccess denied.\n";
+        assert_eq!(
+            bind_failure("main.c", error),
+            "Could not bind · Target refused the request. · Access denied."
+        );
     }
 
     #[test]

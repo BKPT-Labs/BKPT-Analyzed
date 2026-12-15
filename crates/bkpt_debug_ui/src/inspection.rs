@@ -202,7 +202,8 @@ impl DebugWorkspace {
                 rows = rows.child(breakpoint_location_rows(panel.id, point, p));
             }
             if let Some(failure) = failure {
-                rows = rows.child(div().pl(sp(18.)).flex_shrink_0().text_size(sp(10.)).text_color(p.err).child(failure));
+                rows = rows.child(div().pl(sp(18.)).flex_shrink_0().truncate()
+                    .text_size(sp(10.)).text_color(p.err).child(failure));
             }
         }
         let state = self.live.snapshot.panels.get(&panel.id);
