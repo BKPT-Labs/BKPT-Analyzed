@@ -76,6 +76,7 @@ Source: "{#ViewAlyzerSetup}"; DestDir: "{tmp}"; DestName: "ViewAlyzer-Setup.exe"
 #endif
 Source: "{#Payload}\*"; DestDir: "{app}"; Excludes: "resources\bins\*"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: editor
 #if IncludeToolkit == "1"
+Source: "{#Payload}\resources\bins\licenses\BKPT-TOOLS-EULA.txt"; Flags: dontcopy
 Source: "{#Payload}\resources\bins\*"; DestDir: "{app}\resources\bins"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: toolkit
 
 Source: "{#ToolkitManifest}"; DestDir: "{app}"; Flags: ignoreversion; Components: toolkit
@@ -85,9 +86,90 @@ Source: "{#ToolkitManifest}"; DestDir: "{app}"; Flags: ignoreversion; Components
 Name: "{group}\{#AppTitle}"; Filename: "{app}\bkpt-analyzed-studio.exe"; AppUserModelID: "{#ModelId}"
 Name: "{group}\Component licenses"; Filename: "{app}\COMPONENT-LICENSES.txt"
 
+[Registry]
+#if IncludeToolkit == "1"
+Root: HKCU; Subkey: "Software\BKPT\{#AppFolder}"; ValueType: string; ValueName: "ToolkitAcceptedTerms"; ValueData: "1.0"; Components: toolkit; Flags: uninsdeletevalue uninsdeletekeyifempty
+#endif
+Root: HKCU; Subkey: "Software\BKPT\{#AppFolder}"; ValueType: none; ValueName: "ToolkitAcceptedTerms"; Flags: deletevalue dontcreatekey; Check: RemoveToolkitRecord
+
 [Code]
 var
   PreviousToolkit: TArrayOfString;
+#if IncludeToolkit == "1"
+  TermsPage: TWizardPage;
+  AcceptToolkit, SkipToolkit: TNewRadioButton;
+
+procedure InitializeWizard;
+var
+  Notice: TNewMemo;
+  Terms: TArrayOfString;
+  I: Integer;
+begin
+  if WizardSilent then Exit;
+  TermsPage := CreateCustomPage(wpSelectComponents, 'BKPT Toolkit license agreement',
+    'These terms apply to Toolkit only. You can install the editor without Toolkit.');
+  ExtractTemporaryFile('BKPT-TOOLS-EULA.txt');
+  if not LoadStringsFromFile(ExpandConstant('{tmp}\BKPT-TOOLS-EULA.txt'), Terms) or
+     (GetArrayLength(Terms) = 0) then RaiseException('Cannot read the Toolkit agreement.');
+  Notice := TNewMemo.Create(TermsPage);
+  Notice.Parent := TermsPage.Surface;
+  Notice.Width := TermsPage.SurfaceWidth;
+  Notice.Height := TermsPage.SurfaceHeight - ScaleY(54);
+  Notice.ReadOnly := True;
+  Notice.ScrollBars := ssVertical;
+  Notice.WordWrap := True;
+  for I := 0 to GetArrayLength(Terms) - 1 do Notice.Lines.Add(Terms[I]);
+  AcceptToolkit := TNewRadioButton.Create(TermsPage);
+  AcceptToolkit.Parent := TermsPage.Surface;
+  AcceptToolkit.SetBounds(0, Notice.Height + ScaleY(6), Notice.Width, ScaleY(20));
+  AcceptToolkit.Caption := 'I &agree to the terms for BKPT Toolkit';
+  SkipToolkit := TNewRadioButton.Create(TermsPage);
+  SkipToolkit.Parent := TermsPage.Surface;
+  SkipToolkit.SetBounds(0, Notice.Height + ScaleY(30), Notice.Width, ScaleY(20));
+  SkipToolkit.Caption := '&Skip Toolkit and continue with the editor';
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if WizardSilent then Exit;
+  if PageID = TermsPage.ID then Result := not WizardIsComponentSelected('toolkit');
+end;
+
+function NextButtonClick(PageID: Integer): Boolean;
+begin
+  Result := True;
+  if WizardSilent then Exit;
+  if PageID = wpSelectComponents then begin
+    AcceptToolkit.Checked := False;
+    SkipToolkit.Checked := False;
+  end;
+  if PageID <> TermsPage.ID then Exit;
+  if SkipToolkit.Checked then
+    WizardSelectComponents('editor,!toolkit')
+  else if not AcceptToolkit.Checked then begin
+    MsgBox('Choose whether to accept the Toolkit terms or skip Toolkit.', mbInformation, MB_OK);
+    Result := False;
+  end;
+end;
+
+function ToolkitAccepted: Boolean;
+begin
+  if WizardSilent then
+    Result := ExpandConstant('{param:AcceptToolkitEula|}') = '1.0'
+  else
+    Result := AcceptToolkit.Checked;
+end;
+#endif
+
+function RemoveToolkitRecord: Boolean;
+begin
+#if IncludeToolkit == "1"
+  Result := not WizardIsComponentSelected('toolkit');
+#else
+  Result := True;
+#endif
+end;
 
 function AttributesOf(Name: String): LongWord;
   external 'GetFileAttributesW@kernel32.dll stdcall';
@@ -135,6 +217,19 @@ var
   Stream: TFileStream;
 begin
   Result := '';
+#if IncludeToolkit == "1"
+  if WizardIsComponentSelected('toolkit') and not ToolkitAccepted then begin
+    Result := 'Toolkit requires acceptance of its license. Select editor only or specify /AcceptToolkitEula=1.0 for silent setup.';
+    Exit;
+  end;
+#endif
+#ifdef ViewAlyzerSetup
+  if WizardSilent and WizardIsTaskSelected('viewalyzer') and
+     (ExpandConstant('{param:AcceptViewAlyzerEula|}') <> '1.0') then begin
+    Result := 'Silent ViewAlyzer setup requires /AcceptViewAlyzerEula=1.0.';
+    Exit;
+  end;
+#endif
   Manifest := ExpandConstant('{app}\TOOLKIT-SHA256SUMS');
   if not FileExists(Manifest) then Exit;
   if not LoadStringsFromFile(Manifest, PreviousToolkit) then begin
@@ -174,7 +269,7 @@ begin
   Code := -1;
   Params := '/CURRENTUSER /NORESTART';
   if WizardSilent then
-    Params := Params + ' /VERYSILENT /SUPPRESSMSGBOXES /NOICONS /TASKS=""';
+    Params := Params + ' /VERYSILENT /SUPPRESSMSGBOXES /NOICONS /TASKS="" /AcceptViewAlyzerEula=1.0';
   if ExecAsOriginalUser(ExpandConstant('{tmp}\ViewAlyzer-Setup.exe'), Params, '', SW_SHOWNORMAL,
           ewWaitUntilTerminated, Code) and (Code = 0) then begin
     if RegQueryStringValue(HKCU64, 'Software\BKPT\ViewAlyzer', 'InspectionCli{#ViewAlyzerProtocol}', Cli) and

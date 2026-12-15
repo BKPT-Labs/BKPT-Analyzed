@@ -4,6 +4,11 @@ BKPT Analyzed Studio is an embedded development environment built on
 [Zed](https://github.com/zed-industries/zed). Edit firmware, run your existing
 build commands, debug the target and inspect recordings in one workspace.
 
+This repository contains the editor and command-line client. You can build
+both from source today. See [Development](../DEVELOPMENT.md) for prerequisites
+and Windows packaging instructions. This project is maintained independently
+by BKPT, Inc.
+
 ## Open a firmware project
 
 1. Open the project folder and review its scripts before trusting it.
@@ -25,6 +30,10 @@ The [upstream README](../README.md) describes Zed and links to Zed's own downloa
 
 Studio includes the [ViewAlyzer view sources and artwork](../vendor/viewalyzer/README.md).
 BKPT Toolkit and the ViewAlyzer recording engine run as separate programs.
+You can install the editor without either one. Select Toolkit for BKPT's
+debug backend or install ViewAlyzer for capture and replay. If ViewAlyzer
+is already installed, Studio can detect a compatible Windows installation.
+You can also set the executable path in **Setup > Tools**.
 
 ## Licensing
 

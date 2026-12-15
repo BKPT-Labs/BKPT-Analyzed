@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Build routing and candidate provenance regressions; no compiler or signer required."""
+"""Build routing and provenance regressions, plus a Windows Inno Setup fixture."""
 
 import importlib.util
 from contextlib import redirect_stdout, redirect_stderr
@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -25,7 +26,97 @@ packager = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(packager)
 
 
+@unittest.skipUnless(sys.platform == 'win32', 'Windows installer test')
+class WindowsSetupTests(unittest.TestCase):
+    def test_optional_toolkit_requires_its_own_acceptance(self):
+        try:
+            compiler = build_app.find_inno({}, os.environ)
+        except ValueError as error:
+            self.skipTest(str(error))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            payload = root / 'payload'
+            terms = payload / 'resources/bins/licenses/BKPT-TOOLS-EULA.txt'
+            terms.parent.mkdir(parents=True)
+            terms.write_text('Fixture terms', encoding='utf-8-sig')
+            (payload / 'editor.txt').write_text('Editor')
+            (payload / 'COMPONENT-LICENSES.txt').write_text('Notices')
+            manifest = root / 'TOOLKIT-SHA256SUMS'
+            manifest.write_text(packager.toolkit_manifest(packager.inventory(payload / 'resources/bins')))
+            source = (packager.RESOURCES / 'bkpt.iss').read_text(encoding='utf-8')
+            # Use the shipping component, file and event logic without shortcuts,
+            # registry, uninstall registration or the real application identity.
+            fixture = root / 'fixture.iss'
+            fixture.write_text('[Setup]\nAppName=Studio Packaging Fixture\nAppVersion=1\n'
+                               'DefaultDirName={tmp}\\fixture\nPrivilegesRequired=lowest\n'
+                               'OutputBaseFilename=fixture\nUninstallable=no\nUsePreviousAppDir=no\n'
+                               'DisableProgramGroupPage=yes\n[Types]\n'
+                               + source.split('[Types]', 1)[1].split('[Icons]', 1)[0]
+                               + '[Code]\n' + source.split('[Code]', 1)[1], encoding='utf-8')
+            subprocess.run([compiler, '/Q', f'/O{root}', f'/DPayload={payload}', '/DIncludeToolkit=1',
+                            f'/DToolkitManifest={manifest}', fixture], check=True)
+            for label, mode, version, success in [('editor', 'editor', '', True), ('no', 'full', '', False),
+                                                  ('old', 'full', '0.9', False), ('yes', 'full', '1.0', True)]:
+                dest = root / label
+                command = [root / 'fixture.exe', '/VERYSILENT', '/SP-', '/NORESTART', '/SUPPRESSMSGBOXES',
+                           f'/DIR={dest}', f'/TYPE={mode}']
+                if version:
+                    command.append(f'/AcceptToolkitEula={version}')
+                result = subprocess.run(command, timeout=30)
+                self.assertEqual(result.returncode == 0, success, label)
+                self.assertEqual((dest / 'editor.txt').is_file(), success, label)
+                self.assertEqual((dest / terms.relative_to(payload)).is_file(), label == 'yes', label)
+            # Switching back to editor-only removes the managed Toolkit files.
+            denied = subprocess.run([root / 'fixture.exe', '/VERYSILENT', '/SP-', '/NORESTART',
+                                     '/SUPPRESSMSGBOXES', f'/DIR={root / "yes"}', '/TYPE=full'], timeout=30)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertTrue((root / 'yes' / terms.relative_to(payload)).exists())
+            subprocess.run([root / 'fixture.exe', '/VERYSILENT', '/SP-', '/NORESTART', '/SUPPRESSMSGBOXES',
+                            f'/DIR={root / "yes"}', '/TYPE=editor'], check=True, timeout=30)
+            self.assertFalse((root / 'yes' / terms.relative_to(payload)).exists())
+            self.assertTrue((root / 'yes/editor.txt').exists())
+
+
+class CompanionSourceTests(unittest.TestCase):
+    def test_credit_inventory_must_match_before_staging(self):
+        editor = ('* Mozilla Public License 2.0 (2)\n#### Mozilla Public License 2.0\n\n'
+                  '##### Used by:\n\n* [cssparser 0.37.0]( url )\n* [cssparser 0.38.0]( url )\n\n')
+        domain = ('<li data-package="probe-rs@0.32.0"></li><h3 id="MPL-2.0">License</h3>\n'
+                  '<ul><li data-package="serialport@4.9.0"></li></ul>')
+        self.assertEqual(packager.mpl_dependencies(editor, domain),
+                         [('cssparser', '0.37.0'), ('cssparser', '0.38.0'), ('serialport', '4.9.0')])
+        with self.assertRaises(ValueError):
+            packager.mpl_dependencies(editor.replace('(2)', '(3)'), domain)
+        with self.assertRaises(ValueError):
+            packager.mpl_dependencies(editor, domain.replace('0.32.0', '0.33.0'))
+
+
 class ViewAlyzerInstallerTests(unittest.TestCase):
+    def test_editor_zip_has_no_private_files_or_companion_inventory(self):
+        root = self.setup.parent
+        payload = root / 'payload'
+        tools = payload / 'resources/bins'
+        tools.mkdir(parents=True)
+        (tools / 'bkpt.exe').write_bytes(b'toolkit')
+        (payload / 'editor.exe').write_bytes(b'editor')
+        info = {'files': packager.inventory(payload), 'toolkit': {'version': '1'},
+                'optional_viewalyzer_setup': self.record}
+        (payload / 'BUILD-INFO.json').write_text(json.dumps(info))
+        packager.write_editor_zip(payload, root / 'editor.zip', info)
+        with zipfile.ZipFile(root / 'editor.zip') as archive:
+            self.assertEqual(set(archive.namelist()), {'editor.exe', 'BUILD-INFO.json'})
+            editor = json.loads(archive.read('BUILD-INFO.json'))
+            self.assertEqual(editor['files'], {'editor.exe': info['files']['editor.exe']})
+            self.assertIsNone(editor['toolkit'])
+            self.assertNotIn('optional_viewalyzer_setup', editor)
+        self.assertIn('resources/bins/bkpt.exe', info['files'])
+
+    def test_missing_or_mismatched_companion_terms_stop_before_execution(self):
+        for record in [self.record, dict(self.record, eula_sha256='a' * 64)]:
+            self.manifest.write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, 'same license agreement'):
+                packager.viewalyzer_setup(self.setup, True, terms_hash='b' * 64)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

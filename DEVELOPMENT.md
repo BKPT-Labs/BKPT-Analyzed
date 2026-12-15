@@ -59,6 +59,12 @@ An explicit project path in **Setup > Tools** takes precedence over an IDE
 path, which takes precedence over discovery. Removing Studio leaves ViewAlyzer
 installed. Editor-only rebuilds and portable ZIPs omit the additional installer.
 
+The editor does not require a proprietary agreement. If a Windows installer
+offers Toolkit, choose **Editor only** or skip Toolkit on its license page
+to continue without it. ViewAlyzer has its own setup and terms. Canceling
+that step leaves Studio installed. A portable archive ending in `-editor.zip`
+contains the editor and CLI without either optional product.
+
 ### Unsigned Windows x64 installer and portable ZIP
 
 Install Inno Setup 6.5 or newer and run

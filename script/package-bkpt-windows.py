@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -93,10 +94,13 @@ def verify_toolkit(directory):
     if actual != info['files']:
         raise ValueError('Toolkit bytes do not match its BUILD-INFO.json inventory')
     for name in ('bkpt.exe', 'bkpt-serve.exe', 'bkpt-code.exe', 'bkpt-license.exe', 'bkpt-domain.exe',
-                 'bkpt-system.exe', 'isolated-harness.json'):
+                 'bkpt-system.exe', 'isolated-harness.json', 'licenses/BKPT-TOOLS-EULA.txt',
+                 'licenses/rtt-target-LICENSE.txt'):
         if name not in actual:
             raise ValueError(f'Toolkit package is missing {name}')
     verify_graph_engine(directory)
+    if actual['licenses/BKPT-TOOLS-EULA.txt']['sha256'] != 'e5b4b3d622e184e103cfa04c777b88c1eadb16f1e1012bf1aca420c3ff3ff79d':
+        raise ValueError('Unexpected Toolkit license for the version 1.0 acceptance page')
     return info
 
 
@@ -123,7 +127,7 @@ foreach ($file in $files) {
     run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], env=env)
 
 
-def viewalyzer_setup(installer, signed):
+def viewalyzer_setup(installer, signed, *, terms_hash=None):
     """Validate the companion before starting a lengthy editor build."""
     installer = installer.resolve(strict=True)
     cli = installer.parent / 'stage/viewalyzer-cli.exe'
@@ -133,6 +137,8 @@ def viewalyzer_setup(installer, signed):
     if not manifest.is_file():
         raise ValueError('Repackage ViewAlyzer with Studio inspection support before bundling it')
     record = json.loads(manifest.read_text(encoding='utf-8'))
+    if terms_hash is not None and record.get('eula_sha256') != terms_hash:
+        raise ValueError('Rebuild ViewAlyzer and Toolkit with the same license agreement')
     if record['sha256'] != digest(installer) or record['cli_sha256'] != digest(cli):
         raise ValueError('ViewAlyzer installer and CLI must come from the same packaging run')
     if signed:
@@ -380,6 +386,89 @@ def toolkit_manifest(files):
     return '\n'.join(entries) + '\n'
 
 
+def verify_libusb(data):
+    """Match the reviewed UCRT64 DLL independently of Authenticode timestamps."""
+    image = bytearray(data)
+    header = struct.unpack_from('<I', image, 60)[0]
+    optional = header + 24
+    certificate = optional + 112 + 4 * 8
+    start, size = struct.unpack_from('<II', image, certificate)
+    if not size or start + size != len(image):
+        raise ValueError('Expected the signed Windows x64 libusb DLL')
+    image[optional + 64:optional + 68] = bytes(4)
+    image[certificate:certificate + 8] = bytes(8)
+    if hashlib.sha256(image[:start]).hexdigest() != '533b25de0f6d6de420d28fb0484849d9f1c0f2bc0dea81fe2ee3e0a1e3bf1efa':
+        raise ValueError('Changed libusb DLL requires a matching source and recipe review')
+
+
+def mpl_dependencies(editor, domain):
+    count = re.search(r'^\* Mozilla Public License 2\.0 \((\d+)\)', editor, re.M)
+    packages = []
+    for section in editor.split('#### Mozilla Public License 2.0\n')[1:]:
+        used_by = section.partition('##### Used by:\n\n')[2].partition('\n\n')[0]
+        packages.extend(re.findall(r'^\* \[([\w.-]+) ([\w.+-]+)\]', used_by, re.M))
+    if not count or len(packages) != int(count[1]) or not packages:
+        raise ValueError('Review the MPL entries in the editor credits')
+    sections = re.findall(r'<h3 id="MPL-2.0">.*?</ul>', domain, re.S)
+    helpers = re.findall(r'data-package="([\w.-]+)@([\w.+-]+)"', ''.join(sections))
+    if not helpers or 'data-package="probe-rs@0.32.0"' not in domain:
+        raise ValueError('Review the domain helper target and MPL notices')
+    return sorted(set(packages + helpers))
+
+
+def additional_sources(credits, tools, destination, scratch):
+    """Prepare signed-distribution sources before committing the candidate."""
+    verify_libusb((tools / 'libusb-1.0.dll').read_bytes())
+    inputs = ROOT.parent / 'BKPT-Toolkit/tools/studio-sources'
+    if (digest(inputs / 'libusb-1.0.28.tar.bz2') != '966bb0d231f94a474eaae2e67da5ec844d3527a1f386456394ff432580634b29'
+            or digest(inputs / 'PKGBUILD') != 'd7a5920d4000c0499914100f469e65bbd19abc2265ecf8339cf9bfc4356a0418'):
+        raise ValueError('Unexpected libusb source or build recipe')
+    packages = mpl_dependencies(credits.read_text(encoding='utf-8'),
+                                (tools / 'LICENSE-DOMAIN-DEPENDENCIES.html').read_text(encoding='utf-8'))
+    locks = {}
+    for repo in (ROOT, ROOT.parent / 'ViewAlyzer-RS', ROOT.parent / 'BKPT-Toolkit'):
+        for entry in tomllib.loads((repo / 'Cargo.lock').read_text(encoding='utf-8'))['package']:
+            if entry.get('source') == 'registry+https://github.com/rust-lang/crates.io-index':
+                key = entry['name'], entry['version']
+                if locks.setdefault(key, entry['checksum']) != entry['checksum']:
+                    raise ValueError(f'Conflicting Cargo.lock checksums for {key}')
+    cache = Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo')) / 'registry/cache'
+    sources = ['See libusb/README.txt for build and replacement instructions.',
+               'Extract MPL-2.0/*.crate with tar -xzf followed by the filename.', '']
+    files = {'libusb/' + name: inputs / name for name in
+             ('libusb-1.0.28.tar.bz2', 'COPYING', 'PKGBUILD', 'MSYS2-LICENSE', 'MSYS2-BUILDINFO', 'README.txt')}
+    files['MPL-2.0/LICENSE.txt'] = inputs / 'MPL-2.0.txt'
+    files['rtt-target-LICENSE.txt'] = tools / 'licenses/rtt-target-LICENSE.txt'
+    for name, version in packages:
+        checksum = locks.get((name, version))
+        if not checksum:
+            raise ValueError(f'No locked crates.io source for {name} {version}')
+        filename = f'{name}-{version}.crate'
+        url = f'https://static.crates.io/crates/{name}/{filename}'
+        source = next((p for p in cache.glob(f'*/{filename}') if digest(p) == checksum), None)
+        if source is None:
+            source = scratch / filename
+            download(url, source, checksum)
+        files[f'MPL-2.0/{filename}'] = source
+        sources.append(url)
+    with zipfile.ZipFile(destination, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for name, path in sorted(files.items()):
+            archive.write(path, name)
+        archive.writestr('SOURCES.txt', '\n'.join(sources) + '\n')
+
+
+def write_editor_zip(payload, destination, info):
+    """Reuse the same signed binaries without distributing optional programs."""
+    files = {name: data for name, data in info['files'].items()
+             if name != 'BUILD-INFO.json' and not name.startswith('resources/bins/')}
+    editor = dict(info, files=files, toolkit=None)
+    editor.pop('optional_viewalyzer_setup', None)
+    with zipfile.ZipFile(destination, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for name in sorted(files):
+            archive.write(payload / name, name)
+        archive.writestr('BUILD-INFO.json', json.dumps(editor, indent=2) + '\n')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
@@ -411,12 +500,17 @@ def main():
 
 
 def assemble(args, output, target_dir, snapshot):
-    companion = viewalyzer_setup(args.viewalyzer_installer, not args.unsigned) if args.viewalyzer_installer else None
+    companion = None
     if args.toolkit_dir:
         args.toolkit_dir = prepare_toolkit(ROOT, snapshot, preferred=args.toolkit_dir.resolve(),
                                            explicit=not args.auto_toolkit, signer=args.windows_signer,
                                            check_signatures=verify_signatures if args.windows_signer else None)
     toolkit_info = verify_toolkit(args.toolkit_dir) if args.toolkit_dir else None
+    if args.viewalyzer_installer:
+        if not toolkit_info:
+            raise ValueError('Optional ViewAlyzer setup requires the Toolkit distribution')
+        companion = viewalyzer_setup(args.viewalyzer_installer, not args.unsigned,
+                                     terms_hash=digest(args.toolkit_dir / 'licenses/BKPT-TOOLS-EULA.txt'))
     if args.toolkit_dir:
         verify_sources(ROOT, snapshot)
     revision = snapshot['sources']['studio_ref']['sha']
@@ -433,6 +527,8 @@ def assemble(args, output, target_dir, snapshot):
     binaries = target_dir / args.profile
     depfile = binaries / 'bkpt-analyzed-studio.d'
     runtime_names = ('bkpt-analyzed-studio.exe', 'cli.exe', 'conpty.dll', 'OpenConsole.exe')
+    source_name = f'BKPT-Analyzed-Studio-{version}-{revision[:12]}-source.tar.gz'
+    supplement = source_name.replace('-source.tar.gz', '-additional-sources.zip')
     if args.skip_build:
         for name in runtime_names:
             if not (binaries / name).is_file():
@@ -449,6 +545,10 @@ def assemble(args, output, target_dir, snapshot):
         if not fxc or not Path(fxc).is_file():
             raise ValueError('Install the Windows SDK shader compiler or set GPUI_FXC_PATH to fxc.exe')
         notices = generate_notices(cargo)
+    if toolkit_info and not args.unsigned:
+        with payload_workspace(output) as scratch:
+            additional_sources(ROOT / 'assets/licenses.md', args.toolkit_dir, output / supplement, scratch)
+    if not args.skip_build:
         # Upstream's where.exe fallback joins multiple SDK matches into one invalid path.
         env = release_environment(target_dir, revision, version, fxc, stable=args.stable)
         run([*cargo, 'build', '--locked', '--profile', args.profile,
@@ -471,7 +571,6 @@ def assemble(args, output, target_dir, snapshot):
         if not (binaries / name).is_file():
             raise ValueError(f'Missing runtime file: {binaries / name}')
     verify_release_actions(binaries / 'bkpt-analyzed-studio.exe')
-    source_name = f'BKPT-Analyzed-Studio-{version}-{revision[:12]}-source.tar.gz'
     if args.source_archive:
         copy_file(args.source_archive, output / source_name)
         if digest(output / source_name) != snapshot['sources']['studio_ref']['archive_sha256']:
@@ -504,6 +603,12 @@ def assemble(args, output, target_dir, snapshot):
             'and their embedded SVGs are included under vendor/viewalyzer/.\n'
             'The source archive contains the editor, not separately licensed Toolkit implementations.\n',
             encoding='utf-8')
+        if toolkit_info and not args.unsigned:
+            with (payload / 'SOURCE.txt').open('a', encoding='utf-8') as notice:
+                notice.write(f'Additional sources: {supplement}\n'
+                             f'Additional SHA-256: {digest(output / supplement)}\n'
+                             'Look beside the editor source download for MPL sources and the matching Windows\n'
+                             'libusb source, build recipe and replacement instructions for optional Toolkit.\n')
         conpty_zip = temporary / 'conpty.zip'
         download(CONPTY_URL, conpty_zip, CONPTY_SHA256)
         with zipfile.ZipFile(conpty_zip) as archive:
@@ -559,6 +664,8 @@ def assemble(args, output, target_dir, snapshot):
         with zipfile.ZipFile(output / f'BKPT-Analyzed-Studio-{version}-windows-x64{suffix}.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
             for name in sorted(inventory(payload)):
                 archive.write(payload / name, name)
+        if toolkit_info:
+            write_editor_zip(payload, output / f'BKPT-Analyzed-Studio-{version}-windows-x64{suffix}-editor.zip', info)
     files = sorted(path for path in output.iterdir() if path.is_file() and path.name != 'SHA256SUMS')
     (output / 'SHA256SUMS').write_text(''.join(f'{digest(path)}  {path.name}\n' for path in files), encoding='utf-8')
     verify_package_sources(snapshot, args.source_archive)
