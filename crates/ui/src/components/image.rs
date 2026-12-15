@@ -21,8 +21,6 @@ pub enum VectorName {
     ProTrialStamp,
     ProUserStamp,
     StudentStamp,
-    ZedLogo,
-    ZedXCopilot,
 }
 
 impl VectorName {
@@ -137,7 +135,7 @@ impl Component for Vector {
                     vec![
                         single_example(
                             "Default",
-                            Vector::square(VectorName::ZedLogo, size).into_any_element(),
+                            Vector::square(VectorName::BkptLogo, size).into_any_element(),
                         ),
                         single_example(
                             "Custom Size",
@@ -145,7 +143,7 @@ impl Component for Vector {
                                 .h(rems_from_px(120_f32))
                                 .justify_center()
                                 .child(Vector::new(
-                                    VectorName::ZedLogo,
+                                    VectorName::BkptLogo,
                                     rems_from_px(120_f32),
                                     rems_from_px(200_f32),
                                 ))
@@ -158,13 +156,13 @@ impl Component for Vector {
                     vec![
                         single_example(
                             "Accent Color",
-                            Vector::square(VectorName::ZedLogo, size)
+                            Vector::square(VectorName::BkptLogo, size)
                                 .color(Color::Accent)
                                 .into_any_element(),
                         ),
                         single_example(
                             "Error Color",
-                            Vector::square(VectorName::ZedLogo, size)
+                            Vector::square(VectorName::BkptLogo, size)
                                 .color(Color::Error)
                                 .into_any_element(),
                         ),
@@ -173,9 +171,8 @@ impl Component for Vector {
                 example_group_with_title(
                     "Different Vectors",
                     vec![single_example(
-                        "Zed X Copilot",
-                        Vector::square(VectorName::ZedXCopilot, rems_from_px(100_f32))
-                            .into_any_element(),
+                        "Grid",
+                        Vector::square(VectorName::Grid, rems_from_px(100_f32)).into_any_element(),
                     )],
                 ),
             ])
@@ -189,6 +186,13 @@ mod tests {
 
     #[test]
     fn vector_path() {
-        assert_eq!(VectorName::ZedLogo.path().as_ref(), "images/zed_logo.svg");
+        use strum::IntoEnumIterator;
+
+        assert_eq!(VectorName::BkptLogo.path().as_ref(), "images/bkpt_logo.svg");
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        for vector in VectorName::iter() {
+            let path = vector.path();
+            assert!(assets.join(path.as_ref()).is_file(), "missing {path}");
+        }
     }
 }

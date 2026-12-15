@@ -3469,7 +3469,7 @@ fn merge_anchor_ranges(
 
 #[derive(Error, Debug)]
 #[error(
-    "You must update to Zed version {minimum_version} or higher to continue using edit predictions."
+    "Edit predictions require a BKPT Analyzed Studio release based on Zed {minimum_version} or later."
 )]
 pub struct ZedUpdateRequiredError {
     minimum_version: Version,

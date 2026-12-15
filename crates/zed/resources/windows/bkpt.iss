@@ -57,9 +57,9 @@ Name: "custom"; Description: "Custom"; Flags: iscustom
 
 [Components]
 #if IncludeToolkit == "1"
-Name: "editor"; Description: "BKPT Studio editor"; Types: full editor custom; Flags: fixed
+Name: "editor"; Description: "BKPT Analyzed Studio editor"; Types: full editor custom; Flags: fixed
 #else
-Name: "editor"; Description: "BKPT Studio editor"; Types: editor custom; Flags: fixed
+Name: "editor"; Description: "BKPT Analyzed Studio editor"; Types: editor custom; Flags: fixed
 #endif
 #if IncludeToolkit == "1"
 Name: "toolkit"; Description: "Separate proprietary BKPT Toolkit programs"; Types: full

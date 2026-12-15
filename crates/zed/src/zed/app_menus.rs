@@ -68,10 +68,10 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
 
     vec![
         Menu {
-            name: "BKPT Studio".into(),
+            name: "BKPT Analyzed Studio".into(),
             disabled: false,
             items: vec![
-                MenuItem::action("About BKPT-Analyzed-Studio", zed_actions::About),
+                MenuItem::action("About BKPT Analyzed Studio", zed_actions::About),
                 MenuItem::action("Check for Updates", auto_update::Check),
                 MenuItem::separator(),
                 MenuItem::submenu(Menu::new("Settings").items([
@@ -103,13 +103,13 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action("Install CLI", install_cli::InstallCliBinary),
                 MenuItem::separator(),
                 #[cfg(target_os = "macos")]
-                MenuItem::action("Hide BKPT Studio", super::Hide),
+                MenuItem::action("Hide BKPT Analyzed Studio", super::Hide),
                 #[cfg(target_os = "macos")]
                 MenuItem::action("Hide Others", super::HideOthers),
                 #[cfg(target_os = "macos")]
                 MenuItem::action("Show All", super::ShowAll),
                 MenuItem::separator(),
-                MenuItem::action("Quit BKPT Studio", Quit),
+                MenuItem::action("Quit BKPT Analyzed Studio", Quit),
             ],
         },
         Menu {

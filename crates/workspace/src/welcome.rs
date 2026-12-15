@@ -451,9 +451,9 @@ impl Render for WelcomePage {
         };
 
         let welcome_label = if self.fallback_to_recent_projects {
-            "Welcome back to BKPT Studio"
+            "Welcome back to BKPT Analyzed Studio"
         } else {
-            "Welcome to BKPT Studio"
+            "Welcome to BKPT Analyzed Studio"
         };
 
         h_flex()
@@ -467,18 +467,16 @@ impl Render for WelcomePage {
             .justify_center()
             .child(
                 v_flex()
-                    .id("welcome-content")
-                    .p_8()
+                    .px_6()
+                    .py_3()
                     .max_w_128()
                     .size_full()
-                    .gap_6()
-                    .justify_center()
-                    .overflow_y_scroll()
+                    .gap_3()
                     .child(
                         h_flex()
                             .w_full()
+                            .flex_shrink_0()
                             .justify_center()
-                            .mb_4()
                             .gap_4()
                             .child(Vector::square(VectorName::BkptLogo, rems_from_px(45_f32)))
                             .child(
@@ -490,26 +488,38 @@ impl Render for WelcomePage {
                                 ),
                             ),
                     )
-                    .child(first_section.render(Default::default(), &self.focus_handle))
-                    .child(second_section)
-                    .when(ai_enabled && !showing_recent_projects, |this| {
-                        let agent_tab_index = next_tab_index;
-                        next_tab_index += 1;
-                        this.child(self.render_agent_card(agent_tab_index, cx))
-                    })
-                    .when(!self.fallback_to_recent_projects, |this| {
-                        this.child(
-                            v_flex().gap_4().child(Divider::horizontal()).child(
-                                Button::new("welcome-exit", "Return to Onboarding")
-                                    .tab_index(next_tab_index as isize)
-                                    .full_width()
-                                    .label_size(LabelSize::XSmall)
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(OpenOnboarding.boxed_clone(), cx);
-                                    }),
-                            ),
-                        )
-                    }),
+                    .child(
+                        v_flex()
+                            .id("welcome-content")
+                            .w_full()
+                            .flex_1()
+                            .min_h_0()
+                            .gap_3()
+                            .overflow_y_scroll()
+                            .child(first_section.render(Default::default(), &self.focus_handle))
+                            .child(second_section)
+                            .when(ai_enabled && !showing_recent_projects, |this| {
+                                let agent_tab_index = next_tab_index;
+                                next_tab_index += 1;
+                                this.child(self.render_agent_card(agent_tab_index, cx))
+                            })
+                            .when(!self.fallback_to_recent_projects, |this| {
+                                this.child(
+                                    v_flex().gap_4().child(Divider::horizontal()).child(
+                                        Button::new("welcome-exit", "Return to Onboarding")
+                                            .tab_index(next_tab_index as isize)
+                                            .full_width()
+                                            .label_size(LabelSize::XSmall)
+                                            .on_click(|_, window, cx| {
+                                                window.dispatch_action(
+                                                    OpenOnboarding.boxed_clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                    ),
+                                )
+                            }),
+                    ),
             )
     }
 }
