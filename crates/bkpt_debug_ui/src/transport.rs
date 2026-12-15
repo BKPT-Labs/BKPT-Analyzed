@@ -411,11 +411,11 @@ impl DebugWorkspace {
             _ => None,
         };
         let recording = self.session_recording(cx);
-        let tint = if ready { p.ok } else { p.text_dim };
+        let tint = if ready { p.accent } else { p.text_dim };
         div().id("transport-start-group").flex().items_center().flex_shrink_0()
             .rounded(sp(va_gpui_kit::theme::R_MD)).border_1()
             .border_color(alpha(tint, 0.38)).bg(alpha(tint, 0.12))
-            .child(Button::new("transport-start").small().ghost().text_color(p.ok)
+            .child(Button::new("transport-start").small().ghost().text_color(tint)
                 .icon(Icon::default().path("icons/debug.svg"))
                 .label(selected.label())
                 .when_some(run_to, |button, symbol| button.child(
