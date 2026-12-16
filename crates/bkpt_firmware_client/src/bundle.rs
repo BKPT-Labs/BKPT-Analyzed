@@ -12,6 +12,8 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+pub mod catalog;
+
 const MANIFEST: &str = "bundle.json";
 const ROUTES: &str = "routes.json";
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
