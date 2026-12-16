@@ -1,0 +1,71 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Independent per-user setup. The GPL editor never depends on its result.
+set -eu
+umask 077
+source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/viewalyzer" && pwd)
+terms=$source_dir/Legal/licenses/BKPT-TOOLS-EULA.txt
+case "${XDG_DATA_HOME:-}" in /*) data=$XDG_DATA_HOME ;; *) data=$HOME/.local/share ;; esac
+case "$data" in /*) ;; *) echo 'ViewAlyzer needs an absolute data directory.' >&2; exit 1 ;; esac
+base=$data/bkpt/viewalyzer
+current=$base/inspection-4
+mode=${1:-review}
+if [ "$#" -gt 0 ]; then shift; fi
+if [ "$mode" = launch ] && [ -x "$current/viewalyzer" ]; then
+    exec "$current/viewalyzer" "$@"
+fi
+if [ -L "$current" ]; then
+    case "$(readlink "$current")" in
+        install.????????) ;;
+        *) echo 'Preserving an independent ViewAlyzer registration.' >&2; exit 1 ;;
+    esac
+elif [ -e "$current" ]; then
+    echo 'Preserving an existing ViewAlyzer directory.' >&2
+    exit 1
+fi
+release=$(cat "$source_dir/release-id")
+case "$release" in ''|*[!0-9a-f]*) exit 1 ;; esac
+skipped=$base/skipped-$release
+if [ "$mode" = offer ] && [ -d "$skipped" ]; then exit 0; fi
+if [ -x "$current/viewalyzer" ] && [ -x "$current/viewalyzer-cli" ] &&
+   cmp -s "$source_dir/release-id" "$current/release-id" &&
+   cmp -s "$terms" "$current/accepted-terms.txt"; then
+    if [ "$mode" = review ]; then echo 'ViewAlyzer is already installed.' >&2; fi
+    exit 0
+fi
+if ! command -v zenity >/dev/null || { [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; }; then
+    echo 'Run --bkpt-setup-viewalyzer on a desktop with Zenity to install ViewAlyzer.' >&2
+    exit 1
+fi
+title="Optional ViewAlyzer $(cat "$source_dir/release-version")"
+if [ -f "$current/release-version" ]; then
+    title="$title • Currently installed $(cat "$current/release-version")"
+fi
+if zenity --text-info --filename="$terms" --width=800 --height=600 \
+    --title="$title • Agreement 1.0" \
+    --checkbox='I accept the agreement for the ViewAlyzer app and recording engine' \
+    --ok-label='Install ViewAlyzer for me' --cancel-label='Skip ViewAlyzer'; then
+    mkdir -p "$base"
+else
+    if [ "$?" -eq 1 ]; then
+        mkdir -p "$skipped"
+    fi
+    exit 0
+fi
+# Publish only a complete install. Older processes can finish using their own copy.
+install=$(mktemp -d "$base/install.XXXXXXXX")
+trap 'exit 1' HUP INT TERM
+trap 'rm -rf -- "$install"' EXIT
+cp -R "$source_dir/." "$install/"
+test -x "$install/viewalyzer" && test -x "$install/viewalyzer-cli" || exit 1
+cp "$terms" "$install/accepted-terms.txt"
+ln -s "${install##*/}" "$install/registration"
+# Once rename succeeds the link is gone from the staging directory. A
+# pending signal must never remove an installation already in use.
+trap 'if [ -L "$install/registration" ]; then rm -rf -- "$install"; fi' EXIT
+mv -Tf "$install/registration" "$current"
+trap - EXIT HUP INT TERM
+rmdir "$skipped" 2>/dev/null || true
+if [ "$mode" = launch ]; then
+    exec "$install/viewalyzer" "$@"
+fi

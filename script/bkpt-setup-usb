@@ -1,0 +1,45 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+if ! command -v zenity >/dev/null || { [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; }; then
+    echo 'USB setup needs a desktop with Zenity.' >&2
+    exit 1
+fi
+pair=$(zenity --entry --title='BKPT probe access' --text='Enter the USB vendor and product IDs of your probe from lsusb (four hex digits each, separated by a colon). This grants the active desktop user access to all probes with that ID.') || exit 0
+case "$pair" in
+    [[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]:[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]) ;;
+    *) zenity --error --text='Expected a USB identifier in the form 1234:abcd.'; exit 1 ;;
+esac
+pair=$(printf '%s' "$pair" | tr 'A-F' 'a-f')
+name=70-bkpt-${pair%:*}-${pair#*:}.rules
+rule="SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"${pair%:*}\", ATTR{idProduct}==\"${pair#*:}\", TAG+=\"uaccess\""
+rule="$rule
+SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"${pair%:*}\", ATTRS{idProduct}==\"${pair#*:}\", TAG+=\"uaccess\""
+for directory in /etc /run /usr/local/lib /usr/lib; do
+    path=$directory/udev/rules.d/$name
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        zenity --info --text="Leaving existing rule $path unchanged."
+        exit 0
+    fi
+done
+zenity --question --default-cancel --no-markup --title='Install USB access rule?' \
+    --text="Create /etc/udev/rules.d/$name and reload rules?
+
+$rule
+
+Existing files will be left in place. Reconnect the probe afterward." || exit 0
+# Only a fixed command runs as root. Publish a complete file with an exclusive link.
+if pkexec /bin/sh -ec '
+    cd /etc/udev/rules.d
+    tmp=$(mktemp .bkpt.XXXXXXXX)
+    trap "rm -f -- $tmp" EXIT
+    printf "%s\n" "$2" > "$tmp"
+    chmod 644 "$tmp"
+    ln -T "$tmp" "$1"
+    udevadm control --reload-rules
+' bkpt "$name" "$rule"; then
+    zenity --info --text="Created $name. Reconnect the probe to apply the rule."
+else
+    zenity --error --text="USB setup did not complete. Check /etc/udev/rules.d/$name before retrying."
+    exit 1
+fi

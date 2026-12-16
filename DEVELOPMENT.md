@@ -65,6 +65,58 @@ to continue without it. ViewAlyzer has its own setup and terms. Canceling
 that step leaves Studio installed. A portable archive ending in `-editor.zip`
 contains the editor and CLI without either optional product.
 
+### Unsigned Linux x86_64 AppImage
+
+Use a Linux filesystem for Cargo output on dual-boot machines. Set
+`target_dir` in the ignored `build.local.linux.json` file. The build script
+chooses this file by host OS. An exported `CARGO_TARGET_DIR` takes precedence.
+Run `python3 build_app.py doctor` to confirm the resolved directories.
+
+Install binutils, squashfs-tools and cargo-about 0.8.2. The first package
+build downloads the pinned AppImage runtime. Use a clean Git checkout for
+the editor or supply the original tarball from outside its extracted tree.
+
+```sh
+python3 -B -m unittest script.test_bkpt_linux script.test_build_app script.test_studio_sources
+python3 build_app.py dist --editor-only
+# From extracted sources
+python3 build_app.py dist --editor-only --source-archive ../BKPT-Analyzed-Studio-VERSION-source.tar.gz
+```
+
+The output defaults to `dist/linux/current`. Check it with
+`sha256sum -c SHA256SUMS` from that directory. The package targets a desktop
+with FUSE, graphics drivers and the system libraries of the build distribution.
+Set the executable bit with `chmod +x` after downloading.
+
+The full `python3 build_app.py dist` command additionally requires four
+clean main checkouts. First run `python3 build_app.py dist --appimage` in the
+matching ViewAlyzer-RS checkout. Studio packages its `dist/linux/stage` files.
+Use `--viewalyzer-package DIR` or `BKPT_VIEWALYZER_PACKAGE` to select another
+trusted build of that revision, or `--without-viewalyzer` to offer Toolkit alone.
+Set `BKPT_FIRMWARE_BUNDLE` to the directory with the firmware manifest to add
+matching firmware catalogs. GDB, toolchains and vendor SDKs stay external.
+
+The full AppImage uses Zenity to offer the ViewAlyzer application and recording
+engine separately from Toolkit. Skip either or both. Close all Studio windows
+and quit Studio before running `--bkpt-setup` to review both offers or
+`--bkpt-setup-viewalyzer` for ViewAlyzer alone. Use `--bkpt-terms` to save
+the agreement and `--bkpt-viewalyzer` to open the independent application.
+Setup installs ViewAlyzer under `$XDG_DATA_HOME/bkpt/viewalyzer` (default
+`~/.local/share/bkpt/viewalyzer`). A new build offers an update. Declining
+keeps the installed version. Previous copies remain available to running
+processes. With all apps closed, remove only unused `install.*` directories
+created by this setup. The `inspection-4` link selects the active copy.
+Studio detects that registration on startup. An explicit Tools path wins.
+The same registration under macOS `~/Library/Application Support/bkpt/viewalyzer`
+can point at a compatible ViewAlyzer.app. The Mac package does not create it.
+
+Optional USB setup can also be opened with `--bkpt-setup-usb`. It previews
+the USB and hidraw access rules for the entered vendor and product IDs.
+After confirmation, polkit authorizes creation of a new file under
+`/etc/udev/rules.d`. Existing files are preserved. Reconnect the probe.
+To undo this change, remove only the named BKPT rule you created, reload
+udev rules and reconnect the probe.
+
 ### Unsigned Windows x64 installer and portable ZIP
 
 Install Inno Setup 6.5 or newer and run

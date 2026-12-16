@@ -118,6 +118,9 @@ def archive_sources(studio, archive):
                 raise ValueError(f'Source differs from the archive: {name}')
 
     # Cargo, Python and the packager write these files during a rebuild.
+    allowed = {studio / 'assets/licenses.md', studio / 'build.local.win.json'}
+    if platform.system() == 'Linux':
+        allowed.add(studio / 'build.local.linux.json')
     for directory, dirs, files in os.walk(studio):
         parent = Path(directory)
         for name in dirs.copy():
@@ -130,7 +133,7 @@ def archive_sources(studio, archive):
             path = parent / name
             if path in expected:
                 continue
-            if path.is_symlink() or path not in (studio / 'assets/licenses.md', studio / 'build.local.win.json'):
+            if path.is_symlink() or path not in allowed:
                 raise ValueError(f'Unexpected file in extracted sources: {path}')
     if studio / 'Cargo.lock' not in expected or studio / 'build_app.py' not in expected:
         raise ValueError('Incomplete Studio source archive')
@@ -164,17 +167,19 @@ def package_matches(info, snapshot, host, arch):
             and info.get('service_versions', {}).get('bkpt-license', {}).get('dev_keys') is False)
 
 
-def prepare_toolkit(studio, snapshot, *, signer=None, preferred=None, explicit=False, check_signatures=None):
+def prepare_toolkit(studio, snapshot, *, signer=None, preferred=None, explicit=False, check_signatures=None,
+                    build_cache=None):
     host = {'Windows': 'win', 'Darwin': 'mac', 'Linux': 'linux'}[platform.system()]
     arch = {'amd64': 'x64', 'x86_64': 'x64', 'arm64': 'arm64', 'aarch64': 'arm64'}[platform.machine().lower()]
-    staged = studio / '.build' / 'toolkit' / f'{host}-{arch}'
+    staged = (build_cache or studio / '.build') / 'toolkit' / f'{host}-{arch}'
     for directory in dict.fromkeys([preferred, staged]):
         if directory is None:
             continue
         info_file = directory / 'BUILD-INFO.json'
         if info_file.is_file():
             info = json.loads(info_file.read_bytes())
-            if package_matches(info, snapshot, host, arch):
+            if package_matches(info, snapshot, host, arch) and (
+                    not build_cache or 'bkpt-fw' in info.get('files', {})):
                 verify_inventory(directory, info)
                 try:
                     if check_signatures:
@@ -193,7 +198,10 @@ def prepare_toolkit(studio, snapshot, *, signer=None, preferred=None, explicit=F
         json.dump(snapshot, stream)
         manifest = Path(stream.name)
     try:
-        command = [sys.executable, str(toolkit / 'tools/build.py'), '--checked-out-sources',
+        # Cached source copies keep make's in-tree objects off shared dual-boot checkouts.
+        inputs = (['--build-dir', str(build_cache / 'toolkit-build'), '--with-firmware']
+                  if build_cache else ['--checked-out-sources'])
+        command = [sys.executable, str(toolkit / 'tools/build.py'), *inputs,
                    '--release-sources', str(manifest), '--out', str(staged), '--replace', '--skip-gdb', '--no-install']
         if signer:
             command.extend(['--windows-signer', str(signer)])

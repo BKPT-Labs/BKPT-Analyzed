@@ -1,0 +1,64 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+editor=$base/usr/bin/bkpt-studio
+tools=$base/toolkit
+terms=$tools/libexec/resources/licenses/BKPT-TOOLS-EULA.txt
+state=${XDG_CONFIG_HOME:-"$HOME/.config"}/bkpt-analyzed-studio
+case "${1:-}" in
+    --version|-v|--help|-h) exec "$editor" "$@" ;;
+esac
+if [ ! -f "$terms" ]; then
+    exec "$editor" "$@"
+fi
+hash=$(sha256sum < "$terms")
+receipt=$state/toolkit-v1.0-${hash%% *}
+save_choice() (
+    umask 077
+    mkdir -p "$state" || exit 1
+    tmp=$(mktemp "$state/.choice.XXXXXXXX") || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
+    cat "$1" > "$tmp" && mv -T "$tmp" "$receipt"
+)
+review=no
+setup=$base/setup-viewalyzer
+case "${1:-}" in
+    --bkpt-terms) cat "$terms"; exit ;;
+    --bkpt-setup-usb) exec "$base/setup-usb" ;;
+    --bkpt-setup-viewalyzer) exec "$setup" review ;;
+    --bkpt-viewalyzer) shift; exec "$setup" launch "$@" ;;
+    --bkpt-setup) review=yes; shift ;;
+esac
+if [ -x "$setup" ]; then
+    mode=offer
+    if [ "$review" = yes ]; then mode=review; fi
+    "$setup" "$mode" || echo 'ViewAlyzer setup did not complete. Continuing with Studio.' >&2
+fi
+if [ "$review" = yes ] || { ! cmp -s "$receipt" "$terms" && ! cmp -s "$receipt" /dev/null; }; then
+    if ! command -v zenity >/dev/null || { [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; }; then
+        echo 'Use --bkpt-setup on a desktop with Zenity to configure Toolkit.' >&2
+    elif zenity --text-info --filename="$terms" --width=800 --height=600 \
+        --title='Optional BKPT Toolkit • Agreement 1.0' \
+        --checkbox='I accept the BKPT Toolkit agreement' \
+        --ok-label='Enable Toolkit' --cancel-label='Skip Toolkit'; then
+        if ! save_choice "$terms"; then
+            echo 'Could not save Toolkit acceptance. Starting the editor only.' >&2
+            exec "$editor" "$@"
+        fi
+        if zenity --question --default-cancel \
+            --title='Optional USB access' --ok-label='Review setup' --cancel-label='Skip' \
+            --text='Set up access for one probe model? Skip this if your probes already work. You can run --bkpt-setup-usb later.'; then
+            "$base/setup-usb" || echo 'USB setup did not complete.' >&2
+        fi
+    else
+        if [ "$?" -eq 1 ]; then
+            save_choice /dev/null || echo 'Could not save editor-only preference.' >&2
+        fi
+        exec "$editor" "$@"
+    fi
+fi
+if cmp -s "$receipt" "$terms"; then
+    editor=$tools/bin/bkpt-studio
+fi
+exec "$editor" "$@"

@@ -11,14 +11,14 @@ python build_app.py build --release
     Full release optimization; takes longer to build. Perf controls off.
     Still executables only: --release does not make an installer or sign them.
 python build_app.py dist
-    Windows installer + portable ZIP; unsigned, full release optimization.
+    Linux AppImage or Windows installer + portable ZIP, full release optimization.
 python build_app.py build --locked -p zed --bin bkpt-analyzed-studio -p cli --bin cli
     Build the editor and CLI without staging external services.
 
 Installer commands require four clean main checkouts. They verify companion
 packages and rebuild stale inputs. build and run stage the local tools as an
 installer does, so a development build needs no Toolkit path. build/check/test/run
-support Windows, Linux and macOS. Packaging currently supports Windows x64. Use
+support Windows, Linux and macOS. Packaging supports Windows and Linux x64. Use
 help COMMAND for more options.
 """
 
@@ -95,6 +95,14 @@ Studio's Toolkit package: {toolkit_package(config, env)}
 Use --windows-signer SCRIPT to supply a signing hook.
 --out DIR overrides the installer output folder. Packaging supports Windows x64
 and never installs, launches or publishes the app.'''
+    if HOST == 'linux':
+        packages = f'''Unsigned Linux x86_64 AppImage
+  python3 build_app.py dist
+  Output folder: {ROOT / 'dist/linux/current'}
+  Includes an independent editor-only AppImage, matching source and SHA256SUMS.
+  Full builds offer Toolkit and a separate ViewAlyzer installation.
+  Use --editor-only to build without companion checkouts.
+  Windows packages use a separate output folder: {ROOT / 'dist/win/current'}'''
     return note + build, packages
 
 
@@ -119,7 +127,7 @@ def argument_parser():
         'check': 'Check Rust code without linking an executable. Faster feedback than build.',
         'test': 'Compile and run tests. Select a package to avoid the full Zed test suite.',
         'doctor': 'Print resolved paths and check Rust/CMake; on Windows also check packaging tools.',
-        'dist': 'Build an unsigned Windows x64 installer, portable ZIP, source archive and checksums.',
+        'dist': 'Build a Linux x86_64 AppImage or Windows x64 installer, source archive and checksums.',
     }
     examples = {
         'build': builds,
@@ -143,8 +151,7 @@ def argument_parser():
                 '  ../BKPT-Toolkit/dist/<os>-<arch>, relative to this script.\n'
                 'Examples: win-x64, linux-x64, linux-arm64, mac-arm64.\n'
                 'Overrides: --toolkit-package, local config toolkit_package, BKPT_TOOLKIT_PACKAGE.\n'
-                'Native Linux/macOS builds are supported; dist currently packages Windows only.\n'
-                'Use --windows-signer SCRIPT to supply a signing hook.',
+                'Use --windows-signer SCRIPT for Windows signing only.',
     }
     for name, description in descriptions.items():
         command = commands.add_parser(name, help=description, description=description,
@@ -164,15 +171,21 @@ def argument_parser():
             command.epilog += '\nOther Cargo flags pass through. Build outputs go to the configured target directory\n(default target/<os>-<machine>), under debug/, release-fast/ or release/.\n--release selects optimization; use dist to create an installer.'
         elif name == 'dist':
             command.add_argument('--profile', choices=['release', 'release-fast'], default='release', help='Default release: full release optimization. release-fast: skip some final optimization to shorten build time. Neither includes BKPT Perf controls.')
-            command.add_argument('--out', type=Path, metavar='DIR', help='New/empty output directory; default dist/win/current in this repo.')
+            command.add_argument('--out', type=Path, metavar='DIR', help='New/empty output directory; default dist/<host>/current in this repo.')
             command.add_argument('--target-dir', type=Path, metavar='DIR', help='Cargo build cache; default CARGO_TARGET_DIR, local target_dir setting, then target/<os>-<machine>.')
             command.add_argument('--toolkit-package', '--toolkit-dir', type=Path, metavar='DIR', help='Override automatic lookup with a complete built Toolkit package, including BUILD-INFO.json.')
-            command.add_argument('--viewalyzer-installer', type=Path, metavar='EXE', help='Offer the independent ViewAlyzer setup from its Windows distribution folder.')
-            command.add_argument('--editor-only', action='store_true', help='Explicitly omit Toolkit and its backend tools from the installer.')
+            command.add_argument('--viewalyzer-installer', type=Path, metavar='EXE', help=argparse.SUPPRESS if HOST == 'linux' else 'Offer the independent ViewAlyzer setup from its Windows distribution folder.')
+            if HOST == 'linux':
+                viewalyzer = command.add_mutually_exclusive_group()
+                viewalyzer.add_argument('--viewalyzer-package', type=Path, metavar='DIR',
+                                        help='ViewAlyzer Linux stage from the matching release. Defaults to BKPT_VIEWALYZER_PACKAGE or ../ViewAlyzer-RS/dist/linux/stage.')
+                viewalyzer.add_argument('--without-viewalyzer', action='store_true',
+                                        help='Include Toolkit without the optional ViewAlyzer installation.')
+            command.add_argument('--editor-only', action='store_true', help='Package just the editor and CLI.')
             command.add_argument('--stable', action='store_true', help='Use the stable Studio installation and profile. The default is a separate local candidate.')
             command.add_argument('--source-archive', type=Path, metavar='PATH', help='Original Studio source tar.gz for an unsigned --editor-only rebuild without Git history.')
-            command.add_argument('--windows-signer', type=Path, metavar='SCRIPT', help='Optional Windows signing script. The default build is unsigned.')
-            command.add_argument('--skip-build', action='store_true', help='Repackage only if an existing build stamp matches this exact source/profile/binary; otherwise fail. Not a general incremental-build switch.')
+            command.add_argument('--windows-signer', type=Path, metavar='SCRIPT', help=argparse.SUPPRESS if HOST == 'linux' else 'Optional Windows signing script. The default build is unsigned.')
+            command.add_argument('--skip-build', action='store_true', help=argparse.SUPPRESS if HOST == 'linux' else 'Repackage only if an existing build stamp matches this exact source/profile/binary; otherwise fail. Not a general incremental-build switch.')
             command.epilog += '\nRelative path options resolve from your current directory; ~ is supported.'
     commands.add_parser('help', help='Show this overview, or help COMMAND for detailed options.').add_argument('topic', nargs='?')
     return parser
@@ -312,9 +325,12 @@ def development_binaries(toolkit, views, editor_env):
     for key in ('PATH', 'INCLUDE', 'LIB', 'LIBPATH', 'WINDOWSSDKDIR', 'VCTOOLSINSTALLDIR'):
         if key in editor_env:
             env[key] = editor_env[key]
+    cache = Path(editor_env['CARGO_TARGET_DIR']) / 'companions' if HOST == 'linux' else None
+    if cache and 'CARGO_BUILD_JOBS' in editor_env:
+        env['CARGO_BUILD_JOBS'] = editor_env['CARGO_BUILD_JOBS']
     builds = (
-        (toolkit, toolkit / 'target' / HOST, ['--workspace', '--bins'], SOURCE_BUILT_TOOLKIT),
-        (views, views / 'target', ['-p', 'va-license', '-p', 'bkpt-domain',
+        (toolkit, cache / 'toolkit' if cache else toolkit / 'target' / HOST, ['--workspace', '--bins'], SOURCE_BUILT_TOOLKIT),
+        (views, cache / 'views' if cache else views / 'target', ['-p', 'va-license', '-p', 'bkpt-domain',
                                    '--bin', 'bkpt-license', '--bin', 'bkpt-domain'], ('bkpt-license', 'bkpt-domain')),
     )
     binaries = {}
@@ -370,7 +386,12 @@ def stage_toolkit(arguments, config, env):
     toolkit_root = ROOT.parent / 'BKPT-Toolkit'
     workspace = (toolkit_root / 'Cargo.toml').is_file()
     if workspace and not (package / 'BUILD-INFO.json').is_file():
-        subprocess.run([sys.executable, str(toolkit_root / 'tools/build.py'), '--development-workspace',
+        # The development-workspace builder runs make in the BKPT-One source tree.
+        # Build its pinned native sources in a Linux-only cache on dual-boot hosts.
+        options = ['--development-workspace']
+        if HOST == 'linux':
+            options = ['--build-dir', Path(env['CARGO_TARGET_DIR']) / 'toolkit-build', '--with-firmware']
+        subprocess.run([sys.executable, str(toolkit_root / 'tools/build.py'), *options,
                         '--no-install', '--skip-gdb', '--out', str(package)], cwd=toolkit_root, check=True)
     if not (package / 'BUILD-INFO.json').is_file():
         print(f'No Toolkit package at {package}; the app needs a Toolkit override under '
@@ -554,8 +575,8 @@ def find_inno(config, env):
 def dist(arguments, config, env):
     parser = argument_parser()
     args = parser.parse_args(['dist', *arguments])
-    if HOST != 'win' or platform.machine().lower() not in ('amd64', 'x86_64'):
-        parser.error('Installer packaging currently supports Windows x64; build/check/test/run work on all host platforms')
+    if HOST not in ('win', 'linux') or platform.machine().lower() not in ('amd64', 'x86_64'):
+        parser.error('Packaging supports Windows and Linux x64')
     if args.editor_only and args.toolkit_package:
         parser.error('--editor-only cannot be combined with --toolkit-package')
     if args.editor_only and args.viewalyzer_installer:
@@ -563,6 +584,14 @@ def dist(arguments, config, env):
     if args.source_archive and (not args.editor_only or args.windows_signer):
         parser.error('--source-archive requires an unsigned --editor-only build')
     toolkit = None if args.editor_only else toolkit_package(config, env, args.toolkit_package)
+    if HOST == 'linux':
+        if args.windows_signer or args.viewalyzer_installer or args.skip_build:
+            parser.error('Windows signing, EXE installers and --skip-build are unavailable on Linux')
+        if args.editor_only and args.viewalyzer_package:
+            parser.error('--editor-only cannot include ViewAlyzer')
+        from script.package_bkpt_linux import package
+        package(ROOT, args, env, toolkit, firmware_bundle(config, env), firmware_inventory)
+        return
     if toolkit and not (toolkit / 'BUILD-INFO.json').is_file() and (
             args.toolkit_package or not (ROOT.parent / 'BKPT-Toolkit/tools/build.py').is_file()):
         parser.error(f'No complete Toolkit package at {toolkit}. Stage the built package there, '

@@ -26,7 +26,39 @@ pub fn installed_cli() -> Option<PathBuf> {
     find_cli(locations)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub fn installed_cli() -> Option<PathBuf> {
+    unix_registration(&dirs::data_local_dir()?)
+}
+
+// The independent setup publishes this link only after installing both programs.
+// Resolve it once so an update cannot switch versions during a capture.
+#[cfg(unix)]
+fn unix_registration(data: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !data.is_absolute() {
+        return None;
+    }
+    let registration = data.join("bkpt/viewalyzer/inspection-4");
+    if !registration.is_symlink() {
+        return None;
+    }
+    let mut directory = registration.canonicalize().ok()?;
+    // A macOS registration may point at the app bundle itself.
+    if directory.extension().is_some_and(|ext| ext == "app") {
+        directory.push("Contents/MacOS");
+    }
+    for name in ["viewalyzer", "viewalyzer-cli"] {
+        let file = directory.join(name).symlink_metadata().ok()?;
+        if !file.is_file() || file.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    Some(directory.join("viewalyzer-cli"))
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn installed_cli() -> Option<PathBuf> {
     None
 }
@@ -90,6 +122,42 @@ fn identify(bytes: &[u8]) -> Result<Version, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_requires_registered_executables_and_pins_the_install() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let home = tempfile::tempdir().unwrap();
+        let data = &home.path().canonicalize().unwrap();
+        let base = data.join("bkpt/viewalyzer");
+        let release = base.join("release one");
+        std::fs::create_dir_all(&release).unwrap();
+        let cli = release.join("viewalyzer-cli");
+        std::fs::write(&cli, []).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(unix_registration(data), None);
+        symlink("release one", base.join("inspection-4")).unwrap();
+        assert_eq!(unix_registration(data), None);
+        let gui = release.join("viewalyzer");
+        std::fs::write(&gui, []).unwrap();
+        assert_eq!(unix_registration(data), None);
+        std::fs::set_permissions(&gui, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(unix_registration(data), Some(cli));
+        assert_eq!(unix_registration(Path::new(".")), None);
+
+        let bundle = base.join("ViewAlyzer.app");
+        std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+        let binaries = bundle.join("Contents/MacOS");
+        std::fs::rename(release, &binaries).unwrap();
+        assert_eq!(unix_registration(data), None);
+        std::fs::remove_file(base.join("inspection-4")).unwrap();
+        symlink(&bundle, base.join("inspection-4")).unwrap();
+        assert_eq!(
+            unix_registration(data),
+            Some(binaries.join("viewalyzer-cli"))
+        );
+    }
 
     #[test]
     fn viewalyzer_requires_a_complete_registered_install_and_prefers_the_user() {
