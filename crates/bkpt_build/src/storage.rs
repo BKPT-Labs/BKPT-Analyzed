@@ -168,8 +168,8 @@ impl SettingsLease {
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         no_follow(&mut options);
-        let file = options.open(path)?;
-        check_file(&file)?;
+        let file = options.open(&path)?;
+        check_file(&file, &path)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             match file.try_lock() {
@@ -282,7 +282,7 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     let file = options
         .open(path)
         .with_context(|| format!("Cannot read {}", path.display()))?;
-    check_file(&file)?;
+    check_file(&file, path)?;
     let mut bytes = Vec::new();
     file.take(settings::MAX_SETTINGS_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
@@ -335,13 +335,48 @@ fn no_follow(options: &mut OpenOptions) {
     }
 }
 
-fn check_file(file: &File) -> Result<()> {
+// ntfs-3g counts a Windows short name as a second link. Require the driver's
+// alias on the open file and verify the sibling without following symlinks.
+#[cfg(target_os = "linux")]
+pub(crate) fn has_ntfs_short_name(file: &File, path: &Path, metadata: &fs::Metadata) -> bool {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+    const FUSE: rustix::fs::FsWord = libc::FUSE_SUPER_MAGIC as _;
+    if !rustix::fs::fstatfs(file).is_ok_and(|fs| fs.f_type == FUSE) {
+        return false;
+    }
+    // ntfs-3g returns EMLINK for multiple independent names, including when
+    // one was created as a combined Windows/DOS name. Never guess on error.
+    let mut buffer = [0; 48];
+    let Ok(len) = rustix::fs::fgetxattr(file, "system.ntfs_dos_name", &mut buffer[..]) else {
+        return false;
+    };
+    let Some(bytes) = buffer.get(..len) else { return false };
+    let alias = std::ffi::OsStr::from_bytes(bytes);
+    if Path::new(alias).file_name() != Some(alias)
+        || path.file_name().is_none_or(|name| name.eq_ignore_ascii_case(alias))
+    {
+        return false;
+    }
+    fs::symlink_metadata(path.with_file_name(alias)).is_ok_and(|short| {
+        short.is_file() && short.nlink() == 2
+            && short.dev() == metadata.dev() && short.ino() == metadata.ino()
+    })
+}
+
+fn check_file(file: &File, path: &Path) -> Result<()> {
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "Expected a regular settings file");
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        ensure!(metadata.nlink() == 1, "Settings cannot use hard links");
+        if metadata.nlink() != 1 {
+            #[cfg(target_os = "linux")]
+            if metadata.nlink() == 2 && has_ntfs_short_name(file, path, &metadata) {
+                return Ok(());
+            }
+            anyhow::bail!("Settings cannot use hard links: {}", path.display());
+        }
     }
     #[cfg(windows)]
     {
@@ -360,7 +395,7 @@ fn check_file(file: &File) -> Result<()> {
         );
         ensure!(
             information.nNumberOfLinks == 1,
-            "Settings cannot use hard links"
+            "Settings cannot use hard links: {}", path.display()
         );
     }
     Ok(())
