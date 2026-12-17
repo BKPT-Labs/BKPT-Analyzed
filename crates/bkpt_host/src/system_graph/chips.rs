@@ -297,7 +297,7 @@ impl SystemGraphView {
             return;
         }
         let design = key.design.clone();
-        let known = self.chips.targets.clone();
+        let known = self.chips.targets.clone().map(|targets| (targets, None));
         self.chips.key = Some(key);
         self.chips.task = Some(cx.spawn(async move |this, cx| {
             let found = cx
@@ -308,26 +308,34 @@ impl SystemGraphView {
                     }
                     let targets = match known {
                         Some(targets) => Ok(targets),
-                        None => capability_graph::catalog_targets(&AtomicBool::new(false)).map(Arc::from),
+                        None => capability_graph::catalog_targets(&AtomicBool::new(false))
+                            .map(|(targets, warning)| (Arc::from(targets), warning)),
                     };
                     (chips, targets)
                 })
                 .await;
             this.update(cx, |this, cx| {
                 let (chips, targets) = found;
-                this.chips.error = match &targets {
-                    Err(error) if !chips.is_empty() => Some(error.clone()),
-                    _ => None,
+                let (targets, warning) = match targets {
+                    Ok((targets, warning)) => (Some(targets), warning),
+                    Err(error) => (None, Some(error)),
                 };
-                let targets = targets.ok();
+                this.chips.error = if chips.is_empty() { None } else { warning };
                 this.chips.matches = targets
                     .as_deref()
                     .map(|targets| matches(&chips, targets))
                     .unwrap_or_default()
                     .into();
-                this.chips.targets = targets;
-                if this.chips.matches.is_empty() && this.show_chip {
+                // Retry failed routes on the next refresh instead of caching a partial list.
+                this.chips.targets = if this.chips.error.is_none() { targets } else { None };
+                if this.chips.matches.is_empty() {
                     this.show_chip = false;
+                    this.silicon = None;
+                } else if let Some(silicon) = &this.silicon {
+                    let choices = this.chip_targets();
+                    silicon.update(cx, |view, cx| view.update_catalog_choices(choices, cx));
+                } else if this.show_chip {
+                    this.open_chip_catalog(cx);
                 }
                 cx.notify();
             })

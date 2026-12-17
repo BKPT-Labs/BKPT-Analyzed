@@ -2,8 +2,9 @@
 
 //! Locates the separately installed firmware tools and their knowledge packs.
 
+pub(crate) use bkpt_firmware_client::bundle::catalog::CatalogInfo;
 use bkpt_firmware_client::{
-    bundle::{self, AgentModel, Bundle, Readiness, Runtime, Toolchain},
+    bundle::{self, AgentModel, Bundle, Readiness, Runtime, Toolchain, catalog},
     command::{Effect, FirmwareTool, version_line},
 };
 use bkpt_build::{service, storage::WorkspaceSettings};
@@ -46,6 +47,8 @@ pub struct FirmwareSettings {
 pub enum Source {
     /// A bundle whose file inventory matched.
     Bundle { id: String, root: PathBuf },
+    /// Data-only packs checked by the firmware tool shipped with Toolkit.
+    Catalogs,
     /// Tools and configuration named directly. Nothing was verified.
     Development,
 }
@@ -53,6 +56,8 @@ pub enum Source {
 #[derive(Clone, Debug)]
 pub struct Firmware {
     pub source: Source,
+    // A catalog query can run several separate processes against these routes.
+    _catalog_reader: Option<std::sync::Arc<std::fs::File>>,
     pub runtime: Runtime,
     pub tool: FirmwareTool,
     pub readiness: Readiness,
@@ -498,6 +503,7 @@ fn from_bundle(
         .write_runtime(data_directory, &build_tools.toolchain, &model, !build_tools.ranked)
         .map_err(describe)?;
     Ok(Firmware {
+        _catalog_reader: None,
         source: Source::Bundle {
             id: bundle.id().to_owned(),
             root: root.to_path_buf(),
@@ -510,9 +516,55 @@ fn from_bundle(
     })
 }
 
+fn catalog_engine() -> Result<PathBuf, String> {
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    bkpt_debug_runtime::config::bundled_toolkit(&executable)?
+        .map(|toolkit| toolkit.with_file_name(format!("bkpt-fw{}", std::env::consts::EXE_SUFFIX)))
+        .filter(|path| path.is_file())
+        .ok_or_else(|| "Enable BKPT Toolkit with its bundled bkpt-fw to use firmware catalogs.".to_owned())
+}
+
+fn pack_installer() -> Result<PathBuf, String> {
+    let settings = load_settings(&settings_path())?;
+    if settings.bundle.is_some()
+        || environment_path("BKPT_FIRMWARE_BUNDLE").is_some()
+        || bundled_directory().is_some()
+        || settings.firmware_tool.is_some()
+        || settings.firmware_config.is_some()
+        || environment_path("BKPT_FW").is_some()
+        || environment_path("BKPT_FW_CONFIG").is_some()
+    {
+        return Err("Studio is using a firmware bundle or custom configuration. Clear that selection before installing individual catalogs.".into());
+    }
+    catalog_engine()
+}
+
+pub(crate) fn installed_catalogs() -> Result<Vec<CatalogInfo>, String> {
+    catalog::installed(&data_directory()).map_err(|error| format!("{error:#}"))
+}
+
+pub(crate) fn inspect_catalog(path: &Path) -> Result<CatalogInfo, String> {
+    pack_installer()?;
+    catalog::inspect(path).map_err(|error| format!("{error:#}"))
+}
+
+pub(crate) fn install_catalog(
+    path: &Path,
+    expected: &CatalogInfo,
+    previous: Option<&CatalogInfo>,
+) -> Result<(), String> {
+    catalog::install(&data_directory(), &pack_installer()?, path, expected, previous)
+        .map_err(|error| format!("{error:#}"))
+}
+
+pub(crate) fn remove_catalog(expected: &CatalogInfo) -> Result<(), String> {
+    catalog::remove(&data_directory(), expected).map_err(|error| format!("{error:#}"))
+}
+
 /// Resolves the firmware tools in the documented order: the chosen bundle, the
 /// `BKPT_FIRMWARE_BUNDLE` variable, a bundle installed with the application,
-/// then a developer's explicit tool and route configuration.
+/// then a developer's explicit tool and route configuration. With no override,
+/// installed packs use the engine inside the active Toolkit distribution.
 ///
 /// `project_root` supplies the build tools chosen for that project in Setup;
 /// pass `None` when only reading catalogs.
@@ -581,11 +633,25 @@ fn resolve_with(
         .firmware_config
         .clone()
         .or_else(|| environment_path("BKPT_FW_CONFIG"));
+    if firmware_tool.is_none() && firmware_config.is_none() {
+        let (runtime, problems, reader) = catalog_engine()
+            .and_then(|engine| catalog::runtime(data_directory, &engine).map_err(|error| format!("{error:#}")))
+            .map_err(|error| format!("{error} For project generation or the native agent, choose a complete firmware bundle."))?;
+        let mut readiness = Readiness { discovery: problems, ..Readiness::default() };
+        readiness.assembly.push("Project generation requires a firmware foundation and SDK assets.".into());
+        readiness.native_agent.push("The native agent requires a complete firmware bundle.".into());
+        return Ok(Firmware {
+            source: Source::Catalogs,
+            _catalog_reader: Some(std::sync::Arc::new(reader)),
+            tool: tool(&runtime, &build_tools),
+            readiness,
+            qualification: vec!["Installed capability catalogs support discovery and resource allocation.".into()],
+            runtime,
+            build_tools,
+        });
+    }
     let (Some(firmware_tool), Some(firmware_config)) = (firmware_tool, firmware_config) else {
-        return Err(
-            "No BKPT firmware bundle is installed. Choose a bundle folder to enable capability discovery and the firmware agent."
-                .into(),
-        );
+        return Err("Select both a firmware tool and a route configuration, or clear both to use installed catalogs.".into());
     };
     let runtime = bundle::explicit_runtime(
         &firmware_tool,
@@ -611,6 +677,7 @@ fn resolve_with(
     }
     Ok(Firmware {
         source: Source::Development,
+        _catalog_reader: None,
         tool: tool(&runtime, &build_tools),
         readiness,
         qualification: vec![
@@ -667,6 +734,8 @@ pub fn identity(settings: &FirmwareSettings) -> Identity {
     let files: Vec<PathBuf> = match bundle {
         Some(root) => vec![root.join("bundle.json")],
         None => [
+            Some(catalog::index_path(&data_directory())),
+            catalog_engine().ok(),
             settings
                 .firmware_tool
                 .clone()

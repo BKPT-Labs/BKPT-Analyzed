@@ -17,6 +17,5 @@ log.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
+zip = { version = "9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }

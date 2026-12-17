@@ -172,14 +172,14 @@ def prepare_toolkit(studio, snapshot, *, signer=None, preferred=None, explicit=F
     host = {'Windows': 'win', 'Darwin': 'mac', 'Linux': 'linux'}[platform.system()]
     arch = {'amd64': 'x64', 'x86_64': 'x64', 'arm64': 'arm64', 'aarch64': 'arm64'}[platform.machine().lower()]
     staged = (build_cache or studio / '.build') / 'toolkit' / f'{host}-{arch}'
+    firmware = 'bkpt-fw.exe' if host == 'win' else 'bkpt-fw'
     for directory in dict.fromkeys([preferred, staged]):
         if directory is None:
             continue
         info_file = directory / 'BUILD-INFO.json'
         if info_file.is_file():
             info = json.loads(info_file.read_bytes())
-            if package_matches(info, snapshot, host, arch) and (
-                    not build_cache or 'bkpt-fw' in info.get('files', {})):
+            if package_matches(info, snapshot, host, arch) and firmware in info.get('files', {}):
                 verify_inventory(directory, info)
                 try:
                     if check_signatures:
@@ -199,9 +199,8 @@ def prepare_toolkit(studio, snapshot, *, signer=None, preferred=None, explicit=F
         manifest = Path(stream.name)
     try:
         # Cached source copies keep make's in-tree objects off shared dual-boot checkouts.
-        inputs = (['--build-dir', str(build_cache / 'toolkit-build'), '--with-firmware']
-                  if build_cache else ['--checked-out-sources'])
-        command = [sys.executable, str(toolkit / 'tools/build.py'), *inputs,
+        inputs = ['--build-dir', str(build_cache / 'toolkit-build')] if build_cache else ['--checked-out-sources']
+        command = [sys.executable, str(toolkit / 'tools/build.py'), *inputs, '--with-firmware',
                    '--release-sources', str(manifest), '--out', str(staged), '--replace', '--skip-gdb', '--no-install']
         if signer:
             command.extend(['--windows-signer', str(signer)])
@@ -219,7 +218,7 @@ def prepare_toolkit(studio, snapshot, *, signer=None, preferred=None, explicit=F
 
 
 def verify_inventory(directory, info):
-    required = ('bkpt', 'bkpt-system', 'bkpt-trace', 'bkpt-serve', 'bkpt-code', 'bkpt-license', 'bkpt-domain',
+    required = ('bkpt', 'bkpt-fw', 'bkpt-system', 'bkpt-trace', 'bkpt-serve', 'bkpt-code', 'bkpt-license', 'bkpt-domain',
                 'bkpt_probe', 'bkpt_gdbserver', 'bkpt_capture', 'bkpt_riscv_server', 'bkpt_riscv_probe', 'bkpt_ntrace')
     suffix = '.exe' if info['os'] == 'win' else ''
     names = {name + suffix for name in required}

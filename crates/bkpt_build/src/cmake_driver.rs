@@ -1944,9 +1944,21 @@ pub(crate) fn regular_or_absent(path: &Path) -> Result<()> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
+                #[cfg(target_os = "linux")]
+                if metadata.nlink() == 2 {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let mut options = OpenOptions::new();
+                    options.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                    if let Ok(file) = options.open(path)
+                        && crate::storage::has_ntfs_short_name(&file, path, &metadata)
+                    {
+                        return Ok(());
+                    }
+                }
                 ensure!(
                     metadata.nlink() == 1,
-                    "Hard-linked build metadata is unsupported"
+                    "Hard-linked build metadata is unsupported: {}",
+                    path.display()
                 );
             }
         }

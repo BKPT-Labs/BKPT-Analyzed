@@ -65,6 +65,43 @@ to continue without it. ViewAlyzer has its own setup and terms. Canceling
 that step leaves Studio installed. A portable archive ending in `-editor.zip`
 contains the editor and CLI without either optional product.
 
+### Installing capability catalogs
+
+The full Studio package includes the host's `bkpt-fw` executable with Toolkit.
+To try a local pack, enable Toolkit and open **System Graph → Catalogs →
+Install from file…**. Check the source, target list and version before
+confirming. The same menu lists installed packs and can remove them. Import
+a new version with the same catalog ID to replace the previous one. The
+Capability catalog tab appears when a project processor matches a target.
+
+The first pack format supports capability discovery and resource allocation.
+It contains no firmware tool, SDK or project foundation. Full firmware bundles
+and explicit developer configurations retain precedence. To use individual
+packs, start without a bundle or tool override. Website downloads are pending.
+
+A `.bkptcatalog` file is a ZIP archive with two regular files at its root.
+Use stored or deflated entries.
+
+* `architecture.sqlite` is the reviewed output of `bkpt-fw architecture build`.
+* `manifest.json` declares integer `schema` 1, a unique route `id` using
+  letters, digits, hyphens and underscores, a string `version`, the list of
+  exact target IDs in `targets`, and the uncompressed database's `bytes` and
+  lowercase hexadecimal `sha256`.
+
+The checksum detects corruption. It cannot establish who published the pack.
+Studio asks its bundled tool to open the database and report the targets before
+activating it. Engine compatibility depends on the database builder's source
+identity. Matching the CLI version alone is insufficient.
+
+For offline integration tests, set `BKPT_CATALOG_PACK_TEST` to an absolute
+fixture directory containing the native `bkpt-fw` and the two C5 versions
+(`c5-capabilities-5.bkptcatalog` and `c5-capabilities-6.bkptcatalog`) and
+`g5-capabilities-3.bkptcatalog`. Run
+`cargo test --locked -p bkpt_firmware_client --lib bundle::catalog`.
+The Studio prompt test also needs an isolated user profile with
+`BKPT_CATALOG_TEST_DATA` set to the parent of Studio's data directory and
+the test executable staged beside Toolkit's `resources/bins` directory.
+
 ### Unsigned Linux x86_64 AppImage
 
 Use a Linux filesystem for Cargo output on dual-boot machines. Set

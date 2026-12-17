@@ -439,3 +439,69 @@ fn resetting_an_empty_settings_file_is_a_no_op() -> Result<()> {
     assert_eq!(fs::read(&file)?, b"");
     Ok(())
 }
+
+#[test]
+fn a_second_name_for_the_settings_lock_blocks_saves() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let directory = root.path().join(".bkpt");
+    fs::create_dir(&directory)?;
+    let other = root.path().join("other");
+    fs::write(&other, b"untouched")?;
+    fs::hard_link(&other, directory.join("settings.lock"))?;
+    assert!(SettingsLease::acquire(root.path()).is_err());
+    assert_eq!(fs::read(&other)?, b"untouched");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires BKPT_TEST_NTFS_DIR on a writable ntfs-3g volume"]
+fn ntfs_short_names_allow_locked_edits_but_real_links_are_rejected() -> Result<()> {
+    use rustix::fs::{XattrFlags, setxattr};
+    use std::os::unix::fs::MetadataExt;
+
+    let root = tempfile::tempdir_in(std::env::var("BKPT_TEST_NTFS_DIR")?)?;
+    let directory = root.path().join(".bkpt");
+    fs::create_dir(&directory)?;
+    let settings = directory.join("bkpt.json");
+    let lock = directory.join("settings.lock");
+    for (path, short) in [(&settings, "BKPT~1.JSO"), (&lock, "SETTIN~1.LOC")] {
+        let second = directory.join(short);
+        fs::write(&second, b"{}")?;
+        setxattr(&second, "system.ntfs_dos_name", short.as_bytes(), XattrFlags::empty())?;
+        assert_eq!(fs::metadata(&second)?.nlink(), 1);
+        fs::hard_link(&second, path)?;
+        assert_eq!(fs::metadata(path)?.nlink(), 2);
+        if path == &settings {
+            assert!(WorkspaceSettings::load(root.path()).is_err());
+        } else {
+            assert!(SettingsLease::acquire(root.path()).is_err());
+        }
+        fs::remove_file(path)?;
+        fs::remove_file(&second)?;
+        fs::write(path, b"{}")?;
+        setxattr(path, "system.ntfs_dos_name", short.as_bytes(), XattrFlags::empty())?;
+        assert_eq!(fs::metadata(path)?.nlink(), 2);
+        assert_eq!(fs::metadata(path)?.ino(), fs::metadata(directory.join(short))?.ino());
+    }
+    let initial = WorkspaceSettings::load(root.path())?;
+    let extra = root.path().join("extra");
+    fs::hard_link(&settings, &extra)?;
+    assert!(WorkspaceSettings::load(root.path()).is_err());
+    assert!(initial.save_build(&project()?, &paths()?, None).is_err());
+    assert_eq!(fs::read(&extra)?, b"{}");
+    fs::remove_file(&extra)?;
+    initial.save_build(&project()?, &paths()?, None)?;
+    let saved = WorkspaceSettings::load(root.path())?;
+    assert!(saved.ready());
+    let build_lock = directory.join("build.lock");
+    fs::write(&build_lock, b"")?;
+    fs::hard_link(&build_lock, &extra)?;
+    assert!(saved.reset_setup().is_err());
+    fs::remove_file(&extra)?;
+    setxattr(&build_lock, "system.ntfs_dos_name", b"BUILD~1.LOC", XattrFlags::empty())?;
+    saved.reset_setup()?;
+    fs::hard_link(&lock, &extra)?;
+    assert!(SettingsLease::acquire(root.path()).is_err());
+    Ok(())
+}

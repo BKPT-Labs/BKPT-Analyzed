@@ -2505,6 +2505,7 @@ dependencies = [
  "log",
  "object 0.39.1",
  "quick-xml 0.41.0",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2524,6 +2525,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "zip",
 ]
 
 [[package]]

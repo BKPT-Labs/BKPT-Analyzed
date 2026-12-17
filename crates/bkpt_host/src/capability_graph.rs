@@ -131,23 +131,32 @@ pub(crate) struct ChipTarget {
 
 /// Blocking: every target of every installed capability catalog, read
 /// through `bkpt-fw`.
-pub(crate) fn catalog_targets(cancelled: &AtomicBool) -> Result<Vec<(String, Target)>, String> {
+pub(crate) fn catalog_targets(cancelled: &AtomicBool) -> Result<(Vec<(String, Target)>, Option<String>), String> {
     let settings = firmware::load_settings(&firmware::settings_path())?;
     let firmware = firmware::resolve(&settings, None, &firmware::data_directory(), cancelled)?;
     let describe = |error: anyhow::Error| format!("{error:#}");
     let mut run = query(&firmware, cancelled);
     let listing = run(&["routes".to_owned()]).map_err(describe)?;
     let mut found = Vec::new();
+    let mut problems = match firmware.source {
+        Source::Catalogs => firmware.readiness.discovery.clone(),
+        _ => Vec::new(),
+    };
     for route in listing["architecture_catalogs"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|route| route.as_str())
     {
-        let targets = bkpt_firmware_client::graph::targets(&mut run, route).map_err(describe)?;
-        found.extend(targets.into_iter().map(|target| (route.to_owned(), target)));
+        match bkpt_firmware_client::graph::targets(&mut run, route) {
+            Ok(targets) => found.extend(targets.into_iter().map(|target| (route.to_owned(), target))),
+            Err(error) if matches!(firmware.source, Source::Catalogs) && !cancelled.load(Ordering::Relaxed) => {
+                problems.push(format!("Check catalog {route} ({error:#})"));
+            }
+            Err(error) => return Err(describe(error)),
+        }
     }
-    Ok(found)
+    Ok((found, (!problems.is_empty()).then(|| problems.join("\n"))))
 }
 
 /// Blocking: resolves the tools, verifies a new bundle and pages the catalog
@@ -221,6 +230,23 @@ impl Drop for CapabilityGraphView {
 }
 
 impl CapabilityGraphView {
+    pub(super) fn refresh_catalog(&mut self, route: &str, cx: &mut Context<Self>) {
+        if self.chosen.and_then(|index| self.choices.get(index)).is_some_and(|choice| choice.route == route) {
+            self.reload(cx);
+        }
+    }
+
+    pub(super) fn update_catalog_choices(&mut self, choices: Vec<ChipTarget>, cx: &mut Context<Self>) {
+        if self.choices == choices {
+            return;
+        }
+        let active = self.chosen.and_then(|index| self.choices.get(index));
+        let chosen = active.and_then(|target| {
+            choices.iter().position(|choice| choice.route == target.route && choice.target == target.target)
+        });
+        self.choose(choices, chosen, cx);
+    }
+
     /// The catalog of one of `choices`: `chosen`, or the engineer picks one.
     pub(crate) fn new(choices: Vec<ChipTarget>, chosen: Option<usize>, cx: &mut Context<Self>) -> Self {
         let mut view = Self {
@@ -671,6 +697,7 @@ impl CapabilityGraphView {
             .unwrap_or_else(|| "choose one".to_owned());
         let source = match &self.source {
             Some(Source::Bundle { id, .. }) => format!("Bundle {id}"),
+            Some(Source::Catalogs) => "Installed catalogs".into(),
             Some(Source::Development) => "Development setup (not verified)".into(),
             None => String::new(),
         };
@@ -977,7 +1004,7 @@ impl Render for CapabilityGraphView {
                     .items_center()
                     .justify_center()
                     .gap(sp(8.))
-                    .child(div().text_color(palette.text_dim).child("This workspace uses several chips. Choose one."));
+                    .child(div().text_color(palette.text_dim).child("Choose a chip to explore its capabilities."));
                 for (index, chip) in self.choices.iter().enumerate() {
                     list = list.child(
                         Button::new(("capability-chip", index))

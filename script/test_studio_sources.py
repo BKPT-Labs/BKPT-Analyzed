@@ -154,26 +154,33 @@ class ReleaseWorkspace(unittest.TestCase):
                 policy.release_sources(self.studio)
             git.assert_called_once_with(self.studio, 'remote', 'get-url', 'origin')
 
-    def test_reuse_requires_matching_sources_host_and_bytes(self):
-        snapshot = policy.release_sources(self.studio)
+    def toolkit_package(self, package, snapshot, host, arch):
         revision = snapshot['sources']['toolkit_ref']['sha']
-        with (self.studio / '.git/info/exclude').open('a') as exclude:
-            exclude.write('\n/.build/\n')
-        package = self.studio / '.build/toolkit/linux-x64'
         package.mkdir(parents=True)
+        names = ['bkpt', 'bkpt-fw', 'bkpt-system', 'bkpt-trace', 'bkpt-serve', 'bkpt-code', 'bkpt-license', 'bkpt-domain',
+                 'bkpt_probe', 'bkpt_gdbserver', 'bkpt_capture', 'bkpt_riscv_server', 'bkpt_riscv_probe', 'bkpt_ntrace']
+        if host == 'win':
+            names = [name + '.exe' for name in names] + ['libusb-1.0.dll']
         files = {}
-        for name in ('bkpt', 'bkpt-system', 'bkpt-trace', 'bkpt-serve', 'bkpt-code', 'bkpt-license', 'bkpt-domain',
-                     'bkpt_probe', 'bkpt_gdbserver', 'bkpt_capture', 'bkpt_riscv_server', 'bkpt_riscv_probe', 'bkpt_ntrace'):
+        for name in names:
             data = name.encode()
             (package / name).write_bytes(data)
             files[name] = {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
-        info = dict(package_kind='bkpt-toolkit-local-v1', os='linux', arch='x64', files=files,
+        info = dict(package_kind='bkpt-toolkit-local-v1', os=host, arch=arch, files=files,
                     toolkit=dict(dirty=False, revision=revision), native=dict(revision=revision),
                     services=dict(revision=revision), service_versions={'bkpt-license': dict(revision=revision, dev_keys=False),
                                                                        'bkpt-domain': dict(revision=revision)})
+        (package / 'BUILD-INFO.json').write_text(json.dumps(info))
+        return info
+
+    def test_reuse_requires_matching_sources_host_and_bytes(self):
+        snapshot = policy.release_sources(self.studio)
+        with (self.studio / '.git/info/exclude').open('a') as exclude:
+            exclude.write('\n/.build/\n')
+        package = self.studio / '.build/toolkit/linux-x64'
+        info = self.toolkit_package(package, snapshot, 'linux', 'x64')
         with patch.object(policy.platform, 'system', return_value='Linux'), patch.object(policy.platform, 'machine', return_value='x86_64'):
             manifest = package / 'BUILD-INFO.json'
-            manifest.write_text(json.dumps(info))
             self.assertEqual(policy.prepare_toolkit(self.studio, snapshot), package)
             for field, value in [('arch', 'arm64'), ('development_workspace', True), ('native', dict(revision='0' * 40))]:
                 manifest.write_text(json.dumps(dict(info, **{field: value})))
@@ -184,17 +191,54 @@ class ReleaseWorkspace(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'inventory differs'):
                 policy.prepare_toolkit(self.studio, snapshot)
 
+    def test_releases_require_the_host_firmware_engine(self):
+        snapshot = policy.release_sources(self.studio)
+        cache = self.studio.parent / 'cache'
+        hosts = [('Windows', 'AMD64', 'win', 'x64', 'bkpt-fw.exe'),
+                 ('Darwin', 'arm64', 'mac', 'arm64', 'bkpt-fw'),
+                 ('Linux', 'x86_64', 'linux', 'x64', 'bkpt-fw')]
+        for system, cpu, host, arch, engine in hosts:
+            package = cache / 'toolkit' / f'{host}-{arch}'
+            info = self.toolkit_package(package, snapshot, host, arch)
+            with self.subTest(host=host), patch.object(policy.platform, 'system', return_value=system), \
+                    patch.object(policy.platform, 'machine', return_value=cpu):
+                checked = []
+                selected = policy.prepare_toolkit(self.studio, snapshot, build_cache=cache, check_signatures=checked.append)
+                self.assertEqual(selected, package)
+                self.assertEqual(checked, [package])
+                (package / engine).unlink()
+                del info['files'][engine]
+                (package / 'BUILD-INFO.json').write_text(json.dumps(info))
+                with self.assertRaisesRegex(ValueError, 'inventory differs'):
+                    policy.verify_inventory(package, info)
+                with self.assertRaisesRegex(ValueError, 'does not match'):
+                    policy.prepare_toolkit(self.studio, snapshot, preferred=package, explicit=True)
+                # A stale automatic cache is rebuilt. A builder returning it unchanged must fail.
+                with patch.object(subprocess, 'run') as build:
+                    with self.assertRaisesRegex(ValueError, 'inventory differs'):
+                        policy.prepare_toolkit(self.studio, snapshot, build_cache=cache)
+                    build.assert_called_once()
+                    command = build.call_args.args[0]
+                    self.assertIn('--with-firmware', command)
+                    self.assertEqual(Path(command[command.index('--build-dir') + 1]), cache / 'toolkit-build')
+
     def test_host_package_uses_one_output_path_and_preserves_snapshot(self):
         snapshot = policy.release_sources(self.studio)
         for system, cpu, folder in [('Windows', 'AMD64', 'win-x64'), ('Darwin', 'arm64', 'mac-arm64'),
                                     ('Linux', 'x86_64', 'linux-x64')]:
+            signer = self.studio.parent / 'sign_windows.py' if system == 'Windows' else None
             command_error = subprocess.CalledProcessError(1, 'toolkit build')
             manifests = []
             def inspect(command, *, cwd, check):
                 self.assertEqual(cwd, self.toolkit)
                 self.assertTrue(check)
                 self.assertIn('--checked-out-sources', command)
+                self.assertIn('--with-firmware', command)
                 self.assertIn('--no-install', command)
+                if signer:
+                    self.assertEqual(command[command.index('--windows-signer') + 1], str(signer))
+                else:
+                    self.assertNotIn('--windows-signer', command)
                 self.assertEqual(Path(command[command.index('--out') + 1]), self.studio / '.build/toolkit' / folder)
                 manifest = Path(command[command.index('--release-sources') + 1])
                 self.assertEqual(json.loads(manifest.read_bytes()), snapshot)
@@ -203,7 +247,7 @@ class ReleaseWorkspace(unittest.TestCase):
             with self.subTest(system=system), patch.object(policy.platform, 'system', return_value=system), \
                     patch.object(policy.platform, 'machine', return_value=cpu), patch.object(subprocess, 'run', side_effect=inspect):
                 with self.assertRaises(subprocess.CalledProcessError):
-                    policy.prepare_toolkit(self.studio, snapshot)
+                    policy.prepare_toolkit(self.studio, snapshot, signer=signer)
                 self.assertFalse(manifests[0].exists())
 
 

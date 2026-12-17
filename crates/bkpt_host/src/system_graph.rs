@@ -21,6 +21,7 @@ mod context_panel;
 pub(crate) mod declared;
 pub(super) mod bench;
 mod catalog;
+mod catalog_packs;
 mod document;
 
 pub(super) async fn system_engine(args: &[String], design: &str) -> Result<Vec<u8>> {
@@ -213,6 +214,7 @@ pub(super) struct ConnectShown {
 pub struct SystemGraphView {
     document: document::State,
     catalog: catalog::State,
+    catalog_packs: catalog_packs::State,
     /// The project's bench. This view shows it and places its leads.
     bench: Entity<crate::bench_runtime::BenchRuntime>,
     _bench_changes: Subscription,
@@ -458,6 +460,7 @@ impl SystemGraphView {
             confirmed: Default::default(),
             document,
             catalog: Default::default(),
+            catalog_packs: catalog_packs::State::watch(cx),
             project,
             assembly: None,
             route: Vec::new(),
@@ -1170,7 +1173,7 @@ impl SystemGraphView {
                 .text_size(sp(11.))
                 .text_color(p.text_dim)
                 .tooltip(ui::Tooltip::text(error.to_owned()))
-                .child("Capability catalog unavailable")
+                .child(if self.has_chip_catalog() { "Some catalogs unavailable" } else { "Capability catalog unavailable" })
         });
         let mut heading = div()
             .id("system-mode-bar")
@@ -1187,6 +1190,7 @@ impl SystemGraphView {
             .border_color(p.border_faint)
             .child(modes)
             .children(catalog_error)
+            .child(self.catalog_packs_menu(cx))
             .child(div().flex_1().min_w_0());
         if let Some(assembly) = self.assembly.clone() {
             let topology = self.topology(&assembly);
