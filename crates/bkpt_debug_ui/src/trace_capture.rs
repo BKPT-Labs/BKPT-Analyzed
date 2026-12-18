@@ -21,7 +21,7 @@ pub(crate) fn trace_help(id: impl Into<SharedString>, help: &'static str) -> imp
     Popover::new(id.clone())
         .anchor(Anchor::TopRight)
         .trigger(Button::new(SharedString::from(format!("{id}-button")))
-            .ghost().xsmall().icon(IconName::Info).tooltip(help))
+            .ghost().xsmall().icon(IconName::Info))
         .content(move |_, _, _| div().w(sp(295.)).p(sp(10.)).text_size(sp(12.))
             .child(help).into_any_element())
 }
