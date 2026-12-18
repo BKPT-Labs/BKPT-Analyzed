@@ -215,11 +215,14 @@ impl DebugWorkspace {
             tabs = tabs.child(button(id, label, p).when(etm == selected, |tab| tab.bg(p.surface_hover).text_color(p.accent))
                 .on_click(cx.listener(move |this, _, _, cx| { this.live.trace_ui.acquisition.etm_tab = selected; cx.notify(); })));
         }
+        if !etm {
+            tabs = tabs.child(crate::trace_capture::trace_help("dwt-help",
+                "DWT observes CPU access at the exact address. DMA and writes through other registers can be invisible. Halt watchpoints and data trace share slots. Pause to configure, then continue to capture."));
+        }
         body = body.child(tabs);
         if etm {
             return body.child(self.history_controls(p, cx)).into_any_element();
         }
-        body=body.child(div().text_color(p.text_dim).child("DWT observes CPU reads and writes to the exact address. DMA changes and writes through another register (such as GPIO BSRR changing ODR) do not create events here. Halt watchpoints and data trace share slots. Pause to configure, then Continue to capture."));
         let Some(setup) = &self.live.setup else {
             return body
                 .child("Configure a session in Setup.")
@@ -315,44 +318,61 @@ impl DebugWorkspace {
                     });
                 card = card.child(div().text_color(p.text_dim).child(reason.to_owned()));
             }
-            let requested = self.trace_settings(&role);
-            card = card.child(div().text_color(p.text_faint).child("TRACE PORT & CLOCKS"));
-            match bkpt_debug_runtime::trace_setup(&requested, setup, self.live.snapshot.scan.as_ref(), &role) {
-                Ok(clocks) => card = card.child(div().text_color(p.text_dim).child(format!("Trace source {} Hz · SWO {} Hz{}", clocks.trace_hz, clocks.swo_hz, if requested.swo_hz == 0 { " · auto" } else { "" }))),
-                Err(reason) => card = card.child(div().text_color(p.warn).child(reason)),
+            let mode = self.capture_draft(&role).mode;
+            let hardware_watches = self.symbol_watch_intents(&role)
+                .iter().any(|watch| watch.enabled && watch.source.hardware());
+            if hardware_watches && matches!(mode, bkpt_debug_runtime::CaptureMode::Sampling | bkpt_debug_runtime::CaptureMode::Probe) {
+                card = card.child(div().text_color(p.warn)
+                    .child("Select On-chip trace to use data watches."));
             }
-            if let Some(limit) = self.live.snapshot.scan.as_ref().and_then(|s| s.hardware.probe_swo_max_hz) {
-                card = card.child(div().text_color(p.text_dim).child(format!("Probe receiver up to {limit} Hz. Leave Trace Hz and SWO Hz blank for automatic selection.")));
-            }
-            if let Some(inputs) = self.live.trace_ui.inputs.get(&role) {
-                let mut clocks = div().flex().flex_wrap().items_center().gap(sp(6.));
-                for (input, label) in inputs.iter().zip(["Core Hz", "Trace Hz", "SWO Hz"]) {
-                    clocks = clocks.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .w(sp(110.))
-                            .child(
-                                div()
-                                    .text_color(p.text_faint)
-                                    .text_size(sp(10.))
-                                    .child(label),
-                            )
-                            .child(Input::new(input).small()),
-                    );
-                }
+            if mode == bkpt_debug_runtime::CaptureMode::Probe {
                 let apply = role.clone();
-                clocks = clocks.child(
-                    button(
-                        SharedString::from(format!("trace-apply-{}", role.0)),
-                        "Apply settings",
-                        p,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.apply_capture(apply.clone(), cx)
-                    })),
-                );
-                card = card.child(clocks);
+                card = card.child(button(SharedString::from(format!("trace-apply-{}", role.0)), "Apply settings", p)
+                    .on_click(cx.listener(move |this, _, _, cx| this.apply_capture(apply.clone(), cx))));
+            } else if mode != bkpt_debug_runtime::CaptureMode::Off || hardware_watches {
+                let requested = self.trace_settings(&role);
+                card = card.child(div().text_color(p.text_faint).child("TRACE PORT & CLOCKS"));
+                match bkpt_debug_runtime::trace_setup(&requested, setup, self.live.snapshot.scan.as_ref(), &role) {
+                    Ok(clocks) => card = card.child(div().text_color(p.text_dim).child(format!("Trace source {} Hz · SWO {} Hz{}", clocks.trace_hz, clocks.swo_hz, if requested.swo_hz == 0 { " · auto" } else { "" }))),
+                    Err(reason) => card = card.child(div().text_color(p.warn).child(reason)),
+                }
+                if let Some(limit) = self.live.snapshot.scan.as_ref().and_then(|s| s.hardware.probe_swo_max_hz) {
+                    card = card.child(div().text_color(p.text_dim).child(format!("Probe limit {limit} Hz · Blank Trace and SWO use auto.")));
+                }
+                if let Some(inputs) = self.live.trace_ui.inputs.get(&role) {
+                    let mut clocks = div().flex().flex_wrap().items_center().gap(sp(6.));
+                    for (input, label) in inputs.iter().zip(["Core Hz", "Trace Hz", "SWO Hz"]) {
+                        clocks = clocks.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w(sp(110.))
+                                .child(
+                                    div()
+                                        .text_color(p.text_faint)
+                                        .text_size(sp(10.))
+                                        .child(label),
+                                )
+                                .child(Input::new(input).small()),
+                        );
+                    }
+                    let apply = role.clone();
+                    clocks = clocks.child(
+                        button(
+                            SharedString::from(format!("trace-apply-{}", role.0)),
+                            if mode == bkpt_debug_runtime::CaptureMode::Off {
+                                "Apply & enable data watches only"
+                            } else {
+                                "Apply settings"
+                            },
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_trace_clocks(apply.clone(), cx)
+                        })),
+                    );
+                    card = card.child(clocks);
+                }
             }
             if let Some(profile) = state.and_then(|state| state.profile.as_ref()) {
                 card = card.child(div().text_color(p.text_dim).child(format!("Probe capture: {} · {} delivered samples", profile.state, profile.samples)));

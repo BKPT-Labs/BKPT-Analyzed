@@ -16,6 +16,16 @@ use gpui_component::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 use va_gpui_kit::theme::{MONO_FONT, Palette, sp};
+pub(crate) fn trace_help(id: impl Into<SharedString>, help: &'static str) -> impl IntoElement {
+    let id = id.into();
+    Popover::new(id.clone())
+        .anchor(Anchor::TopRight)
+        .trigger(Button::new(SharedString::from(format!("{id}-button")))
+            .ghost().xsmall().icon(IconName::Info).tooltip(help))
+        .content(move |_, _, _| div().w(sp(295.)).p(sp(10.)).text_size(sp(12.))
+            .child(help).into_any_element())
+}
+
 #[derive(Clone)]
 struct CaptureRow {
     event: Arc<JournalEvent>,
@@ -571,7 +581,7 @@ impl DebugWorkspace {
                 channels.pc_sample_cycles = 16384;
             }
         }, cx);
-        self.apply_capture(role, cx);
+        self.apply_capture_edit(role, true, cx);
     }
     pub(crate) fn capture_clock_fields(
         &self,
@@ -601,7 +611,35 @@ impl DebugWorkspace {
             swo_hz: values[2],
         })
     }
+    /// Only the explicit clock button can arm data watches from Off. A normal
+    /// Off edit still stops capture, even if a clock input is invalid.
+    pub(crate) fn apply_trace_clocks(&mut self, role: CoreRole, cx: &mut Context<Self>) {
+        if !self.recordings.active() && self.capture_draft(&role).mode == CaptureMode::Off {
+            if !self.symbol_watch_intents(&role).iter().any(|watch| watch.enabled && watch.source.hardware()) {
+                return;
+            }
+            if let Err(reason) = self.capture_clock_fields(&role, cx) {
+                self.live.snapshot.record_error(reason);
+                cx.notify();
+                return;
+            }
+            self.edit_capture(role.clone(), |channels| {
+                *channels = TraceChannels {
+                    mode: CaptureMode::OnChip,
+                    probe_interval_ms: channels.probe_interval_ms,
+                    probe_burst_ms: channels.probe_burst_ms,
+                    ..Default::default()
+                };
+            }, cx);
+        }
+        self.apply_capture(role, cx);
+    }
+
     pub(crate) fn apply_capture(&mut self, role: CoreRole, cx: &mut Context<Self>) {
+        self.apply_capture_edit(role, false, cx);
+    }
+
+    fn apply_capture_edit(&mut self, role: CoreRole, selecting_mode: bool, cx: &mut Context<Self>) {
         if self.recordings.active() {
             self.recordings.error = Some("Close replay before changing trace acquisition.".into());
             cx.notify();
@@ -674,7 +712,11 @@ impl DebugWorkspace {
                 cx.notify();
             }
             Err(error) => {
-                self.live.trace_ui.acquisition.drafts.remove(&role);
+                // A rejected mode change must leave its invalid fields reachable.
+                // A rejected quick toggle still rolls back to the saved channels.
+                if !selecting_mode {
+                    self.live.trace_ui.acquisition.drafts.remove(&role);
+                }
                 self.live.snapshot.record_error(error);
                 cx.notify();
             }
@@ -810,7 +852,7 @@ impl DebugWorkspace {
                 } else {
                     "Enabled · not armed; check capture setup"
                 }
-            } else { "Off: no capture is armed" }.to_owned()
+            } else { "Off" }.to_owned()
         };
         let Some(state) = self.live.snapshot.live_watches.get(role) else {
             return waiting();
@@ -908,7 +950,7 @@ impl DebugWorkspace {
             let feature = features.iter().find(|feature| feature.label == label);
             let (text, color) = match feature {
                 Some(feature) if feature.state == TargetSupport::Supported => {
-                    ("✓ Supported by hardware and Toolkit".to_owned(), p.ok)
+                    return div().hidden();
                 }
                 Some(feature) if feature.state == TargetSupport::Unsupported => {
                     (format!("Unavailable: {}", feature.reason), p.warn)
@@ -918,11 +960,11 @@ impl DebugWorkspace {
                     p.text_dim,
                 ),
                 None if self.live.setup.as_ref().is_some_and(|setup| setup.uses_jlink()) => (
-                    "Use Scan target in Setup > Debug > Device to inspect J-Link hardware.".into(),
+                    "Scan target to check support.".into(),
                     p.text_dim,
                 ),
                 None => (
-                    "Connect & discover in Setup to check support for this core.".into(),
+                    "Support unknown.".into(),
                     p.text_dim,
                 ),
             };
@@ -941,13 +983,13 @@ impl DebugWorkspace {
                 .child(div().text_color(p.text_faint).child(title.to_owned()))
         };
         let mut modes = div().flex().flex_wrap().gap(sp(6.));
-        for mode in [CaptureMode::Off, CaptureMode::Sampling, CaptureMode::OnChip] {
+        for mode in [CaptureMode::Off, CaptureMode::Sampling, CaptureMode::Probe, CaptureMode::OnChip] {
             let selected = channels.mode == mode;
             let target = role.clone();
             modes = modes.child(
                 button(
                     SharedString::from(format!("capture-mode-{:?}-{}", mode, role.0)),
-                    format!("{} {}", if selected { "●" } else { "○" }, mode_label(mode)),
+                    mode_label(mode),
                     p,
                 )
                 .debug_selector(|| format!("capture-mode-{:?}-{}", mode, role.0))
@@ -959,11 +1001,14 @@ impl DebugWorkspace {
                 })),
             );
         }
+        modes = modes.child(trace_help(format!("capture-help-{}", role.0),
+            "Sampling uses SWO when possible and can fall back to the probe. Probe sampling adds debug-bus traffic. On-chip channels share the SWO stream. Choices persist per core and arm when paused. Continue to collect."));
         let mut body = div().flex().flex_col().gap(sp(8.))
             .child(section("CAPTURE MODE").child(modes)
-                .child(div().child(format!("Configuration: {} · {}", mode_label(channels.mode), self.capture_status(role, false))))
-                .child(div().text_color(p.text_dim).child("Sampling captures PC only, using SWO when available or the probe with a visible reason. On-chip trace uses the channels below. Changes apply while paused; Continue to collect."))
-                .child(div().text_color(p.text_faint).child("Capture choices are saved per core and arm automatically when the core is paused, including in new sessions.")));
+                .child(div().text_color(p.text_dim).child(self.capture_status(role, false))));
+        if channels.mode == CaptureMode::Off {
+            return body.into_any_element();
+        }
         let Some(inputs) = self.live.trace_ui.acquisition.inputs.get(role) else {
             return body.into_any_element();
         };
@@ -1062,21 +1107,18 @@ impl DebugWorkspace {
             );
         }
         counters = counters.child(choices)
-            .child(div().text_color(if cycle_pc_conflict(&channels) { p.danger } else { p.text_dim }).child(CYCLE_PC_CONFLICT))
-            .child(div().text_color(p.text_dim).child("On-chip counter events share the SWO stream with PC samples, exceptions and data watches."))
+            .when(cycle_pc_conflict(&channels), |card|
+                card.child(div().text_color(p.danger).child(CYCLE_PC_CONFLICT)))
             .child(button(SharedString::from(format!("capture-counter-events-{}", role.0)), "View counter events…", p)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.live.events.kind = Some(EventKind::Trace);
                     this.reveal_panel(PanelKind::Events, cx);
                 })));
-        body = body.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(sp(8.))
-                .child(dwt)
-                .child(counters),
-        );
+        if channels.mode == CaptureMode::OnChip {
+            body = body.child(div().flex().flex_wrap().gap(sp(8.)).child(dwt).child(counters));
+        } else if channels.mode == CaptureMode::Sampling {
+            body = body.child(section("ON-CHIP INTERVAL").child(field(1, "PC interval (core cycles)")));
+        }
         let mask = mask_value(&inputs[0].read(cx).value()).unwrap_or(channels.itm_ports);
         let itm_enabled = channels.itm_ports != 0;
         let target = role.clone();
@@ -1088,57 +1130,68 @@ impl DebugWorkspace {
                     itm_enabled,
                     p,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if !itm_enabled && mask == 0 {
+                        if let Some(inputs) = this.live.trace_ui.acquisition.inputs.get(&target) {
+                            inputs[0].update(cx, |input, cx| input.set_value("0x00000001", window, cx));
+                        }
+                    }
                     this.edit_capture(
                         target.clone(),
-                        |channels| channels.itm_ports = if itm_enabled { 0 } else { mask },
+                        |channels| channels.itm_ports = if itm_enabled { 0 } else { mask.max(1) },
                         cx,
                     )
                 })),
             )
             .child(support("ITM console"));
-        let mut ports = div().flex().flex_wrap().gap(sp(3.)).max_w(sp(400.));
-        for port in 0..32u32 {
-            let selected = mask & (1 << port) != 0;
-            let target = role.clone();
-            ports = ports.child(
-                checkbox(
-                    SharedString::from(format!("capture-itm-port-{port}-{}", role.0)),
-                    port.to_string(),
-                    selected,
-                    p,
-                )
-                .min_w(sp(44.))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let next = mask ^ (1 << port);
-                    if let Some(inputs) = this.live.trace_ui.acquisition.inputs.get(&target) {
-                        inputs[0].update(cx, |input, cx| {
-                            input.set_value(format!("0x{next:08x}"), window, cx)
-                        });
-                    }
-                    this.edit_capture(target.clone(), |channels| channels.itm_ports = next, cx);
-                })),
+        if itm_enabled && channels.mode == CaptureMode::OnChip {
+            let mut ports = div().flex().flex_wrap().gap(sp(3.)).max_w(sp(400.));
+            for port in 0..32u32 {
+                let selected = mask & (1 << port) != 0;
+                let target = role.clone();
+                ports = ports.child(
+                    checkbox(
+                        SharedString::from(format!("capture-itm-port-{port}-{}", role.0)),
+                        port.to_string(),
+                        selected,
+                        p,
+                    )
+                    .min_w(sp(44.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let next = mask ^ (1 << port);
+                        if let Some(inputs) = this.live.trace_ui.acquisition.inputs.get(&target) {
+                            inputs[0].update(cx, |input, cx| {
+                                // A zero draft disables ITM and hides the mask. Leave a
+                                // valid seed for Start in the console or automation.
+                                input.set_value(format!("0x{:08x}", next.max(1)), window, cx)
+                            });
+                        }
+                        this.edit_capture(target.clone(), |channels| channels.itm_ports = next, cx);
+                    })),
+                );
+            }
+            // A simulated core keeps running when a capture stops, so the engine
+            // cannot write the ITM off again there.
+            let simulated = self.live.setup.as_ref().is_some_and(|setup| setup.uses_simulator());
+            itm = itm.child(ports).child(field(0, "ITM port mask")).child(
+                div().text_color(p.text_dim).child(if simulated {
+                    "Capture takes ownership of selected ports. On a simulator ITM stays enabled after the capture stops."
+                } else {
+                    "Capture takes ownership of selected ports. Stopping leaves ITM disabled."
+                }),
             );
         }
-        // A simulated core keeps running when a capture stops, so the engine
-        // cannot write the ITM off again there.
-        let simulated = self.live.setup.as_ref().is_some_and(|setup| setup.uses_simulator());
-        itm = itm.child(ports).child(field(0, "ITM port mask")).child(
-            div().text_color(p.text_dim).child(if simulated {
-                "Capture takes ownership of selected ports. On a simulator ITM stays enabled after the capture stops."
-            } else {
-                "Capture takes ownership of selected ports. Stopping leaves ITM disabled."
-            }),
-        );
-        let probe_role = role.clone();
-        let probe = section("PROBE SAMPLING")
-            .child(support("PC sampling (probe)"))
-            .child(div().flex().flex_wrap().gap(sp(6.)).child(field(2, "Interval (ms)")).child(field(3, "Burst (ms)")))
-            .child(button(SharedString::from(format!("capture-probe-{}", role.0)), "Sample via probe", p)
-                .on_click(cx.listener(move |this, _, _, cx| this.select_capture_mode(probe_role.clone(), CaptureMode::Probe, cx))))
-            .child(div().text_color(p.text_dim).child("Uses debug-bus reads without SWO or a trace clock. This adds probe traffic. Choose 20–60000 ms between 1–5 ms bursts."));
-        body.child(div().flex().flex_wrap().gap(sp(8.)).child(itm).child(probe))
-            .into_any_element()
+        if matches!(channels.mode, CaptureMode::Sampling | CaptureMode::Probe) {
+            let probe = section("PROBE SAMPLING")
+                .child(support("PC sampling (probe)"))
+                .child(div().flex().flex_wrap().gap(sp(6.)).child(field(2, "Interval (ms)")).child(field(3, "Burst (ms)"))
+                    .child(trace_help(format!("probe-help-{}", role.0),
+                        "Reads the program counter over the debug bus without SWO. Use intervals of 20–60000 ms and bursts of 1–5 ms.")));
+            body = body.child(probe);
+        } else {
+            body = body.child(itm);
+        }
+        body.into_any_element()
     }
     fn refresh_capture_rows(&mut self, pc: bool) {
         let snapshot = &self.live.snapshot;
@@ -1181,14 +1234,13 @@ impl DebugWorkspace {
         let scroll = view.scroll.clone();
         let retained_health = view.health.clone();
         let palette = *p;
-        let name = if pc { "PC Sampling" } else { "ITM Console" };
         let prefix = if pc { "pc-capture" } else { "itm-capture" };
-        let mut controls = div().flex().flex_col().gap(sp(7.)).p(sp(8.)).flex_shrink_0()
-            .child(div().text_color(p.text_dim).child(if pc {
-                "Statistical PC samples from the probe or on-chip SWO. Pause to configure, then Continue to collect. Retained totals remain when capture stops; they are not an instruction trace."
-            } else {
-                "Firmware text over SWO. Pause to configure, then Continue to collect. Configure clocks and the 32 ITM ports in Hardware Trace."
-            }));
+        let help = if pc {
+            "Statistical PC samples come from the probe or on-chip SWO. Pause to configure, then continue to collect. Totals remain after capture stops."
+        } else {
+            "Firmware text arrives over SWO. A newline completes each line. Pause to select clocks and ports in Hardware Trace, then continue to collect."
+        };
+        let mut controls = div().flex().flex_col().gap(sp(7.)).p(sp(8.)).flex_shrink_0();
         if pc {
             let selected = self.live.trace_ui.acquisition.show_line_hits;
             controls = controls.child(self.scan_target_control("pc-scan-target", p, cx))
@@ -1379,10 +1431,11 @@ impl DebugWorkspace {
                 .items_center()
                 .gap(sp(8.))
                 .child(div().flex_1().text_color(p.text_faint).child(if pc {
-                    format!("{samples} retained samples · {count} functions/addresses")
+                    format!("{samples} samples · {count} locations")
                 } else {
-                    format!("{count} retained lines · complete lines appear after a newline")
+                    format!("{count} lines")
                 }))
+                .child(trace_help(format!("{prefix}-help"), help))
                 .child(
                     button(
                         SharedString::from(format!("{prefix}-clear")),
@@ -1495,7 +1548,7 @@ impl DebugWorkspace {
         .min_h_0();
         div().id(SharedString::from(format!("{prefix}-view"))).size_full().flex().flex_col().min_w_0().min_h_0().bg(p.well).text_size(sp(11.))
             .child(div().id(SharedString::from(format!("{prefix}-controls"))).max_h(sp(310.)).overflow_y_scroll().child(controls))
-            .when(count == 0, |body| body.child(div().p(sp(8.)).text_color(p.text_dim).child(format!("No {name} observations retained. Capture support and transport are checked by Toolkit for the selected core."))))
+            .when(count == 0, |body| body.child(div().p(sp(8.)).text_color(p.text_dim).child(if pc { "No samples yet." } else { "No ITM output yet." })))
             .child(list).into_any_element()
     }
 }
@@ -2257,6 +2310,102 @@ mod tests {
             assert_eq!(workspace.capture_draft(&role).mode, CaptureMode::OnChip);
         });
     }
+    struct TraceView(gpui::Entity<crate::DebugWorkspace>);
+    impl gpui::Render for TraceView {
+        fn render(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+            use gpui::{prelude::*, div, px};
+            let view = self.0.update(cx, |ws, cx| {
+                ws.hardware_trace_view(&va_gpui_kit::theme::current_palette(cx), window, cx)
+            });
+            div().w(px(980.)).h(px(900.)).flex().child(view)
+        }
+    }
+
+    #[gpui::test]
+    fn apply_clocks_from_off_arms_only_data_watches(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let entity = cx.new(|_| crate::DebugWorkspace::new());
+        let role: bkpt_debug_model::config::CoreRole = "application".into();
+        entity.update(cx, |ws, cx| {
+            ws.live.setup = Some(bkpt_debug_runtime::config::Setup::draft(std::env::temp_dir()));
+            ws.edit_capture(role.clone(), |draft| {
+                draft.mode = CaptureMode::Off;
+                draft.itm_ports = 1;
+                draft.pc_sample_cycles = 16384;
+            }, cx);
+            ws.apply_capture(role.clone(), cx);
+            ws.symbol_preferences.0.entry(ws.watch_workspace()).or_default().insert(role.clone(), vec![
+                serde_json::from_value(serde_json::json!({
+                    "image":"app", "name":"ticks", "elf":"firmware.elf", "scalar":null,
+                    "interval_ms":100, "event_interval_ms":50, "enabled":true, "graph":true, "source":"data_write"
+                })).unwrap()
+            ]);
+        });
+        let content = cx.new(|_| TraceView(entity.clone()));
+        let window = cx.add_window(move |w, cx| gpui_component::Root::new(content, w, cx));
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let apply = visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let clock = entity.read(cx).live.trace_ui.inputs[&role][0].clone();
+            clock.update(cx, |input, cx| input.set_value("oops", window, cx));
+            entity.update(cx, |ws, cx| {
+                ws.apply_trace_clocks(role.clone(), cx);
+                assert!(ws.live.snapshot.error.take().unwrap().contains("whole clock"));
+                let draft = ws.capture_draft(&role);
+                assert_eq!(draft.mode, CaptureMode::Off);
+                assert_eq!((draft.itm_ports, draft.pc_sample_cycles), (1, 16384));
+            });
+            clock.update(cx, |input, cx| input.set_value("64000000", window, cx));
+            window.debug_element_bounds("trace-apply-application").unwrap()
+        });
+        visual.simulate_click(apply.center(), Default::default());
+        visual.run_until_parked();
+        entity.update(cx, |ws, _| {
+            assert_eq!(ws.trace_settings(&role).cpu_hz, 64_000_000);
+            ws.live.snapshot.connection = Some(capture_connection("first", false, 1));
+            ws.live.snapshot.live_watches.insert(role.clone(), bkpt_debug_runtime::LiveWatches {
+                context: Some(ws.catalog_context(&role)), ..Default::default()
+            });
+            let Some(bkpt_debug_runtime::Command::ConfigureCapture { channels, settings, watches, .. }) =
+                ws.restore_capture_command(&role) else { panic!("Expected data watch capture") };
+            assert_eq!(settings.cpu_hz, 64_000_000);
+            assert_eq!(channels.mode, CaptureMode::OnChip);
+            assert!(!channels.on_chip_enabled());
+            assert_eq!(watches.len(), 1);
+            assert!(watches[0].source.hardware());
+        });
+    }
+
+    #[gpui::test]
+    fn console_restarts_after_clearing_the_last_itm_port(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let entity = cx.new(|_| crate::DebugWorkspace::new());
+        let role: bkpt_debug_model::config::CoreRole = "application".into();
+        entity.update(cx, |ws, cx| {
+            ws.live.setup = Some(bkpt_debug_runtime::config::Setup::draft(std::env::temp_dir()));
+            ws.configure_capture(role.clone(), true, true, cx);
+            ws.configure_capture(role.clone(), false, true, cx);
+        });
+        let content = cx.new(|_| TraceView(entity.clone()));
+        let window = cx.add_window(move |w, cx| gpui_component::Root::new(content, w, cx));
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let port = visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            window.debug_element_bounds("capture-itm-port-0-application").unwrap()
+        });
+        visual.simulate_click(port.center(), Default::default());
+        visual.run_until_parked();
+        entity.update(cx, |ws, cx| {
+            assert_eq!(ws.capture_draft(&role).itm_ports, 0);
+            ws.configure_capture(role.clone(), false, true, cx);
+            assert!(ws.live.snapshot.error.is_none(), "{:?}", ws.live.snapshot.error);
+            assert_eq!(ws.capture_draft(&role).itm_ports, 1);
+            assert_eq!(ws.capture_draft(&role).pc_sample_cycles, 16384);
+        });
+    }
+
     #[gpui::test]
     fn data_watches_alone_still_ask_for_on_chip_capture(cx: &mut gpui::TestAppContext) {
         let entity = cx.new(|_| crate::DebugWorkspace::new());
@@ -2333,6 +2482,31 @@ mod tests {
             assert_eq!(workspace.live.snapshot.live_watches[&role].rows.len(), 1);
         });
     }
+    #[gpui::test]
+    fn invalid_mode_exposes_fields_for_repair_without_saving(cx: &mut gpui::TestAppContext) {
+        let entity = cx.new(|_| crate::DebugWorkspace::new());
+        entity.update(cx, |workspace, cx| {
+            let role: bkpt_debug_model::config::CoreRole = "application".into();
+            workspace.edit_capture(role.clone(), |channels| {
+                channels.mode = CaptureMode::OnChip;
+                channels.pc_sample_cycles = 0;
+                channels.counters = vec![CounterName::Cyc];
+            }, cx);
+            workspace.apply_capture(role.clone(), cx);
+            workspace.select_capture_mode(role.clone(), CaptureMode::Sampling, cx);
+            workspace.select_capture_mode(role.clone(), CaptureMode::OnChip, cx);
+            assert!(workspace.live.snapshot.error.as_deref().unwrap().contains("share a timer"));
+            assert_eq!(workspace.capture_draft(&role).mode, CaptureMode::OnChip);
+            let key = workspace.watch_workspace();
+            assert_eq!(workspace.capture_preferences.0[&key][&role].mode, CaptureMode::Sampling);
+            workspace.toggle_pc_capture(role.clone(), false, cx);
+            let saved = &workspace.capture_preferences.0[&key][&role];
+            assert_eq!(saved.mode, CaptureMode::OnChip);
+            assert_eq!(saved.pc_sample_cycles, 0);
+            assert_eq!(saved.counters, vec![CounterName::Cyc]);
+        });
+    }
+
     #[gpui::test]
     fn rejected_toggle_keeps_saved_intent_and_itm_disable_preserves_pc(cx: &mut gpui::TestAppContext) {
         let entity = cx.new(|_| crate::DebugWorkspace::new());
