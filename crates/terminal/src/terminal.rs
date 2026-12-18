@@ -92,6 +92,48 @@ impl HeadlessTerminal {
     }
 }
 
+/// The host can expose its own tools to interactive local shells. Resolve on
+/// the PTY worker so checking the installation never blocks the UI thread.
+#[derive(Clone, Copy)]
+pub struct LocalTerminalPath(pub fn() -> Option<PathBuf>);
+
+impl gpui::Global for LocalTerminalPath {}
+
+impl LocalTerminalPath {
+    fn for_shell(cx: &App, remote: bool, headless: bool, task: bool) -> Option<Self> {
+        if remote || headless || task {
+            return None;
+        }
+        cx.try_global::<Self>().copied()
+    }
+
+    fn apply(self, env: &mut HashMap<String, String>, inherited: Option<&std::ffi::OsStr>) {
+        let Some(directory) = (self.0)().filter(|path| path.is_absolute()) else {
+            return;
+        };
+        let directory = util::paths::SanitizedPath::new(&directory).as_path();
+        let is_path = |key: &str| key == "PATH" || (cfg!(windows) && key.eq_ignore_ascii_case("PATH"));
+        let current = env.get("PATH")
+            .or_else(|| env.iter().find(|(key, _)| is_path(key)).map(|(_, path)| path))
+            .map(std::ffi::OsStr::new)
+            .or(inherited);
+        let existing = current.filter(|path| !path.is_empty())
+            .into_iter().flat_map(std::env::split_paths)
+            .filter(|path| path != directory);
+        let paths = std::iter::once(directory.to_path_buf()).chain(existing);
+        let Ok(path) = std::env::join_paths(paths) else {
+            log::warn!("Cannot represent the local tools directory in PATH");
+            return;
+        };
+        let Ok(path) = path.into_string() else {
+            log::warn!("Cannot update a non-Unicode terminal PATH");
+            return;
+        };
+        env.retain(|key, _| !is_path(key));
+        env.insert("PATH".into(), path);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Scroll {
     Delta(i32),
@@ -1107,6 +1149,7 @@ impl TerminalBuilder {
         // allocation / acquiring a controlling terminal fails with `ENOTTY`.
         // When set, run the command as a plain subprocess instead.
         let no_pty = HeadlessTerminal::is_enabled(cx);
+        let local_path = LocalTerminalPath::for_shell(cx, is_remote_terminal, no_pty, matches!(mode.0, TerminalModeKind::Task { .. }));
         #[cfg(not(windows))]
         let child_signal_mask = match current_child_signal_mask()
             .context("failed to capture terminal child signal mask")
@@ -1140,6 +1183,9 @@ impl TerminalBuilder {
             }
 
             insert_zed_terminal_env(&mut env, &version);
+            if let Some(local_path) = local_path {
+                local_path.apply(&mut env, std::env::var_os("PATH").as_deref());
+            }
 
             #[derive(Default)]
             struct ShellParams {
@@ -3747,6 +3793,38 @@ mod tests {
             terminal.write_output(marker.as_bytes(), cx);
         });
         assert!(startup_rx.try_recv().is_ok());
+    }
+
+    #[gpui::test]
+    fn local_terminal_path_only_applies_to_interactive_local_shells(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            assert!(LocalTerminalPath::for_shell(cx, false, false, false).is_none());
+            cx.set_global(LocalTerminalPath(|| Some(std::env::temp_dir())));
+            assert!(LocalTerminalPath::for_shell(cx, false, false, false).is_some());
+            assert!(LocalTerminalPath::for_shell(cx, true, false, false).is_none());
+            assert!(LocalTerminalPath::for_shell(cx, false, true, false).is_none());
+            assert!(LocalTerminalPath::for_shell(cx, false, false, true).is_none());
+        });
+    }
+
+    #[test]
+    fn local_terminal_path_preserves_shell_environment_and_is_idempotent() {
+        let tools = LocalTerminalPath(|| Some(std::env::temp_dir().join("Studio Tools")));
+        let key = if cfg!(windows) { "Path" } else { "PATH" };
+        let mut env = HashMap::from_iter([(key.into(), "custom".into()), ("OTHER".into(), "keep".into())]);
+        for _ in 0..2 {
+            tools.apply(&mut env, Some("inherited".as_ref()));
+            assert_eq!(env.len(), 2);
+            assert_eq!(env["OTHER"], "keep");
+            assert_eq!(std::env::split_paths(&env["PATH"]).collect::<Vec<_>>(),
+                [std::env::temp_dir().join("Studio Tools"), PathBuf::from("custom")]);
+        }
+        let mut env = HashMap::default();
+        LocalTerminalPath(|| None).apply(&mut env, Some("inherited".as_ref()));
+        assert!(env.is_empty());
+        tools.apply(&mut env, Some("inherited".as_ref()));
+        assert_eq!(std::env::split_paths(&env["PATH"]).collect::<Vec<_>>(),
+            [std::env::temp_dir().join("Studio Tools"), PathBuf::from("inherited")]);
     }
 
     #[test]

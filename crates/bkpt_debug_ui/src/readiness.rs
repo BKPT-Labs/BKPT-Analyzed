@@ -6,7 +6,7 @@
 //! left to session start on the runtime worker.
 use crate::{DebugEvent, DebugWorkspace, live_targets::TargetSection};
 use bkpt_debug_model::config::CoreRole;
-use bkpt_debug_runtime::config::Setup;
+use bkpt_debug_runtime::config::{Setup, ToolkitLocation};
 use bkpt_debug_runtime::Snapshot;
 use gpui::{prelude::*, *};
 use va_gpui_kit::theme::{sp, Palette};
@@ -57,26 +57,28 @@ pub(crate) fn inspect_files(setup: &Setup) -> std::collections::BTreeMap<std::pa
 }
 
 impl DebugWorkspace {
-    /// BKPT Tools and Simulators say whether the Toolkit was found, from
-    /// the same background check as the readiness list.
-    pub(crate) fn sync_toolkit_status(&mut self, cx: &mut Context<Self>) {
-        let status = self.live.file_readiness.engine.clone();
+    fn sync_toolkit_status(
+        &mut self,
+        toolkit: Result<ToolkitLocation, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = toolkit.as_ref().map(|location| location.path.clone()).map_err(Clone::clone);
+        self.live.file_readiness.engine = Some(engine.clone());
         if let Some(view) = &self.app_settings {
-            view.update(cx, |view, cx| {
-                if view.toolkit != status {
-                    view.toolkit = status.clone();
-                    cx.notify();
-                }
-            });
+            view.update(cx, |view, cx| view.set_toolkit(toolkit, cx));
         }
         if let Some(view) = &self.simulators_view {
-            view.update(cx, |view, cx| view.set_toolkit(status, cx));
+            view.update(cx, |view, cx| view.set_toolkit(Some(engine), cx));
         }
     }
+
     pub(crate) fn refresh_readiness(&mut self, cx: &mut Context<Self>) {
         let setup = self.next_launch_setup().ok();
         self.live.preview_launch = self.live.next_launch.as_ref().and(setup.clone());
         self.sync_build_preview(cx);
+        let setup = setup.or_else(|| self.live.setup.clone());
+        let settings = self.app_settings.as_ref().map(|view| &view.read(cx).saved);
+        let selected = settings.and_then(|settings| settings.toolkit_path.clone());
         let files = &mut self.live.file_readiness;
         files.generation += 1;
         files.task.take();
@@ -84,29 +86,40 @@ impl DebugWorkspace {
         files.tools = None;
         files.engine = None;
         files.images.clear();
-        let Some(setup) = setup.or_else(|| self.live.setup.clone()) else {
-            files.pending = false;
-            self.sync_toolkit_status(cx);
+        files.pending = setup.is_some();
+        if setup.is_none() && self.app_settings.is_none() {
             return;
-        };
-        files.pending = true;
+        }
         let generation = files.generation;
         files.task = Some(cx.spawn(async move |this, cx| {
-            let (found, tools, engine, images) = cx.background_spawn(async move {
-                (inspect_files(&setup), setup.tools(), setup.engine(), bkpt_debug_runtime::config::discover_images(&setup.root))
+            // Publish tool discovery before scanning the project for firmware.
+            // Even an empty window or an invalid debug setup can check the installation.
+            let (setup, toolkit) = cx.background_spawn(async move {
+                let toolkit = match &setup {
+                    Some(setup) => setup.toolkit_location(),
+                    None => ToolkitLocation::without_project(selected.as_deref()),
+                };
+                (setup, toolkit)
+            }).await;
+            let Ok(true) = this.update(cx, |this, cx| {
+                if this.live.file_readiness.generation != generation { return false; }
+                this.sync_toolkit_status(toolkit, cx);
+                cx.notify();
+                true
+            }) else { return };
+            let Some(setup) = setup else { return };
+            let (found, tools, images) = cx.background_spawn(async move {
+                (inspect_files(&setup), setup.tools(), bkpt_debug_runtime::config::discover_images(&setup.root))
             }).await;
             if let Err(error) = this.update(cx, |this, cx| {
                 if this.live.file_readiness.generation != generation { return; }
                 this.live.file_readiness.found = found;
                 this.live.file_readiness.tools = Some(tools);
-                this.live.file_readiness.engine = Some(engine);
                 this.live.file_readiness.images = images;
                 this.live.file_readiness.pending = false;
-                this.sync_toolkit_status(cx);
                 cx.notify();
             }) { log::debug!("Readiness owner closed: {error}"); }
         }));
-        self.sync_toolkit_status(cx);
     }
 }
 

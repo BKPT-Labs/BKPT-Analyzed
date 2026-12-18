@@ -234,51 +234,84 @@ impl Setup {
         self.local.cores.get(role)?.svd.as_deref().map(|p| self.path(p))
     }
     pub fn engine(&self) -> Result<PathBuf, String> {
-        if !self.root.is_absolute() {
+        self.toolkit_location().map(|location| location.path)
+    }
+
+    pub fn toolkit_location(&self) -> Result<ToolkitLocation, String> {
+        ToolkitLocation::resolve(Some(&self.root), self.app_toolkit.as_deref(), &self.local.hardware.engine)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolkitLocation {
+    pub path: PathBuf,
+    pub bundled: bool,
+}
+
+impl ToolkitLocation {
+    pub fn without_project(override_path: Option<&Path>) -> Result<Self, String> {
+        Self::resolve(None, override_path, "")
+    }
+
+    fn resolve(root: Option<&Path>, selected: Option<&Path>, explicit: &str) -> Result<Self, String> {
+        if root.is_some_and(|root| !root.is_absolute()) {
             return Err("Debug workspace needs an absolute project directory".into());
         }
-        if let Some(path) = &self.app_toolkit {
-            return executable(path.to_str().ok_or("Toolkit path is not valid text")?, &self.root)
+        let resolve = |value: &str| {
+            if root.is_none() && !Path::new(value).is_absolute() {
+                return Err("Choose an absolute Toolkit path when no project is open".to_string());
+            }
+            executable(value, root.unwrap_or_else(|| Path::new("")))
+        };
+        let external = |path| Self { path, bundled: false };
+        if let Some(path) = selected {
+            return resolve(path.to_str().ok_or("Toolkit path is not valid text")?)
+                .map(external)
                 .map_err(|_| format!("Cannot use Toolkit at {}. Review the override in Setup > Tools > BKPT Tools.", path.display()));
         }
-        let explicit = &self.local.hardware.engine;
         if !explicit.is_empty() {
-            return executable(explicit, &self.root).map_err(|error| format!("{error} (project Toolkit override). Update the project debug configuration or select a BKPT override in Setup > Tools > BKPT Tools."));
+            return resolve(explicit).map(external).map_err(|error| format!("{error} (project Toolkit override). Update the project debug configuration or select a BKPT override in Setup > Tools > BKPT Tools."));
         }
         if let Ok(value) = std::env::var("BKPT_TOOLKIT") {
-            return executable(&value, &self.root).map_err(|error| format!("{error} (BKPT_TOOLKIT). Update the environment or select a BKPT override in Setup > Tools > BKPT Tools."));
+            return resolve(&value).map(external).map_err(|error| format!("{error} (BKPT_TOOLKIT). Update the environment or select a BKPT override in Setup > Tools > BKPT Tools."));
         }
         if let Ok(app) = std::env::current_exe() {
-            if let Some(toolkit) = bundled_toolkit(&app)? {
-                return Ok(toolkit);
+            if let Some(location) = Self::in_installation(&app)? {
+                return Ok(location);
             }
         }
         // Automatic discovery must not execute a same-named file in the source project.
         if let Some(path) = std::env::var_os("PATH") {
             for directory in std::env::split_paths(&path).filter(|path| path.is_absolute()) {
-                if let Ok(toolkit) = executable(&directory.join("bkpt").to_string_lossy(), &self.root) {
-                    return Ok(toolkit);
+                if let Ok(toolkit) = resolve(&directory.join("bkpt").to_string_lossy()) {
+                    return Ok(external(toolkit));
                 }
             }
         }
         Err("BKPT Toolkit was not found. Install the Toolkit component, or select a separate installation under Setup > Tools > BKPT Tools > Override Toolkit paths.".into())
     }
-}
 
-pub fn bundled_toolkit(app: &Path) -> Result<Option<PathBuf>, String> {
-    if let Some(parent) = app.parent() {
-        for directory in [
-            parent.join("resources/bins"),
-            parent.join("../Resources/bins"),
-            parent.to_owned(),
+    pub fn in_installation(app: &Path) -> Result<Option<Self>, String> {
+        let Some(parent) = app.parent() else { return Ok(None) };
+        // An adjacent executable is a legacy fallback. Its directory may also
+        // contain unrelated programs and must not take precedence in shells.
+        for (directory, bundled) in [
+            (parent.join("resources/bins"), true),
+            (parent.join("../Resources/bins"), true),
+            (parent.to_owned(), false),
         ] {
             let candidate = directory.join(format!("bkpt{}", std::env::consts::EXE_SUFFIX));
             if candidate.is_file() {
-                return std::fs::canonicalize(candidate).map(Some).map_err(|error| error.to_string());
+                let path = std::fs::canonicalize(candidate).map_err(|error| error.to_string())?;
+                return Ok(Some(Self { path, bundled }));
             }
         }
+        Ok(None)
     }
-    Ok(None)
+}
+
+pub fn bundled_toolkit(app: &Path) -> Result<Option<PathBuf>, String> {
+    Ok(ToolkitLocation::in_installation(app)?.map(|location| location.path))
 }
 
 pub fn validate_bindings(config: &SessionConfig, local: &LocalBindings) -> Result<(), String> {
@@ -448,6 +481,12 @@ mod bundled_tests {
             let toolkit = tools.join(format!("bkpt{}", std::env::consts::EXE_SUFFIX));
             std::fs::write(&toolkit, b"bundle fixture; never executed").unwrap();
             assert_eq!(bundled_toolkit(&application).unwrap(), Some(toolkit.canonicalize().unwrap()));
+            let location = ToolkitLocation::in_installation(&application).unwrap().unwrap();
+            assert_eq!(location.bundled, layout != "adjacent");
+            let selected = ToolkitLocation::without_project(Some(&toolkit)).unwrap();
+            assert_eq!(selected.path, location.path);
+            assert!(!selected.bundled);
+            assert!(ToolkitLocation::without_project(Some(Path::new("relative/bkpt"))).is_err());
             if tools != application.parent().unwrap() {
                 let old = application.with_file_name(format!("bkpt{}", std::env::consts::EXE_SUFFIX));
                 std::fs::write(old, b"older adjacent Toolkit").unwrap();

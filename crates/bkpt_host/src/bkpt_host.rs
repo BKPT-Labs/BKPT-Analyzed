@@ -1766,6 +1766,17 @@ fn notify_graph_composers(project: EntityId, cx: &mut App) {
 }
 
 pub fn init(cx: &mut App) {
+    // Project overrides can point anywhere. Only the application's own
+    // installation belongs on the search path of every local terminal.
+    cx.set_global(terminal::LocalTerminalPath(|| {
+        let app = std::env::current_exe().log_err()?;
+        bkpt_debug_runtime::config::ToolkitLocation::in_installation(&app)
+            .map_err(anyhow::Error::msg)
+            .log_err()?
+            .filter(|location| location.bundled)?
+            .path.parent()
+            .map(std::path::Path::to_owned)
+    }));
     cx.set_global(agent_ui::graph_context::GraphContextProvider {
         selection: system_graph::chat_panel::composer_selection,
         resolve: system_graph::chat_panel::composer_context,

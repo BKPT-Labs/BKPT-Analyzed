@@ -16,6 +16,7 @@
 !/crates/call/
 !/crates/collab_ui/
 !/crates/title_bar/
+!/crates/terminal/
 !/crates/settings_ui/
 !/script/
 /script/*

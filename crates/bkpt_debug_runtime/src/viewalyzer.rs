@@ -6,6 +6,22 @@ use std::{
     time::Duration,
 };
 
+/// Recheck an already reviewed override without executing it during discovery.
+pub fn available(path: &Path) -> bool {
+    path.is_absolute() && path.metadata().is_ok_and(|file| executable(&file))
+}
+
+fn executable(file: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    file.is_file()
+}
+
 /// Read the independent installer's registration. Never search a project's PATH.
 #[cfg(windows)]
 pub fn installed_cli() -> Option<PathBuf> {
@@ -35,8 +51,6 @@ pub fn installed_cli() -> Option<PathBuf> {
 // Resolve it once so an update cannot switch versions during a capture.
 #[cfg(unix)]
 fn unix_registration(data: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-
     if !data.is_absolute() {
         return None;
     }
@@ -51,7 +65,7 @@ fn unix_registration(data: &Path) -> Option<PathBuf> {
     }
     for name in ["viewalyzer", "viewalyzer-cli"] {
         let file = directory.join(name).symlink_metadata().ok()?;
-        if !file.is_file() || file.permissions().mode() & 0o111 == 0 {
+        if !executable(&file) {
             return None;
         }
     }
@@ -141,8 +155,10 @@ mod tests {
         assert_eq!(unix_registration(data), None);
         let gui = release.join("viewalyzer");
         std::fs::write(&gui, []).unwrap();
+        assert!(!available(&gui));
         assert_eq!(unix_registration(data), None);
         std::fs::set_permissions(&gui, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(available(&gui));
         assert_eq!(unix_registration(data), Some(cli));
         assert_eq!(unix_registration(Path::new(".")), None);
 

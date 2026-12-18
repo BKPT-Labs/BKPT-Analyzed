@@ -4,13 +4,13 @@ use crate::{
     DebugWorkspace,
     workspace::{ToolSection, button, checkbox},
 };
-use bkpt_debug_runtime::app_settings::AppSettings;
+use bkpt_debug_runtime::{app_settings::AppSettings, config::ToolkitLocation};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, WindowExt,
     input::{Input, InputState},
 };
-use std::{collections::BTreeSet, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}};
 use util::ResultExt;
 use va_gpui_kit::theme::{current_palette, sp};
 
@@ -18,26 +18,58 @@ use va_gpui_kit::theme::{current_palette, sp};
 #[derive(Default)]
 pub struct ViewAlyzerTools {
     enabled: bool,
-    configured: bool,
+    ide_override: Option<PathBuf>,
     installed: Option<PathBuf>,
-    projects: BTreeSet<PathBuf>,
+    projects: BTreeMap<PathBuf, PathBuf>,
+    checked: BTreeMap<PathBuf, bool>,
     saving: bool,
 }
 impl Global for ViewAlyzerTools {}
 impl ViewAlyzerTools {
-    pub fn configured(cx: &App) -> bool { cx.try_global::<Self>().is_some_and(|v| v.configured) }
+    pub fn configured(cx: &App) -> bool { Self::configured_for(None, cx) }
+
     pub fn configured_for(root: Option<&Path>, cx: &App) -> bool {
-        cx.try_global::<Self>().is_some_and(|tools| tools.configured || root.is_some_and(|root| tools.projects.contains(&AppSettings::project_key(root))))
+        cx.try_global::<Self>().is_some_and(|tools| {
+            tools.location(root.map(AppSettings::project_key).as_deref()).is_some_and(|(_, available)| available)
+        })
     }
+
+    fn selected(&self, root: Option<&Path>) -> Option<&PathBuf> {
+        root.and_then(|root| self.projects.get(root)).or(self.ide_override.as_ref())
+    }
+
+    fn location(&self, root: Option<&Path>) -> Option<(&Path, bool)> {
+        if let Some(path) = self.selected(root) {
+            return self.checked.get(path).map(|available| (path.as_path(), *available));
+        }
+        self.installed.as_deref().map(|path| (path, true))
+    }
+
     fn update_paths(&mut self, settings: &AppSettings, root: Option<&Path>) {
-        self.configured = settings.viewalyzer_path.is_some() || self.installed.is_some();
+        self.ide_override = settings.viewalyzer_path.clone();
         if let Some(root) = root {
             self.projects.remove(root);
-            if settings.project_tools.get(root).is_some_and(|tools| tools.paths.contains_key("viewalyzerPath")) {
-                self.projects.insert(root.to_owned());
+            if let Some(path) = settings.project_tools.get(root).and_then(|tools| tools.paths.get("viewalyzerPath")) {
+                self.projects.insert(root.to_owned(), path.clone());
             }
         }
+        self.checked.retain(|path, _| self.ide_override.as_ref() == Some(path) || self.projects.values().any(|p| p == path));
     }
+
+    // Check and save already ran the version probe. Publish its result for
+    // the scope that was saved, even if this window uses a different override.
+    fn accept_saved_path(&mut self, settings: &AppSettings, root: Option<&Path>, project: bool) {
+        self.update_paths(settings, root);
+        let saved = if project {
+            root.and_then(|root| self.projects.get(root))
+        } else {
+            self.ide_override.as_ref()
+        };
+        if let Some(path) = saved {
+            self.checked.insert(path.clone(), true);
+        }
+    }
+
     pub fn enabled(cx: &App) -> bool { cx.try_global::<Self>().is_some_and(|v| v.enabled) }
 }
 
@@ -67,9 +99,12 @@ pub(crate) struct SettingsView {
     saving: bool,
     error: Option<String>,
     pub pending: bool,
-    /// Where the Toolkit was found, or why not, from the workspace's readiness
-    /// check; `None` while it runs or without a project.
-    pub(crate) toolkit: Option<Result<PathBuf, String>>,
+    /// Keep the last result visible while the next check is in flight.
+    toolkit: Option<Result<ToolkitLocation, String>>,
+    viewalyzer_check: Option<Task<()>>,
+    awaiting_toolkit: bool,
+    rechecking: bool,
+    confirmation: Option<Task<()>>,
 }
 pub(crate) struct SettingsSaved;
 impl EventEmitter<SettingsSaved> for SettingsView {}
@@ -109,7 +144,58 @@ impl SettingsView {
             error,
             pending: false,
             toolkit: None,
+            viewalyzer_check: None,
+            awaiting_toolkit: false,
+            rechecking: false,
+            confirmation: None,
         }
+    }
+
+    // A slow optional installation must never hold up Start, Attach or Flash.
+    // Replacing the task cancels a previous lookup for this view.
+    fn check_viewalyzer(&mut self, cx: &mut Context<Self>) {
+        let selected = cx.global::<ViewAlyzerTools>().selected(self.root.as_deref()).cloned();
+        self.viewalyzer_check = Some(cx.spawn(async move |this, cx| {
+            let (installed, checked) = cx.background_spawn(async move {
+                let installed = bkpt_debug_runtime::viewalyzer::installed_cli();
+                let checked = selected.map(|path| {
+                    let available = bkpt_debug_runtime::viewalyzer::available(&path);
+                    (path, available)
+                });
+                (installed, checked)
+            }).await;
+            this.update(cx, |this, cx| {
+                let tools = cx.global_mut::<ViewAlyzerTools>();
+                tools.installed = installed;
+                if let Some((path, available)) = checked {
+                    if tools.selected(this.root.as_deref()) == Some(&path) {
+                        tools.checked.insert(path, available);
+                    }
+                }
+                this.viewalyzer_check = None;
+                this.finish_check(cx);
+            }).log_err();
+        }));
+    }
+
+    pub(crate) fn set_toolkit(&mut self, toolkit: Result<ToolkitLocation, String>, cx: &mut Context<Self>) {
+        self.toolkit = Some(toolkit);
+        self.awaiting_toolkit = false;
+        self.finish_check(cx);
+    }
+
+    fn finish_check(&mut self, cx: &mut Context<Self>) {
+        if self.rechecking && !self.awaiting_toolkit && self.viewalyzer_check.is_none() {
+            self.rechecking = false;
+            self.confirmation = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                this.update(cx, |this, cx| {
+                    this.confirmation = None;
+                    cx.notify();
+                }).log_err();
+            }));
+        }
+        cx.notify();
     }
     fn defaults(saved: &AppSettings) -> std::collections::BTreeMap<&'static str, Option<PathBuf>> {
         [
@@ -386,9 +472,10 @@ impl SettingsView {
                 this.saving = false;
                 match result {
                     Ok((settings, version)) => {
-                        cx.default_global::<ViewAlyzerTools>().update_paths(&settings, this.root.as_deref());
+                        cx.default_global::<ViewAlyzerTools>().accept_saved_path(&settings, this.root.as_deref(), project);
                         this.refresh_paths(settings, &["viewalyzerPath"], window, cx);
                         this.viewalyzer_version = version;
+                        this.check_viewalyzer(cx);
                     }
                     Err(error) => this.error = Some(error),
                 }
@@ -521,23 +608,52 @@ impl Render for SettingsView {
             .children(tool_fields))
             .when(bkpt, |body| body
             .child(div().font_weight(FontWeight::SEMIBOLD).child("BKPT Tools"))
-            .child(div().text_color(p.text_dim).child("The bundled Toolkit, probe helpers and debug servers are discovered automatically. No paths are needed for a complete app installation."))
-            .child(div().flex().flex_wrap().items_center().gap(sp(8.))
-                .when_some(self.toolkit.clone(), |row, toolkit| row.child(match toolkit {
-                    Ok(path) => {
-                        let full = path.display().to_string();
-                        div().id("toolkit-found").min_w_0().truncate().text_color(p.ok).child(format!("Toolkit found: {full}"))
+            .child(div().text_color(p.text_dim).child("Studio checks for Toolkit, probe helpers, debug servers and ViewAlyzer automatically."))
+            .child({
+                let status = div().id("toolkit-found").debug_selector(|| "toolkit-found".into()).min_w_0();
+                match &self.toolkit {
+                    Some(Ok(location)) => {
+                        let full = location.path.display().to_string();
+                        let label = if location.bundled {
+                            "Toolkit found — Bundled with Analyzed".to_string()
+                        } else {
+                            format!("Toolkit found: {full}")
+                        };
+                        status.truncate().text_color(p.ok).child(label)
                             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx))
                     }
-                    Err(error) => div().id("toolkit-found").min_w_0().text_color(p.warn).child(error),
-                }))
-                .child(button("toolkit-check", "Check again", &p).on_click(cx.listener(|this, _, _, cx| {
-                    if !this.saving {
-                        this.toolkit = None;
+                    Some(Err(error)) => status.text_color(p.warn).child(error.clone()),
+                    None => status.text_color(p.text_dim).child("Checking Toolkit…"),
+                }
+            })
+            .child({
+                let status = div().id("viewalyzer-status").debug_selector(|| "viewalyzer-status".into()).min_w_0();
+                let location = cx.try_global::<ViewAlyzerTools>().and_then(|tools| tools.location(self.root.as_deref()));
+                match location {
+                    Some((path, available)) => {
+                        let full = path.display().to_string();
+                        let label = if available { "ViewAlyzer found" } else { "ViewAlyzer unavailable at selected path" };
+                        status.text_color(if available { p.ok } else { p.warn })
+                            .child(format!("{label}: {full}"))
+                            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx))
+                    }
+                    None if self.viewalyzer_check.is_some() => status.text_color(p.text_dim).child("Checking ViewAlyzer…"),
+                    None => status.text_color(p.text_dim).child("ViewAlyzer not found. Install it or choose an executable in Debug & analysis."),
+                }
+            })
+            .child(div().flex().flex_wrap().items_center().gap(sp(8.))
+                .child(button("toolkit-check", if self.rechecking { "Checking…" } else { "Check again" }, &p).on_click(cx.listener(|this, _, _, cx| {
+                    if !this.saving && !this.rechecking {
+                        this.confirmation = None;
+                        this.rechecking = true;
+                        this.awaiting_toolkit = true;
+                        this.check_viewalyzer(cx);
                         cx.emit(CheckTools);
                         cx.notify();
                     }
-                }))))
+                })))
+                .when(self.confirmation.is_some(), |row| row.child(div().id("tools-checked")
+                    .debug_selector(|| "tools-checked".into()).text_color(p.text_dim).child("Check complete"))))
             .child(button("toolkit-overrides", if self.show_overrides { "▾ Override Toolkit paths" } else { "▸ Override Toolkit paths" }, &p)
                 .on_click(cx.listener(|this, _, _, cx| { this.show_overrides = !this.show_overrides; cx.notify(); })))
             .when(self.show_overrides, |body| body.child(
@@ -630,7 +746,6 @@ impl DebugWorkspace {
         if !cx.has_global::<ViewAlyzerTools>() {
             cx.set_global(ViewAlyzerTools {
                 enabled: view.saved.viewalyzer_enabled,
-                installed: bkpt_debug_runtime::viewalyzer::installed_cli(),
                 ..Default::default()
             });
         }
@@ -642,7 +757,10 @@ impl DebugWorkspace {
             view.project_fields.extend(overrides.paths.keys().cloned());
         }
         view.show_overrides |= view.saved.toolkit_path.is_some() || view.saved.tools.native_directory.is_some();
-        let settings = cx.new(|_| view);
+        let settings = cx.new(|cx| {
+            view.check_viewalyzer(cx);
+            view
+        });
         if !cx.has_global::<ViewMenuPreferences>() {
             cx.set_global(ViewMenuPreferences {
                 collapsed: settings.read(cx).saved.collapsed_view_sections.clone(),
@@ -666,6 +784,7 @@ impl DebugWorkspace {
         cx.subscribe(&settings, |this, _, _: &SettingsSaved, cx| {
             this.apply_app_settings(cx);
             if this.live.setup.is_none() {
+                this.refresh_readiness(cx);
                 cx.emit(crate::DebugEvent::ReloadSetup);
             }
             cx.notify();
@@ -677,6 +796,7 @@ impl DebugWorkspace {
         })
         .detach();
         self.app_settings = Some(settings);
+        self.refresh_readiness(cx);
     }
     pub(crate) fn section_collapsed(section: &str, cx: &App) -> bool {
         cx.try_global::<ViewMenuPreferences>().is_some_and(|prefs| prefs.collapsed.contains(section))
@@ -924,6 +1044,133 @@ mod tests {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             self.0.update(cx, |workspace, cx| workspace.target_workflow(&current_palette(cx), cx))
         }
+    }
+
+    #[gpui::test]
+    fn check_again_reports_discovery_without_a_project_or_tab_switch(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let temp = tempfile::tempdir().unwrap();
+        let settings = temp.path().join("settings.json");
+        let path = temp.path().join(format!("test-tool{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&path, b"fixture").unwrap();
+        let loaded = AppSettings {
+            toolkit_path: Some(path.clone()),
+            viewalyzer_path: Some(path.clone()),
+            ..Default::default()
+        };
+        let workspace = cx.new(|cx| {
+            let mut workspace = DebugWorkspace::new();
+            workspace.configure_project_settings(settings, None, Ok(loaded), cx);
+            workspace
+        });
+        let workflow = cx.new(|cx| {
+            cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+            WorkflowView(workspace.clone())
+        });
+        let window = cx.add_window(move |window, cx| gpui_component::Root::new(workflow, window, cx));
+        workspace.update(cx, |workspace, cx| workspace.open_tool_section(super::ToolSection::Bkpt, cx));
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let view = workspace.read(cx).app_settings.as_ref().unwrap().read(cx);
+            let toolkit = view.toolkit.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(toolkit.path, path.canonicalize().unwrap());
+            assert!(!toolkit.bundled);
+            let (checked, _) = cx.global::<super::ViewAlyzerTools>().location(None).unwrap();
+            assert_eq!(checked, path);
+            assert!(view.confirmation.is_none());
+        });
+        for present in [true, false, true] {
+            if present {
+                std::fs::write(&path, b"fixture").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let control = visual.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                window.debug_element_bounds("toolkit-check").unwrap()
+            });
+            visual.simulate_click(control.center(), Default::default());
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let view = workspace.read(cx).app_settings.as_ref().unwrap().read(cx);
+                assert_eq!(view.toolkit.as_ref().map(Result::is_ok), Some(present));
+                assert_eq!(super::ViewAlyzerTools::configured(cx), present);
+                assert_eq!(cx.global::<super::ViewAlyzerTools>().location(None), Some((path.as_path(), present)));
+                assert!(window.debug_element_bounds("toolkit-found").is_some());
+                assert!(window.debug_element_bounds("viewalyzer-status").is_some());
+                assert!(window.debug_element_bounds("tools-checked").is_some());
+            });
+        }
+        visual.executor().advance_clock(std::time::Duration::from_secs(4));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.debug_element_bounds("tools-checked").is_none());
+            assert!(window.debug_element_bounds("toolkit-found").is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn project_override_stays_authoritative_when_missing_and_other_windows_change_defaults(cx: &mut TestAppContext) {
+        use super::ViewAlyzerTools;
+        let temp = tempfile::tempdir().unwrap();
+        let root = AppSettings::project_key(temp.path());
+        let selected = root.join("selected");
+        let installed = root.join("installed");
+        let default = root.join("default");
+        let mut settings = AppSettings::default();
+        settings.project_tools.entry(root.clone()).or_default().paths.insert("viewalyzerPath".into(), selected.clone());
+        cx.update(|cx| {
+            let mut tools = ViewAlyzerTools { installed: Some(installed.clone()), ..Default::default() };
+            tools.update_paths(&settings, Some(&root));
+            assert_eq!(tools.location(Some(&root)), None);
+            tools.checked.insert(selected.clone(), false);
+            cx.set_global(tools);
+            assert!(!ViewAlyzerTools::configured_for(Some(&root), cx));
+            assert!(ViewAlyzerTools::configured(cx));
+            let tools = cx.global_mut::<ViewAlyzerTools>();
+            assert_eq!(tools.location(None), Some((installed.as_path(), true)));
+            settings.viewalyzer_path = Some(default.clone());
+            tools.accept_saved_path(&settings, Some(&root), false);
+            let second = AppSettings::project_key(&temp.path().join("another project"));
+            assert_eq!(tools.location(Some(&second)), Some((default.as_path(), true)));
+            assert_eq!(tools.location(Some(&root)), Some((selected.as_path(), false)));
+            tools.accept_saved_path(&settings, Some(&root), true);
+            assert!(ViewAlyzerTools::configured_for(Some(&root), cx));
+            assert!(ViewAlyzerTools::configured_for(Some(&second), cx));
+        });
+    }
+
+    #[gpui::test]
+    fn setup_can_settle_while_optional_viewalyzer_lookup_is_pending(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let setup = bkpt_debug_runtime::config::Setup::draft(temp.path().to_owned());
+        let workspace = cx.new(|cx| {
+            let mut workspace = DebugWorkspace::new();
+            // Preload the setup without starting the separate debug-session thread.
+            workspace.live.setup = Some(setup);
+            workspace.configure_project_settings(temp.path().join("settings.json"), Some(temp.path().into()), Ok(AppSettings::default()), cx);
+            workspace.app_settings.as_ref().unwrap().update(cx, |view, cx| {
+                view.viewalyzer_check = Some(cx.spawn(async |_, _| std::future::pending().await));
+            });
+            workspace
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            let settings = workspace.app_settings.as_ref().unwrap().read(cx);
+            assert!(settings.viewalyzer_check.is_some());
+            assert!(settings.toolkit.is_some());
+            assert!(workspace.live.file_readiness.tools.is_some());
+            assert!(!workspace.live.file_readiness.pending);
+        });
     }
 
     #[gpui::test]
