@@ -19,6 +19,16 @@ pub trait ThemeSettingsProvider: Send + Sync + 'static {
     /// Returns the buffer font size in pixels.
     fn buffer_font_size(&self, cx: &App) -> Pixels;
 
+    /// Font sizes used to compute rems before the window applies its scale.
+    fn unzoomed_ui_font_size(&self, cx: &App) -> Pixels {
+        self.ui_font_size(cx)
+    }
+
+    /// Buffer font size used to compute rems before the window applies its scale.
+    fn unzoomed_buffer_font_size(&self, cx: &App) -> Pixels {
+        self.buffer_font_size(cx)
+    }
+
     /// Returns the current UI density setting.
     fn ui_density(&self, cx: &App) -> UiDensity;
 }

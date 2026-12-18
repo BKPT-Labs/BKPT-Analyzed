@@ -139,8 +139,9 @@ impl TextSize {
             Self::Default => rems_from_px(14_f32),
             Self::Small => rems_from_px(12_f32),
             Self::XSmall => rems_from_px(10_f32),
-            Self::Ui => rems_from_px(settings.ui_font_size(cx)),
-            Self::Editor => rems_from_px(settings.buffer_font_size(cx)),
+            // The window already applies workbench zoom to its rem size.
+            Self::Ui => rems_from_px(settings.unzoomed_ui_font_size(cx)),
+            Self::Editor => rems_from_px(settings.unzoomed_buffer_font_size(cx)),
         }
     }
 

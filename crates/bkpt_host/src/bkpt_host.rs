@@ -61,6 +61,12 @@ actions!(
     [
         /// Opens the existing Studio Targets view.
         OpenSetup,
+        /// Enlarge Studio's workbench without changing saved font sizes.
+        ZoomIn,
+        /// Shrink Studio's workbench without changing saved font sizes.
+        ZoomOut,
+        /// Restore the workbench scale, preserving independent font adjustments.
+        ResetZoom,
         /// Opens the BKPT tiling debugger workspace.
         OpenDebugger,
         /// Starts the configured session, or continues the selected core.
@@ -1783,6 +1789,9 @@ pub fn init(cx: &mut App) {
     });
     gpui_component::init(cx);
     theme_bridge::init(cx);
+    cx.on_action(|_: &ZoomIn, cx| theme_settings::WorkbenchZoom::step(cx, 1));
+    cx.on_action(|_: &ZoomOut, cx| theme_settings::WorkbenchZoom::step(cx, -1));
+    cx.on_action(|_: &ResetZoom, cx| theme_settings::WorkbenchZoom::step(cx, 0));
     code_impact::init(cx);
     cx.set_global(Hosts::default());
     cx.observe_new(
@@ -2138,6 +2147,10 @@ impl BkptHost {
                         None => {}
                     }
                 });
+            }),
+            cx.observe_global::<theme_settings::WorkbenchZoom>(|this, cx| {
+                this.debugger.update(cx, |_, cx| cx.notify());
+                cx.notify();
             }),
             theme_settings::observe_buffer_font_size_adjustment(cx, |this, cx| {
                 this.debugger.update(cx, |_, cx| cx.notify());

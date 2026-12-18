@@ -13,7 +13,10 @@ pub fn init(cx: &mut App) {
 
 pub(super) fn sync_scale(window: &mut Window, cx: &mut App) {
     let settings = ThemeSettings::get_global(cx);
-    let scale = zoom_scale(settings.ui_font_size(cx).into(), settings.buffer_font_size(cx).into(),
+    // The UI size already includes workbench zoom. Only an independent
+    // editor adjustment should contribute another factor to the BKPT scale.
+    let scale = zoom_scale(settings.ui_font_size(cx).into(),
+        settings.unzoomed_buffer_font_size(cx).into(),
         settings.buffer_font_size_settings().into());
     let previous = va_gpui_kit::theme::ui_scale();
     let applied = va_gpui_kit::theme::set_ui_scale(scale);
@@ -25,7 +28,6 @@ pub(super) fn sync_scale(window: &mut Window, cx: &mut App) {
 }
 
 fn zoom_scale(ui: f32, buffer: f32, configured_buffer: f32) -> f32 {
-    // Zed's Ctrl +/- adjusts buffer size even when its editor is embedded here.
     // Retain the user's configured editor font as the unzoomed buffer baseline.
     (ui / 16.) * (buffer / configured_buffer.max(1.))
 }
@@ -33,6 +35,24 @@ fn zoom_scale(ui: f32, buffer: f32, configured_buffer: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::zoom_scale;
+
+    #[gpui::test]
+    fn zoom_is_bounded_and_resets_independently(cx: &mut gpui::TestAppContext) {
+        use theme_settings::WorkbenchZoom;
+        cx.update(|cx| {
+            assert_eq!(WorkbenchZoom::factor(cx), 1.0);
+            WorkbenchZoom::step(cx, 1);
+            let ui = 16. * WorkbenchZoom::factor(cx);
+            assert_eq!(zoom_scale(ui, 20., 20.), 1.05);
+            WorkbenchZoom::step(cx, i8::MAX);
+            assert_eq!(WorkbenchZoom::factor(cx), 2.0);
+            WorkbenchZoom::step(cx, i8::MIN);
+            assert_eq!(WorkbenchZoom::factor(cx), 0.75);
+            WorkbenchZoom::step(cx, 0);
+            assert_eq!(zoom_scale(16. * WorkbenchZoom::factor(cx), 25., 20.), 1.25);
+        });
+    }
+
     #[test]
     fn debugger_tracks_buffer_and_ui_zoom_with_a_configured_editor_font() {
         assert_eq!(zoom_scale(16., 20., 20.), 1.);

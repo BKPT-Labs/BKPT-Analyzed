@@ -12,6 +12,11 @@
 !/crates/paths/
 !/crates/release_channel/
 !/crates/theme_settings/
+!/crates/theme/
+!/crates/ui/
+!/crates/agent_ui/
+!/crates/git_ui/
+!/crates/markdown_preview/
 !/crates/audio/
 !/crates/call/
 !/crates/collab_ui/

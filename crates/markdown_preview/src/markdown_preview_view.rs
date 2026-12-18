@@ -871,7 +871,7 @@ impl MarkdownPreviewView {
                 return;
             };
             update_settings_file(fs, cx, move |settings, cx| {
-                let size = ThemeSettings::get_global(cx).markdown_preview_font_size(cx) + delta;
+                let size = ThemeSettings::get_global(cx).unzoomed_markdown_preview_font_size(cx) + delta;
                 settings.markdown_preview.get_or_insert_default().font_size =
                     Some(f32::from(theme_settings::clamp_font_size(size)).into());
             });

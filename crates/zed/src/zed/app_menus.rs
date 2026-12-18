@@ -10,15 +10,15 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
     let mut view_items = vec![
         MenuItem::action(
             "Zoom In",
-            zed_actions::IncreaseBufferFontSize { persist: false },
+            bkpt_host::ZoomIn,
         ),
         MenuItem::action(
             "Zoom Out",
-            zed_actions::DecreaseBufferFontSize { persist: false },
+            bkpt_host::ZoomOut,
         ),
         MenuItem::action(
             "Reset Zoom",
-            zed_actions::ResetBufferFontSize { persist: false },
+            bkpt_host::ResetZoom,
         ),
         MenuItem::action(
             "Reset All Zoom",

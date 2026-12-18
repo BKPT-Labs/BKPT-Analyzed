@@ -111,6 +111,31 @@ pub fn default_theme(appearance: Appearance) -> &'static str {
     }
 }
 
+/// Temporary workbench zoom, independent of per-surface font overrides.
+#[derive(Clone, Copy, Default)]
+pub struct WorkbenchZoom(i8);
+
+impl Global for WorkbenchZoom {}
+
+impl WorkbenchZoom {
+    pub fn factor(cx: &App) -> f32 {
+        Self::scale(cx.try_global::<Self>().copied().unwrap_or_default().0)
+    }
+
+    fn scale(steps: i8) -> f32 {
+        1.0 + f32::from(steps) * 0.05
+    }
+
+    pub fn step(cx: &mut App, delta: i8) {
+        let current = cx.try_global::<Self>().copied().unwrap_or_default().0;
+        let next = if delta == 0 { 0 } else { (current.saturating_add(delta)).clamp(-5, 20) };
+        if current != next {
+            cx.set_global(Self(next));
+            cx.refresh_windows();
+        }
+    }
+}
+
 #[derive(Default)]
 struct BufferFontSize(Pixels);
 
@@ -377,6 +402,11 @@ pub fn buffer_line_height_from_settings(value: settings::BufferLineHeight) -> Bu
 impl ThemeSettings {
     /// Returns the buffer font size.
     pub fn buffer_font_size(&self, cx: &App) -> Pixels {
+        clamp_font_size(self.unzoomed_buffer_font_size(cx) * WorkbenchZoom::factor(cx))
+    }
+
+    /// Size for editing the font preference, before temporary workbench zoom.
+    pub fn unzoomed_buffer_font_size(&self, cx: &App) -> Pixels {
         let font_size = cx
             .try_global::<BufferFontSize>()
             .map(|size| size.0)
@@ -386,6 +416,11 @@ impl ThemeSettings {
 
     /// Returns the UI font size.
     pub fn ui_font_size(&self, cx: &App) -> Pixels {
+        clamp_font_size(self.unzoomed_ui_font_size(cx) * WorkbenchZoom::factor(cx))
+    }
+
+    /// Size for editing the font preference, before temporary workbench zoom.
+    pub fn unzoomed_ui_font_size(&self, cx: &App) -> Pixels {
         let font_size = cx
             .try_global::<UiFontSize>()
             .map(|size| size.0)
@@ -395,11 +430,16 @@ impl ThemeSettings {
 
     /// Returns the agent panel font size. Falls back to the UI font size if unset.
     pub fn agent_ui_font_size(&self, cx: &App) -> Pixels {
+        clamp_font_size(self.unzoomed_agent_ui_font_size(cx) * WorkbenchZoom::factor(cx))
+    }
+
+    /// Size for editing the font preference, before temporary workbench zoom.
+    pub fn unzoomed_agent_ui_font_size(&self, cx: &App) -> Pixels {
         cx.try_global::<AgentUiFontSize>()
             .map(|size| size.0)
             .or(self.agent_ui_font_size)
             .map(clamp_font_size)
-            .unwrap_or_else(|| self.ui_font_size(cx))
+            .unwrap_or_else(|| self.unzoomed_ui_font_size(cx))
     }
 
     pub fn agent_ui_font_family(&self) -> &SharedString {
@@ -410,11 +450,16 @@ impl ThemeSettings {
 
     /// Returns the agent panel buffer font size.
     pub fn agent_buffer_font_size(&self, cx: &App) -> Pixels {
+        clamp_font_size(self.unzoomed_agent_buffer_font_size(cx) * WorkbenchZoom::factor(cx))
+    }
+
+    /// Size for editing the font preference, before temporary workbench zoom.
+    pub fn unzoomed_agent_buffer_font_size(&self, cx: &App) -> Pixels {
         cx.try_global::<AgentBufferFontSize>()
             .map(|size| size.0)
             .or(self.agent_buffer_font_size)
             .map(clamp_font_size)
-            .unwrap_or_else(|| self.buffer_font_size(cx))
+            .unwrap_or_else(|| self.unzoomed_buffer_font_size(cx))
     }
 
     pub fn agent_buffer_font_family(&self) -> &SharedString {
@@ -424,11 +469,16 @@ impl ThemeSettings {
     }
 
     pub fn git_commit_buffer_font_size(&self, cx: &App) -> Pixels {
+        clamp_font_size(self.unzoomed_git_commit_buffer_font_size(cx) * WorkbenchZoom::factor(cx))
+    }
+
+    /// Size for editing the font preference, before temporary workbench zoom.
+    pub fn unzoomed_git_commit_buffer_font_size(&self, cx: &App) -> Pixels {
         cx.try_global::<GitCommitBufferFontSize>()
             .map(|size| size.0)
             .or(self.git_commit_buffer_font_size)
             .map(clamp_font_size)
-            .unwrap_or_else(|| self.buffer_font_size(cx))
+            .unwrap_or_else(|| self.unzoomed_buffer_font_size(cx))
     }
 
     /// Returns the font family to use in the markdown preview,
@@ -465,11 +515,16 @@ impl ThemeSettings {
     /// Note: the fallback deliberately uses `self.ui_font_size` instead of `ui_font_size(cx)`,
     /// so that temporary UI zoom does not also resize the markdown preview.
     pub fn markdown_preview_font_size(&self, cx: &App) -> Pixels {
-        cx.try_global::<MarkdownPreviewFontSize>()
+        clamp_font_size(self.unzoomed_markdown_preview_font_size(cx) * WorkbenchZoom::factor(cx))
+    }
+
+    /// Size for editing the font preference, before temporary workbench zoom.
+    pub fn unzoomed_markdown_preview_font_size(&self, cx: &App) -> Pixels {
+        let font_size = cx.try_global::<MarkdownPreviewFontSize>()
             .map(|size| size.0)
             .or(self.markdown_preview_font_size)
-            .map(clamp_font_size)
-            .unwrap_or_else(|| clamp_font_size(self.ui_font_size))
+            .unwrap_or(self.ui_font_size);
+        clamp_font_size(font_size)
     }
 
     /// Returns the buffer font size, read from the settings.
@@ -579,7 +634,7 @@ pub fn adjusted_font_size(size: Pixels, cx: &App) -> Pixels {
         } else {
             size
         };
-    clamp_font_size(adjusted_font_size)
+    clamp_font_size(adjusted_font_size * WorkbenchZoom::factor(cx))
 }
 
 /// Adjusts the buffer font size, without persisting the result in the settings.
@@ -615,7 +670,7 @@ pub fn setup_ui_font(window: &mut Window, cx: &mut App) -> gpui::Font {
 
 /// Sets the adjusted UI font size.
 pub fn adjust_ui_font_size(cx: &mut App, f: impl FnOnce(Pixels) -> Pixels) {
-    let ui_font_size = ThemeSettings::get_global(cx).ui_font_size(cx);
+    let ui_font_size = ThemeSettings::get_global(cx).ui_font_size;
     let adjusted_size = cx
         .try_global::<UiFontSize>()
         .map_or(ui_font_size, |adjusted_size| adjusted_size.0);
@@ -633,7 +688,7 @@ pub fn reset_ui_font_size(cx: &mut App) {
 
 /// Sets the adjusted font size of agent responses in the agent panel.
 pub fn adjust_agent_ui_font_size(cx: &mut App, f: impl FnOnce(Pixels) -> Pixels) {
-    let agent_ui_font_size = ThemeSettings::get_global(cx).agent_ui_font_size(cx);
+    let agent_ui_font_size = ThemeSettings::get_global(cx).unzoomed_agent_ui_font_size(cx);
     let adjusted_size = cx
         .try_global::<AgentUiFontSize>()
         .map_or(agent_ui_font_size, |adjusted_size| adjusted_size.0);
@@ -651,7 +706,7 @@ pub fn reset_agent_ui_font_size(cx: &mut App) {
 
 /// Sets the adjusted font size of user messages in the agent panel.
 pub fn adjust_agent_buffer_font_size(cx: &mut App, f: impl FnOnce(Pixels) -> Pixels) {
-    let agent_buffer_font_size = ThemeSettings::get_global(cx).agent_buffer_font_size(cx);
+    let agent_buffer_font_size = ThemeSettings::get_global(cx).unzoomed_agent_buffer_font_size(cx);
     let adjusted_size = cx
         .try_global::<AgentBufferFontSize>()
         .map_or(agent_buffer_font_size, |adjusted_size| adjusted_size.0);
@@ -668,7 +723,7 @@ pub fn reset_agent_buffer_font_size(cx: &mut App) {
 }
 
 pub fn adjust_git_commit_buffer_font_size(cx: &mut App, f: impl FnOnce(Pixels) -> Pixels) {
-    let git_commit_buffer_font_size = ThemeSettings::get_global(cx).git_commit_buffer_font_size(cx);
+    let git_commit_buffer_font_size = ThemeSettings::get_global(cx).unzoomed_git_commit_buffer_font_size(cx);
     let adjusted_size = cx
         .try_global::<GitCommitBufferFontSize>()
         .map_or(git_commit_buffer_font_size, |adjusted_size| adjusted_size.0);
@@ -685,7 +740,7 @@ pub fn reset_git_commit_buffer_font_size(cx: &mut App) {
 
 /// Sets the adjusted font size of the markdown preview.
 pub fn adjust_markdown_preview_font_size(cx: &mut App, f: impl FnOnce(Pixels) -> Pixels) {
-    let markdown_preview_font_size = ThemeSettings::get_global(cx).markdown_preview_font_size(cx);
+    let markdown_preview_font_size = ThemeSettings::get_global(cx).unzoomed_markdown_preview_font_size(cx);
     let adjusted_size = cx
         .try_global::<MarkdownPreviewFontSize>()
         .map_or(markdown_preview_font_size, |adjusted_size| adjusted_size.0);

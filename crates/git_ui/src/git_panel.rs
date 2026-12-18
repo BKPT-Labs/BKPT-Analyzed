@@ -5756,7 +5756,7 @@ impl GitPanel {
         if persist {
             update_settings_file(self.fs.clone(), cx, move |settings, cx| {
                 let git_commit_buffer_font_size =
-                    ThemeSettings::get_global(cx).git_commit_buffer_font_size(cx) + delta;
+                    ThemeSettings::get_global(cx).unzoomed_git_commit_buffer_font_size(cx) + delta;
 
                 let _ = settings.theme.git_commit_buffer_font_size.insert(
                     f32::from(theme_settings::clamp_font_size(git_commit_buffer_font_size)).into(),

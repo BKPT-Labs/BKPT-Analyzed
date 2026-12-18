@@ -4000,9 +4000,9 @@ impl AgentPanel {
                 if persist {
                     update_settings_file(self.fs.clone(), cx, move |settings, cx| {
                         let agent_ui_font_size =
-                            ThemeSettings::get_global(cx).agent_ui_font_size(cx) + delta;
+                            ThemeSettings::get_global(cx).unzoomed_agent_ui_font_size(cx) + delta;
                         let agent_buffer_font_size =
-                            ThemeSettings::get_global(cx).agent_buffer_font_size(cx) + delta;
+                            ThemeSettings::get_global(cx).unzoomed_agent_buffer_font_size(cx) + delta;
 
                         let _ = settings.theme.agent_ui_font_size.insert(
                             f32::from(theme_settings::clamp_font_size(agent_ui_font_size)).into(),

@@ -1176,7 +1176,7 @@ fn register_actions(
             move |_, action: &zed_actions::IncreaseUiFontSize, _window, cx| {
                 if action.persist {
                     update_settings_file(fs.clone(), cx, move |settings, cx| {
-                        let ui_font_size = ThemeSettings::get_global(cx).ui_font_size(cx) + px(1.0);
+                        let ui_font_size = ThemeSettings::get_global(cx).unzoomed_ui_font_size(cx) + px(1.0);
                         let _ = settings
                             .theme
                             .ui_font_size
@@ -1192,7 +1192,7 @@ fn register_actions(
             move |_, action: &zed_actions::DecreaseUiFontSize, _window, cx| {
                 if action.persist {
                     update_settings_file(fs.clone(), cx, move |settings, cx| {
-                        let ui_font_size = ThemeSettings::get_global(cx).ui_font_size(cx) - px(1.0);
+                        let ui_font_size = ThemeSettings::get_global(cx).unzoomed_ui_font_size(cx) - px(1.0);
                         let _ = settings
                             .theme
                             .ui_font_size
@@ -1221,7 +1221,7 @@ fn register_actions(
                 if action.persist {
                     update_settings_file(fs.clone(), cx, move |settings, cx| {
                         let buffer_font_size =
-                            ThemeSettings::get_global(cx).buffer_font_size(cx) + px(1.0);
+                            ThemeSettings::get_global(cx).unzoomed_buffer_font_size(cx) + px(1.0);
                         let _ = settings
                             .theme
                             .buffer_font_size
@@ -1238,7 +1238,7 @@ fn register_actions(
                 if action.persist {
                     update_settings_file(fs.clone(), cx, move |settings, cx| {
                         let buffer_font_size =
-                            ThemeSettings::get_global(cx).buffer_font_size(cx) - px(1.0);
+                            ThemeSettings::get_global(cx).unzoomed_buffer_font_size(cx) - px(1.0);
                         let _ = settings
                             .theme
                             .buffer_font_size
@@ -1264,6 +1264,7 @@ fn register_actions(
         .register_action({
             let fs = app_state.fs.clone();
             move |_, action: &zed_actions::ResetAllZoom, _window, cx| {
+                theme_settings::WorkbenchZoom::step(cx, 0);
                 if action.persist {
                     update_settings_file(fs.clone(), cx, move |settings, _| {
                         settings.theme.ui_font_size = None;
