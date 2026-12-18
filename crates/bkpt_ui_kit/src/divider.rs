@@ -91,6 +91,6 @@ fn boundary<T: 'static>(
         .flex_shrink_0()
         .when(vertical, |d| d.w(width).h_full())
         .when(!vertical, |d| d.h(width).w_full())
-        // Paint above adjacent panes so their content cannot swallow the hit area.
-        .child(deferred(handle))
+        // Keep the resize hitbox and hover line below workspace dialogs.
+        .child(handle)
 }
