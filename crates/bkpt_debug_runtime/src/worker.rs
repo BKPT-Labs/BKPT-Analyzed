@@ -679,8 +679,7 @@ impl Worker {
             }
             Command::Discover(setup) => {
                 let tools = setup.discovery_tools()?;
-                let jlink_dir = setup.app_tools.jlink_directory.clone().or_else(|| (!setup.local.hardware.jlink_dir.is_empty())
-                    .then(|| setup.path(&setup.local.hardware.jlink_dir)));
+                let jlink_dir = setup.jlink_directory();
                 let client = self.prepare(setup).await?;
                 self.state.view.busy = Some("Finding probes".into());
                 self.tasks.spawn(async move {
@@ -733,13 +732,14 @@ impl Worker {
             Command::Scan(setup) => {
                 self.recover_failed_connection().await?;
                 if self.debug_probe.is_some() { return Err("End the current probe operation before scanning".into()); }
+                if setup.uses_jlink() {
+                    // Moving a probe between boards does not change its serial.
+                    // A failed rescan must not leave the previous CPU on screen.
+                    self.state.view.scan = None;
+                    self.state.view.scan_restored = false;
+                }
+                let args = setup.scan_request()?;
                 let probe=crate::flash::reserve_streaming_probe(&setup.local.hardware.probe_kind, &setup.local.hardware.serial,crate::flash::ProbeClient::Debug)?;
-                let args = p::discovery::Scan {
-                    probe: setup.probe()?,
-                    tools: setup.discovery_tools()?,
-                    elfs: vec![],
-                    trace_features: true,
-                };
                 let client = self.prepare(setup).await?;
                 self.state.view.busy = Some("Scanning the selected probe".into());
                 crate::capabilities::require_probe(
@@ -1113,6 +1113,14 @@ impl Worker {
     fn apply_scan(&mut self, scan: p::discovery::ScanResult) -> std::result::Result<(), String> {
         if self.state.model.connection().is_some() {
             return Err("Disconnect before applying target discovery".into());
+        }
+        if self.state.setup.uses_jlink() {
+            // The inventory describes MEM-APs. Only the SEGGER device selects
+            // the debug endpoint, so no role or project change is proposed.
+            self.state.view.scan = Some(crate::discovery::jlink_inventory(&self.state.setup, scan)?);
+            self.state.view.scan_restored = false;
+            self.state.view.discovered_setup = None;
+            return Ok(());
         }
         // A stale build preview must not prevent reporting newly observed CPUs.
         let mut discovery_setup = self.state.setup.clone();

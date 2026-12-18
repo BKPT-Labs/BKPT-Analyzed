@@ -917,6 +917,10 @@ impl DebugWorkspace {
                     format!("Not yet determined: {}", feature.reason),
                     p.text_dim,
                 ),
+                None if self.live.setup.as_ref().is_some_and(|setup| setup.uses_jlink()) => (
+                    "Use Scan target in Setup > Debug > Device to inspect J-Link hardware.".into(),
+                    p.text_dim,
+                ),
                 None => (
                     "Connect & discover in Setup to check support for this core.".into(),
                     p.text_dim,

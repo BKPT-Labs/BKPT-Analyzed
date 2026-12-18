@@ -76,6 +76,12 @@ records! {
         report: crate::capabilities::CapabilityReport
     }
     SessionStatus {
+        /// The target.scan result observed at open. Effects cover inventory reads only.
+        // The schema directory already exports the full target.scan schema.
+        // Inlining it again in every status and recovery reply exceeds the wire limit.
+        #[schemars(with = "Option<BTreeMap<String, Value>>")]
+        #[serde(default, skip_serializing_if = "Option::is_none")] discovery: Option<Box<crate::discovery::ScanResult>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] discovery_error: Option<String>,
         session_id: String, state: String, #[serde(default)] arch: crate::Arch, probe: SessionProbe, cores: Vec<CoreState>,
         #[serde(default, skip_serializing_if = "Option::is_none")] recording: Option<SessionRecordingStatus>,
         launch: LaunchStatus, capabilities: SessionCapabilities,

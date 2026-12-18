@@ -304,6 +304,11 @@ pub fn agent_setup(
                 select_probe(&owner, probe_kind, serial, architecture, device, approve, cx).await?
             }
             AgentSetupRequest::Scan => {
+                if let Some(reason) = closed(debugger.read_with(cx, |view, _| {
+                    view.setup().and_then(|setup| setup.target_scan_unavailable())
+                }))? {
+                    return Err(reason.into());
+                }
                 let (_, kind, serial) = closed(debugger.read_with(cx, |view, _| view.selected_target()))?
                     .ok_or("Open the project in Setup first")?;
                 if serial.trim().is_empty() {
@@ -402,6 +407,12 @@ fn handed_over(owner: &Owner, target: &bkpt_debug_model::config::ImageTarget, cx
     ))
 }
 
+fn matches_probe_selection(setup: &Setup, architecture: &str, kind: &str, serial: &str, device: Option<&str>) -> bool {
+    let hardware = &setup.local.hardware;
+    setup.target_architecture() == architecture && hardware.probe_kind == kind && hardware.serial == serial
+        && device.is_none_or(|requested| requested == hardware.device.trim())
+}
+
 /// Lists the probes for the target the selection would use, without changing
 /// the project, then authorizes the whole selection and saves it once.
 async fn select_probe(
@@ -451,7 +462,12 @@ async fn select_probe(
         confirm(owner, SetupApproval { values, question: Some(question), must_ask: choice.engineer_confirms }, approve, cx).await?;
         closed(debugger.update(cx, |view, cx| view.agent_select_target(wanted, &probe_kind, &choice.serial, device.as_deref(), cx)))??;
         settle(debugger, None, cx).await?;
-        saved_on_disk(owner, cx).await?;
+        // The previous selection can still match disk after a rejected edit.
+        let saved = saved_on_disk(owner, cx).await?;
+        if !matches_probe_selection(&saved, wanted, &probe_kind, &choice.serial, device.as_deref()) {
+            return Err(closed(debugger.read_with(cx, |view, _| view.snapshot().error.clone()))?
+                .unwrap_or_else(|| "Studio did not save the requested probe and device. Review Setup and try again.".into()));
+        }
         Ok::<_, String>(serde_json::json!({
             "selected": {"architecture": wanted, "probe_kind": probe_kind, "serial": choice.serial, "device": device},
             "status": status(debugger, cx)?,
@@ -538,6 +554,19 @@ pub(crate) fn flash_refusal(error: String) -> String {
 mod tests {
     use super::{flash_refusal, follows_build, reload_needed};
     use bkpt_debug_runtime::config::Setup;
+
+    #[test]
+    fn a_saved_probe_must_match_the_requested_selection() {
+        let mut saved = Setup::draft(std::env::temp_dir());
+        saved.local.hardware.probe_kind = "jlink".into();
+        saved.local.hardware.serial = "123456".into();
+        saved.local.hardware.device = "first-device".into();
+        assert!(super::matches_probe_selection(&saved, "cortex-m", "jlink", "123456", None));
+        assert!(!super::matches_probe_selection(&saved, "cortex-m", "jlink", "123456", Some("other-device")));
+        assert!(!super::matches_probe_selection(&saved, "cortex-m", "jlink", "654321", None));
+        assert!(!super::matches_probe_selection(&saved, "cortex-m", "stlink", "123456", None));
+        assert!(!super::matches_probe_selection(&saved, "riscv", "jlink", "123456", None));
+    }
 
     #[test]
     fn settings_written_on_disk_reload_setup_unless_the_engineer_is_editing() {

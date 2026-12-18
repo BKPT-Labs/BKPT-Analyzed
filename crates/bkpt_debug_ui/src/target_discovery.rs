@@ -47,10 +47,11 @@ impl DebugWorkspace {
             ));
         }
         body = body.child(div().child(format!(
-            "{} {} · {} core access paths",
-            scan.probe.kind,
+            "{} {} · {} core access path{}",
+            if setup.uses_jlink() { "J-Link" } else { &scan.probe.kind },
             scan.probe.serial,
-            summary.cores.len()
+            summary.cores.len(),
+            if summary.cores.len() == 1 { "" } else { "s" }
         )));
         if let Some(profile) = &scan.debug_profile {
             body = body.child(div().child(profile.label.clone()));
@@ -61,6 +62,7 @@ impl DebugWorkspace {
                 .iter()
                 .find(|candidate| candidate.core_id == core.id);
             let availability = match status {
+                _ if setup.uses_jlink() => "SEGGER selects the debug CPU",
                 Some(candidate) if candidate.available => "Identified",
                 Some(candidate) => candidate
                     .reason
@@ -142,6 +144,18 @@ impl DebugWorkspace {
                         "AP{} · {} · IDR {} · base {} · issues 0x{:X}",
                         ap.ap, ap.state, ap.idr, ap.base, ap.issues
                     ),
+                ));
+            }
+            for (index, table) in scan.topology.tables.iter().enumerate() {
+                let component = &table.component;
+                let parent = if component.parent_table < 0 {
+                    "root".to_owned()
+                } else {
+                    format!("parent table {}", component.parent_table)
+                };
+                body = body.child(div().font_family(MONO_FONT).text_color(p.text_dim).child(
+                    format!("ROM table {index} · AP{} · {} · {parent} · issues 0x{:X}",
+                        component.ap, component.base, table.issues | component.issues),
                 ));
             }
         }

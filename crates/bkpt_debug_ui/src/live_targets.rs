@@ -428,6 +428,17 @@ impl DebugWorkspace {
                 .child(button("advanced-probe-settings", "Advanced probe settings…", p)
                     .on_click(cx.listener(|this, _, window, cx| this.edit_hardware_settings(window, cx))));
         }
+        if setup.uses_jlink() {
+            let hardware = &setup.local.hardware;
+            let (color, message) = match setup.jlink_probe_blocker() {
+                Some(reason) => (p.warn, reason.to_owned()),
+                None => (p.text_dim, format!("SEGGER device {} · SWD {} kHz · Change in Advanced probe settings",
+                    hardware.device, hardware.speed_khz.unwrap_or(Setup::JLINK_DEFAULT_KHZ))),
+            };
+            body = body.child(div().text_color(color).child(message))
+                .child(div().text_color(p.text_dim).child(format!(
+                    "If {} is outside the standard installation, choose its folder in Tools > Debug & analysis > SEGGER J-Link installation.", Setup::JLINK_LIBRARY)));
+        }
         body = body.child(div().text_color(p.text_dim).child("Detected probes"));
         if idle {
             for probe in snapshot
@@ -490,9 +501,7 @@ impl DebugWorkspace {
     }
 
     pub(crate) fn scan_target_control(&self, id: &'static str, p: &Palette, cx: &mut Context<Self>) -> Div {
-        if self.live.setup.as_ref().is_some_and(|setup| {
-            setup.local.hardware.architecture == "riscv" || setup.uses_simulator()
-        }) {
+        if self.live.setup.as_ref().is_some_and(|setup| setup.target_scan_unavailable().is_some()) {
             return div();
         }
         let blocker = self.target_scan_blocker();
@@ -510,8 +519,12 @@ impl DebugWorkspace {
     fn target_scan(&self, setup: &Setup, _idle: bool, p: &Palette, cx: &mut Context<Self>) -> Div {
         let snapshot = &self.live.snapshot;
         let mut body = div().flex().flex_col().gap(sp(8.));
-        body = body.child(self.scan_target_control("targets-scan", p, cx));
-        if snapshot.scan.is_some() {
+        if let Some(reason) = setup.target_scan_unavailable() {
+            body = body.child(div().text_color(p.text_dim).child(reason));
+        } else {
+            body = body.child(self.scan_target_control("targets-scan", p, cx));
+        }
+        if snapshot.scan.is_some() && !setup.uses_jlink() {
             body = body.child(self.core_choice("scan-session-cores", false, p, cx)).child(
                 button("targets-show-cores", "Choose firmware for these CPUs…", p).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -536,6 +549,10 @@ impl DebugWorkspace {
         }
         if snapshot.scan.is_some() {
             body = body.child(self.target_discovery(p, cx));
+        } else if setup.uses_jlink() && snapshot.connection.is_some() {
+            body = body.child(div().text_color(p.text_dim).child(
+                "No CoreSight inventory was returned for this session. After disconnecting, use Scan target to inspect the device."
+            ));
         }
         let capability_report = snapshot
             .target_capabilities
@@ -657,10 +674,8 @@ impl DebugWorkspace {
         if setup.session.cores.len() != 1 {
             body = body.child(self.build_firmware_choice(setup, idle, p, cx));
         }
-        if idle {
-            if self.live.snapshot.scan.is_none() && setup.local.hardware.architecture != "riscv" {
-                body = body.child(self.scan_target_control("firmware-scan-device", p, cx));
-            }
+        if idle && self.live.snapshot.scan.is_none() && setup.target_scan_unavailable().is_none() {
+            body = body.child(self.scan_target_control("firmware-scan-device", p, cx));
         }
         let active = self.live.snapshot.connection.as_ref().and(self.live.snapshot.launch_setup.as_deref());
         let replay = self.recordings.active();
@@ -808,6 +823,11 @@ impl DebugWorkspace {
                 Some(mcu) => format!("Runs on the simulated {mcu} · no CPU selection needed"),
                 None => "Runs on the simulator · choose the MCU model under Probe".into(),
             }));
+        }
+        if setup.uses_jlink() {
+            let reason = setup.jlink_endpoint_blocker(self.live.single_core.as_ref());
+            return row.child(div().text_color(if reason.is_some() { p.warn } else { p.text_dim })
+                .child(reason.unwrap_or("J-Link uses the CPU selected by SEGGER during Attach or Start.")));
         }
         let description = candidate.map(|candidate| {
             if scan.is_some_and(|scan| scan.attach_candidates.len() > 1) { format!("Runs on {} · {}", candidate.name, candidate.core_id) }

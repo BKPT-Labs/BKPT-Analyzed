@@ -41,6 +41,9 @@ impl Setup {
     }
 
     pub fn restored_discovery(&self) -> Option<ScanResult> {
+        if self.uses_jlink() {
+            return None;
+        }
         let value = self.session.extra.get("targetDiscovery")
             .or_else(|| self.local.extra.get("targetDiscovery"))?;
         let saved: SavedDiscovery = match serde_json::from_value(value.clone()) {
@@ -69,6 +72,19 @@ impl Setup {
         }
         Some(saved.result)
     }
+}
+
+pub(crate) fn jlink_inventory(setup: &Setup, scan: ScanResult) -> Result<ScanResult, String> {
+    if !setup.uses_jlink() || scan.probe.kind != "jlink"
+        || scan.probe.serial != setup.local.hardware.serial
+        || scan.effects.target_writes || scan.effects.halt || scan.effects.reset
+        || scan.configuration.is_some() || scan.attach_candidates.iter().any(|core| core.available)
+    {
+        return Err("J-Link inventory does not match the selected probe or read-only scan.".into());
+    }
+    scan.topology.validate().and_then(|()| scan.hardware.validate(&scan.topology))
+        .map_err(|error| error.to_string())?;
+    Ok(scan)
 }
 
 /// Resolve the legacy single-core alias only when the observed path is unambiguous.
@@ -152,6 +168,32 @@ fn configure_candidates(setup: &Setup, candidates: &[AttachCandidate]) -> Result
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[test]
+    fn jlink_inventory_requires_a_matching_read_only_observation_and_never_grants_access() {
+        let mut setup = Setup::draft(std::env::temp_dir());
+        setup.select_target("cortex-m", "jlink").unwrap();
+        setup.local.hardware.serial = "12345".into();
+        let mut scan = scan_fixture();
+        scan.probe.kind = "jlink".into();
+        scan.probe.serial = "12345".into();
+        assert!(jlink_inventory(&setup, scan.clone()).is_err());
+        scan.effects.target_writes = false;
+        scan.attach_candidates[0].available = false;
+        let scan = jlink_inventory(&setup, scan).unwrap();
+        assert!(scan_core(&scan, "default", None).is_none());
+        for field in ["halt", "reset", "write", "route", "serial"] {
+            let mut other = scan.clone();
+            match field {
+                "halt" => other.effects.halt = true,
+                "reset" => other.effects.reset = true,
+                "write" => other.effects.target_writes = true,
+                "route" => other.attach_candidates[0].available = true,
+                _ => other.probe.serial = "23456".into(),
+            }
+            assert!(jlink_inventory(&setup, other).is_err(), "{field}");
+        }
+    }
+
     #[test]
     fn scanning_two_identical_cpus_never_assigns_project_roles_by_position_or_label() {
         let mut setup = Setup::draft(std::env::temp_dir().join("project"));

@@ -60,6 +60,22 @@ impl HistoryToolCache {
 }
 
 impl Setup {
+    pub(crate) fn jlink_directory(&self) -> Option<PathBuf> {
+        let legacy = &self.local.hardware.jlink_dir;
+        self.app_tools.jlink_directory.clone()
+            .or_else(|| (!legacy.is_empty()).then(|| self.path(legacy)))
+    }
+
+    // An explicit override is exclusive in the native driver. With no
+    // override the system loader can also find versioned installations.
+    pub const JLINK_LIBRARY: &'static str = if cfg!(windows) {
+        "JLink_x64.dll"
+    } else if cfg!(target_os = "macos") {
+        "libjlinkarm.dylib"
+    } else {
+        "libjlinkarm.so"
+    };
+
     pub(crate) fn history_decoder(&self) -> Result<Option<PathBuf>, String> {
         self.native_tool("", "bkpt_capture", "BKPT_ETM_DECODER")
     }
@@ -154,6 +170,14 @@ impl Setup {
 
     pub fn resolved_tools(&self) -> Result<bkpt_client::protocol::Tools, String> {
         let hardware = &self.local.hardware;
+        if self.uses_jlink() {
+            if let Some(directory) = self.jlink_directory() {
+                let library = directory.join(Self::JLINK_LIBRARY);
+                if !library.is_file() {
+                    return Err(format!("Missing J-Link library {}. Choose the folder containing {} in Setup > Tools > Debug & analysis > SEGGER J-Link installation.", library.display(), Self::JLINK_LIBRARY));
+                }
+            }
+        }
         let riscv = hardware.architecture == "riscv";
         let gdb = self.resolved_gdb()?;
         if self.uses_simulator() {

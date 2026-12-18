@@ -94,6 +94,9 @@ pub fn trace_setup(
             && s.probe.serial == setup.local.hardware.serial
     });
     if settings.trace_hz == 0 {
+        if setup.uses_jlink() && settings.cpu_hz != 0 {
+            return Err("Enter the firmware's actual Trace Hz in Hardware Trace for J-Link.".into());
+        }
         if let Some(scan) = scan {
             if let Some(profile) = &scan.debug_profile {
                 let source = usize::try_from(profile.swo.clock_core)

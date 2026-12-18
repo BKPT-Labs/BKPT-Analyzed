@@ -99,12 +99,19 @@ impl ProjectFirmware {
 
     fn select_active(&self, setup: &mut Setup) -> Result<()> {
         if self.inactive.is_empty() { return Ok(()); }
+        if setup.uses_jlink() {
+            // Validate the full inventory on load and in the save transaction.
+            // Filtering first could hide another owner of the SDK endpoint.
+            setup.effective_config().map_err(anyhow::Error::msg)?;
+        }
+        let role_count = setup.session.cores.len();
         for core in &mut setup.session.cores {
             core.images.retain(|image| !self.inactive.contains(&ImageTarget {
                 core_role: core.role.clone(), image_id: image.id.clone(),
             }));
         }
         trim_targets(setup);
+        setup.local.has_inactive_cores = setup.session.cores.len() < role_count;
         setup.effective_config().map_err(anyhow::Error::msg)?;
         Ok(())
     }
@@ -247,6 +254,11 @@ fn decode_setup(root: &Path, toolkit: Option<PathBuf>, settings: &Map<String, Va
     let mut setup = decode_inventory(root, toolkit, settings, &inventory)?;
     inventory.select_active(&mut setup)?;
     setup.restore_target_profile().map_err(anyhow::Error::msg)?;
+    // Agent attach and trace configuration can use the saved setup
+    // directly, before the engineer has ever opened the CPU picker.
+    if setup.uses_jlink() {
+        setup.bind_default_endpoint();
+    }
     setup.effective_config().map_err(anyhow::Error::msg)?;
     Ok(setup)
 }
@@ -327,9 +339,14 @@ pub fn save_setup_if_current(mut setup: Setup, previous: Option<&Setup>) -> Resu
     let root = setup.root.clone();
     update_settings(&root, previous, |settings| {
         let inventory = ProjectFirmware::read(settings);
-        if !inventory.inactive.is_empty() {
+        if !inventory.inactive.is_empty() || setup.uses_jlink() {
             let stored = decode_inventory(&root, None, settings, &inventory)?;
-            inventory.retain_inactive(&mut setup, stored);
+            if setup.uses_jlink() {
+                check_jlink_retarget(&stored, &inventory, &setup.local.hardware.device)?;
+            }
+            if !inventory.inactive.is_empty() {
+                inventory.retain_inactive(&mut setup, stored);
+            }
         }
         inventory.apply(&mut setup)?;
         let mut session = serde_json::to_value(&setup.session)?;
@@ -347,6 +364,33 @@ pub fn save_setup_if_current(mut setup: Setup, previous: Option<&Setup>) -> Resu
         Ok(())
     }).map_err(|error| format!("{error:#}"))?;
     Ok(setup)
+}
+
+// The device selects the physical CPU. Check the previous hardware profile
+// before filtering or removing any roles, even when returning from a simulator.
+fn check_jlink_retarget(stored: &Setup, inventory: &ProjectFirmware, device: &str) -> Result<()> {
+    let mut hardware;
+    let previous = if stored.uses_simulator() {
+        hardware = stored.clone();
+        // The parked profile contains only the roles visible when switching.
+        // Use the same projection and merge as a normal hardware edit.
+        inventory.select_active(&mut hardware)?;
+        hardware.select_target("cortex-m", "jlink").map_err(anyhow::Error::msg)?;
+        if !inventory.inactive.is_empty() {
+            inventory.retain_inactive(&mut hardware, stored.clone());
+        }
+        &hardware
+    } else {
+        stored
+    };
+    if previous.uses_jlink() && previous.session.cores.len() > 1
+        && previous.local.hardware.device.trim() != device.trim()
+        && let Some((role, _)) = previous.local.cores.iter()
+            .find(|(_, binding)| binding.endpoint.as_deref() == Some("default"))
+    {
+        anyhow::bail!("Clear the default J-Link connection for {} before changing the SEGGER device, then select its CPU again", role.0);
+    }
+    Ok(())
 }
 
 /// One `section.key` value in a native `.bkpt` settings file; `None` removes it.

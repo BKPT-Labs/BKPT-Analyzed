@@ -105,13 +105,27 @@ impl Worker {
         mode: SessionMode,
     ) -> std::result::Result<(), String> {
         self.launch_pending = false;
-        let result = match result.map_err(|error| crate::toolkit::open_error(error, &self.state.setup)) {
+        let mut result = match result.map_err(|error| crate::toolkit::open_error(error, &self.state.setup)) {
             Ok(result) => result, Err(error) => { self.launch_setup = None; return Err(error); }
         };
+        let inventory = result.result.discovery.take();
+        let discovery_error = result.result.discovery_error.take();
         let installed = result.result.breakpoints.clone();
         let effects = self.state.status(result)?;
         if self.state.model.connection().is_none() {
             return Err("Session ended while the connection was being established".into());
+        }
+        if self.state.setup.uses_jlink() {
+            self.state.view.scan_restored = false;
+            self.state.view.scan = None;
+            if let Some(error) = discovery_error {
+                self.state.view.record_error(format!("J-Link discovery failed: {error}"));
+            } else if let Some(scan) = inventory {
+                match crate::discovery::jlink_inventory(&self.state.setup, *scan) {
+                    Ok(scan) => self.state.view.scan = Some(scan),
+                    Err(error) => self.state.view.record_error(error),
+                }
+            }
         }
         // End preserves the last capture for inspection. Only an accepted new
         // session clears both function totals and the source gutter's line hits.

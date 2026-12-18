@@ -11,6 +11,10 @@ use std::{
 #[serde(rename_all = "camelCase")]
 pub struct LocalBindings {
     pub schema_version: u32,
+    /// Selecting a build configuration can hide other roles. A lone visible
+    /// role then needs an explicit binding to a single-endpoint probe.
+    #[serde(skip)]
+    pub has_inactive_cores: bool,
     #[serde(default)]
     pub cores: BTreeMap<CoreRole, CoreBinding>,
     #[serde(default)]
@@ -22,6 +26,7 @@ impl Default for LocalBindings {
     fn default() -> Self {
         Self {
             schema_version: 1,
+            has_inactive_cores: false,
             cores: BTreeMap::new(),
             hardware: Hardware::default(),
             extra: Extra::new(),
@@ -183,6 +188,11 @@ impl Setup {
             if self.session.core(role).is_none() {
                 return Err("The selected core is no longer configured".into());
             }
+            // Projecting away the other roles must not make an ambiguous
+            // J-Link binding look like a single-role project.
+            if let Some(reason) = self.jlink_endpoint_blocker(Some(role)) {
+                return Err(reason.into());
+            }
             selected.session.cores.retain(|c| &c.role == role);
             selected.local.cores.retain(|r, _| r == role);
             for breakpoint in &mut selected.session.breakpoints {
@@ -192,8 +202,9 @@ impl Setup {
                 .session
                 .breakpoints
                 .retain(|b| !b.targets.is_empty());
-            // The one projected core of a single-endpoint target is its default
-            // endpoint, as it would be had the project held only that core.
+        }
+        // Older single-core projects may have no local endpoint yet.
+        if role.is_some() || self.uses_jlink() {
             selected.bind_default_endpoint();
         }
         selected.effective_config()?;

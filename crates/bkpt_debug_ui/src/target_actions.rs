@@ -250,11 +250,13 @@ impl DebugWorkspace {
         }
         let mut setup = self.live.setup.clone().ok_or("Open the project in Setup first")?;
         let hardware = &setup.local.hardware;
-        let target_changed = hardware.architecture != architecture || hardware.probe_kind != kind || setup.uses_simulator();
-        if target_changed {
+        let target_changed = setup.target_architecture() != architecture || hardware.probe_kind != kind || setup.uses_simulator();
+        // Save an explicit architecture even when a legacy empty value
+        // already means Cortex-M. That alone does not change the CPU.
+        if target_changed || hardware.architecture.is_empty() {
             setup.select_target(architecture, kind)?;
         }
-        if target_changed || setup.local.hardware.serial != serial {
+        if !setup.uses_jlink() && (target_changed || setup.local.hardware.serial != serial) {
             for binding in setup.local.cores.values_mut() {
                 binding.endpoint = None;
                 binding.cpuid = None;
@@ -277,7 +279,11 @@ impl DebugWorkspace {
         self.live.snapshot.scan = None;
         self.live.applied_scan = None;
         self.live.snapshot.error = None;
-        self.live.setup = Some(setup.clone());
+        // A different SEGGER device can select another CPU. Keep the current
+        // launch target until the save checks all roles, including inactive ones.
+        if !setup.uses_jlink() || (setup.session.cores.len() == 1 && !setup.local.has_inactive_cores) {
+            self.live.setup = Some(setup.clone());
+        }
         self.live.saving = true;
         cx.emit(DebugEvent::SaveSetup(Box::new(setup)));
         cx.notify();
@@ -317,19 +323,17 @@ impl DebugWorkspace {
 
     /// The target's architecture and probe kind as Setup saved them.
     pub fn selected_target(&self) -> Option<(String, String, String)> {
-        let hardware = &self.live.setup.as_ref()?.local.hardware;
-        Some((hardware.architecture.clone(), hardware.probe_kind.clone(), hardware.serial.clone()))
+        let setup = self.live.setup.as_ref()?;
+        let hardware = &setup.local.hardware;
+        Some((setup.target_architecture().to_owned(), hardware.probe_kind.clone(), hardware.serial.clone()))
     }
 
     pub(crate) fn target_scan_blocker(&self) -> Option<String> {
         if self.live.flash_cancel.is_some() { return Some("Wait for Flash to finish".into()); }
         if self.recordings.active() { return Some("Close the recording before scanning a live target.".into()); }
         let Some(setup) = &self.live.setup else { return Some("Open a project and configure its target first.".into()); };
-        if setup.uses_simulator() {
-            return Some("A simulated target needs no scan: Start or Attach begins the simulation.".into());
-        }
-        if setup.local.hardware.architecture == "riscv" {
-            return Some("RISC-V target information is read when you Attach or Start. A separate target scan is not supported by Toolkit.".into());
+        if let Some(reason) = setup.target_scan_unavailable() {
+            return Some(reason.into());
         }
         if self.live.snapshot.connection.is_some() { return Some("End the debug session before scanning the target.".into()); }
         if let Some(busy) = &self.live.snapshot.busy { return Some(format!("Wait for the current operation: {busy}.")); }
@@ -403,7 +407,7 @@ impl DebugWorkspace {
         if kind != setup.local.hardware.probe_kind {
             return Err("Choose the matching architecture and probe in Setup first".into());
         }
-        if setup.local.hardware.serial != serial || setup.local.hardware.probe_kind != kind {
+        if !setup.uses_jlink() {
             for binding in setup.local.cores.values_mut() {
                 binding.endpoint = None;
                 binding.cpuid = None;
@@ -644,6 +648,54 @@ mod tests {
     }
 
     #[gpui::test]
+    fn jlink_device_or_serial_edit_preserves_explicit_cpu_constraints(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let view = cx.new(|_| DebugWorkspace::new());
+        view.update(cx, |view, cx| {
+            let mut setup = Setup::draft(std::env::temp_dir());
+            setup.local.hardware.architecture.clear();
+            setup.local.hardware.probe_kind = "jlink".into();
+            setup.local.hardware.serial = "123456".into();
+            setup.local.hardware.speed_khz = Some(8000);
+            let core = setup.local.cores.entry("application".into()).or_default();
+            core.endpoint = Some("ap1:0xe000e000".into());
+            core.cpuid = Some(0x410fc241);
+            let expected = setup.local.cores.clone();
+            view.live.setup = Some(setup);
+            for serial in ["123456", "234567"] {
+                view.live.saving = false;
+                view.live.snapshot = probe("jlink", serial);
+                view.agent_select_target("cortex-m", "jlink", serial, Some("PART-1"), cx).unwrap();
+                let setup = view.live.setup.as_ref().unwrap();
+                assert_eq!(setup.local.cores, expected);
+                assert_eq!(setup.local.hardware.architecture, "cortex-m");
+                assert_eq!(setup.local.hardware.speed_khz, Some(8000));
+                assert!(setup.attach_config().unwrap_err().contains("explicit endpoint"));
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn rejected_agent_retarget_keeps_the_previous_jlink_device(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        let view = cx.new(|_| DebugWorkspace::new());
+        view.update(cx, |view, cx| {
+            let mut setup = Setup::draft(std::env::temp_dir());
+            setup.select_target("cortex-m", "jlink").unwrap();
+            setup.local.hardware.serial = "123456".into();
+            setup.local.hardware.device = "first-device".into();
+            let mut second = setup.session.cores[0].clone();
+            second.role = "second".into();
+            setup.session.cores.push(second);
+            view.live.setup = Some(setup.clone());
+            view.live.snapshot = probe("jlink", "123456");
+            view.agent_select_target("cortex-m", "jlink", "123456", Some("other-device"), cx).unwrap();
+            view.saved(Err("CPU reassignment required".into()), cx);
+            assert_eq!(view.live.setup.as_ref(), Some(&setup));
+        });
+    }
+
+    #[gpui::test]
     fn a_reload_waits_for_a_session_flash_or_open_draft(cx: &mut gpui::TestAppContext) {
         use bkpt_debug_model::{CoreState, DebugSession, RunState};
         use gpui::AppContext;
@@ -688,16 +740,21 @@ mod tests {
             setup.local.hardware.architecture = "cortex-m".into();
             setup.local.hardware.probe_kind = "stlink".into();
             workspace.live.setup = Some(setup.clone());
-            workspace.live.snapshot = probe("jlink", "J-1");
+            workspace.live.snapshot = probe("jlink", "12345");
             workspace.live.editing = true;
-            let refused = workspace.agent_select_target("cortex-m", "jlink", "J-1", Some("PART-1"), cx).unwrap_err();
+            let refused = workspace.agent_select_target("cortex-m", "jlink", "12345", Some("PART-1"), cx).unwrap_err();
             assert!(refused.contains("unsaved"), "{refused}");
             assert_eq!(workspace.live.setup.as_ref(), Some(&setup), "nothing changed");
             assert!(workspace.live.editing, "the draft stays open");
             workspace.live.editing = false;
-            workspace.agent_select_target("cortex-m", "jlink", "J-1", Some(" PART-1 "), cx).unwrap();
+            workspace.agent_select_target("cortex-m", "jlink", "12345", Some(" PART-1 "), cx).unwrap();
             let hardware = &workspace.live.setup.as_ref().unwrap().local.hardware;
-            assert_eq!((hardware.probe_kind.as_str(), hardware.serial.as_str(), hardware.device.as_str()), ("jlink", "J-1", "PART-1"));
+            assert_eq!((hardware.probe_kind.as_str(), hardware.serial.as_str(), hardware.device.as_str()), ("jlink", "12345", "PART-1"));
+            let saved = workspace.live.setup.as_ref().unwrap();
+            assert_eq!(saved.local.cores[&"application".into()].endpoint.as_deref(), Some("default"));
+            assert!(workspace.target_action("connect", cx).unwrap_err().contains("saving"));
+            workspace.live.saving = false;
+            assert_eq!(workspace.target_scan_blocker(), None);
         });
         assert_eq!(saves.get(), 1, "the target, probe and device are saved once");
     }

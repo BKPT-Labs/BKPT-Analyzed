@@ -94,7 +94,7 @@ or unchecked item; do not infer a passed check from an existing ELF.
 
 Read `bkpt_setup status` after building. Whenever `checks_pending` is true,
 wait for Studio's file checks and read status again before deciding the next
-step. Full hardware setup includes Device Scan. Use Studio's permission
+step. Only run Device Scan when `next_debug_operation` is `scan`. Use Studio's permission
 flow for the operation. Do not ask in chat for a second confirmation.
 Never flash, reset, halt, start or attach as part of setup. Check
 `debug_setup.firmware` for each core and image. A `build` source uses Studio's
@@ -125,8 +125,14 @@ Skip completed steps. Never read Studio's source.
    Studio assigns a single available CPU to a single project CPU on a complete
    scan. If CPU selection still needs input, ask the engineer to choose the
    connections under Setup > Debug. Never guess from names
-   or order. Do not repeat a failed or ambiguous scan. RISC-V targets have
-   no separate scan.
+   or order. Do not repeat a failed or ambiguous scan. RISC-V identifies the CPU
+   during a session. J-Link offers optional read-only CoreSight discovery
+   by serial. It does not assign CPUs or change firmware bindings.
+   For J-Link, get the exact SEGGER device name from the project or engineer
+   and pass it to `select_probe`. Studio uses the SEGGER-selected CPU for a
+   single role. Never guess an access port or connect to test setup. Preserve
+   a configured speed. A blank speed uses 2000 kHz. If Studio reports a missing
+   library, direct the engineer to Tools > Debug & analysis > SEGGER J-Link installation.
 4. For Flash setup, preserve a working command. If one is missing,
    use `flash_command` as described in bkpt-import. Use the
    exact `core_role` and `image_id` from `debug_setup.firmware`. Verify the
