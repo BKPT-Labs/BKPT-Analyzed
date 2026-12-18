@@ -672,7 +672,7 @@ impl Worker {
                 }
             }
             // A simulated target has no probes to list, and probe.list would still
-            // make the Toolkit resolve bkpt_probe; every caller (startup, save
+            // make the Toolkit resolve bkpt-probe; every caller (startup, save
             // retry, Find probes) only needs the configuration taken.
             Command::Discover(setup) if setup.uses_simulator() => {
                 self.prepare_configuration(setup).await?;

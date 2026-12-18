@@ -158,10 +158,10 @@ impl MaskIsr {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Arch {
-    /// Arm Cortex-M through `bkpt_gdbserver` (ST-LINK, J-Link).
+    /// Arm Cortex-M through `bkpt-gdbserver` (ST-LINK, J-Link).
     #[default]
     CortexM,
-    /// RISC-V through `bkpt_riscv_server` (FTDI MPSSE JTAG).
+    /// RISC-V through `bkpt-riscv-server` (FTDI MPSSE JTAG).
     Riscv,
 }
 impl Arch {

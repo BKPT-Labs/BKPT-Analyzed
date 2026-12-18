@@ -460,26 +460,26 @@ with packager.candidate_output(packager.ROOT / 'dist/win/current') as stage:
             (package / 'licenses').mkdir(parents=True)
             (package / 'BUILD-INFO.json').write_text(json.dumps({'native': {'revision': 'pin-a'}}))
             (package / f'bkpt{suffix}').write_text('packaged')
-            (package / f'bkpt_gdbserver{suffix}').write_text('native')
+            (package / f'bkpt-gdbserver{suffix}').write_text('native')
             (package / 'licenses' / 'notice.txt').write_text('notice')
             older = time.time() - 100
             os.utime(package / f'bkpt{suffix}', (older, older))
             release = toolkit / 'target' / build_app.HOST / 'release'
             release.mkdir(parents=True)
-            (toolkit / 'native-pin.json').write_text(json.dumps({'revision': 'pin-a'}))
+            revision = patch.object(build_app, 'toolkit_revision', return_value='pin-a')
             (release / f'bkpt{suffix}').write_text('source build')
             config, env = {'toolkit_package': str(package)}, {'CARGO_TARGET_DIR': str(temporary / 'target')}
             bins = temporary / 'target' / 'release-fast' / 'resources' / 'bins'
             stage = lambda *arguments: build_app.stage_toolkit(list(arguments), config, env)
-            with patch.object(build_app, 'ROOT', temporary / 'Studio'), redirect_stdout(io.StringIO()):
+            with revision as current, patch.object(build_app, 'ROOT', temporary / 'Studio'), redirect_stdout(io.StringIO()):
                 stage('build', '--profile', 'release-fast')
-                # A newer source build with the same native pin replaces the
+                # A newer source build with the same Toolkit revision replaces the
                 # package's Toolkit; native helpers and notices come from the package.
                 self.assertEqual((bins / f'bkpt{suffix}').read_text(), 'source build')
-                self.assertEqual((bins / f'bkpt_gdbserver{suffix}').read_text(), 'native')
+                self.assertEqual((bins / f'bkpt-gdbserver{suffix}').read_text(), 'native')
                 self.assertTrue((bins / 'licenses' / 'notice.txt').is_file())
                 (bins / 'stale.txt').write_text('left over')
-                (toolkit / 'native-pin.json').write_text(json.dumps({'revision': 'pin-b'}))
+                current.return_value = 'pin-b'
                 stage('run', '--profile=release-fast')
                 self.assertEqual((bins / f'bkpt{suffix}').read_text(), 'packaged')
                 self.assertFalse((bins / 'stale.txt').exists())
@@ -487,6 +487,50 @@ with packager.candidate_output(packager.ROOT / 'dist/win/current') as stage:
                     stage(*arguments)
                 self.assertFalse((temporary / 'target' / 'debug').exists())
                 build_app.stage_toolkit(['build'], config, {})
+
+    def test_explicit_toolkit_directory_is_never_rebuilt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            toolkit = root / 'BKPT-Toolkit'
+            toolkit.mkdir()
+            (toolkit / 'Cargo.toml').touch()
+            (toolkit / 'sentinel').write_text('owned by user')
+            with patch.object(build_app, 'ROOT', root / 'Studio'), patch.object(build_app.subprocess, 'run') as run:
+                with self.assertRaisesRegex(ValueError, 'Invalid Toolkit package'):
+                    build_app.stage_toolkit(['build'], {'toolkit_package': str(toolkit)},
+                                            {'CARGO_TARGET_DIR': str(root / 'target')})
+                run.assert_not_called()
+                self.assertEqual((toolkit / 'sentinel').read_text(), 'owned by user')
+
+    def test_auto_toolkit_refreshes_after_native_edits_and_after_reverting_them(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package, toolkit = root / 'package', root / 'BKPT-Toolkit'
+            toolkit.mkdir()
+            (toolkit / 'Cargo.toml').touch()
+            package.mkdir()
+            info = {'native': {'revision': 'abc'}, 'toolkit': {'dirty': False}}
+            manifest = package / 'BUILD-INFO.json'
+            manifest.write_text(json.dumps(info))
+            builds = []
+            dirty = False
+
+            def invoke(command, **kwargs):
+                if command[0] == 'git':
+                    self.assertIn('native', command)
+                    return SimpleNamespace(returncode=int(dirty))
+                self.assertIn('--development-workspace', command)
+                self.assertEqual(Path(command[command.index('--out') + 1]), package)
+                builds.append(dirty)
+                info['toolkit']['dirty'] = dirty
+                manifest.write_text(json.dumps(info))
+
+            with patch.object(build_app, 'ROOT', root / 'Studio'), patch.object(build_app, 'toolkit_package', return_value=package), \
+                 patch.object(build_app, 'toolkit_revision', return_value='abc'), patch.object(build_app, 'development_binaries', return_value={}), \
+                 patch.object(build_app.subprocess, 'run', side_effect=invoke), redirect_stdout(io.StringIO()):
+                for dirty in (False, True, False, False):
+                    build_app.stage_toolkit(['build'], {}, {'CARGO_TARGET_DIR': str(root / 'target')})
+            self.assertEqual(builds, [True, False])
 
     def test_firmware_bundle_is_staged_whole_and_only_when_named(self):
         import hashlib

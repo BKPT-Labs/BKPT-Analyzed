@@ -15,7 +15,7 @@ import tempfile
 
 
 REPOSITORIES = {'studio_ref': 'BKPT-Analyzed', 'toolkit_ref': 'BKPT-Toolkit',
-                'app_ref': 'ViewAlyzer-RS', 'one_ref': 'BKPT-One'}
+                'app_ref': 'ViewAlyzer-RS'}
 VIEW_ROOT = Path('vendor/viewalyzer')
 VIEW_CRATES = ('va-view-assets', 'va-view-data', 'va-presentation', 'va-view-session')
 
@@ -25,7 +25,10 @@ def verify_compiled_views(studio, depfile):
     views = studio / VIEW_ROOT
     permitted = {views / name for name in VIEW_CRATES}
     seen = set()
-    companions = [studio.parent / REPOSITORIES[key] for key in ('app_ref', 'one_ref', 'toolkit_ref')]
+    companions = [studio.parent / REPOSITORIES[key] for key in ('app_ref', 'toolkit_ref')]
+    # Retain the editor boundary for old sibling checkouts without making
+    # the hardware repository a build input.
+    companions.append(studio.parent / 'BKPT-One')
     rule = depfile.read_text(encoding='utf-8').replace('\\\n', ' ').split(': ', 1)[1]
     for word in re.findall(r'(?:\\ |[^\s])+', rule):
         name = word.replace('\\ ', ' ')
@@ -161,7 +164,7 @@ def package_matches(info, snapshot, host, arch):
     return (info.get('package_kind') == 'bkpt-toolkit-local-v1' and (info.get('os'), info.get('arch')) == (host, arch)
             and not info.get('development_workspace') and info.get('toolkit', {}).get('dirty') is False
             and all(info.get(part, {}).get('revision') == sources[key]['sha']
-                    for part, key in [('toolkit', 'toolkit_ref'), ('native', 'one_ref'), ('services', 'app_ref')])
+                    for part, key in [('toolkit', 'toolkit_ref'), ('native', 'toolkit_ref'), ('services', 'app_ref')])
             and all(info.get('service_versions', {}).get(name, {}).get('revision') == sources['app_ref']['sha']
                     for name in ('bkpt-license', 'bkpt-domain'))
             and info.get('service_versions', {}).get('bkpt-license', {}).get('dev_keys') is False)
@@ -219,7 +222,7 @@ def prepare_toolkit(studio, snapshot, *, signer=None, preferred=None, explicit=F
 
 def verify_inventory(directory, info):
     required = ('bkpt', 'bkpt-fw', 'bkpt-system', 'bkpt-trace', 'bkpt-serve', 'bkpt-code', 'bkpt-license', 'bkpt-domain',
-                'bkpt_probe', 'bkpt_gdbserver', 'bkpt_capture', 'bkpt_riscv_server', 'bkpt_riscv_probe', 'bkpt_ntrace')
+                'bkpt-probe', 'bkpt-gdbserver', 'bkpt-capture', 'bkpt-riscv-server', 'bkpt-riscv-probe', 'bkpt-ntrace')
     suffix = '.exe' if info['os'] == 'win' else ''
     names = {name + suffix for name in required}
     if suffix:

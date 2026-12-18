@@ -549,7 +549,7 @@ impl Render for SettingsView {
                         .child(div().id("toolkit-path-field").debug_selector(|| "toolkit-path-field".into()).flex_1().min_w_0().child(Input::new(&input).disabled(self.saving)))
                         .child(button("toolkit-browse", "Browse…", &p).on_click(cx.listener(|this, _, window, cx| this.browse(window, cx)))))
                     .when_some(native, |body, native| body.child("Toolkit tools folder").child(self.scope("nativeDirectory", cx))
-                        .child(div().text_color(p.text_dim).child("Optional: the folder holding bkpt_gdbserver and bkpt_probe. Leave it blank to find them beside the Toolkit executable."))
+                        .child(div().text_color(p.text_dim).child("Optional: the folder holding bkpt-gdbserver and bkpt-probe. Leave it blank to find them beside the Toolkit executable."))
                         .child(
                         div().flex().gap(sp(8.))
                             .child(div().flex_1().min_w_0().child(Input::new(&native).disabled(self.saving)))

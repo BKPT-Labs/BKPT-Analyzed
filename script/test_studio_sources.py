@@ -158,7 +158,7 @@ class ReleaseWorkspace(unittest.TestCase):
         revision = snapshot['sources']['toolkit_ref']['sha']
         package.mkdir(parents=True)
         names = ['bkpt', 'bkpt-fw', 'bkpt-system', 'bkpt-trace', 'bkpt-serve', 'bkpt-code', 'bkpt-license', 'bkpt-domain',
-                 'bkpt_probe', 'bkpt_gdbserver', 'bkpt_capture', 'bkpt_riscv_server', 'bkpt_riscv_probe', 'bkpt_ntrace']
+                 'bkpt-probe', 'bkpt-gdbserver', 'bkpt-capture', 'bkpt-riscv-server', 'bkpt-riscv-probe', 'bkpt-ntrace']
         if host == 'win':
             names = [name + '.exe' for name in names] + ['libusb-1.0.dll']
         files = {}
@@ -187,7 +187,7 @@ class ReleaseWorkspace(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'does not match'):
                     policy.prepare_toolkit(self.studio, snapshot, preferred=package, explicit=True)
             manifest.write_text(json.dumps(info))
-            (package / 'bkpt_probe').write_bytes(b'tampered')
+            (package / 'bkpt-probe').write_bytes(b'tampered')
             with self.assertRaisesRegex(ValueError, 'inventory differs'):
                 policy.prepare_toolkit(self.studio, snapshot)
 

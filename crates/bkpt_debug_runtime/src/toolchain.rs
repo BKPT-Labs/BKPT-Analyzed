@@ -77,7 +77,7 @@ impl Setup {
     };
 
     pub(crate) fn history_decoder(&self) -> Result<Option<PathBuf>, String> {
-        self.native_tool("", "bkpt_capture", "BKPT_ETM_DECODER")
+        self.native_tool("", "bkpt-capture", "BKPT_ETM_DECODER")
     }
 
     pub(crate) fn history_toolchain_prefix(&self) -> Result<Option<String>, String> {
@@ -106,7 +106,7 @@ impl Setup {
         let probe = if self.uses_simulator() {
             None
         } else {
-            self.native_tool(&self.local.hardware.probe_tool, "bkpt_probe", "BKPT_PROBE")?
+            self.native_tool(&self.local.hardware.probe_tool, "bkpt-probe", "BKPT_PROBE")?
         };
         Ok(Tools {
             gdb: None,
@@ -193,9 +193,9 @@ impl Setup {
             gdbserver: self.native_tool(
                 &hardware.gdbserver,
                 if riscv {
-                    "bkpt_riscv_server"
+                    "bkpt-riscv-server"
                 } else {
-                    "bkpt_gdbserver"
+                    "bkpt-gdbserver"
                 },
                 if riscv {
                     "BKPT_RISCV_SERVER"
@@ -203,7 +203,7 @@ impl Setup {
                     "BKPT_GDBSERVER"
                 },
             )?,
-            probe: self.native_tool(&hardware.probe_tool, "bkpt_probe", "BKPT_PROBE")?,
+            probe: self.native_tool(&hardware.probe_tool, "bkpt-probe", "BKPT_PROBE")?,
         })
     }
 }
@@ -252,13 +252,13 @@ fn native_directories(engine: &Path) -> Vec<PathBuf> {
         directory.join("../Resources/bins"),
     ];
     // A source-built Toolkit has no staged payload beside the executable. Only
-    // use its own sibling native checkout, never another installation on disk.
+    // use its own native build, never another installation on disk.
     if let Some(checkout) = directory
         .ancestors()
         .take(6)
-        .find(|path| path.join("native-pin.json").is_file() && path.join("Cargo.toml").is_file())
+        .find(|path| path.join("native/tools.json").is_file() && path.join("Cargo.toml").is_file())
     {
-        directories.push(checkout.join("../BKPT-One/bins"));
+        directories.push(checkout.join("bins"));
     }
     directories
 }
@@ -395,10 +395,10 @@ mod tests {
         let fixture = std::env::current_exe().unwrap();
         for name in [
             "bkpt",
-            "bkpt_probe",
-            "bkpt_capture",
-            "bkpt_gdbserver",
-            "bkpt_riscv_server",
+            "bkpt-probe",
+            "bkpt-capture",
+            "bkpt-gdbserver",
+            "bkpt-riscv-server",
             "arm-none-eabi-gdb",
             "arm-none-eabi-nm",
             "arm-none-eabi-objdump",
@@ -418,7 +418,7 @@ mod tests {
         setup.app_toolkit =
             Some(installation.join(format!("bkpt{}", std::env::consts::EXE_SUFFIX)));
         let tools = setup.tools().unwrap();
-        assert_eq!(setup.history_decoder().unwrap(), Some(installation.join(format!("bkpt_capture{}", std::env::consts::EXE_SUFFIX)).canonicalize().unwrap()));
+        assert_eq!(setup.history_decoder().unwrap(), Some(installation.join(format!("bkpt-capture{}", std::env::consts::EXE_SUFFIX)).canonicalize().unwrap()));
         assert_eq!(setup.history_toolchain_prefix().unwrap(), Some(installation.canonicalize().unwrap().join("arm-none-eabi-").to_string_lossy().into_owned()));
         assert!(
             tools
@@ -439,16 +439,9 @@ mod tests {
         assert_eq!(setup.history_toolchain_prefix().unwrap(), Some(installation.canonicalize().unwrap().join("riscv64-unknown-elf-").to_string_lossy().into_owned()));
         std::fs::remove_file(installation.join(format!("riscv64-unknown-elf-nm{}", std::env::consts::EXE_SUFFIX))).unwrap();
         assert!(setup.history_toolchain_prefix().unwrap().is_none(), "A standalone GDB must leave binutils discovery to Toolkit");
-        assert!(
-            setup
-                .tools()
-                .unwrap()
-                .gdbserver
-                .unwrap()
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("bkpt_riscv")
+        assert_eq!(
+            setup.tools().unwrap().gdbserver.unwrap().file_name().unwrap(),
+            std::ffi::OsStr::new(&format!("bkpt-riscv-server{}", std::env::consts::EXE_SUFFIX))
         );
         setup.app_tools.riscv_gdb = Some(fixture.clone());
         setup.local.hardware.gdb = "missing-project-override".into();

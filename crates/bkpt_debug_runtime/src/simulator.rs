@@ -185,7 +185,7 @@ mod tests {
         let mut setup = Setup::draft(std::env::temp_dir());
         setup.app_simulators.push(registration());
         setup.local.hardware.serial = "arm-probe".into();
-        setup.local.hardware.gdbserver = "bkpt_gdbserver".into();
+        setup.local.hardware.gdbserver = "bkpt-gdbserver".into();
         setup.local.hardware.gdb = "arm-none-eabi-gdb".into();
         let binding = setup.local.cores.entry("application".into()).or_default();
         binding.endpoint = Some("ap0:0xe000e000".into());

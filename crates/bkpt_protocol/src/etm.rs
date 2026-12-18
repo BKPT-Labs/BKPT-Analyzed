@@ -98,7 +98,7 @@ pub struct Decode {
     pub capture: PathBuf,
     /// New directory for the decoded recording. Failed runs retain their raw evidence.
     pub output: PathBuf,
-    /// Optional decoder executable; otherwise BKPT_ETM_DECODER or bundled bkpt_capture.
+    /// Optional decoder executable; otherwise BKPT_ETM_DECODER or bundled bkpt-capture.
     pub decoder: Option<PathBuf>,
     /// Optional full ARM binutils prefix, for example /tools/bin/arm-none-eabi-.
     pub toolchain_prefix: Option<String>,

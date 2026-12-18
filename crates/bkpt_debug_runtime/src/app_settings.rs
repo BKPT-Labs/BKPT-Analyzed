@@ -406,7 +406,7 @@ impl AppSettings {
             (
                 &tools.native_directory,
                 "Toolkit tools folder",
-                "the folder that holds bkpt_gdbserver and bkpt_probe, or leave it blank to find them beside the Toolkit",
+                "the folder that holds bkpt-gdbserver and bkpt-probe, or leave it blank to find them beside the Toolkit",
             ),
             (
                 &tools.jlink_directory,

@@ -15,7 +15,7 @@ python build_app.py dist
 python build_app.py build --locked -p zed --bin bkpt-analyzed-studio -p cli --bin cli
     Build the editor and CLI without staging external services.
 
-Installer commands require four clean main checkouts. They verify companion
+Installer commands require three clean main checkouts. They verify companion
 packages and rebuild stale inputs. build and run stage the local tools as an
 installer does, so a development build needs no Toolkit path. build/check/test/run
 support Windows, Linux and macOS. Packaging supports Windows and Linux x64. Use
@@ -305,8 +305,8 @@ def run(command, env):
     subprocess.run([str(part) for part in command], cwd=ROOT, env=env, check=True)
 
 
-# Toolkit executables a source build of BKPT-Toolkit produces; the native BKPT-One
-# helpers in the package are pinned and only come from the package.
+# Toolkit executables a source build of BKPT-Toolkit produces; the native Toolkit
+# helpers are built separately by the Toolkit packager.
 SOURCE_BUILT_TOOLKIT = ('bkpt', 'bkpt-trace', 'bkpt-code', 'bkpt-serve', 'bkpt-system')
 
 
@@ -374,6 +374,13 @@ def app_profile_directory(arguments):
     return 'debug'
 
 
+def toolkit_revision(root):
+    if not (root / '.git').exists():
+        return None
+    result = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=root, capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
 def stage_toolkit(arguments, config, env):
     """Copy the Toolkit package into resources/bins beside the app, where an
     installed app finds it, so a development build runs without a Toolkit
@@ -385,29 +392,40 @@ def stage_toolkit(arguments, config, env):
     package = toolkit_package(config, env)
     toolkit_root = ROOT.parent / 'BKPT-Toolkit'
     workspace = (toolkit_root / 'Cargo.toml').is_file()
-    if workspace and not (package / 'BUILD-INFO.json').is_file():
-        # The development-workspace builder runs make in the BKPT-One source tree.
-        # Build its pinned native sources in a Linux-only cache on dual-boot hosts.
-        options = ['--development-workspace']
+    pinned = toolkit_revision(toolkit_root)
+    try:
+        info = json.loads((package / 'BUILD-INFO.json').read_bytes())
+        packaged = info['native']['revision']
+    except (OSError, KeyError, TypeError, ValueError):
+        packaged = None
+    explicit = config.get('toolkit_package') or env.get('BKPT_TOOLKIT_PACKAGE')
+    if explicit and not packaged:
+        raise ValueError(f'Invalid Toolkit package at {package}. Select a complete package with BUILD-INFO.json.')
+    refresh = False
+    if workspace and packaged and not explicit and pinned:
+        refresh = pinned != packaged or info.get('toolkit', {}).get('dirty') or subprocess.run(
+            ['git', 'diff', '--quiet', 'HEAD', '--', 'native', 'etm-decoder-pin.json'],
+            cwd=toolkit_root).returncode != 0
+    if workspace and (not packaged or refresh):
+        options = ['--development-workspace', '--replace']
         if HOST == 'linux':
-            options = ['--build-dir', Path(env['CARGO_TARGET_DIR']) / 'toolkit-build', '--with-firmware']
+            options.extend(['--build-dir', Path(env['CARGO_TARGET_DIR']) / 'toolkit-build', '--with-firmware'])
         subprocess.run([sys.executable, str(toolkit_root / 'tools/build.py'), *options,
                         '--no-install', '--skip-gdb', '--out', str(package)], cwd=toolkit_root, check=True)
+        packaged = json.loads((package / 'BUILD-INFO.json').read_bytes())['native']['revision']
     if not (package / 'BUILD-INFO.json').is_file():
         print(f'No Toolkit package at {package}; the app needs a Toolkit override under '
               'External tools until one is built there (BKPT-Toolkit: python3 tools/build.py).', flush=True)
         return
     bins = Path(env['CARGO_TARGET_DIR']) / profile / 'resources' / 'bins'
-    sources = {path.relative_to(package): path for path in package.rglob('*') if path.is_file()}
     suffix = '.exe' if HOST == 'win' else ''
+    if (package / f'bkpt_gdbserver{suffix}').exists() and not (package / f'bkpt-gdbserver{suffix}').is_file():
+        raise ValueError(f'Legacy Toolkit package at {package}. Rebuild it with BKPT-Toolkit/tools/build.py.')
+    sources = {path.relative_to(package): path for path in package.rglob('*') if path.is_file()}
     source_build = ROOT.parent / 'BKPT-Toolkit' / 'target' / HOST / 'release'
     replaced = []
-    try:
-        pinned = json.loads((ROOT.parent / 'BKPT-Toolkit' / 'native-pin.json').read_text(encoding='utf-8'))['revision']
-        packaged = json.loads((package / 'BUILD-INFO.json').read_text(encoding='utf-8'))['native']['revision']
-    except (OSError, KeyError, ValueError):
-        pinned = packaged = None
-    if workspace:
+    built = {}
+    if workspace and pinned and pinned == packaged:
         built = development_binaries(toolkit_root, ROOT.parent / 'ViewAlyzer-RS', env)
         sources.update(built)
         # A mixed development payload cannot claim the package's release inventory.
@@ -419,7 +437,7 @@ def stage_toolkit(arguments, config, env):
                 sources[staged] = built
                 replaced.append(name)
     elif pinned is not None:
-        print(f'BKPT-Toolkit pins BKPT-One {pinned[:7]} but the package has {str(packaged)[:7]}; '
+        print(f'Toolkit checkout is at {pinned[:7]} and the package uses {str(packaged)[:7]}. '
               'staging the package as built. Rebuild it with BKPT-Toolkit tools/build.py.', flush=True)
     # Windows can lock a running executable. Collect all locked paths for retry.
     copied, skipped = 0, []
