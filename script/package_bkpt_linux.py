@@ -121,7 +121,19 @@ def check_libraries(binary):
         raise ValueError(f'Unresolved library in {binary.name}: {deps.stdout}{deps.stderr}')
 
 
-def editor_app(root, app, target, profile, source_name, info):
+def desktop_files(root, app, stable):
+    # Match ReleaseChannel::app_id for Wayland and the X11 WM_CLASS.
+    app_id = 'com.bkptlabs.AnalyzedStudio' if stable else 'com.bkptlabs.StudioZed.Candidate'
+    name = 'BKPT Analyzed Studio' if stable else 'BKPT Analyzed Studio (Local Candidate)'
+    shutil.copyfile(root / 'crates/zed/resources/bkpt-app-icon.png', app / f'{app_id}.png')
+    (app / '.DirIcon').symlink_to(f'{app_id}.png')
+    (app / f'{app_id}.desktop').write_text(
+        f'[Desktop Entry]\nType=Application\nName={name}\n'
+        f'Exec=AppRun %F\nIcon={app_id}\nStartupWMClass={app_id}\n'
+        'Categories=Development;IDE;\nTerminal=false\n')
+
+
+def editor_app(root, app, target, profile, source_name, info, stable):
     app.mkdir()
     (app / 'usr/bin').mkdir(parents=True)
     (app / 'usr/libexec').mkdir()
@@ -142,11 +154,7 @@ def editor_app(root, app, target, profile, source_name, info):
     if 'bkpt::OpenSetup' not in actions or actions & {
             'bkpt::TogglePerformance', 'bkpt::ResetPerformance', 'bkpt::CopyPerformance'}:
         raise ValueError('Unexpected Studio release action set')
-    shutil.copyfile(root / 'crates/zed/resources/bkpt-app-icon.png', app / 'bkpt-analyzed.png')
-    (app / '.DirIcon').symlink_to('bkpt-analyzed.png')
-    (app / 'bkpt-analyzed.desktop').write_text(
-        '[Desktop Entry]\nType=Application\nName=BKPT Analyzed Studio\n'
-        'Exec=AppRun %F\nIcon=bkpt-analyzed\nCategories=Development;IDE;\nTerminal=false\n')
+    desktop_files(root, app, stable)
     shutil.copyfile(SCRIPT / 'bkpt-AppRun', app / 'AppRun')
     (app / 'AppRun').chmod(0o755)
 
@@ -307,7 +315,7 @@ def checksums(path):
 
 
 def assemble(root, stage, target, profile, version, snapshot, toolkit, firmware, inventory, archive=None,
-             viewalyzer=None):
+             viewalyzer=None, *, stable):
     revision = snapshot['sources']['studio_ref']['sha']
     base = f'BKPT-Analyzed-Studio-{version}-{revision[:12]}'
     source = stage / f'{base}-source.tar.gz'
@@ -321,7 +329,7 @@ def assemble(root, stage, target, profile, version, snapshot, toolkit, firmware,
     loader = runtime(target)
     with tempfile.TemporaryDirectory(dir=target, prefix='AppDir-') as work:
         app = Path(work) / 'BKPT.AppDir'
-        editor_app(root, app, target, profile, source.name, info)
+        editor_app(root, app, target, profile, source.name, info, stable)
         image(app, stage / f'{base}-editor-x86_64.AppImage', loader)
         if toolkit:
             add_tools(app, toolkit, root.parent / 'BKPT-Toolkit/licenses', firmware, inventory)
@@ -372,7 +380,7 @@ def package(root, args, env, toolkit, firmware, inventory):
             stage = Path(work) / 'candidate'
             stage.mkdir()
             assemble(root, stage, target, args.profile, version, snapshot, toolkit, firmware, inventory,
-                     archive, viewalyzer)
+                     archive, viewalyzer, stable=args.stable)
             if args.editor_only:
                 if editor_sources(root, archive) != snapshot:
                     raise ValueError('Studio sources changed during packaging')

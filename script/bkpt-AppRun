@@ -6,8 +6,67 @@ editor=$base/usr/bin/bkpt-studio
 tools=$base/toolkit
 terms=$tools/libexec/resources/licenses/BKPT-TOOLS-EULA.txt
 state=${XDG_CONFIG_HOME:-"$HOME/.config"}/bkpt-analyzed-studio
+register_desktop() (
+    [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || exit 0
+    [ -z "${SUDO_UID:-}" ] && [ "${APPDIR:-$base}" -ef "$base" ] || exit 0
+    case "${APPIMAGE:-}" in /*) image=$APPIMAGE ;; *) exit 0 ;; esac
+    [ -f "$image" ] && [ -x "$image" ] || exit 0
+    # Keep a stable shortcut when the AppImage was launched through a symlink.
+    case "${ARGV0:-}" in /*) if [ "$ARGV0" -ef "$image" ]; then image=$ARGV0; fi ;; esac
+    case "${XDG_DATA_HOME:-}" in /*) data=$XDG_DATA_HOME ;; *) data=$HOME/.local/share ;; esac
+    set -- "$base"/*.desktop
+    [ "$#" -eq 1 ] && [ -f "$1" ] || exit 1
+    name=${1##*/}
+    desktop=$data/applications/$name
+    theme=$data/icons/hicolor
+    icon=$theme/512x512/apps/${name%.desktop}.png
+    for path in "$desktop" "$icon"; do
+        if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then exit 0; fi
+    done
+    if [ -f "$desktop" ]; then
+        grep -qxF 'X-BKPT-AppImage=true' "$desktop" || exit 0
+    else
+        # Do not shadow an independently installed application of the same ID.
+        set -f
+        IFS=:
+        for dir in ${XDG_DATA_DIRS:-/usr/local/share:/usr/share}; do
+            case "$dir" in /*) if [ -f "$dir/applications/$name" ]; then exit 0; fi ;; esac
+        done
+        if [ -f "$icon" ] && ! cmp -s "$base/.DirIcon" "$icon"; then exit 0; fi
+    fi
+
+    # Desktop entry string escapes are decoded before Exec quoting and field codes.
+    [ "$(printf '%s' "$image" | LC_ALL=C tr -d '[:cntrl:]')" = "$image" ] || exit 1
+    executable=$(printf '%s' "$image" | sed 's/["$`\\]/\\&/g; s/\\/\\\\/g; s/%/%%/g') || exit 1
+    # GIO checks the first token before expanding %%. Keep unusual filenames
+    # in positional arguments, never in the shell program.
+    prefix=
+    case "$image" in *%*|*=*) prefix='/bin/sh -c "exec \\"\\$@\\"" sh ' ;; esac
+    entry=$(sed '/^Exec=/d' "$1" && printf 'Exec=%s"%s" %%F\nX-BKPT-AppImage=true\n' "$prefix" "$executable") || exit 1
+    umask 077
+    tmp=
+    trap 'if [ -n "${tmp:-}" ]; then unlink "$tmp"; fi' EXIT
+    if ! cmp -s "$base/.DirIcon" "$icon"; then
+        mkdir -p "${icon%/*}" || exit 1
+        tmp=$(mktemp "$icon.XXXXXXXX") || exit 1
+        cat "$base/.DirIcon" > "$tmp" && mv -T "$tmp" "$icon" || exit 1
+        tmp=
+        # GTK checks the theme root timestamp before trusting a cached index.
+        touch "$theme" || exit 1
+    fi
+    if ! printf '%s\n' "$entry" | cmp -s - "$desktop"; then
+        mkdir -p "${desktop%/*}" || exit 1
+        tmp=$(mktemp "$desktop.XXXXXXXX") || exit 1
+        printf '%s\n' "$entry" > "$tmp" && mv -T "$tmp" "$desktop" || exit 1
+        tmp=
+    fi
+)
+
 case "${1:-}" in
     --version|-v|--help|-h) exec "$editor" "$@" ;;
+    --completions|--completions=*|--system-specs|--debug-state|--dev-server-token|--dev-server-token=*) ;;
+    --bkpt-terms|--bkpt-setup-usb|--bkpt-setup-viewalyzer|--bkpt-viewalyzer) ;;
+    *) register_desktop || echo 'Could not register the Studio desktop icon. Continuing startup.' >&2 ;;
 esac
 if [ ! -f "$terms" ]; then
     exec "$editor" "$@"

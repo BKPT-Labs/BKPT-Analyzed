@@ -23,13 +23,73 @@ class LinuxPackagingTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.env = dict(os.environ, PATH=f'{self.root}:/usr/bin:/bin', DISPLAY=':invalid',
                         XDG_CONFIG_HOME=str(self.root / 'config'), TEST_ROOT=str(self.root))
-        self.env.pop('WAYLAND_DISPLAY', None)
+        for key in ('WAYLAND_DISPLAY', 'APPDIR', 'APPIMAGE', 'ARGV0', 'SUDO_UID'):
+            self.env.pop(key, None)
 
     def executable(self, name, script):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('#!/bin/sh\nset -eu\n' + script + '\n')
         path.chmod(0o755)
+
+    def test_desktop_entry_tracks_the_appimage_and_window_id(self):
+        data = self.root / 'user data'
+        image = self.root / 'Studio 100% "$HOME" 脚本.AppImage'
+        self.executable(image.name, 'exit 0')
+        system = self.root / 'system'
+        env = dict(self.env, XDG_DATA_HOME=str(data), XDG_DATA_DIRS=str(system), APPIMAGE=str(image))
+        source = linux.SCRIPT.parent
+        for stable, app_id in ((False, 'com.bkptlabs.StudioZed.Candidate'),
+                               (True, 'com.bkptlabs.AnalyzedStudio')):
+            with self.subTest(stable=stable):
+                app = self.root / app_id
+                self.executable(f'{app_id}/usr/bin/bkpt-studio', 'echo "editor $1"')
+                launch = app / 'AppRun'
+                shutil.copyfile(linux.SCRIPT / 'bkpt-AppRun', launch)
+                launch.chmod(0o755)
+                linux.desktop_files(source, app, stable)
+
+                def run(*args):
+                    return subprocess.check_output([launch, *args], env=env, text=True).strip()
+
+                desktop = data / 'applications' / f'{app_id}.desktop'
+                icon = data / 'icons/hicolor/512x512/apps' / f'{app_id}.png'
+                self.assertEqual(run('--version'), 'editor --version')
+                self.assertEqual(run('--completions', 'bash'), 'editor --completions')
+                env['DISPLAY'] = ''
+                self.assertEqual(run('headless'), 'editor headless')
+                env['DISPLAY'] = self.env['DISPLAY']
+                self.assertFalse(desktop.exists())
+                other = system / 'applications' / desktop.name
+                other.parent.mkdir(parents=True, exist_ok=True)
+                other.write_text('system install')
+                self.assertEqual(run('system'), 'editor system')
+                self.assertFalse(desktop.exists())
+                self.assertFalse(icon.exists())
+                other.unlink()
+                env['APPDIR'] = str(app)
+                self.assertEqual(run('a path'), 'editor a path')
+                entry = desktop.read_text()
+                self.assertIn(f'StartupWMClass={app_id}\n', entry)
+                self.assertIn(f'Icon={app_id}\n', entry)
+                self.assertIn(r'100%% \\"\\$HOME\\" 脚本.AppImage" %F', entry)
+                self.assertEqual(icon.read_bytes(), (source / 'crates/zed/resources/bkpt-app-icon.png').read_bytes())
+                if shutil.which('desktop-file-validate'):
+                    subprocess.run(['desktop-file-validate', desktop], check=True)
+                if shutil.which('gio'):
+                    subprocess.run(['gio', 'launch', desktop], check=True, env=env)
+                unchanged = [path.stat().st_mtime_ns for path in (desktop, icon)]
+                run('again')
+                self.assertEqual([path.stat().st_mtime_ns for path in (desktop, icon)], unchanged)
+                self.executable('updated.AppImage', 'exit 1')
+                env['APPIMAGE'] = str(self.root / 'updated.AppImage')
+                run('updated')
+                self.assertIn(f'Exec="{env["APPIMAGE"]}" %F', desktop.read_text())
+                env['APPIMAGE'] = str(image)
+                desktop.write_text('independent launcher')
+                self.assertEqual(run('independent'), 'editor independent')
+                self.assertEqual(desktop.read_text(), 'independent launcher')
+                del env['APPDIR']
 
     def test_linux_dist_dispatch_and_editor_isolation(self):
         with patch.dict(os.environ), patch.object(build_app, 'ROOT', self.root), \
