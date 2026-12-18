@@ -735,7 +735,11 @@ fn validate_resolution(
         ensure!(
             key == "PATH"
                 || (!base.keys().any(|base| base.eq_ignore_ascii_case(&key))
-                    && !["COMSPEC", "PATHEXT"].contains(&key.as_str())),
+                    // These execution settings stay reserved even on a host
+                    // where the variable happens to be unset.
+                    && !["COMSPEC", "PATHEXT", "SYSTEMROOT"]
+                        .iter()
+                        .any(|reserved| key.eq_ignore_ascii_case(reserved))),
             "Cube cannot override host environment variable {key}"
         );
         normalized.insert(key, value.clone());
