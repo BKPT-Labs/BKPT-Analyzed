@@ -6,6 +6,7 @@ pub mod compile_context;
 pub mod cubecli;
 pub mod execution;
 pub mod external;
+pub mod generator;
 pub mod handoff;
 pub mod hooks;
 pub mod imports;

@@ -29,6 +29,7 @@ mod firmware_agent;
 #[cfg(debug_assertions)]
 mod performance;
 mod preferences;
+mod new_project;
 mod viewalyzer_capture;
 mod viewalyzer_stream;
 mod theme_bridge;
@@ -61,6 +62,8 @@ actions!(
     [
         /// Opens the existing Studio Targets view.
         OpenSetup,
+        /// Create a firmware project in a new folder with a local CLI or pack template.
+        NewEmbeddedProject,
         /// Enlarge Studio's workbench without changing saved font sizes.
         ZoomIn,
         /// Shrink Studio's workbench without changing saved font sizes.
@@ -1798,6 +1801,7 @@ pub fn init(cx: &mut App) {
         |workspace: &mut Workspace, window, cx: &mut Context<Workspace>| {
             workspace.register_action(|workspace, _: &OpenSetup, window, cx| open_debugger(workspace, true, window, cx));
             workspace.register_action(|workspace, _: &OpenDebugger, window, cx| open_debugger(workspace, false, window, cx));
+            workspace.register_action(new_project::open);
             firmware_agent::register(workspace);
             workspace.register_action(|_, _: &ToggleDisassembly, _, cx| {
                 if let Some(host) = cx.global::<Hosts>().0.get(&cx.entity_id()).and_then(WeakEntity::upgrade) {

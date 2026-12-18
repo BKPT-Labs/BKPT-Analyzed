@@ -312,16 +312,21 @@ fn verified_metadata(
                 .all(|command| command.version.is_some()),
             "In Tools > Vendor CLIs, enter exact Cube bundle versions, select a project with requirements and a platform lock, or switch to local executables."
         );
-        for parent in context.ancestors().skip(1) {
+        check_ancestors(context)?;
+    }
+    Ok((before, manifest))
+}
+
+pub(crate) fn check_ancestors(context: &Path) -> Result<()> {
+    for parent in context.ancestors().skip(1) {
+        for name in METADATA_FILES {
             ensure!(
-                !METADATA_FILES
-                    .iter()
-                    .any(|name| parent.join(".settings").join(name).exists()),
+                !parent.join(".settings").join(name).try_exists()?,
                 "An ancestor contains Cube project settings; choose that project context explicitly"
             );
         }
     }
-    Ok((before, manifest))
+    Ok(())
 }
 
 pub async fn inspect(
