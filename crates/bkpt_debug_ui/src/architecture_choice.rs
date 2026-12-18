@@ -39,10 +39,12 @@ impl DebugWorkspace {
         Ok(())
     }
 
-    /// Make a registered simulator the target. It debugs the architecture the
-    /// project already uses, Cortex-M for a fresh project; Toolkit refuses a
-    /// provider that does not serve it when the session opens.
+    /// Tools selects an instance without changing the simulator profile's architecture.
     pub fn select_simulator(&mut self, id: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        self.select_simulator_architecture(id, None, cx)
+    }
+
+    fn select_simulator_architecture(&mut self, id: &str, arch: Option<&str>, cx: &mut Context<Self>) -> Result<(), String> {
         if let Some(reason) = self.target_change_blocker() {
             return Err(reason);
         }
@@ -53,17 +55,51 @@ impl DebugWorkspace {
             .find(|simulator| simulator.id == id)
             .cloned()
             .ok_or_else(|| format!("The simulator '{id}' is not registered on this computer"))?;
-        if setup.uses_simulator() && setup.local.hardware.simulator == id {
+        if setup.uses_simulator() && setup.local.hardware.simulator == id
+            && arch.is_none_or(|arch| setup.target_architecture() == arch)
+        {
             return Ok(());
         }
-        let arch = if setup.local.hardware.architecture.is_empty() {
-            "cortex-m".to_owned()
-        } else {
-            setup.local.hardware.architecture.clone()
-        };
-        setup.select_simulator(&instance, &arch)?;
+        match arch {
+            Some(arch) => setup.select_simulator(&instance, arch)?,
+            None => setup.use_registered_simulator(&instance)?,
+        }
         self.target_changed(cx);
         Ok(())
+    }
+
+    // Provider summaries do not advertise supported architectures. Never claim
+    // that an installed simulator supports an architecture based on its name.
+    fn confirm_simulator(
+        &mut self,
+        id: String,
+        arch: &'static str,
+        architecture: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(before) = self.live.setup.clone() else { return; };
+        let Some(instance) = before.app_simulators.iter().find(|item| item.id == id) else { return; };
+        if before.uses_simulator() && before.local.hardware.simulator == id && before.target_architecture() == arch {
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Use {} for {architecture}?", instance.label),
+            Some("Toolkit checks simulator support at launch. Changing the simulator architecture clears its MCU and GDB override. Hardware settings stay in the hardware profile."),
+            &["Cancel", "Use simulator"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(1) { return; }
+            this.update(cx, |this, cx| {
+                if this.live.setup.as_ref() != Some(&before) { return; }
+                if let Err(reason) = this.select_simulator_architecture(&id, Some(arch), cx) {
+                    this.live.snapshot.record_error(reason);
+                    cx.notify();
+                }
+            }).log_err();
+        }).detach();
     }
 
     /// Discovery and capability state describe the previous target.
@@ -95,7 +131,7 @@ impl DebugWorkspace {
     }
 
     pub(crate) fn open_simulators(&mut self, cx: &mut Context<Self>) {
-        self.live.target_section = Some(crate::live_targets::TargetSection::Simulators);
+        self.live.target_section = Some(crate::live_targets::TargetSection::Probe);
         self.show_external_tools = true;
         self.tool_section = crate::workspace::ToolSection::Simulators;
         self.reveal_panel(crate::PanelKind::Targets, cx);
@@ -113,7 +149,14 @@ impl DebugWorkspace {
         let Some(setup) = &self.live.setup else {
             return div().into_any_element();
         };
-        let selected = setup.target_label();
+        let current_arch = setup.target_architecture().to_owned();
+        let architectures = [("cortex-m", "Arm Cortex-M"), ("riscv", "RISC-V")];
+        let mut selected = setup.target_label();
+        if setup.uses_simulator() {
+            if let Some((_, label)) = architectures.iter().find(|(id, _)| *id == current_arch) {
+                selected = format!("{label} · {selected}");
+            }
+        }
         let simulator = setup
             .uses_simulator()
             .then(|| setup.local.hardware.simulator.clone());
@@ -152,9 +195,7 @@ impl DebugWorkspace {
                     || self.live.snapshot.busy.is_some()
                     || self.live.editing || self.live.saving,
             )
-            .tooltip(
-                format!("Target: {selected}. Choose an architecture and probe, or a registered simulator."),
-            )
+            .when(compact, |button| button.tooltip(format!("Connection: {selected}")))
             .dropdown_menu(move |mut menu, _, _| {
                 for &(arch, probe, label) in TARGET_CHOICES {
                     let weak = weak.clone();
@@ -174,22 +215,20 @@ impl DebugWorkspace {
                 }
                 menu = menu.separator();
                 for (simulator_id, label) in &simulators {
-                    let weak = weak.clone();
-                    let simulator_id = simulator_id.clone();
-                    let checked = simulator.as_deref() == Some(simulator_id.as_str());
-                    menu = menu.item(
-                        PopupMenuItem::new(format!("Simulator · {label}"))
-                            .checked(checked)
-                            .on_click(move |_, _, cx| {
-                                weak.update(cx, |this, cx| {
-                                    if let Err(reason) = this.select_simulator(&simulator_id, cx) {
-                                        this.live.snapshot.record_error(reason);
-                                        cx.notify();
-                                    }
-                                })
-                                .log_err();
-                            }),
-                    );
+                    for (arch, architecture) in architectures {
+                        let weak = weak.clone();
+                        let simulator_id = simulator_id.clone();
+                        let checked = simulator.as_deref() == Some(simulator_id.as_str()) && current_arch == arch;
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("{architecture} · Simulator · {label}…"))
+                                .checked(checked)
+                                .on_click(move |_, window, cx| {
+                                    weak.update(cx, |this, cx| {
+                                        this.confirm_simulator(simulator_id.clone(), arch, architecture, window, cx);
+                                    }).log_err();
+                                }),
+                        );
+                    }
                 }
                 if let Some(name) = provider_name.as_ref().filter(|_| !options.is_empty()) {
                     menu = menu.separator().label(format!("{name} options"));
@@ -232,5 +271,55 @@ impl DebugWorkspace {
                 )
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::AppContext;
+
+    #[gpui::test]
+    fn switching_from_riscv_hardware_preserves_saved_arm_simulator_until_confirmed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let instance = bkpt_debug_runtime::app_settings::SimulatorInstance {
+            id: "bench".into(),
+            provider: "fixture".into(),
+            label: "Bench".into(),
+            executable: "sim".into(),
+            ..Default::default()
+        };
+        let mut setup = bkpt_debug_runtime::config::Setup::draft(std::env::temp_dir());
+        setup.app_simulators.push(instance.clone());
+        setup.select_simulator(&instance, "cortex-m").unwrap();
+        setup.session.simulator = Some(bkpt_debug_model::config::SimulatorTarget {
+            mcu: "virtual-arm".into(),
+            board: None,
+        });
+        setup.local.hardware.gdb = "arm-gdb".into();
+        setup.select_target("riscv", "ftdi").unwrap();
+        setup.local.hardware.gdb = "riscv-gdb".into();
+        let entity = cx.new(|_| crate::DebugWorkspace::new());
+        entity.update(cx, |ws, _| ws.live.setup = Some(setup.clone()));
+        let window = cx.add_window(|_, _| gpui::Empty);
+        cx.update_window(window.into(), |_, window, cx| {
+            entity.update(cx, |ws, cx| {
+                ws.confirm_simulator("bench".into(), "riscv", "RISC-V", window, cx);
+            });
+        }).unwrap();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        entity.update(cx, |ws, cx| {
+            assert_eq!(ws.live.setup.as_ref(), Some(&setup));
+            ws.select_simulator("bench", cx).unwrap();
+            let saved = ws.live.setup.as_ref().unwrap();
+            assert_eq!(saved.target_architecture(), "cortex-m");
+            assert_eq!(saved.simulator_mcu(), Some("virtual-arm"));
+            assert_eq!(saved.local.hardware.gdb, "arm-gdb");
+            let mut restored = saved.clone();
+            restored.select_target("riscv", "ftdi").unwrap();
+            assert_eq!(restored.local.hardware.gdb, "riscv-gdb");
+        });
     }
 }

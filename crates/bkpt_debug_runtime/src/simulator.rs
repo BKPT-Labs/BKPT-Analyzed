@@ -19,7 +19,7 @@ impl Setup {
     pub fn simulator_instance(&self) -> Result<&SimulatorInstance, String> {
         let id = self.local.hardware.simulator.trim();
         if id.is_empty() {
-            return Err("Choose a simulator under Setup > Probe".into());
+            return Err("Choose a simulator under Setup > Debug > Connection".into());
         }
         self.app_simulators
             .iter()
@@ -38,6 +38,15 @@ impl Setup {
         }
     }
 
+    /// The registration page chooses an instance, not a new architecture.
+    /// Restore the simulator profile before taking the architecture default.
+    pub fn use_registered_simulator(&mut self, instance: &SimulatorInstance) -> Result<(), String> {
+        self.switch_target_profile(true)?;
+        let arch = self.target_architecture().to_owned();
+        self.bind_simulator(instance, &arch);
+        Ok(())
+    }
+
     /// Make a registered simulator the target. Bindings that only a probe has
     /// go; the simulator's one core is its default endpoint.
     pub fn select_simulator(&mut self, instance: &SimulatorInstance, arch: &str) -> Result<(), String> {
@@ -45,10 +54,13 @@ impl Setup {
             return Err(format!("Unsupported architecture '{arch}'"));
         }
         self.switch_target_profile(true)?;
+        self.bind_simulator(instance, arch);
+        Ok(())
+    }
+
+    fn bind_simulator(&mut self, instance: &SimulatorInstance, arch: &str) {
+        let changed_arch = self.target_architecture() != arch;
         let h = &mut self.local.hardware;
-        // An empty architecture is Cortex-M, as the rest of the bindings read it.
-        let changed_arch = !h.architecture.is_empty() && h.architecture != arch
-            || h.architecture.is_empty() && arch != "cortex-m";
         let same = h.probe_kind == SIMULATOR_KIND && h.simulator == instance.id && !changed_arch;
         if h.simulator != instance.id {
             // Options belong to the provider of the registration that was chosen.
@@ -62,6 +74,7 @@ impl Setup {
             h.gdbserver.clear();
             h.probe_tool.clear();
             if changed_arch {
+                self.session.simulator = None;
                 h.gdb.clear();
             }
             h.architecture = arch.into();
@@ -73,7 +86,6 @@ impl Setup {
             }
         }
         self.bind_default_endpoint();
-        Ok(())
     }
 
     /// The simulated MCU, or nothing while the project has not chosen one.
@@ -93,7 +105,7 @@ impl Setup {
         let instance = self.simulator_instance()?;
         let mcu = self
             .simulator_mcu()
-            .ok_or("Choose the simulated MCU under Setup > Probe")?;
+            .ok_or("Choose the simulated MCU under Setup > Debug > Simulator")?;
         let board = self
             .session
             .simulator
@@ -204,7 +216,7 @@ mod tests {
         assert!(tools.gdbserver.is_none() && tools.probe.is_none());
         assert_eq!(
             setup.simulator_config().unwrap_err(),
-            "Choose the simulated MCU under Setup > Probe"
+            "Choose the simulated MCU under Setup > Debug > Simulator"
         );
         setup.session.simulator = Some(bkpt_debug_model::config::SimulatorTarget {
             mcu: " STM32F446RE ".into(),
@@ -220,6 +232,25 @@ mod tests {
         assert_eq!(setup.local.cores[&"application".into()].endpoint.as_deref(), Some("ap0:0xe000e000"));
         assert_eq!(setup.local.cores[&"application".into()].cpuid, Some(0x410fc241));
         assert!(setup.simulator_config().unwrap().is_none());
+    }
+
+    #[test]
+    fn simulated_mcu_and_gdb_belong_to_the_selected_architecture() {
+        let mut setup = Setup::draft(std::env::temp_dir());
+        setup.app_simulators.push(registration());
+        setup.select_simulator(&registration(), "cortex-m").unwrap();
+        setup.session.simulator = Some(bkpt_debug_model::config::SimulatorTarget {
+            mcu: "simulated-arm".into(),
+            board: None,
+        });
+        setup.local.hardware.gdb = "arm-gdb".into();
+        let before = setup.clone();
+        assert!(setup.select_simulator(&registration(), "unknown").is_err());
+        assert_eq!(setup, before);
+        setup.select_simulator(&registration(), "riscv").unwrap();
+        assert_eq!(setup.target_architecture(), "riscv");
+        assert!(setup.simulator_mcu().is_none());
+        assert!(setup.local.hardware.gdb.is_empty());
     }
 
     #[test]

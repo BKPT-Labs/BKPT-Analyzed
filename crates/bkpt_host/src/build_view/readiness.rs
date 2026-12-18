@@ -142,7 +142,7 @@ pub(super) fn inspect_imported(
                             add(Stage::Tools, "cube", format!("{error:#}"));
                         }
                         if service::tool(local, configuration, &unit.id, "cube").is_err() {
-                            add(Stage::Tools, "cube", "Choose an installed STM32CubeCLI in Tools > Vendor tools.".into());
+                            add(Stage::Tools, "cube", "Choose an installed STM32CubeCLI in Tools > Vendor CLIs.".into());
                         }
                     } else {
                         required.push(("cmake", "CMake"));

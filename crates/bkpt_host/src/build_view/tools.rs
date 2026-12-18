@@ -402,7 +402,7 @@ impl BuildView {
         } else {
             view = view.child(div().flex().flex_wrap().items_center().gap(sp(8.))
                 .child(format!("STM32CubeCLI supplies the build tools for {}. Local paths are inactive for these applications.", managed.join(", ")))
-                .child(Button::new("manage-vendor-tools").small().label("Change in Vendor tools…")
+                .child(Button::new("manage-vendor-tools").small().label("Change in Vendor CLIs…")
                     .debug_selector(|| "manage-vendor-tools".into())
                     .on_click(cx.listener(|this, _, _, cx| this.open_vendor_tools(cx)))));
         }

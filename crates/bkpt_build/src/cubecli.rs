@@ -310,7 +310,7 @@ fn verified_metadata(
                 .commands
                 .values()
                 .all(|command| command.version.is_some()),
-            "In Tools > Vendor tools, enter exact Cube bundle versions, select a project with requirements and a platform lock, or switch to local executables."
+            "In Tools > Vendor CLIs, enter exact Cube bundle versions, select a project with requirements and a platform lock, or switch to local executables."
         );
         for parent in context.ancestors().skip(1) {
             ensure!(
@@ -346,7 +346,7 @@ async fn resolve(
     );
     let wrapper = wrapper
         .canonicalize()
-        .context("Choose an installed STM32CubeCLI executable in Setup > Tools > Vendor tools")?;
+        .context("Choose an installed STM32CubeCLI executable in Setup > Tools > Vendor CLIs")?;
     let (before, manifest) = verified_metadata(context, settings)?;
     let environment = system_environment()?;
     let mut binaries = BTreeMap::from([(wrapper.clone(), stamp(&wrapper)?)]);

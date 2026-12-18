@@ -604,11 +604,11 @@ impl Render for SettingsView {
         div().id("external-tools-settings").flex().flex_col().gap(sp(12.)).text_size(sp(12.)).text_color(p.text)
             .when(!bkpt, |body| body
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Debug & analysis"))
-            .child(div().text_color(p.text_dim).child("Choose a scope for each path. This project overrides the IDE default. Clear a project path and save to inherit again. Studio discovers installed debug tools automatically when no path is set."))
+            .child(div().text_color(p.text_dim).child("Blank paths inherit IDE defaults or use automatic discovery."))
             .children(tool_fields))
             .when(bkpt, |body| body
             .child(div().font_weight(FontWeight::SEMIBOLD).child("BKPT Tools"))
-            .child(div().text_color(p.text_dim).child("Studio checks for Toolkit, probe helpers, debug servers and ViewAlyzer automatically."))
+            .child(div().text_color(p.text_dim).child("Studio checks the installed tools automatically."))
             .child({
                 let status = div().id("toolkit-found").debug_selector(|| "toolkit-found".into()).min_w_0();
                 match &self.toolkit {
