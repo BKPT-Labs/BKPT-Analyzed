@@ -980,9 +980,11 @@ impl CmakeUnit {
         let state = build.join(".bkpt-build.json");
         if state.exists() {
             let value: Value = serde_json::from_slice(&read_bounded(&state, STATE_LIMIT)?)?;
+            let changed = identity_changes(&value["identity"], &build_identity(self)?);
             ensure!(
-                value["identity"] == build_identity(self)?,
-                "Build directory belongs to another binding; choose fresh build folders"
+                changed.is_empty(),
+                "This build folder was configured with a different {}. Use a new build folder so its CMake cache is not reused; the folder is left as it is",
+                changed.join(", ")
             );
             if let Some(qualification) = value.get("qualification").filter(|value| !value.is_null())
             {
@@ -1245,6 +1247,50 @@ pub(crate) fn cmake_literal(value: &str) -> String {
         delimiter.push('=');
     }
     format!("[{delimiter}[{value}]{delimiter}]")
+}
+
+/// What differs between the setup that configured a build folder and the
+/// one asking for it now, in the words Setup uses.
+fn identity_changes(saved: &Value, current: &Value) -> Vec<&'static str> {
+    const PARTS: [(&str, &str); 8] = [
+        ("binding", "project setup"),
+        ("source", "source folder"),
+        ("build", "build folder path"),
+        ("cmake", "CMake executable"),
+        ("generator", "generator"),
+        ("preset", "configure preset"),
+        ("toolchain", "compiler or toolchain file"),
+        ("toolSource", "tool source"),
+    ];
+    let mut changed: Vec<&'static str> = PARTS
+        .iter()
+        .filter(|(key, _)| saved.get(key) != current.get(key))
+        .map(|(_, name)| *name)
+        .collect();
+    if changed.is_empty() && saved != current {
+        changed.push("build setup");
+    }
+    changed
+}
+
+#[cfg(test)]
+#[test]
+fn a_refused_build_folder_says_what_changed_since_it_was_configured() {
+    let saved = json!({"schemaVersion": 1, "binding": "tank/debug/firmware/windows", "cmake": "C:/cmake-4.0/cmake.exe", "preset": "debug", "toolchain": {"CMAKE_C_COMPILER": "gcc-13"}});
+    assert!(identity_changes(&saved, &saved.clone()).is_empty());
+    let mut current = saved.clone();
+    current["binding"] = "tank/import-1/main/windows".into();
+    assert_eq!(identity_changes(&saved, &current), ["project setup"]);
+    current["cmake"] = "C:/cmake-4.3/cmake.exe".into();
+    current["toolchain"]["CMAKE_C_COMPILER"] = "gcc-14".into();
+    current["toolSource"] = json!({"kind": "cube"});
+    assert_eq!(
+        identity_changes(&saved, &current),
+        ["project setup", "CMake executable", "compiler or toolchain file", "tool source"]
+    );
+    let mut newer = saved.clone();
+    newer["schemaVersion"] = 2.into();
+    assert_eq!(identity_changes(&saved, &newer), ["build setup"], "a difference this version cannot name is still refused");
 }
 
 fn build_identity(unit: &CmakeUnit) -> Result<Value> {

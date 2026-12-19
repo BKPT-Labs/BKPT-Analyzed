@@ -40,8 +40,15 @@ Preserve existing commands and settings. Missing .bkpt, tasks.json or
   sources, includes, compiler flags and toolchain decisions in CMake.
   Preserve existing output directories, including a path the engineer
   already specified. Otherwise use the choice's absolute `defaultDirectory`.
-  Ask about conflicting caches or ambiguous choices. Never delete a cache
-  or create another build tree for a trial run.
+  If `configure` refuses a folder because it was configured with a
+  different setup, compiler or CMake, do not stop to ask. Save a new empty
+  sibling folder as that unit's output directory (the same name ending in
+  `-clean`, then `-clean-2`), configure and build there, and report which
+  folder is used now, what the refusal said had changed, and that the
+  earlier folder is untouched. Ask first only when the engineer named the
+  refused folder in this request. Ask about ambiguous choices. Never delete
+  a cache or its ownership record, and never create another build tree for
+  a trial run.
 
 ## Verify a managed build
 

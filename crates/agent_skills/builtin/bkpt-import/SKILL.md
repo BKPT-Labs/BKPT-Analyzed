@@ -179,8 +179,9 @@ For external builds, bind `builder` and each
 
 Reuse the specified or saved absolute output directory for each unit.
 Otherwise use defaultDirectory from the selected cmakeChoices entry.
-If no directory can be determined or an existing cache conflicts, ask before
-using another directory. Never remove a cache ownership record.
+If no directory can be determined, ask. If Studio refuses a folder because
+it was configured with a different setup, use a new empty sibling folder as
+bkpt-setup describes and say so. Never remove a cache ownership record.
 
 ## Optional debug intent
 
