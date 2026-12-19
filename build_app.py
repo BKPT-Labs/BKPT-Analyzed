@@ -118,11 +118,12 @@ def argument_parser():
                'Check installed build tools: python build_app.py doctor\n\n'
                'build/check/test/run support Windows, Linux and macOS.\n'
                'Use python3 instead of python where required. No command means build.\n'
-               'More options: python build_app.py help build (or dist, run, check, test).\n'
+               'More options: python build_app.py help build (or hil, dist, run, check, test).\n'
                'Extra Cargo arguments pass through unchanged; they can override output paths.')
     commands = parser.add_subparsers(dest='command', title='commands')
     descriptions = {
         'build': 'Compile the editor and CLI. Does not package, install, sign or launch.',
+        'hil': 'Build a local macOS automation app with Toolkit for hardware tests.',
         'run': 'Compile and launch the editor. Arguments after -- go to the app.',
         'check': 'Check Rust code without linking an executable. Faster feedback than build.',
         'test': 'Compile and run tests. Select a package to avoid the full Zed test suite.',
@@ -131,6 +132,9 @@ def argument_parser():
     }
     examples = {
         'build': builds,
+        'hil': 'python3 build_app.py hil\n'
+               'Builds the sibling BKPT-Toolkit by default. Uses the existing debug cache.\n'
+               'The ad hoc signed app is for local tests only.',
         'run': 'python build_app.py run -- /absolute/path/to/project\n'
                'python build_app.py run --profile release-fast -- /absolute/path/to/project\n'
                'Cargo runs from this repo; relative app paths also resolve from this repo.',
@@ -169,6 +173,9 @@ def argument_parser():
             if name == 'test':
                 command.add_argument('--lib', action='store_true', help='Run library unit tests for the selected package instead of all its test targets.')
             command.epilog += '\nOther Cargo flags pass through. Build outputs go to the configured target directory\n(default target/<os>-<machine>), under debug/, release-fast/ or release/.\n--release selects optimization; use dist to create an installer.'
+        elif name == 'hil':
+            command.add_argument('--toolkit-package', type=Path, metavar='DIR',
+                                 help='Use an existing macOS Toolkit package with BUILD-INFO.json.')
         elif name == 'dist':
             command.add_argument('--profile', choices=['release', 'release-fast'], default='release', help='Default release: full release optimization. release-fast: skip some final optimization to shorten build time. Neither includes BKPT Perf controls.')
             command.add_argument('--out', type=Path, metavar='DIR', help='New/empty output directory; default dist/<host>/current in this repo.')
@@ -310,6 +317,25 @@ def run(command, env):
 SOURCE_BUILT_TOOLKIT = ('bkpt', 'bkpt-trace', 'bkpt-code', 'bkpt-serve', 'bkpt-system')
 
 
+def cargo_binaries(command, repo, env, required):
+    """Select only the executables reported by this Cargo invocation."""
+    binaries = {}
+    result = subprocess.run(command, cwd=repo, env=env, check=True, stdout=subprocess.PIPE,
+                            text=True, encoding='utf-8')
+    fresh = []
+    for line in result.stdout.splitlines():
+        artifact = json.loads(line)
+        if artifact['reason'] == 'compiler-artifact':
+            fresh.append(artifact['fresh'])
+            if artifact.get('executable') and artifact['target']['name'] in required:
+                path = Path(artifact['executable'])
+                binaries[Path(path.name)] = path
+    suffix = '.exe' if HOST == 'win' else ''
+    if any(Path(name + suffix) not in binaries for name in required):
+        raise ValueError(f'{repo.name} did not produce all required binaries')
+    return binaries, fresh
+
+
 def development_binaries(toolkit, views, editor_env):
     """Ask each neighboring Cargo workspace for its current host binaries."""
     env = dict(os.environ)
@@ -337,19 +363,8 @@ def development_binaries(toolkit, views, editor_env):
     for repo, target, selection, required in builds:
         command = ['cargo', 'build', '--locked', '--release', '--target-dir', str(target),
                    '--message-format=json-render-diagnostics', *selection]
-        result = subprocess.run(command, cwd=repo, env=env, check=True, stdout=subprocess.PIPE,
-                                text=True, encoding='utf-8')
-        fresh = []
-        for line in result.stdout.splitlines():
-            artifact = json.loads(line)
-            if artifact['reason'] == 'compiler-artifact':
-                fresh.append(artifact['fresh'])
-                if artifact.get('executable') and artifact['target']['name'] in required:
-                    path = Path(artifact['executable'])
-                    binaries[Path(path.name)] = path
-        suffix = '.exe' if HOST == 'win' else ''
-        if any(Path(name + suffix) not in binaries for name in required):
-            raise ValueError(f'{repo.name} did not produce all required binaries')
+        artifacts, fresh = cargo_binaries(command, repo, env, required)
+        binaries.update(artifacts)
         print(f'{repo.name}: {sum(not ready for ready in fresh)} Cargo artifacts rebuilt in {target}', flush=True)
     return binaries
 
@@ -647,7 +662,7 @@ def main(arguments=None):
     help_flags = arguments[:arguments.index('--')] if '--' in arguments else arguments
     if any(flag in ('-h', '--help') for flag in help_flags):
         topic = arguments[:1] if arguments[0] not in ('-h', '--help') else []
-        if not topic or topic[0] in ('build', 'run', 'check', 'test', 'doctor', 'dist'):
+        if not topic or topic[0] in ('build', 'run', 'check', 'test', 'doctor', 'hil', 'dist'):
             argument_parser().parse_args([*topic, '--help'])
     config = local_config()
     env = build_environment(config)
@@ -666,6 +681,16 @@ def main(arguments=None):
                 print(f'{name}: {env[name]}')
             run(['cargo', f'+{TOOLCHAIN}', 'about', '--version'], env)
             print(f'Inno Setup: {find_inno(config, env)}')
+    elif arguments and arguments[0] == 'hil':
+        from script.build_bkpt_hil import build
+        options = argument_parser().parse_args(arguments)
+        if HOST != 'mac':
+            raise ValueError('The hil app is for macOS. Use build --features bkpt-automation on this host.')
+        if problem := metal_toolchain_problem(env):
+            raise ValueError(problem)
+        explicit = options.toolkit_package or config.get('toolkit_package') or env.get('BKPT_TOOLKIT_PACKAGE')
+        build(ROOT, env, toolkit_package(config, env, options.toolkit_package), bool(explicit),
+              cargo_arguments, cargo_binaries, run)
     elif arguments and arguments[0] == 'dist':
         dist(arguments[1:], config, env)
     else:

@@ -2,7 +2,7 @@
 
 These instructions build the Studio editor and CLI from this source tree.
 Run the commands from the repository root. The build downloads dependencies
-on first use. No sibling BKPT checkout is needed for the commands below.
+on first use. Editor-only builds need no sibling BKPT checkout.
 
 ## Prerequisites
 
@@ -20,6 +20,18 @@ On Windows the tested configuration uses Visual Studio 2022 with MSVC 14.44,
 Windows SDK 10.0.26100.0 and clang-cl 23.1.4. The build script uses
 `vswhere` to find Visual Studio. You can also set `BKPT_VCVARS` to the path
 of the Visual Studio environment batch file.
+
+## Local macOS hardware tests
+
+Run `python3 build_app.py hil` with the usual macOS build prerequisites. It
+builds from sibling BKPT-Toolkit and ViewAlyzer-RS checkouts or uses your configured Toolkit package
+(`--toolkit-package DIR` overrides it), verifies the inventory, and prints
+the HIL runner's `--zed-app` argument. Provide GDB separately on PATH.
+The ad hoc signed `debug/BKPT Analyzed HIL.app` in the existing target
+directory includes automation and debug assertions for GUI controls.
+This also rebuilds the regular debug binaries with automation enabled.
+Run `python3 build_app.py build` to return to a standard debug build.
+Keep the HIL app local. The command never installs it or starts hardware tests.
 
 ## Compile and run
 
