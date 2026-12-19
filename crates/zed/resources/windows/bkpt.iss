@@ -32,7 +32,7 @@ OutputDir={#OutputDir}
 OutputBaseFilename=BKPT-Analyzed-Studio-{#Version}-windows-x64{#PackageSuffix}
 SetupIconFile={#SourceRoot}\crates\zed\resources\windows\bkpt-studio.ico
 UninstallDisplayIcon={app}\bkpt-analyzed-studio.exe
-InfoBeforeFile={#Payload}\COMPONENT-LICENSES.txt
+InfoBeforeFile={#Payload}\licenses\COMPONENT-LICENSES.txt
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -84,7 +84,7 @@ Source: "{#ToolkitManifest}"; DestDir: "{app}"; Flags: ignoreversion; Components
 
 [Icons]
 Name: "{group}\{#AppTitle}"; Filename: "{app}\bkpt-analyzed-studio.exe"; AppUserModelID: "{#ModelId}"
-Name: "{group}\Component licenses"; Filename: "{app}\COMPONENT-LICENSES.txt"
+Name: "{group}\Component licenses"; Filename: "{app}\licenses\COMPONENT-LICENSES.txt"
 
 [Registry]
 #if IncludeToolkit == "1"

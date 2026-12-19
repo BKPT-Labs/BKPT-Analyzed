@@ -18,7 +18,7 @@ python build_app.py build --locked -p zed --bin bkpt-analyzed-studio -p cli --bi
 Installer commands require three clean main checkouts. They verify companion
 packages and rebuild stale inputs. build and run stage the local tools as an
 installer does, so a development build needs no Toolkit path. build/check/test/run
-support Windows, Linux and macOS. Packaging supports Windows and Linux x64. Use
+support Windows, Linux and macOS. Packaging supports Windows and Linux x64 and macOS arm64. Use
 help COMMAND for more options.
 """
 
@@ -103,6 +103,11 @@ and never installs, launches or publishes the app.'''
   Full builds offer Toolkit and a separate ViewAlyzer installation.
   Use --editor-only to build without companion checkouts.
   Windows packages use a separate output folder: {ROOT / 'dist/win/current'}'''
+    if HOST == 'mac':
+        packages = f'''macOS Apple silicon disk image (ad hoc signed)
+  python3 build_app.py dist --stable
+  Output folder: {ROOT / 'dist/mac/current'}
+  Windows packages use a separate output folder: {ROOT / 'dist/win/current'}'''
     return note + build, packages
 
 
@@ -128,7 +133,7 @@ def argument_parser():
         'check': 'Check Rust code without linking an executable. Faster feedback than build.',
         'test': 'Compile and run tests. Select a package to avoid the full Zed test suite.',
         'doctor': 'Print resolved paths and check Rust/CMake; on Windows also check packaging tools.',
-        'dist': 'Build a Linux x86_64 AppImage or Windows x64 installer, source archive and checksums.',
+        'dist': 'Build a Linux x86_64 AppImage, macOS arm64 DMG or Windows x64 installer, source archive and checksums.',
     }
     examples = {
         'build': builds,
@@ -608,8 +613,18 @@ def find_inno(config, env):
 def dist(arguments, config, env):
     parser = argument_parser()
     args = parser.parse_args(['dist', *arguments])
+    if HOST == 'mac':
+        if platform.machine().lower() != 'arm64':
+            parser.error('macOS packaging requires a native Apple silicon runner')
+        if args.windows_signer or args.viewalyzer_installer or args.skip_build or (args.editor_only and args.toolkit_package):
+            parser.error('Unsupported macOS package options')
+        if args.source_archive and not args.editor_only:
+            parser.error('--source-archive requires --editor-only')
+        from script.package_bkpt_mac import package
+        package(ROOT, args, env, None if args.editor_only else toolkit_package(config, env, args.toolkit_package))
+        return
     if HOST not in ('win', 'linux') or platform.machine().lower() not in ('amd64', 'x86_64'):
-        parser.error('Packaging supports Windows and Linux x64')
+        parser.error('Packaging supports Windows and Linux x64 or macOS arm64')
     if args.editor_only and args.toolkit_package:
         parser.error('--editor-only cannot be combined with --toolkit-package')
     if args.editor_only and args.viewalyzer_installer:

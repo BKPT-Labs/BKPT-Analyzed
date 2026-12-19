@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -18,6 +19,54 @@ REPOSITORIES = {'studio_ref': 'BKPT-Analyzed', 'toolkit_ref': 'BKPT-Toolkit',
                 'app_ref': 'ViewAlyzer-RS'}
 VIEW_ROOT = Path('vendor/viewalyzer')
 VIEW_CRATES = ('va-view-assets', 'va-view-data', 'va-presentation', 'va-view-session')
+
+
+def studio_version():
+    version = os.environ.get('BKPT_STUDIO_VERSION', '0.1.0')
+    if not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}', version):
+        raise ValueError('BKPT_STUDIO_VERSION must be a three-part release version')
+    return version
+
+
+def studio_about(cargo, env):
+    # Cargo may prefer a companion's cargo-about under CARGO_HOME over PATH.
+    if directory := env.get('BKPT_STUDIO_ABOUT_BIN'):
+        return [Path(directory) / ('cargo-about.exe' if os.name == 'nt' else 'cargo-about'), 'about']
+    return [*cargo, 'about']
+
+
+def stage_studio_tools(package, bins):
+    """Keep the standalone distribution intact. Reindex only the installed copy."""
+    original = json.loads((package / 'BUILD-INFO.json').read_bytes())
+    verify_inventory(package, original)
+    shutil.copytree(package, bins, symlinks=True)
+    verify_inventory(bins, original)
+    files = dict(original['files'])
+    for name in original['files']:
+        if '/' in name or not (name == 'THIRD-PARTY.txt' or
+                               (name.startswith('LICENSE-') and name.endswith(('.txt', '.html')))):
+            continue
+        relative = 'licenses/' + name
+        if (bins / relative).exists():
+            raise ValueError(f'Duplicate Studio notice: {relative}')
+        (bins / 'licenses').mkdir(exist_ok=True)
+        (bins / name).rename(bins / relative)
+        files[relative] = files.pop(name)
+    for name in ('README.md', 'licenses/THIRD-PARTY.txt'):
+        if name in files:
+            path = bins / name
+            content = path.read_bytes()
+            if name == 'README.md':
+                content = re.sub(rb'(?<![\w./:-])(LICENSE-[\w.-]+\.(?:txt|html)|THIRD-PARTY\.txt)\b',
+                                 rb'licenses/\1', content)
+            else:
+                content = re.sub(rb'(?<![\w./:-])licenses/', b'./', content)
+            path.write_bytes(content)
+            files[name] = {'sha256': hashlib.sha256(content).hexdigest(), 'bytes': len(content)}
+    staged = dict(original, files=files)
+    (bins / 'BUILD-INFO.json').write_text(json.dumps(staged, indent=2) + '\n', encoding='utf-8')
+    verify_inventory(bins, staged)
+    return staged
 
 
 def verify_compiled_views(studio, depfile):

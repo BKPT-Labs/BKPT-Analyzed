@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import build_app
+import studio_sources
+
+
+class DistributionTests(unittest.TestCase):
+    def test_group_notices_without_changing_program_paths_or_standalone_bytes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / 'package'
+            (source / 'licenses').mkdir(parents=True)
+            files = {}
+            for name in ('bkpt', 'bkpt-fw', 'bkpt-system', 'bkpt-trace', 'bkpt-serve', 'bkpt-code',
+                         'bkpt-license', 'bkpt-domain', 'bkpt-probe', 'bkpt-gdbserver', 'bkpt-capture',
+                         'bkpt-riscv-server', 'bkpt-riscv-probe', 'bkpt-ntrace', 'LICENSE-DEPENDENCIES.html',
+                         'LICENSE-ETM-NOTICE.txt', 'licenses/BKPT-TOOLS-EULA.txt', 'THIRD-PARTY.txt', 'README.md'):
+                data = {'README.md': b'[notices](LICENSE-DEPENDENCIES.html) See THIRD-PARTY.txt',
+                        'THIRD-PARTY.txt': b'licenses/BKPT-TOOLS-EULA.txt https://www.gnu.org/licenses/'}.get(name, name.encode())
+                (source / name).write_bytes(data)
+                files[name] = dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+            info = dict(os='linux', files=files)
+            (source / 'BUILD-INFO.json').write_text(json.dumps(info))
+            bins = Path(temp) / 'resources/bins'
+            staged = studio_sources.stage_studio_tools(source, bins)
+            studio_sources.verify_inventory(bins, staged)
+            studio_sources.verify_inventory(source, info)
+            for name in files:
+                if name.startswith('bkpt'):
+                    self.assertEqual((bins / name).read_bytes(), name.encode())
+            self.assertFalse(list(bins.glob('LICENSE-*')))
+            self.assertFalse((bins / 'THIRD-PARTY.txt').exists())
+            self.assertEqual((bins / 'licenses/LICENSE-ETM-NOTICE.txt').read_bytes(), b'LICENSE-ETM-NOTICE.txt')
+            self.assertIn('](licenses/LICENSE-DEPENDENCIES.html)', (bins / 'README.md').read_text())
+            self.assertIn('See licenses/THIRD-PARTY.txt', (bins / 'README.md').read_text())
+            self.assertEqual((bins / 'licenses/THIRD-PARTY.txt').read_text(),
+                             './BKPT-TOOLS-EULA.txt https://www.gnu.org/licenses/')
+            (source / 'bkpt').write_bytes(b'tampered')
+            with self.assertRaises(ValueError):
+                studio_sources.stage_studio_tools(source, Path(temp) / 'other')
+
+    def test_mac_entry_point_offers_optional_tools_and_standalone_editor(self):
+        with patch.object(build_app, 'HOST', 'mac'), patch('platform.machine', return_value='arm64'), \
+                patch.dict('sys.modules', {'script.package_bkpt_mac': unittest.mock.Mock()}) as modules:
+            package = modules['script.package_bkpt_mac'].package
+            build_app.dist(['--stable'], {}, {})
+            self.assertTrue(package.call_args.args[1].stable)
+            self.assertEqual(package.call_args.args[-1].name, 'mac-arm64')
+            build_app.dist(['--stable', '--editor-only'], {}, {})
+            self.assertIsNone(package.call_args.args[-1])
+
+    def test_version_is_independent_of_upstream(self):
+        with patch.dict(os.environ, {'BKPT_STUDIO_VERSION': '0.1.2'}):
+            self.assertEqual(studio_sources.studio_version(), '0.1.2')
+            os.environ['BKPT_STUDIO_VERSION'] = '0.1.2/another'
+            with self.assertRaises(ValueError):
+                studio_sources.studio_version()

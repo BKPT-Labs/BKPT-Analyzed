@@ -156,8 +156,13 @@ keeps the installed version. Previous copies remain available to running
 processes. With all apps closed, remove only unused `install.*` directories
 created by this setup. The `inspection-4` link selects the active copy.
 Studio detects that registration on startup. An explicit Tools path wins.
-The same registration under macOS `~/Library/Application Support/bkpt/viewalyzer`
-can point at a compatible ViewAlyzer.app. The Mac package does not create it.
+On Apple silicon, run `python3 build_app.py dist --stable` with the matching
+ViewAlyzer macOS distribution, Xcode Metal tools and cargo-about 0.8.2.
+The disk image in `dist/mac/current` offers a standalone editor or Studio
+with optional Toolkit. The separate ViewAlyzer package installs the app
+under `~/Applications` and registers it at
+`~/Library/Application Support/bkpt/viewalyzer/inspection-4`.
+The apps are ad hoc signed and have no Apple notarization.
 
 Optional USB setup can also be opened with `--bkpt-setup-usb`. It previews
 the USB and hidraw access rules for the entered vendor and product IDs.

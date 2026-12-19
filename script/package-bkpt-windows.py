@@ -29,7 +29,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from studio_sources import editor_sources, prepare_toolkit, release_sources, verify_sources, verify_compiled_views
+from studio_sources import (editor_sources, prepare_toolkit, release_sources, stage_studio_tools,
+                            studio_about, studio_version, verify_compiled_views, verify_sources)
 RESOURCES = ROOT / 'crates/zed/resources/windows'
 TARGET = 'x86_64-pc-windows-msvc'
 CANDIDATE_KIND = 'bkpt-studio-windows-local-candidate-v1'
@@ -174,9 +175,10 @@ def generate_notices(cargo):
     output = ROOT / 'assets/licenses.md'
     if output.is_symlink() or output.resolve() != output:
         raise ValueError('Expected a regular assets/licenses.md file inside the source tree')
-    if run([*cargo, 'about', '--version'], capture=True) != 'cargo-about 0.8.2':
+    about = studio_about(cargo, os.environ)
+    if run([*about, '--version'], capture=True) != 'cargo-about 0.8.2':
         raise ValueError('Use cargo-about 0.8.2, matching script/generate-licenses.ps1')
-    run([*cargo, 'about', 'generate', '--locked', '--fail', '--target', TARGET,
+    run([*about, 'generate', '--locked', '--fail', '--target', TARGET,
          '-c', 'script/licenses/zed-licenses.toml', 'script/licenses/template.md.hbs',
          '-o', output])
     dependency_text = html.unescape(output.read_text(encoding='utf-8'))
@@ -514,7 +516,7 @@ def assemble(args, output, target_dir, snapshot):
     if args.toolkit_dir:
         verify_sources(ROOT, snapshot)
     revision = snapshot['sources']['studio_ref']['sha']
-    version = tomllib.loads((ROOT / 'crates/zed/Cargo.toml').read_text(encoding='utf-8'))['package']['version']
+    version = studio_version()
     channel = tomllib.loads((ROOT / 'rust-toolchain.toml').read_text(encoding='utf-8'))['toolchain']['channel']
     cargo = ['cargo', f'+{channel}']
     output.mkdir(parents=True, exist_ok=True)
@@ -534,6 +536,8 @@ def assemble(args, output, target_dir, snapshot):
             if not (binaries / name).is_file():
                 raise ValueError(f'Missing runtime file: {binaries / name}')
         stamp = json.loads(stamp_path.read_text(encoding='utf-8'))
+        if stamp.get('studio_version') != version:
+            raise ValueError('Existing editor version differs from Studio release')
         if stamp.get('release_sources') != snapshot['sources']:
             raise ValueError('Existing editor build does not match the selected package sources')
         if stamp.get('depfile_sha256') != digest(depfile):
@@ -551,17 +555,18 @@ def assemble(args, output, target_dir, snapshot):
     if not args.skip_build:
         # Upstream's where.exe fallback joins multiple SDK matches into one invalid path.
         env = release_environment(target_dir, revision, version, fxc, stable=args.stable)
+        env['BKPT_STUDIO_VERSION'] = version
         run([*cargo, 'build', '--locked', '--profile', args.profile,
              '--config', 'profile.release.debug-assertions=false',
              '--config', 'profile.release-fast.debug-assertions=false',
              '-p', 'zed', '--bin', 'bkpt-analyzed-studio',
              '-p', 'cli', '--bin', 'cli'], env=env)
-        stamp = {'revision': revision, 'release_sources': snapshot['sources'], 'profile': args.profile,
+        stamp = {'studio_version': version, 'revision': revision, 'release_sources': snapshot['sources'], 'profile': args.profile,
                  'stable': args.stable, 'debug_assertions': False,
                  'licenses_sha256': digest(notices), 'depfile_sha256': digest(depfile),
                  'fxc_sha256': digest(Path(fxc)),
                  'rustc': run(['rustc', f'+{channel}', '--version'], capture=True),
-                 'cargo_about': run([*cargo, 'about', '--version'], capture=True),
+                 'cargo_about': run([*studio_about(cargo, os.environ), '--version'], capture=True),
                  'binaries': {name: digest(binaries / name) for name in runtime_names}}
     verify_compiled_views(ROOT, depfile)
     verify_package_sources(snapshot, args.source_archive)
@@ -589,14 +594,14 @@ def assemble(args, output, target_dir, snapshot):
         copy_file(binaries / 'conpty.dll', payload / 'conpty.dll')
         copy_file(binaries / 'OpenConsole.exe', payload / 'x64/OpenConsole.exe')
         copy_file(binaries / 'OpenConsole.exe', payload / 'OpenConsole.exe')
-        copy_file(ROOT / 'assets/licenses.md', payload / 'THIRD-PARTY.md')
+        copy_file(ROOT / 'assets/licenses.md', payload / 'licenses/THIRD-PARTY.md')
         for name in ('LICENSE-GPL', 'LICENSE-APACHE'):
             copy_file(ROOT / name, payload / 'licenses' / name)
         for name in ('windows-console-LICENSE.txt', 'windows-console-NOTICE.txt'):
             copy_file(ROOT / 'script/licenses' / name, payload / 'licenses' / name)
-        copy_file(RESOURCES / 'bkpt-component-licenses.txt', payload / 'COMPONENT-LICENSES.txt')
+        copy_file(RESOURCES / 'bkpt-component-licenses.txt', payload / 'licenses/COMPONENT-LICENSES.txt')
         (payload / 'SOURCE.txt').write_text(
-            f'Editor source revision: {revision}\nMatching source archive: {source_name}\n'
+            f'BKPT_STUDIO_VERSION={version}\nEditor source revision: {revision}\nMatching source archive: {source_name}\n'
             f'Source SHA-256: {source_hash}\n'
             'The archive is supplied alongside this distribution. See DEVELOPMENT.md and\n'
             'build_app.py for build instructions. The compiled ViewAlyzer view sources\n'
@@ -619,9 +624,11 @@ def assemble(args, output, target_dir, snapshot):
         if not args.unsigned:
             run([sys.executable, args.windows_signer.resolve(), 'sign', payload])
         if args.toolkit_dir:
-            shutil.copytree(args.toolkit_dir.resolve(), payload / 'resources/bins')
-            if verify_toolkit(payload / 'resources/bins') != toolkit_info:
+            if verify_toolkit(args.toolkit_dir) != toolkit_info:
                 raise ValueError('Toolkit package changed while building the editor')
+            toolkit_info = stage_studio_tools(args.toolkit_dir, payload / 'resources/bins')
+            if verify_toolkit(payload / 'resources/bins') != toolkit_info:
+                raise ValueError('Installed Toolkit inventory mismatch')
         if not args.unsigned:
             verify_signatures(payload)
         info = {'kind': STABLE_KIND if args.stable else CANDIDATE_KIND, 'version': version,

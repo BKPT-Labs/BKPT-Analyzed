@@ -15,7 +15,7 @@ import tomllib
 import urllib.request
 import zipfile
 
-from studio_sources import (editor_sources, prepare_toolkit, release_sources,
+from studio_sources import (studio_about, studio_version, stage_studio_tools, editor_sources, prepare_toolkit, release_sources,
                             verify_compiled_views, verify_inventory, verify_sources)
 
 RUNTIME_SHA = '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d'
@@ -38,8 +38,8 @@ def credits(root, dependencies):
     return '\n\n'.join(pieces)
 
 
-def build(root, target, profile, env, revision, stable):
-    version = tomllib.loads((root / 'crates/zed/Cargo.toml').read_text())['package']['version']
+def build(root, target, profile, env, revision, stable, triple=TARGET):
+    version = studio_version()
     channel = 'stable' if stable else 'dev'
     env = dict(env, CARGO_TARGET_DIR=str(target), RELEASE_CHANNEL=channel, ZED_RELEASE_CHANNEL=channel,
                RELEASE_VERSION=version, ZED_COMMIT_SHA=revision,
@@ -49,15 +49,17 @@ def build(root, target, profile, env, revision, stable):
     if any('RUSTFLAGS' in key.upper() and value for key, value in env.items()):
         raise ValueError('Unset environment RUSTFLAGS overrides before packaging')
     rust = tomllib.loads((root / 'rust-toolchain.toml').read_text())['toolchain']['channel']
+    env['BKPT_STUDIO_VERSION'] = version
     cargo = ['cargo', '+' + rust]
     metadata = subprocess.check_output([*cargo, 'metadata', '--locked', '--no-deps', '--format-version', '1'],
                                        cwd=root, env=env)
     subprocess.run([sys.executable, '-B', 'script/check-bkpt-boundary.py'], input=metadata,
                    cwd=root, env=env, check=True)
-    if subprocess.check_output([*cargo, 'about', '--version'], cwd=root, env=env).strip() != b'cargo-about 0.8.2':
+    about = studio_about(cargo, env)
+    if subprocess.check_output([*about, '--version'], cwd=root, env=env).strip() != b'cargo-about 0.8.2':
         raise ValueError('Studio packaging requires cargo-about 0.8.2')
     deps = target / 'linux-dependencies.md'
-    subprocess.run([*cargo, 'about', 'generate', '--locked', '--fail', '--target', TARGET,
+    subprocess.run([*about, 'generate', '--locked', '--fail', '--target', triple,
                     '-c', 'script/licenses/zed-licenses.toml', 'script/licenses/template.md.hbs', '-o', deps],
                    cwd=root, env=env, check=True)
     notices = root / 'assets/licenses.md'
@@ -140,8 +142,8 @@ def editor_app(root, app, target, profile, source_name, info, stable):
     (app / 'licenses').mkdir()
     for name in ('LICENSE-GPL', 'LICENSE-APACHE'):
         shutil.copyfile(root / name, app / 'licenses' / name)
-    shutil.copyfile(target / 'linux-credits.md', app / 'THIRD-PARTY.md')
-    (app / 'SOURCE.txt').write_text(source_name + '\n')
+    shutil.copyfile(target / 'linux-credits.md', app / 'licenses/THIRD-PARTY.md')
+    (app / 'SOURCE.txt').write_text(source_name + '\n' + info['source_sha256'] + '\nBKPT_STUDIO_VERSION=' + info['version'] + '\n')
     (app / 'BUILD-INFO.json').write_text(json.dumps(info, indent=2) + '\n')
     for name, dest in [('cli', 'usr/bin/bkpt-studio'), ('bkpt-analyzed-studio', 'usr/libexec/zed-editor')]:
         subprocess.run(['strip', '--strip-unneeded', '-o', app / dest, target / profile / name], check=True)
@@ -170,8 +172,7 @@ def add_tools(app, toolkit, licenses, firmware, inventory):
     shutil.copytree(app / 'usr', full)
     resources = full / 'libexec/resources'
     bins = resources / 'bins'
-    shutil.copytree(toolkit, bins)
-    verify_inventory(bins, info)
+    stage_studio_tools(toolkit, bins)
     for name in ('BKPT-TOOLS-EULA.txt', 'rtt-target-LICENSE.txt', 'libusb-LGPL-2.1.txt'):
         dest = resources / 'licenses' / name
         if not dest.exists():
@@ -261,7 +262,7 @@ def additional_sources(root, toolkit, target, destination, viewalyzer=None):
     for section in credits.split('#### Mozilla Public License 2.0\n')[1:]:
         users = section.partition('##### Used by:\n\n')[2].partition('\n\n')[0]
         packages.update(re.findall(r'^\* \[([\w.-]+) ([\w.+-]+)\]', users, re.M))
-    notices = list(toolkit.glob('LICENSE-*-DEPENDENCIES.html')) if toolkit else []
+    notices = list(toolkit.glob('LICENSE-*DEPENDENCIES.html')) if toolkit else []
     if viewalyzer:
         notices.append(viewalyzer / 'Legal/THIRD_PARTY_LICENSES.html')
     for notice in notices:
@@ -289,13 +290,15 @@ def additional_sources(root, toolkit, target, destination, viewalyzer=None):
             archive.write(source, 'MPL-2.0/' + filename)
         if toolkit:
             archive.write(root.parent / 'BKPT-Toolkit/tools/studio-sources/MPL-2.0.txt', 'MPL-2.0/LICENSE.txt')
-        for name in ('bkpt-AppRun', 'bkpt-setup-usb', 'bkpt-setup-viewalyzer', 'package_bkpt_linux.py'):
+        scripts = ('package_bkpt_linux.py', 'package_bkpt_mac.py') if sys.platform == 'darwin' else (
+            'bkpt-AppRun', 'bkpt-setup-usb', 'bkpt-setup-viewalyzer', 'package_bkpt_linux.py')
+        for name in scripts:
             archive.write(SCRIPT / name, 'script/' + name)
         for name in ('build_app.py', 'studio_sources.py'):
             archive.write(SCRIPT.parent / name, name)
 
 
-def check_output(path):
+def check_output(path, kind='bkpt-linux-appimage-v1'):
     if path.is_symlink() or (path.exists() and not path.is_dir()):
         raise ValueError(f'Expected a package directory: {path}')
     if not path.exists() or not any(path.iterdir()):
@@ -304,9 +307,9 @@ def check_output(path):
     sums = path / 'SHA256SUMS'
     if (any(p.is_symlink() or not p.is_file() for p in path.iterdir())
             or not stamp.is_file() or not sums.is_file()
-            or json.loads(stamp.read_bytes()).get('package_kind') != 'bkpt-linux-appimage-v1'
+            or json.loads(stamp.read_bytes()).get('package_kind') != kind
             or sums.read_text() != checksums(path)):
-        raise ValueError(f'Existing files at {path} are not an unmodified Linux candidate. Use --out DIR.')
+        raise ValueError(f'Existing files at {path} are not an unmodified {kind} candidate. Use --out DIR.')
 
 
 def checksums(path):
@@ -325,7 +328,7 @@ def assemble(root, stage, target, profile, version, snapshot, toolkit, firmware,
         subprocess.run(['git', 'archive', '--format=tar.gz', '--prefix=BKPT-Analyzed-Studio/',
                         '-o', source, revision], cwd=root, check=True)
     info = dict(snapshot, package_kind='bkpt-linux-appimage-v1', profile=profile,
-                version=version, target=TARGET, runtime_sha256=RUNTIME_SHA)
+                version=version, target=TARGET, runtime_sha256=RUNTIME_SHA, source_sha256=digest(source))
     loader = runtime(target)
     with tempfile.TemporaryDirectory(dir=target, prefix='AppDir-') as work:
         app = Path(work) / 'BKPT.AppDir'
@@ -335,7 +338,7 @@ def assemble(root, stage, target, profile, version, snapshot, toolkit, firmware,
             add_tools(app, toolkit, root.parent / 'BKPT-Toolkit/licenses', firmware, inventory)
             if viewalyzer:
                 info['viewalyzer'] = add_viewalyzer(root, app, viewalyzer, snapshot['sources']['app_ref']['sha'])
-            info['toolkit_manifest_sha256'] = digest(toolkit / 'BUILD-INFO.json')
+            info['toolkit_manifest_sha256'] = digest(app / 'toolkit/libexec/resources/bins/BUILD-INFO.json')
             info['firmware_bundle'] = digest(firmware / 'bundle.json') if firmware else None
             (app / 'BUILD-INFO.json').write_text(json.dumps(info, indent=2) + '\n')
             image(app, stage / f'{base}-x86_64.AppImage', loader)
