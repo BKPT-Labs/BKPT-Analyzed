@@ -118,20 +118,23 @@ def argument_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog='Choose what you want (run these commands from this repo):\n\n' + builds + '\n\n' + packages +
                '\n\nBuild and open the debug app: python build_app.py run\n'
-               'Check code without creating an app: python build_app.py check\n'
-               'Run selected tests: python build_app.py test -p bkpt-debug-ui --lib\n'
+               'Run the BKPT tests: python build_app.py test --lib\n'
+               'Run one of them: python build_app.py test --lib -- NAME_OF_TEST\n'
                'Check installed build tools: python build_app.py doctor\n\n'
                'build/check/test/run support Windows, Linux and macOS.\n'
                'Use python3 instead of python where required. No command means build.\n'
                'More options: python build_app.py help build (or hil, dist, run, check, test).\n'
-               'Extra Cargo arguments pass through unchanged; they can override output paths.')
+               'Extra Cargo arguments pass through; they can override output paths.\n'
+               'Each command builds one fixed selection of packages and features, because Cargo\n'
+               'keeps a complete copy of every crate for each different one. A deliberate\n'
+               f'exception needs {OWN_VARIANT}.')
     commands = parser.add_subparsers(dest='command', title='commands')
     descriptions = {
         'build': 'Compile the editor and CLI. Does not package, install, sign or launch.',
         'hil': 'Build a local macOS automation app with Toolkit for hardware tests.',
         'run': 'Compile and launch the editor. Arguments after -- go to the app.',
-        'check': 'Check Rust code without linking an executable. Faster feedback than build.',
-        'test': 'Compile and run tests. Select a package to avoid the full Zed test suite.',
+        'check': 'Check Rust code without linking an executable. Keeps its own copy of every crate, so it needs --own-variant; build reports the same errors.',
+        'test': 'Compile and run the tests of the BKPT crates. Narrow a run with --lib, --test FILE and a test name.',
         'doctor': 'Print resolved paths and check Rust/CMake; on Windows also check packaging tools.',
         'dist': 'Build a Linux x86_64 AppImage, macOS arm64 DMG or Windows x64 installer, source archive and checksums.',
     }
@@ -143,10 +146,16 @@ def argument_parser():
         'run': 'python build_app.py run -- /absolute/path/to/project\n'
                'python build_app.py run --profile release-fast -- /absolute/path/to/project\n'
                'Cargo runs from this repo; relative app paths also resolve from this repo.',
-        'check': 'python build_app.py check\npython build_app.py check -p bkpt_host',
-        'test': 'python build_app.py test -p bkpt-debug-ui --lib\n'
-                'python build_app.py test -p bkpt_host --lib --features automation\n'
-                'Arguments after -- go to the test runner.',
+        'check': 'python build_app.py check --own-variant -p zed --bin bkpt-analyzed-studio\n'
+                 'For everyday errors use python build_app.py build: it shares the app build.',
+        'test': 'python build_app.py test --lib\n'
+                'python build_app.py test --lib -- desk::tests\n'
+                'python build_app.py test --test cmake_driver\n'
+                'Arguments after -- go to the test runner. The packages and features are fixed:\n'
+                '  ' + ' '.join(TEST_PACKAGES) + '\n'
+                '  --features ' + TEST_FEATURES + '\n'
+                'Another selection, such as an upstream crate, needs --own-variant:\n'
+                'python build_app.py test --own-variant -p gpui_windows --lib credential',
         'doctor': 'python build_app.py doctor\n'
                   'Does not compile, install tools or launch the app.\n'
                   'Optional local settings: build.local.{win,linux,mac}.json.\n'
@@ -170,13 +179,14 @@ def argument_parser():
             profile = command.add_mutually_exclusive_group()
             profile.add_argument('--release', action='store_true', help='Final optimized release; slower link, no BKPT performance controls.')
             profile.add_argument('--profile', metavar='NAME', help='Choose build settings: dev = debug, release-fast = optimized app with less time spent building, release = full release optimization. "fast" describes build time, not app speed.')
-            command.add_argument('-p', '--package', metavar='NAME', help='Cargo package to build/check/test. Defaults: editor + CLI for build/check, editor for run, workspace defaults for test.')
-            command.add_argument('--features', metavar='FEATURES', help='Enable optional Cargo features, e.g. bkpt-automation for editor build/run.')
+            command.add_argument('--own-variant', action='store_true', help='Allow another package, feature or test profile selection. Cargo then keeps one more complete copy of every compiled crate, so use it for deliberate one-offs only.')
+            command.add_argument('-p', '--package', metavar='NAME', help='Cargo package to build/check/test. Defaults: editor + CLI for build/check, editor for run, the BKPT crates for test. Any other selection needs --own-variant.')
+            command.add_argument('--features', metavar='FEATURES', help='Enable optional Cargo features. bkpt-automation for editor build/run needs nothing more; any other needs --own-variant.')
             command.add_argument('--locked', action='store_true', help='Require Cargo.lock to stay unchanged.')
             command.add_argument('-j', '--jobs', metavar='N', help='Limit parallel compiler jobs to control memory use.')
             command.add_argument('--target-dir', metavar='DIR', help='Override the Cargo build cache. Default: CARGO_TARGET_DIR, local target_dir setting, then target/<os>-<machine>.')
             if name == 'test':
-                command.add_argument('--lib', action='store_true', help='Run library unit tests for the selected package instead of all its test targets.')
+                command.add_argument('--lib', action='store_true', help='Run library unit tests only, instead of every test target.')
             command.epilog += '\nOther Cargo flags pass through. Build outputs go to the configured target directory\n(default target/<os>-<machine>), under debug/, release-fast/ or release/.\n--release selects optimization; use dist to create an installer.'
         elif name == 'hil':
             command.add_argument('--toolkit-package', type=Path, metavar='DIR',
@@ -382,7 +392,9 @@ def app_profile_directory(arguments):
                    value.startswith(('--package=', '--manifest-path=')) for value in rest)
     if command not in ('build', 'run') or selector:
         return None
-    if '--release' in rest:
+    cargo = rest[:rest.index('--')] if '--' in rest else rest
+    if '--release' in cargo or any(value.startswith('-') and not value.startswith('--') and value[1:2] not in 'pFjZ'
+                                   and 'r' in value for value in cargo):
         return 'release'
     for index, value in enumerate(rest):
         if value == '--profile' and index + 1 < len(rest):
@@ -582,15 +594,104 @@ def stage_firmware(arguments, config, env):
     print(f'Firmware bundle staged in {target} from {bundle} ({len(listed)} files)', flush=True)
 
 
+# Cargo keeps a complete copy of every compiled crate for each distinct
+# selection of packages and features, and never deletes one. Testing one
+# package alone already changes which features the shared crates are built
+# with, so every crate above them is compiled again beside the old copy. Each
+# command therefore builds one fixed selection unless --own-variant asks for
+# another; a test run is narrowed by target and test name, which change nothing.
+TEST_PACKAGES = ('agent_skills', 'bkpt_agent', 'bkpt_build', 'bkpt-client', 'bkpt-debug-model', 'bkpt-debug-runtime',
+                 'bkpt-debug-ui', 'bkpt_firmware_client', 'bkpt_host', 'bkpt_process', 'bkpt-protocol',
+                 'bkpt_toolkit_client', 'va-gpui-kit')
+TEST_FEATURES = 'bkpt_host/automation'
+APP_FEATURES = {'bkpt-automation', 'zed/bkpt-automation'}
+STANDARD_PACKAGES = {'build': {'zed', 'cli'}, 'run': {'zed'}, 'test': set(TEST_PACKAGES)}
+OWN_VARIANT = '--own-variant'
+ALIASES = {'b': 'build', 'c': 'check', 'd': 'doc', 'r': 'run', 't': 'test'}
+# Every other command, Cargo aliases included, may compile.
+NOT_COMPILING = ('clean', 'metadata', 'tree', 'fetch', 'update', 'pkgid', 'locate-project', 'generate-lockfile',
+                 'about', 'version', 'help')
+# Arguments whose value is not itself an argument to classify.
+VALUED = ('-j', '--jobs', '--target-dir', '--test', '--bin', '--example', '--bench', '--message-format', '--color')
+
+
+def cargo_selection(arguments):
+    """The packages and features the Cargo arguments name, whether they name a
+    profile, and what else makes Cargo compile every crate again somewhere new."""
+    packages, features, profile, other = [], [], False, []
+    values = iter(arguments)
+    for value in values:
+        name, joined, attached = value.partition('=')
+        following = (lambda: attached) if joined else (lambda: next(values, ''))
+        short = value.startswith('-') and not value.startswith('--')
+        if name in VALUED:
+            following()
+        elif name in ('-p', '--package'):
+            packages.append(following())
+        elif name in ('--features', '-F'):
+            features += following().replace(',', ' ').split()
+        elif name in ('--exclude', '--manifest-path'):
+            following()
+            packages.append(name)
+        elif value in ('--workspace', '--all'):
+            packages.append(value)
+        elif name == '--profile':
+            following()
+            profile = True
+        elif value == '--release':
+            profile = True
+        elif name in ('--target', '--config', '-Z'):
+            following()
+            other.append(name)
+        elif value in ('--all-features', '--no-default-features', '--all-targets'):
+            other.append(value)
+        elif short and value[1:2] == 'p':
+            packages.append(value[2:])
+        elif short and value[1:2] == 'F':
+            features += value[2:].replace(',', ' ').split()
+        elif short and value[1:2] == 'Z':
+            other.append('-Z')
+        elif short and value[1:2] != 'j' and 'r' in value:
+            profile = True
+    return packages, features, profile, other
+
+
 def cargo_arguments(arguments):
     command, *rest = arguments or ['build']
-    selector = any(value in ('-p', '--package', '--workspace', '--all', '--manifest-path') or
-                   value.startswith(('--package=', '--manifest-path=')) for value in rest)
-    if command in ('build', 'check') and not selector:
+    if command.startswith('-'):
+        raise ValueError(f'Name the command first, then its options: python build_app.py test {OWN_VARIANT} -p PACKAGE')
+    command = ALIASES.get(command, command)
+    runner = rest.index('--') if '--' in rest else len(rest)
+    rest, passed = rest[:runner], rest[runner:]
+    own = OWN_VARIANT in rest
+    rest = [value for value in rest if value != OWN_VARIANT]
+    packages, features, profile, other = cargo_selection(rest)
+    standard = not packages or set(packages) == STANDARD_PACKAGES.get(command)
+    if command == 'test':
+        usual = standard and not other and not profile and set(features) <= {TEST_FEATURES}
+        instead = ('  Tests always build the BKPT crates. Narrow a run with --lib, --test FILE and a test name:\n'
+                   '    python build_app.py test --lib -- NAME_OF_TEST')
+    elif command in ('build', 'run'):
+        usual = standard and not other and set(features) <= APP_FEATURES
+        instead = (f'  {command} already selects the editor{" and CLI" if command == "build" else ""}. '
+                   'Leave the selection out; bkpt-automation is the one feature:\n'
+                   f'    python build_app.py {command} --locked --features bkpt-automation')
+    else:
+        usual = command in NOT_COMPILING
+        instead = '  For errors without an app use build, which shares the app build:\n    python build_app.py build --locked'
+    if not usual and not own:
+        raise ValueError(
+            f'"{" ".join([command, *rest])}" would keep another complete copy of every compiled crate in the '
+            f'build cache.\n{instead}\n'
+            f'  For a deliberate one-off such as an upstream merge check, add {OWN_VARIANT}.')
+    if command == 'test' and standard:
+        selected = [] if packages else [part for package in TEST_PACKAGES for part in ('-p', package)]
+        rest = [*selected, *([] if features else ['--features', TEST_FEATURES]), *rest]
+    elif command in ('build', 'check') and not packages:
         rest = ['-p', 'zed', '--bin', 'bkpt-analyzed-studio', '-p', 'cli', '--bin', 'cli', *rest]
-    elif command == 'run' and not selector:
+    elif command == 'run' and not packages:
         rest = ['-p', 'zed', '--bin', 'bkpt-analyzed-studio', *rest]
-    return ['cargo', f'+{TOOLCHAIN}', command, *rest]
+    return ['cargo', f'+{TOOLCHAIN}', command, *rest, *passed]
 
 
 def find_inno(config, env):
@@ -712,10 +813,11 @@ def main(arguments=None):
     elif arguments and arguments[0] == 'dist':
         dist(arguments[1:], config, env)
     else:
+        command = cargo_arguments(arguments)
         stage_toolkit(arguments, config, env)
         stage_firmware(arguments, config, env)
         try:
-            run(cargo_arguments(arguments), env)
+            run(command, env)
         except subprocess.CalledProcessError:
             problem = metal_toolchain_problem(env) if HOST == 'mac' else None
             if problem:

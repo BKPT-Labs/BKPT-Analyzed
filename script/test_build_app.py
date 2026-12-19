@@ -379,11 +379,86 @@ with packager.candidate_output(packager.ROOT / 'dist/win/current') as stage:
             with patch.object(sys, 'stdin', io.StringIO(json.dumps(metadata))), redirect_stderr(io.StringIO()):
                 self.assertEqual(boundary.main(), 1)
 
-    def test_explicit_cargo_selection_and_test_flags_are_preserved(self):
-        for args in [['test', '-p', 'bkpt-debug-ui', '--lib'],
-                     ['check', '--workspace'], ['build', '--package=cli', '--release']]:
-            self.assertEqual(build_app.cargo_arguments(args)[2:], args)
+    def test_every_command_builds_one_fixed_selection_unless_another_is_asked_for(self):
+        refused = [['test', '-p', 'bkpt-debug-ui', '--lib'], ['test', '--package=bkpt_host'], ['test', '-pbkpt_host'],
+                   ['test', '--workspace'], ['test', '--exclude', 'zed'], ['test', '-F', 'bkpt_host/automation,other'],
+                   ['test', '--release'], ['test', '-r'], ['test', '--profile', 'release-fast'],
+                   ['check'], ['check', '--workspace'], ['clippy'], ['bench'], ['doc'],
+                   ['build', '--package=cli', '--release'], ['build', '--features', 'call-media'],
+                   ['build', '--features=bkpt-automation,call-media'], ['build', '--all-features'],
+                   ['build', '--target', 'x86_64-pc-windows-gnu'], ['build', '--config', 'profile.dev.opt-level=1'],
+                   ['build', '-Zunstable-options'], ['build', '--all-targets'], ['run', '-p', 'cli'],
+                   ['build', '-Fcall-media'], ['test', '-vr', '--lib'], ['perf-test'], ['c']]
+        for args in refused:
+            with self.assertRaisesRegex(ValueError, '(?s)another complete copy.*--own-variant', msg=args):
+                build_app.cargo_arguments(args)
+            own = build_app.cargo_arguments([args[0], '--own-variant', *args[1:]])
+            self.assertEqual(own[-len(args) + 1:] if len(args) > 1 else [], args[1:], 'the selection asked for is passed as given')
+            self.assertNotIn('--own-variant', own)
+        for args in [['test', '-p', 'bkpt-debug-ui', '--lib'], ['check', '--workspace'],
+                     ['build', '--package=cli', '--release']]:
+            self.assertEqual(build_app.cargo_arguments([args[0], '--own-variant', *args[1:]])[2:], args)
+        for first in ('--own-variant', '--offline'):
+            with self.assertRaisesRegex(ValueError, 'Name the command first'):
+                build_app.cargo_arguments([first, 'check'])
+        self.assertEqual(build_app.cargo_arguments(['t', '--lib'])[2], 'test', 'a Cargo alias is the command it stands for')
+        with self.assertRaises(ValueError):
+            build_app.cargo_arguments(['c', '-p', 'bkpt_host'])
+        self.assertIn('test name', self.refusal(['test', '-p', 'bkpt_host']))
+        self.assertIn('build already selects the editor and CLI', self.refusal(['build', '-p', 'cli']))
+        self.assertIn('python build_app.py build --locked', self.refusal(['check']))
+
+        standard = build_app.cargo_arguments(['test', '--lib', '--test', 'cmake_driver', '--', '--own-variant', '-p'])
+        cargo = standard[:standard.index('--')]
+        packages = [cargo[index + 1] for index, value in enumerate(cargo) if value == '-p']
+        self.assertEqual(packages, list(build_app.TEST_PACKAGES))
+        self.assertEqual(standard[standard.index('--features') + 1], build_app.TEST_FEATURES)
+        self.assertEqual(standard[-6:], ['--lib', '--test', 'cmake_driver', '--', '--own-variant', '-p'],
+                         'targets pass through, and nothing after -- is Cargo\'s to read')
+        self.assertEqual(build_app.cargo_arguments(['test'])[2:], standard[2:-6])
+        named = ['test', '--features', build_app.TEST_FEATURES, '--lib']
+        self.assertEqual(build_app.cargo_arguments(named).count('--features'), 1, 'naming the fixed features is the fixed selection')
+        spelled = ['test', '--lib', *[part for package in build_app.TEST_PACKAGES for part in ('-p', package)]]
+        self.assertEqual(build_app.cargo_arguments(spelled)[3:5], ['--features', build_app.TEST_FEATURES],
+                         'the fixed packages spelled out still get the fixed features')
+        kept = build_app.cargo_arguments(['build', '--own-variant', '--config', 'net.offline=true'])
+        self.assertEqual(kept[3:6], ['-p', 'zed', '--bin'], 'an override that selects nothing keeps the editor and CLI')
+        self.assertEqual(build_app.cargo_arguments(['test', '--test', '-r'])[-2:], ['--test', '-r'],
+                         'the value of an argument is not read as an argument')
+
+        for args in [['build'], ['build', '--locked', '--features', 'bkpt-automation'],
+                     ['build', '--features=zed/bkpt-automation'], ['build', '--release'], ['build', '-r'],
+                     ['build', '-j', '8', '--target-dir', '-pfoo'],
+                     ['run', '--profile', 'release-fast', '--', '-p', 'project']]:
+            command = build_app.cargo_arguments(args)
+            self.assertEqual(command[3:6], ['-p', 'zed', '--bin'])
+            self.assertEqual(command[-len(args) + 1:] if len(args) > 1 else [], args[1:])
+        spelled = ['build', '--locked', '-p', 'zed', '--bin', 'bkpt-analyzed-studio', '-p', 'cli', '--bin', 'cli']
+        self.assertEqual(build_app.cargo_arguments(spelled)[2:], spelled, 'the default selection may be spelled out')
         self.assertIn('release-fast', build_app.cargo_arguments(['build', '--profile', 'release-fast']))
+        self.assertEqual(build_app.cargo_arguments(['clean'])[2:], ['clean'])
+        self.assertEqual(build_app.app_profile_directory(['build', '-r']), 'release')
+        self.assertEqual(build_app.app_profile_directory(['build', '-vr']), 'release')
+        self.assertEqual(build_app.app_profile_directory(['build', '-j8']), 'debug')
+
+    def refusal(self, arguments):
+        with self.assertRaises(ValueError) as refused:
+            build_app.cargo_arguments(arguments)
+        return str(refused.exception)
+
+    def test_a_refused_command_stages_and_runs_nothing(self):
+        with patch.object(build_app, 'local_config', return_value={}), \
+                patch.object(build_app, 'build_environment', return_value={}), \
+                patch.object(build_app, 'stage_toolkit') as toolkit, patch.object(build_app, 'stage_firmware') as firmware, \
+                patch.object(build_app, 'run') as run:
+            with self.assertRaises(ValueError):
+                build_app.main(['check'])
+            for called in (toolkit, firmware, run):
+                called.assert_not_called()
+            build_app.main(['test', '--lib'])
+            toolkit.assert_called_once()
+            firmware.assert_called_once()
+            self.assertEqual(run.call_args.args[0][2], 'test')
 
     def test_failed_mac_build_names_missing_metal_toolchain(self):
         failure = build_app.subprocess.CalledProcessError(101, ['cargo'])

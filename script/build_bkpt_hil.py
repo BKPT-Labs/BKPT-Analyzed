@@ -90,7 +90,7 @@ def build(root, env, package, explicit, cargo_arguments, cargo_binaries, run):
     env.setdefault('CARGO_PROFILE_DEV_DEBUG', '0')
     env.setdefault('CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG', '0')
     env.setdefault('CARGO_INCREMENTAL', '0')
-    command = cargo_arguments(['build', '--locked', '--features', 'zed/bkpt-automation,cli/no-bundled-uninstall',
+    command = cargo_arguments(['build', '--own-variant', '--locked', '--features', 'zed/bkpt-automation,cli/no-bundled-uninstall',
                                '--message-format=json-render-diagnostics'])
     binaries, _ = cargo_binaries(command, root, env, ('bkpt-analyzed-studio', 'cli'))
     app = stage(root, Path(env['CARGO_TARGET_DIR']) / 'debug', package, version, arch, binaries,
