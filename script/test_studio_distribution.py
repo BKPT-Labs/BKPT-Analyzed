@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 import build_app
@@ -44,6 +45,34 @@ class DistributionTests(unittest.TestCase):
             (source / 'bkpt').write_bytes(b'tampered')
             with self.assertRaises(ValueError):
                 studio_sources.stage_studio_tools(source, Path(temp) / 'other')
+
+    def test_mac_rejects_another_library_before_creating_supplement(self):
+        with patch.dict('sys.modules', {'fcntl': unittest.mock.Mock()}):
+            from script import package_bkpt_mac as mac
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            archive = directory / 'sources.zip'
+            source = directory / 'libusb-1.0.28.tar.bz2'
+            source.write_bytes(b'test')
+            toolkit = directory / 'tools'
+            (toolkit / 'licenses').mkdir(parents=True)
+            (toolkit / 'licenses/libusb-LGPL-2.1.txt').write_bytes(b'license')
+            (toolkit / 'libusb-1.0.0.dylib').touch()
+            self.enterContext(patch.object(mac, 'run'))
+            uuid = self.enterContext(patch.object(mac.subprocess, 'check_output'))
+            with self.assertRaisesRegex(ValueError, 'changed source'):
+                mac.usb_sources(toolkit, archive, source, directory)
+            self.enterContext(patch.object(mac, 'USB_SHA', hashlib.sha256(b'test').hexdigest()))
+            uuid.side_effect = [b'UUID: A (arm64) bundled', b'UUID: B (arm64) installed']
+            with self.assertRaisesRegex(ValueError, 'differs'):
+                mac.usb_sources(toolkit, archive, source, directory)
+            self.assertFalse(archive.exists())
+            uuid.side_effect = [b'UUID: A (arm64) bundled', b'UUID: A (arm64) installed']
+            mac.usb_sources(toolkit, archive, source, directory)
+            with zipfile.ZipFile(archive) as files:
+                self.assertEqual(files.read('libusb/' + source.name), b'test')
+                self.assertEqual(files.read('libusb/COPYING'), b'license')
+                self.assertIn(b'--enable-shared', files.read('libusb/README.txt'))
 
     def test_mac_entry_point_offers_optional_tools_and_standalone_editor(self):
         with patch.object(build_app, 'HOST', 'mac'), patch('platform.machine', return_value='arm64'), \

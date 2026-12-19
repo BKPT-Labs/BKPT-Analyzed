@@ -43,6 +43,7 @@ def installer(work, volume, name, payload, terms, version, identifier):
         bundle['BundleOverwriteAction'] = 'upgrade'
     components.write_bytes(plistlib.dumps(bundles))
     run('pkgbuild', '--root', payload, '--component-plist', components, '--install-location', '/',
+        '--min-os-version', MAC_TARGET, '--compression', 'latest',
         '--identifier', pkgid, '--version', version, work / component)
     distribution = resources / 'Distribution.xml'
     distribution.write_text(f'''<?xml version="1.0" encoding="utf-8"?>
@@ -70,6 +71,7 @@ def editor(root, binary_dir, app, info, source):
     for binary, name in [('bkpt-analyzed-studio', 'zed'), ('cli', 'cli')]:
         run('lipo', '-verify_arch', 'arm64', binary_dir / binary)
         shutil.copy2(binary_dir / binary, mac / name)
+        run('strip', '-x', mac / name)
     for name in ('LICENSE-GPL', 'LICENSE-APACHE'):
         shutil.copyfile(root / name, licenses / name)
     shutil.copyfile(binary_dir.parent / 'linux-credits.md', licenses / 'THIRD-PARTY.md')
@@ -137,32 +139,59 @@ def optional_packages(root, work, volume, app, toolkit, info):
     return resources
 
 
-def usb_sources(toolkit, destination):
+USB_SHA = '966bb0d231f94a474eaae2e67da5ec844d3527a1f386456394ff432580634b29'
+MAC_TARGET = '12.0'
+
+
+def build_usb(root, target):
+    source = root.parent / 'BKPT-Toolkit/tools/studio-sources/libusb-1.0.28.tar.bz2'
+    if digest(source) != USB_SHA:
+        raise ValueError('Unexpected libusb source archive')
+    prefix = (target / 'libusb').resolve()
+    env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET=MAC_TARGET)
+    with tempfile.TemporaryDirectory(dir=target) as scratch:
+        run('tar', '-xjf', source, '-C', scratch)
+        src = Path(scratch) / 'libusb-1.0.28'
+        for command in (['./configure', f'--prefix={prefix}', '--enable-shared', '--disable-static'],
+                        ['make', '-j4'], ['make', 'install']):
+            subprocess.run(command, cwd=src, env=env, check=True)
+    pc = prefix / 'lib/pkgconfig'
+    env['PKG_CONFIG_PATH'] = os.pathsep.join(filter(None, [str(pc), env.get('PKG_CONFIG_PATH')]))
+    selected = subprocess.check_output(['pkg-config', '--variable=prefix', 'libusb-1.0'],
+                                       env=env, text=True).strip()
+    if Path(selected).resolve() != prefix:
+        raise ValueError('Toolkit must link the reviewed Studio libusb build')
+    return source, prefix, env
+
+
+def verify_usb(toolkit, source, prefix):
     libraries = list(toolkit.rglob('libusb*.dylib'))
-    if not libraries:
-        return
-    # Homebrew verifies the source archive against its formula on fetch.
-    formula = json.loads(subprocess.check_output(['brew', 'info', '--json=v2', 'libusb']))['formulae'][0]
-    version = formula['versions']['stable']
-    if not any(item['version'].split('_')[0] == version for item in formula['installed']):
-        raise ValueError('Review the installed libusb version before packaging its sources')
-    prefix = Path(subprocess.check_output(['brew', '--prefix', 'libusb'], text=True).strip()).resolve()
-    if prefix.name.split('_')[0] != version:
-        raise ValueError('Active Homebrew libusb does not match its source version')
+    if not libraries or digest(source) != USB_SHA:
+        raise ValueError('Missing libusb or changed source archive')
     for library in libraries:
+        run('lipo', '-verify_arch', 'arm64', library)
         bundled = subprocess.check_output(['dwarfdump', '--uuid', library]).split(b' (')[0]
         original = subprocess.check_output(['dwarfdump', '--uuid', prefix / 'lib' / library.name]).split(b' (')[0]
         if not bundled.startswith(b'UUID: ') or bundled != original:
-            raise ValueError('Bundled libusb does not match the active Homebrew build')
-    run('brew', 'fetch', '--build-from-source', 'libusb')
-    source = Path(subprocess.check_output(['brew', '--cache', '--build-from-source', 'libusb'], text=True).strip())
-    checksum = formula['urls']['stable']['checksum']
-    if digest(source) != checksum:
-        raise ValueError('libusb source differs from the Homebrew recipe')
+            raise ValueError('Bundled libusb differs from Studio. Omit --toolkit-package to build matching tools.')
+
+
+def usb_sources(toolkit, destination, source, prefix):
+    verify_usb(toolkit, source, prefix)
     with zipfile.ZipFile(destination, 'a', zipfile.ZIP_DEFLATED) as archive:
-        archive.write(source, 'libusb/' + source.name.split('--')[-1])
-        archive.write(prefix / '.brew/libusb.rb', 'libusb/libusb.rb')
+        archive.write(source, 'libusb/' + source.name)
         archive.write(toolkit / 'licenses/libusb-LGPL-2.1.txt', 'libusb/COPYING')
+        archive.writestr('libusb/README.txt', f'''On Apple silicon, extract {source.name} and enter libusb-1.0.28.
+export MACOSX_DEPLOYMENT_TARGET={MAC_TARGET}
+./configure --prefix="$HOME/libusb" --enable-shared --disable-static
+make -j4 && make install
+To replace libusb in Studio with Toolkit, copy the resulting libusb-1.0.0.dylib
+from $HOME/libusb/lib into the app's Contents/Resources/bins folder.
+Within that folder run
+install_name_tool -id @loader_path/libusb-1.0.0.dylib libusb-1.0.0.dylib
+codesign --force --sign - libusb-1.0.0.dylib
+codesign --force --sign - ../../..
+''')
 
 
 def package(root, args, env, toolkit):
@@ -181,16 +210,10 @@ def package(root, args, env, toolkit):
         archive = args.source_archive.resolve() if args.source_archive else None
         snapshot = editor_sources(root, archive) if args.editor_only else release_sources(root)
         if toolkit:
-            # Match the library whose source and recipe accompany the disk image.
-            # The Toolkit bootstrap also searches ~/tools, which can contain another libusb.
-            usb = Path(subprocess.check_output(['brew', '--prefix', 'libusb'], text=True).strip()).resolve()
-            pc = usb / 'lib/pkgconfig'
-            if not (pc / 'libusb-1.0.pc').is_file():
-                raise ValueError('Install Homebrew libusb before packaging Studio')
-            paths = os.pathsep.join(filter(None, [str(pc), os.environ.get('PKG_CONFIG_PATH')]))
-            build_env = dict(os.environ, PKG_CONFIG_PATH=paths)
+            usb_archive, usb_prefix, build_env = build_usb(root, target)
             toolkit = prepare_toolkit(root, snapshot, preferred=toolkit, build_env=build_env,
                                       explicit=bool(args.toolkit_package), build_cache=target)
+            verify_usb(toolkit, usb_archive, usb_prefix)
         revision = snapshot['sources']['studio_ref']['sha']
         version = build(root, target, args.profile, env, revision, True, 'aarch64-apple-darwin')
         info = dict(snapshot, package_kind=KIND, version=version, profile=args.profile)
@@ -216,10 +239,11 @@ def package(root, args, env, toolkit):
                    if toolkit else '') + 'These apps are ad hoc signed and have not been notarized by Apple.\n')
             additional_sources(root, toolkit, target, stage / f'{base}-additional-sources.zip', resources)
             if toolkit:
-                usb_sources(toolkit, stage / f'{base}-additional-sources.zip')
+                usb_sources(toolkit, stage / f'{base}-additional-sources.zip', usb_archive, usb_prefix)
             disk = stage / f'{base}-arm64.dmg'
-            run('hdiutil', 'create', '-volname', NAME, '-srcfolder', volume, '-format', 'UDZO', disk)
+            run('hdiutil', 'create', '-volname', NAME, '-srcfolder', volume, '-format', 'ULMO', disk)
             run('hdiutil', 'verify', disk)
+            print('Verified macOS disk image bytes', disk.stat().st_size, flush=True)
             (stage / 'BUILD-INFO.json').write_text(json.dumps(info, indent=2))
             (stage / 'SHA256SUMS').write_text(checksums(stage))
             if args.editor_only:
