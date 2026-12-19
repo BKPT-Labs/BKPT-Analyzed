@@ -222,6 +222,20 @@ class ReleaseWorkspace(unittest.TestCase):
                     self.assertIn('--with-firmware', command)
                     self.assertEqual(Path(command[command.index('--build-dir') + 1]), cache / 'toolkit-build')
 
+    def test_selected_native_libraries_require_fresh_toolkit_staging(self):
+        snapshot = policy.release_sources(self.studio)
+        cache = self.studio.parent / 'cache'
+        package = cache / 'toolkit/mac-arm64'
+        self.toolkit_package(package, snapshot, 'mac', 'arm64')
+        env = dict(PKG_CONFIG_PATH='/opt/homebrew/opt/libusb/lib/pkgconfig')
+        with patch.object(policy.platform, 'system', return_value='Darwin'), \
+                patch.object(policy.platform, 'machine', return_value='arm64'), \
+                patch.object(subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'build')) as build:
+            with self.assertRaises(subprocess.CalledProcessError):
+                policy.prepare_toolkit(self.studio, snapshot, build_cache=cache, build_env=env)
+            self.assertEqual(build.call_args.kwargs['env'], env)
+            self.assertIn(str(package), build.call_args.args[0])
+
     def test_host_package_uses_one_output_path_and_preserves_snapshot(self):
         snapshot = policy.release_sources(self.studio)
         for system, cpu, folder in [('Windows', 'AMD64', 'win-x64'), ('Darwin', 'arm64', 'mac-arm64'),

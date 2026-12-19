@@ -55,6 +55,18 @@ class DistributionTests(unittest.TestCase):
             build_app.dist(['--stable', '--editor-only'], {}, {})
             self.assertIsNone(package.call_args.args[-1])
 
+    def test_mac_custom_toolkits_are_explicit(self):
+        with patch.object(build_app, 'HOST', 'mac'), patch('platform.machine', return_value='arm64'), \
+                patch.dict('sys.modules', {'script.package_bkpt_mac': unittest.mock.Mock()}) as modules:
+            package = modules['script.package_bkpt_mac'].package
+            for flags, config, env in [
+                    (['--toolkit-package', 'custom'], {}, {}),
+                    ([], {'toolkit_package': 'custom'}, {}),
+                    ([], {}, {'BKPT_TOOLKIT_PACKAGE': 'custom'})]:
+                build_app.dist(['--stable', *flags], config, env)
+                self.assertEqual(package.call_args.args[-1].name, 'custom')
+                self.assertTrue(package.call_args.args[1].toolkit_package)
+
     def test_version_is_independent_of_upstream(self):
         with patch.dict(os.environ, {'BKPT_STUDIO_VERSION': '0.1.2'}):
             self.assertEqual(studio_sources.studio_version(), '0.1.2')

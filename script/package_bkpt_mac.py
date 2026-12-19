@@ -181,7 +181,15 @@ def package(root, args, env, toolkit):
         archive = args.source_archive.resolve() if args.source_archive else None
         snapshot = editor_sources(root, archive) if args.editor_only else release_sources(root)
         if toolkit:
-            toolkit = prepare_toolkit(root, snapshot, preferred=toolkit,
+            # Match the library whose source and recipe accompany the disk image.
+            # The Toolkit bootstrap also searches ~/tools, which can contain another libusb.
+            usb = Path(subprocess.check_output(['brew', '--prefix', 'libusb'], text=True).strip()).resolve()
+            pc = usb / 'lib/pkgconfig'
+            if not (pc / 'libusb-1.0.pc').is_file():
+                raise ValueError('Install Homebrew libusb before packaging Studio')
+            paths = os.pathsep.join(filter(None, [str(pc), os.environ.get('PKG_CONFIG_PATH')]))
+            build_env = dict(os.environ, PKG_CONFIG_PATH=paths)
+            toolkit = prepare_toolkit(root, snapshot, preferred=toolkit, build_env=build_env,
                                       explicit=bool(args.toolkit_package), build_cache=target)
         revision = snapshot['sources']['studio_ref']['sha']
         version = build(root, target, args.profile, env, revision, True, 'aarch64-apple-darwin')

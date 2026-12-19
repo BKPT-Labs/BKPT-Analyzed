@@ -621,7 +621,10 @@ def dist(arguments, config, env):
         if args.source_archive and not args.editor_only:
             parser.error('--source-archive requires --editor-only')
         from script.package_bkpt_mac import package
-        package(ROOT, args, env, None if args.editor_only else toolkit_package(config, env, args.toolkit_package))
+        toolkit = None if args.editor_only else toolkit_package(config, env, args.toolkit_package)
+        if toolkit and (config.get('toolkit_package') or env.get('BKPT_TOOLKIT_PACKAGE')):
+            args.toolkit_package = toolkit
+        package(ROOT, args, env, toolkit)
         return
     if HOST not in ('win', 'linux') or platform.machine().lower() not in ('amd64', 'x86_64'):
         parser.error('Packaging supports Windows and Linux x64 or macOS arm64')

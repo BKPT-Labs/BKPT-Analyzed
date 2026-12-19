@@ -220,12 +220,14 @@ def package_matches(info, snapshot, host, arch):
 
 
 def prepare_toolkit(studio, snapshot, *, signer=None, preferred=None, explicit=False, check_signatures=None,
-                    build_cache=None):
+                    build_cache=None, build_env=None):
     host = {'Windows': 'win', 'Darwin': 'mac', 'Linux': 'linux'}[platform.system()]
     arch = {'amd64': 'x64', 'x86_64': 'x64', 'arm64': 'arm64', 'aarch64': 'arm64'}[platform.machine().lower()]
     staged = (build_cache or studio / '.build') / 'toolkit' / f'{host}-{arch}'
     firmware = 'bkpt-fw.exe' if host == 'win' else 'bkpt-fw'
-    for directory in dict.fromkeys([preferred, staged]):
+    # A package built with different native library paths cannot be selected by Git SHA alone.
+    candidates = [] if build_env is not None and not explicit else [preferred, staged]
+    for directory in dict.fromkeys(candidates):
         if directory is None:
             continue
         info_file = directory / 'BUILD-INFO.json'
@@ -256,7 +258,7 @@ def prepare_toolkit(studio, snapshot, *, signer=None, preferred=None, explicit=F
                    '--release-sources', str(manifest), '--out', str(staged), '--replace', '--skip-gdb', '--no-install']
         if signer:
             command.extend(['--windows-signer', str(signer)])
-        subprocess.run(command, cwd=toolkit, check=True)
+        subprocess.run(command, cwd=toolkit, check=True, **({'env': build_env} if build_env is not None else {}))
     finally:
         manifest.unlink(missing_ok=True)
     info = json.loads((staged / 'BUILD-INFO.json').read_bytes())
