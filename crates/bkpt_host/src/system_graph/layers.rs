@@ -864,6 +864,12 @@ impl State {
     pub(super) fn layout_report(&self) -> Option<serde_json::Value> {
         self.matrix.layout_report()
     }
+
+    /// The row a band of the Diagram drawn last stands for.
+    #[cfg(feature = "automation")]
+    pub(super) fn band_row(&self, index: usize) -> Option<(String, Vec<String>, Option<String>)> {
+        self.matrix.band_row(index)
+    }
 }
 
 pub(super) fn render_explorer(

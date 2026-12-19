@@ -23,6 +23,7 @@ const MAX_ICONS: usize = 2048;
 const MAX_TEST_POINTS: usize = 1024;
 const MAX_ASSIGNMENTS: usize = 1024;
 const MAX_REMEMBERED: usize = 64;
+const MAX_ROW_NAMES: usize = 1024;
 const MAX_NAME_BYTES: usize = 128;
 
 /// The engineer's own names, groups and hidden items for one graph. It never
@@ -50,6 +51,10 @@ pub(super) struct ViewFile {
     /// they are not found on the bench.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) bench_instruments: Vec<Entry<RememberedInstrument>>,
+    /// The engineer's names for rows of a layer's Diagram, each known by
+    /// the modules in it, since a row's number changes with the design.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) row_names: Vec<Entry<RowName>>,
     #[serde(flatten)]
     pub(super) rest: Map<String, Value>,
     /// The file name of a sidecar Studio could not read or that a newer
@@ -70,6 +75,7 @@ impl Default for ViewFile {
             test_points: Vec::new(),
             assignments: Vec::new(),
             bench_instruments: Vec::new(),
+            row_names: Vec::new(),
             rest: Map::new(),
             locked: None,
         }
@@ -152,6 +158,17 @@ pub(super) struct Member {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(super) struct RowName {
+    pub(super) name: String,
+    #[serde(rename = "in")]
+    pub(super) parent: Target,
+    #[serde(default)]
+    pub(super) members: Vec<Entry<Member>>,
+    #[serde(flatten)]
+    pub(super) rest: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub(super) struct Hidden {
     pub(super) target: Target,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,6 +193,7 @@ impl ViewFile {
             && self.test_points.is_empty()
             && self.assignments.is_empty()
             && self.bench_instruments.is_empty()
+            && self.row_names.is_empty()
             && self.rest.is_empty()
     }
 }
@@ -222,8 +240,15 @@ pub(super) fn parse(bytes: &[u8]) -> Result<ViewFile, Unreadable> {
         .iter()
         .filter_map(Entry::known)
         .all(|group| group.members.len() <= MAX_MEMBERS);
+    let row_members = view
+        .row_names
+        .iter()
+        .filter_map(Entry::known)
+        .all(|row| row.members.len() <= MAX_MEMBERS);
     if view.groups.len() > MAX_GROUPS
         || !members
+        || !row_members
+        || view.row_names.len() > MAX_ROW_NAMES
         || view.aliases.len() > MAX_ALIASES
         || view.hidden.len() > MAX_HIDDEN
         || view.icons.len() > MAX_ICONS
@@ -239,11 +264,13 @@ pub(super) fn parse(bytes: &[u8]) -> Result<ViewFile, Unreadable> {
 }
 
 /// The names alone. The Tree and layout tabs show the recorded
-/// structure: a group or a hidden module never moves a wire there.
+/// structure: a group or a hidden module never moves a wire there. Row
+/// names only title the Diagram's rows, which those tabs do not draw.
 pub(super) fn names_only(view: &ViewFile) -> ViewFile {
     ViewFile {
         groups: Vec::new(),
         hidden: Vec::new(),
+        row_names: Vec::new(),
         ..view.clone()
     }
 }
@@ -286,10 +313,11 @@ pub(super) enum Section {
     Alias,
     Group,
     Hidden,
+    RowName,
 }
 
 /// One entry of the file, for the report's Forget button. `member` names a
-/// member of a group entry.
+/// member of a group or row name entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct EntryRef {
     pub(super) section: Section,
@@ -311,10 +339,20 @@ pub(super) struct ResolvedGroup {
     pub(super) members: Vec<String>,
 }
 
+/// A row name as the view shows it: the view node of its layer and the view
+/// nodes of its members still in the graph, in file order.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ResolvedRowName {
+    pub(super) parent: String,
+    pub(super) name: String,
+    pub(super) members: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Resolved {
     pub(super) aliases: Vec<(String, String)>,
     pub(super) groups: Vec<ResolvedGroup>,
+    pub(super) row_names: Vec<ResolvedRowName>,
     /// Occurrence ids and group nodes.
     pub(super) hidden: HashSet<String>,
     /// The chosen picture of a view node, with its entry for the report.
@@ -584,6 +622,70 @@ pub(super) fn resolve(view: &ViewFile, assembly: &Assembly) -> Resolved {
         };
         resolved.issues.push(issue(Section::Icon, index, None, text));
     }
+
+    let node_of = |target: &Target, groups: &[ResolvedGroup]| match target {
+        Target::Occurrence(id) if instances.contains_key(id.as_str()) => Some(id.clone()),
+        Target::Group(key) if groups.iter().any(|group| group.key == *key) => Some(group_node(key)),
+        Target::Occurrence(_) | Target::Group(_) | Target::Definition(_) => None,
+    };
+    for (index, entry) in view.row_names.iter().enumerate() {
+        let Entry::Known(row) = entry else {
+            resolved
+                .issues
+                .push(issue(Section::RowName, index, None, format!("A row name {OPAQUE}")));
+            continue;
+        };
+        let refuse = |text: String| issue(Section::RowName, index, None, text);
+        if !valid_name(row.name.trim()) {
+            resolved.issues.push(refuse(
+                "A row name is not plain text of at most 128 bytes, so it is not shown.".to_owned(),
+            ));
+            continue;
+        }
+        let parent = match (&row.parent, node_of(&row.parent, &resolved.groups)) {
+            (_, Some(parent)) => parent,
+            (Target::Occurrence(id), None) => {
+                resolved.issues.push(refuse(format!(
+                    "The row name \"{}\" is in the layer [{id}], which is no longer in the graph, so it is not shown.",
+                    row.name
+                )));
+                continue;
+            }
+            (Target::Group(key), None) => {
+                resolved.issues.push(refuse(format!(
+                    "The row name \"{}\" is in the group [{key}], which is not shown any more, so it is not shown.",
+                    row.name
+                )));
+                continue;
+            }
+            (Target::Definition(_), None) => {
+                resolved
+                    .issues
+                    .push(refuse(format!("The row name \"{}\" {OPAQUE}", row.name)));
+                continue;
+            }
+        };
+        let mut members: Vec<String> = Vec::new();
+        for member in row.members.iter().filter_map(Entry::known) {
+            if let Some(node) = node_of(&member.target, &resolved.groups)
+                && !members.contains(&node)
+            {
+                members.push(node);
+            }
+        }
+        if members.is_empty() {
+            resolved.issues.push(refuse(format!(
+                "The row name \"{}\" has no members left in the graph, so it is not shown.",
+                row.name
+            )));
+            continue;
+        }
+        resolved.row_names.push(ResolvedRowName {
+            parent,
+            name: row.name.trim().to_owned(),
+            members,
+        });
+    }
     resolved
 }
 
@@ -617,6 +719,12 @@ pub(super) enum Op {
     /// The picture of a view node: a built-in name, `icons/<file>.icon.json`,
     /// or `None` for the default picture.
     SetIcon { target: String, icon: Option<String> },
+    /// The engineer's name for a row of the Diagram of the layer `parent`,
+    /// whose modules are the view nodes `members`. It replaces any name of
+    /// that layer sharing a member.
+    NameRow { parent: String, members: Vec<String>, name: String },
+    /// Drops every name of a row of `parent` sharing a member with `members`.
+    UnnameRow { parent: String, members: Vec<String> },
     Forget(EntryRef),
 }
 
@@ -640,6 +748,7 @@ pub(super) enum Refusal {
     EmptyLabel,
     Unassigned,
     Assigned,
+    EmptyRowName,
 }
 
 impl fmt::Display for Refusal {
@@ -695,6 +804,8 @@ impl fmt::Display for Refusal {
             Self::Assigned => formatter.write_str(
                 "This channel is already on a test point. Only the engineer moves or removes a lead, in Instruments.",
             ),
+            Self::EmptyRowName => formatter
+                .write_str("Type a name for the row, or choose Remove row name to show its number."),
         }
     }
 }
@@ -719,7 +830,7 @@ fn group_index(view: &ViewFile, topology: &Topology, node: &str) -> Result<(usiz
         .ok_or(Refusal::Gone)
 }
 
-/// Drops the group entry at `index` and the hidden entries that name it.
+/// Drops the group entry at `index` and the entries that name it.
 fn remove_group(next: &mut ViewFile, index: usize) {
     if index >= next.groups.len() {
         return;
@@ -736,6 +847,11 @@ fn remove_group(next: &mut ViewFile, index: usize) {
                 .known()
                 .is_none_or(|choice| choice.target != Target::Group(group.id.clone()))
         });
+        next.row_names.retain(|entry| {
+            entry
+                .known()
+                .is_none_or(|row| row.parent != Target::Group(group.id.clone()))
+        });
     }
 }
 
@@ -749,11 +865,17 @@ fn within_limits(view: &ViewFile) -> bool {
         && view.test_points.len() <= MAX_TEST_POINTS
         && view.assignments.len() <= MAX_ASSIGNMENTS
         && view.bench_instruments.len() <= MAX_REMEMBERED
+        && view.row_names.len() <= MAX_ROW_NAMES
         && view
             .groups
             .iter()
             .filter_map(Entry::known)
             .all(|group| group.members.len() <= MAX_MEMBERS)
+        && view
+            .row_names
+            .iter()
+            .filter_map(Entry::known)
+            .all(|row| row.members.len() <= MAX_MEMBERS)
         && to_bytes(view).is_ok_and(|bytes| bytes.len() <= MAX_BYTES)
 }
 
@@ -777,6 +899,63 @@ fn checked_name(name: &str, empty: Refusal) -> Result<&str, Refusal> {
         return Err(Refusal::InvalidName);
     }
     Ok(name)
+}
+
+fn view_target(topology: &Topology, node: &str) -> Target {
+    match topology.group(node) {
+        Some(group) => Target::Group(group.key.clone()),
+        None => Target::Occurrence(node.to_owned()),
+    }
+}
+
+/// The layer and the members of a row as file targets. Every member must
+/// be a module of that layer as the view shows it now. A group is saved as
+/// the modules in it, so the name stays on them when they are grouped or
+/// ungrouped later.
+fn row_targets(
+    topology: &Topology,
+    parent: &str,
+    members: &[String],
+) -> Result<(Target, Vec<Target>), Refusal> {
+    if topology.path(parent).is_none() {
+        return Err(Refusal::Gone);
+    }
+    let mut targets: Vec<Target> = Vec::new();
+    for member in members {
+        if topology.parent(member) != Some(parent) {
+            return Err(Refusal::Gone);
+        }
+        let occurrences = match topology.group(member) {
+            Some(group) => group.members.clone(),
+            None => vec![member.clone()],
+        };
+        for occurrence in occurrences {
+            let target = Target::Occurrence(occurrence);
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Err(Refusal::Gone);
+    }
+    Ok((view_target(topology, parent), targets))
+}
+
+fn names_row(entry: &Entry<RowName>, parent: &Target, members: &[Target]) -> bool {
+    entry.known().is_some_and(|row| {
+        row.parent == *parent
+            && row
+                .members
+                .iter()
+                .filter_map(Entry::known)
+                .any(|member| members.contains(&member.target))
+    })
+}
+
+/// Drops every row name of `parent` that shares a member with `members`.
+fn unname_rows(next: &mut ViewFile, parent: &Target, members: &[Target]) {
+    next.row_names.retain(|entry| !names_row(entry, parent, members));
 }
 
 fn fresh_group_key(view: &ViewFile, assembly: &Assembly) -> String {
@@ -1133,6 +1312,64 @@ fn applied(
                 }
             }
         }
+        Op::NameRow { parent, members, name } => {
+            let name = checked_name(&name, Refusal::EmptyRowName)?;
+            let (parent, members) = row_targets(topology, &parent, &members)?;
+            let listed = || -> Vec<Entry<Member>> {
+                members
+                    .iter()
+                    .map(|target| {
+                        Entry::Known(Member {
+                            target: target.clone(),
+                            recorded: match target {
+                                Target::Occurrence(id) => recorded_hint(assembly, topology, id),
+                                Target::Group(_) | Target::Definition(_) => None,
+                            },
+                            rest: Map::new(),
+                        })
+                    })
+                    .collect()
+            };
+            let named: Vec<usize> = next
+                .row_names
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| names_row(entry, &parent, &members))
+                .map(|(index, _)| index)
+                .collect();
+            // The one name of this row is edited where it stands: it keeps its
+            // place among the names, and typing the same name again changes nothing.
+            let existing = match named.as_slice() {
+                [index] => next.row_names.get_mut(*index).and_then(Entry::known_mut),
+                _ => None,
+            };
+            match existing {
+                Some(row) => {
+                    row.name = name.to_owned();
+                    let same = row.members.len() == members.len()
+                        && row
+                            .members
+                            .iter()
+                            .all(|member| member.known().is_some_and(|member| members.contains(&member.target)));
+                    if !same {
+                        row.members = listed();
+                    }
+                }
+                None => {
+                    unname_rows(&mut next, &parent, &members);
+                    next.row_names.push(Entry::Known(RowName {
+                        name: name.to_owned(),
+                        members: listed(),
+                        parent,
+                        rest: Map::new(),
+                    }));
+                }
+            }
+        }
+        Op::UnnameRow { parent, members } => {
+            let (parent, members) = row_targets(topology, &parent, &members)?;
+            unname_rows(&mut next, &parent, &members);
+        }
         Op::Forget(entry) => {
             let removed = match (entry.section, entry.member) {
                 (Section::Alias, _) => remove(&mut next.aliases, entry.index),
@@ -1148,6 +1385,7 @@ fn applied(
                     .get_mut(entry.index)
                     .and_then(Entry::known_mut)
                     .is_some_and(|group| remove(&mut group.members, member)),
+                (Section::RowName, _) => remove(&mut next.row_names, entry.index),
             };
             if !removed {
                 return Err(Refusal::Gone);
@@ -2204,6 +2442,212 @@ pub(super) mod tests {
         let edited = apply(&view, &a, &["root".into()], Op::Alias { occurrence: "root/FID1".into(), name: "Mark".into() })
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         assert_eq!(edited.icons, view.icons, "an unrelated edit keeps every icon entry");
+        Ok(())
+    }
+
+    fn refused(refusal: Refusal) -> anyhow::Error {
+        anyhow::anyhow!("{refusal}")
+    }
+
+    fn row_name(parent: &str, members: &[&str], name: &str) -> Op {
+        Op::NameRow {
+            parent: parent.into(),
+            members: members.iter().map(|member| (*member).to_owned()).collect(),
+            name: name.into(),
+        }
+    }
+
+    fn shown_rows(view: &ViewFile, a: &Assembly) -> Vec<(String, Vec<String>)> {
+        resolve(view, a)
+            .row_names
+            .into_iter()
+            .map(|row| (row.name, row.members))
+            .collect()
+    }
+
+    #[test]
+    fn row_names_round_trip_with_opaque_entries_and_unknown_keys() -> Result<()> {
+        let a = assembly()?;
+        let text = json!({
+            "schema": SCHEMA,
+            "aliases": [],
+            "groups": [],
+            "hidden": [],
+            "row_names": [
+                {
+                    "name": "Inputs",
+                    "in": {"occurrence": "root"},
+                    "members": [
+                        {"target": {"occurrence": "root/FID1"}, "recorded": {"name": "Fiducial", "definition": "part.fid"}},
+                        {"target": {"occurrence": "root/FID1", "part": "x"}}
+                    ],
+                    "note": "kept"
+                },
+                {"name": "Future", "in": {"layer": "root"}, "members": []}
+            ],
+            "declared": {"zeta": 1}
+        });
+        let view = parse(&serde_json::to_vec(&text)?).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert!(matches!(view.row_names.get(1), Some(Entry::Opaque(_))));
+        assert!(view.rest.contains_key("declared") && !view.rest.contains_key("row_names"));
+        let written: Value = serde_json::from_slice(&to_bytes(&view)?)?;
+        assert_eq!(written, text);
+        // A Studio without the section keeps it as an unknown top-level key.
+        let mut older = text.clone();
+        if let Some(object) = older.as_object_mut() {
+            let rows = object.remove("row_names").unwrap_or_default();
+            object.insert("later_rows".into(), rows);
+        }
+        let kept = parse(&serde_json::to_vec(&older)?).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert_eq!(serde_json::from_slice::<Value>(&to_bytes(&kept)?)?, older);
+        let resolved = resolve(&view, &a);
+        assert_eq!(
+            resolved.row_names,
+            [ResolvedRowName { parent: "root".into(), name: "Inputs".into(), members: vec!["root/FID1".into()] }]
+        );
+        let entries: Vec<EntryRef> = resolved.issues.iter().map(|issue| issue.entry).collect();
+        assert_eq!(entries, [EntryRef { section: Section::RowName, index: 1, member: None }]);
+        Ok(())
+    }
+
+    #[test]
+    fn naming_a_row_replaces_every_name_sharing_a_member() -> Result<()> {
+        let a = assembly()?;
+        let open = ["root".to_owned()];
+        let core = apply(&ViewFile::default(), &a, &open, row_name("root", &["root/CH569_MCU", "root/FID1"], "Core"))
+            .map_err(refused)?;
+        let io = apply(&core, &a, &open, row_name("root", &["root/Service_IO"], "  IO  ")).map_err(refused)?;
+        let renamed = apply(&io, &a, &open, row_name("root", &["root/FID1"], "Marks")).map_err(refused)?;
+        assert_eq!(
+            shown_rows(&renamed, &a),
+            [
+                ("Marks".to_owned(), vec!["root/FID1".to_owned()]),
+                ("IO".to_owned(), vec!["root/Service_IO".to_owned()]),
+            ],
+            "the one name of the row is replaced where it stood"
+        );
+        let again = apply(&renamed, &a, &open, row_name("root", &["root/FID1"], "Marks")).map_err(refused)?;
+        assert_eq!(again, renamed, "the same name again changes nothing");
+        let both = apply(&renamed, &a, &open, row_name("root", &["root/FID1", "root/Service_IO"], "All")).map_err(refused)?;
+        assert_eq!(
+            shown_rows(&both, &a),
+            [("All".to_owned(), vec!["root/FID1".to_owned(), "root/Service_IO".to_owned()])],
+            "a row that took in two named rows has one name"
+        );
+        let written: Value = serde_json::from_slice(&to_bytes(&renamed)?)?;
+        assert_eq!(
+            written["row_names"][0],
+            json!({
+                "name": "Marks",
+                "in": {"occurrence": "root"},
+                "members": [{"target": {"occurrence": "root/FID1"}, "recorded": {"name": "Fiducial", "definition": "part.fid"}}]
+            })
+        );
+        let user_controls = grouped(&a)?;
+        let inside = ["root".to_owned(), "root/Service_IO".to_owned()];
+        let group = Topology::viewed(&a, &user_controls, true)
+            .branches("root/Service_IO")
+            .iter()
+            .find(|id| id.starts_with('~'))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("group missing"))?;
+        let with_group = apply(
+            &user_controls,
+            &a,
+            &inside,
+            row_name("root/Service_IO", &[group.as_str(), "root/Service_IO/FID2"], "Panel"),
+        )
+        .map_err(refused)?;
+        let panel = [(
+            "Panel".to_owned(),
+            vec!["root/Service_IO/SW2".to_owned(), "root/Service_IO/J6".to_owned(), "root/Service_IO/FID2".to_owned()],
+        )];
+        assert_eq!(shown_rows(&with_group, &a), panel, "a group is saved as the modules in it");
+        let regrouped = apply(&with_group, &a, &inside, row_name("root/Service_IO", &[group.as_str()], "Controls"))
+            .map_err(refused)?;
+        assert_eq!(
+            shown_rows(&regrouped, &a).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+            ["Controls"],
+            "the row is renamed through the group that now draws its modules"
+        );
+        let ungrouped = apply(&with_group, &a, &inside, Op::Ungroup { group: group.clone() }).map_err(refused)?;
+        assert_eq!(shown_rows(&ungrouped, &a), panel, "ungrouping keeps the name on the modules");
+        assert!(resolve(&ungrouped, &a).issues.is_empty());
+        let cleared = apply(&with_group, &a, &inside, Op::UnnameRow { parent: "root/Service_IO".into(), members: vec![group.clone()] })
+            .map_err(refused)?;
+        assert!(cleared.row_names.is_empty());
+        let within = apply(&user_controls, &a, &inside, row_name(&group, &["root/Service_IO/SW2"], "Switches")).map_err(refused)?;
+        assert_eq!(shown_rows(&within, &a).len(), 1);
+        let dissolved = apply(&within, &a, &inside, Op::Ungroup { group: group.clone() }).map_err(refused)?;
+        assert!(dissolved.row_names.is_empty() && resolve(&dissolved, &a).issues.is_empty(), "a row inside a group goes with the group");
+        let cases = [
+            (row_name("root", &["root/FID1"], " "), Refusal::EmptyRowName),
+            (row_name("root", &["root/FID1"], &"x".repeat(129)), Refusal::InvalidName),
+            (row_name("root", &[], "Empty"), Refusal::Gone),
+            (row_name("root", &["root/Service_IO/J6"], "Elsewhere"), Refusal::Gone),
+            (row_name("root/Gone", &["root/FID1"], "Nowhere"), Refusal::Gone),
+        ];
+        for (op, refusal) in cases {
+            assert_eq!(apply(&io, &a, &open, op).err(), Some(refusal));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unnaming_a_row_drops_only_names_of_that_layer_sharing_a_member() -> Result<()> {
+        let a = assembly()?;
+        let open = ["root".to_owned(), "root/Service_IO".to_owned()];
+        let view = apply(&ViewFile::default(), &a, &open, row_name("root", &["root/FID1", "root/CH569_MCU"], "Core"))
+            .map_err(refused)?;
+        let view = apply(&view, &a, &open, row_name("root", &["root/Service_IO"], "IO")).map_err(refused)?;
+        let view = apply(&view, &a, &open, row_name("root/Service_IO", &["root/Service_IO/J6"], "Plugs"))
+            .map_err(refused)?;
+        let unnamed = apply(
+            &view,
+            &a,
+            &open,
+            Op::UnnameRow { parent: "root".into(), members: vec!["root/FID1".into()] },
+        )
+        .map_err(refused)?;
+        let names: Vec<String> = shown_rows(&unnamed, &a).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["IO", "Plugs"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_row_name_whose_layer_or_members_are_gone_is_an_issue_and_can_be_forgotten() -> Result<()> {
+        let a = assembly()?;
+        let text = json!({
+            "schema": SCHEMA,
+            "row_names": [
+                {"name": "Lost layer", "in": {"occurrence": "root/Removed"}, "members": [{"target": {"occurrence": "root/FID1"}}]},
+                {"name": "Lost group", "in": {"group": "g-gone"}, "members": [{"target": {"occurrence": "root/FID1"}}]},
+                {"name": "Empty", "in": {"occurrence": "root"}, "members": [{"target": {"occurrence": "root/Removed"}}]},
+                {"name": "Kept", "in": {"occurrence": "root"}, "members": [{"target": {"occurrence": "root/FID1"}}]}
+            ]
+        });
+        let view = parse(&serde_json::to_vec(&text)?).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let resolved = resolve(&view, &a);
+        assert_eq!(resolved.row_names.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["Kept"]);
+        let issues: Vec<(usize, &str)> = resolved
+            .issues
+            .iter()
+            .filter(|issue| issue.entry.section == Section::RowName)
+            .map(|issue| (issue.entry.index, issue.text.as_str()))
+            .collect();
+        assert_eq!(issues.len(), 3);
+        assert!(issues[0].0 == 0 && issues[0].1.contains("[root/Removed], which is no longer in the graph"), "{issues:?}");
+        assert!(issues[1].0 == 1 && issues[1].1.contains("not shown any more"), "{issues:?}");
+        assert!(issues[2].0 == 2 && issues[2].1.contains("has no members left in the graph"), "{issues:?}");
+        let forgotten = apply(
+            &view,
+            &a,
+            &["root".into()],
+            Op::Forget(EntryRef { section: Section::RowName, index: 2, member: None }),
+        )
+        .map_err(refused)?;
+        assert_eq!(forgotten.row_names.len(), 3);
+        assert!(resolve(&forgotten, &a).issues.iter().all(|issue| issue.text.contains("Lost")));
         Ok(())
     }
 }

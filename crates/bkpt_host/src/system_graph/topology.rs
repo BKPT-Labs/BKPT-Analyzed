@@ -2,7 +2,7 @@
 use super::{
     model::{Assembly, Endpoint},
     icon::IconRef,
-    view_file::{self, Issue, ResolvedGroup, ViewFile},
+    view_file::{self, Issue, ResolvedGroup, ResolvedRowName, ViewFile},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -238,6 +238,7 @@ pub(super) struct Topology {
     issues: Vec<Issue>,
     /// The picture chosen for a view node, with its entry in the view file.
     icons: HashMap<String, (IconRef, usize)>,
+    row_names: Vec<ResolvedRowName>,
 }
 
 impl Topology {
@@ -443,6 +444,7 @@ impl Topology {
             }
         }
         index.issues = resolved.issues;
+        index.row_names = resolved.row_names;
         index.icons = resolved
             .icons
             .into_iter()
@@ -782,6 +784,11 @@ impl Topology {
 
     pub(super) fn issues(&self) -> &[Issue] {
         &self.issues
+    }
+
+    /// The engineer's row names of the layer or group `parent`, in file order.
+    pub(super) fn row_names<'a>(&'a self, parent: &'a str) -> impl Iterator<Item = &'a ResolvedRowName> {
+        self.row_names.iter().filter(move |row| row.parent == parent)
     }
 
     pub(super) fn layer_label<'a>(&'a self, id: &'a str) -> &'a str {

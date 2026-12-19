@@ -969,6 +969,13 @@ impl SystemGraphView {
     }
 }
 
+/// An entry of a right-click menu that acts on the view.
+pub(super) struct MenuChoice {
+    pub(super) selector: String,
+    pub(super) label: String,
+    pub(super) action: Rc<dyn Fn(&mut SystemGraphView, &mut Window, &mut Context<SystemGraphView>)>,
+}
+
 /// Adds the test point menu to a pin, a wire, a net or a row of the graph.
 /// `endpoints` lists the contacts it stands for when the menu opens: one for
 /// a pin, the ends of a wire, the contacts of a net.
@@ -978,14 +985,31 @@ pub(super) fn with_test_point_menu(
     endpoints: impl Fn(&mut SystemGraphView, Point<Pixels>) -> Vec<Endpoint> + 'static,
     cx: &mut Context<SystemGraphView>,
 ) -> impl IntoElement {
+    with_test_point_menu_or(id, trigger, endpoints, |_, _| Vec::new(), cx)
+}
+
+/// The test point menu, or the `otherwise` entries where the pointer is on
+/// no contact. The trigger takes every right-click it covers, so what lies
+/// beneath it offers its menu through `otherwise`.
+pub(super) fn with_test_point_menu_or(
+    id: impl Into<ElementId>,
+    trigger: impl IntoElement + 'static,
+    endpoints: impl Fn(&mut SystemGraphView, Point<Pixels>) -> Vec<Endpoint> + 'static,
+    otherwise: impl Fn(&mut SystemGraphView, Point<Pixels>) -> Vec<MenuChoice> + 'static,
+    cx: &mut Context<SystemGraphView>,
+) -> impl IntoElement {
     const LISTED: usize = 8;
     let handle = cx.weak_entity();
     right_click_menu::<ContextMenu>(id)
         .trigger(move |_, _, _| trigger)
         .maybe_menu(move |window, cx| {
+            let mut choices: Vec<MenuChoice> = Vec::new();
             let items: Vec<(String, String, Option<Endpoint>, Option<String>)> = handle
                 .update(cx, |view, _| {
                     let points = endpoints(view, window.mouse_position());
+                    if points.is_empty() {
+                        choices = otherwise(view, window.mouse_position());
+                    }
                     let single = points.len() == 1;
                     let assembly = view.assembly.clone();
                     let mut items = Vec::new();
@@ -1018,8 +1042,25 @@ pub(super) fn with_test_point_menu(
                 })
                 .unwrap_or_default();
             let handle = handle.clone();
-            if items.is_empty() { return None; }
+            if items.is_empty() && choices.is_empty() { return None; }
             Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                for choice in choices {
+                    let handle = handle.clone();
+                    let MenuChoice { selector, label, action } = choice;
+                    menu = menu.custom_entry(
+                        move |_, _| {
+                            let selector = selector.clone();
+                            div()
+                                .id(SharedString::from(selector.clone()))
+                                .debug_selector(move || selector.clone())
+                                .child(label.clone())
+                                .into_any_element()
+                        },
+                        move |window, cx| {
+                            handle.update(cx, |view, cx| action(view, window, cx)).log_err();
+                        },
+                    );
+                }
                 for (selector, label, add, remove) in items {
                     let handle = handle.clone();
                     menu = menu.custom_entry(

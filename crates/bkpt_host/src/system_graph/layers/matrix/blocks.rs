@@ -9,7 +9,7 @@ use super::super::{NodeId, SystemGraphView, choose, escaped};
 use super::super::super::chat_panel::{ContextChip, ShapeKey, ShapeKind, Shapes, recorder};
 use super::super::super::context_panel;
 use super::super::super::node_chat;
-use super::super::super::test_points::{Markers, with_test_point_menu};
+use super::super::super::test_points::{Markers, MenuChoice, with_test_point_menu, with_test_point_menu_or};
 use super::{Card, Child, Edge, Entry, Split, enter, enter_from_picture, route, tiers};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -846,6 +846,120 @@ struct Band {
     rect: Rect,
     kind: tiers::BandKind,
     label: SharedString,
+    /// The engineer named it; `label` is that name.
+    named: bool,
+    /// The view nodes of the modules in it.
+    members: Vec<SharedString>,
+}
+
+impl Band {
+    /// Only a declared stage or a derived tier is a row the engineer names.
+    fn nameable(&self) -> bool {
+        matches!(self.kind, tiers::BandKind::Declared(_) | tiers::BandKind::Derived(_))
+    }
+}
+
+/// The engineer's name for each of `band_count` bands. A name lands on a
+/// band when at least one of its members is drawn and every drawn member is
+/// in that band; a name whose drawn members are split names nothing, since
+/// the row it named is gone. The first name in the file wins a band.
+fn band_names(
+    band_count: usize,
+    band_of: &[usize],
+    modules: &[&str],
+    names: &[super::super::super::view_file::ResolvedRowName],
+) -> Vec<Option<String>> {
+    let position: HashMap<&str, usize> = modules.iter().enumerate().map(|(module, id)| (*id, module)).collect();
+    let mut named: Vec<Option<String>> = vec![None; band_count];
+    for row in names {
+        let mut bands = row
+            .members
+            .iter()
+            .filter_map(|member| position.get(member.as_str()))
+            .map(|module| band_of.get(*module).copied());
+        let Some(Some(band)) = bands.next() else {
+            continue;
+        };
+        if !bands.all(|other| other == Some(band)) {
+            continue;
+        }
+        if let Some(slot) = named.get_mut(band)
+            && slot.is_none()
+        {
+            *slot = Some(row.name.clone());
+        }
+    }
+    named
+}
+
+/// What the band menu acts on: the open layer, the modules of the band and
+/// the engineer's name for it. None for a band that cannot be named.
+pub(super) struct BandRow {
+    pub(super) parent: String,
+    pub(super) members: Vec<String>,
+    pub(super) current: Option<String>,
+}
+
+fn band_row(card: &Card, band: &Band) -> Option<BandRow> {
+    (band.nameable() && !band.members.is_empty()).then(|| BandRow {
+        parent: card.instance.clone(),
+        members: band.members.iter().map(ToString::to_string).collect(),
+        current: band.named.then(|| band.label.to_string()),
+    })
+}
+
+/// Name row… for the nameable band at `at` in picture units, or Rename
+/// row… and Remove row name once the engineer named it. Nothing over a
+/// module or the exits docked under it. A label that is drawn takes the
+/// click before this is asked.
+fn band_menu(card: &Card, overview: &Overview, at: (f32, f32)) -> Vec<MenuChoice> {
+    let inside = |rect: &Rect| at.0 >= rect.x && at.0 < rect.right() && at.1 >= rect.y && at.1 < rect.y + rect.h;
+    let plan = &overview.plan;
+    let docked = |module: usize| overview.exits.iter().filter(|exit| exit.module == module).count() as f32 * (4. + DOCK);
+    let over_module = plan
+        .blocks
+        .iter()
+        .enumerate()
+        .any(|(module, block)| inside(&Rect { h: block.rect.h + docked(module), ..block.rect }));
+    if over_module {
+        return Vec::new();
+    }
+    let Some(row) = plan.bands.iter().find(|band| inside(&band.rect)).and_then(|band| band_row(card, band)) else {
+        return Vec::new();
+    };
+    let BandRow { parent, members, current } = row;
+    let named = current.is_some();
+    let mut choices = vec![MenuChoice {
+        selector: "system-menu-name-row".to_owned(),
+        label: if named { "Rename row\u{2026}" } else { "Name row\u{2026}" }.to_owned(),
+        action: Rc::new({
+            let (parent, members) = (parent.clone(), members.clone());
+            move |view, window, cx| {
+                view.start_naming(
+                    super::super::super::Purpose::NameRow {
+                        parent: parent.clone(),
+                        members: members.clone(),
+                        current: current.clone(),
+                    },
+                    window,
+                    cx,
+                )
+            }
+        }),
+    }];
+    if named {
+        choices.push(MenuChoice {
+            selector: "system-menu-remove-row-name".to_owned(),
+            label: "Remove row name".to_owned(),
+            action: Rc::new(move |view, _, cx| {
+                view.edit_view(
+                    super::super::super::view_file::Op::UnnameRow { parent: parent.clone(), members: members.clone() },
+                    cx,
+                );
+            }),
+        });
+    }
+    choices
 }
 
 struct Trace {
@@ -1526,23 +1640,44 @@ impl Plan {
                 module_block(overview, module, child, Rect { h: CARD.1, w: CARD.0, ..node })
             })
             .collect();
+        let modules: Vec<&str> = card.children.iter().map(|child| child.id.as_str()).collect();
+        let mut names = band_names(layout.bands.len(), &ranks.band_of, &modules, &card.row_names);
         let bands = layout
             .bands
             .iter()
-            .map(|band| Band {
-                rect: Rect {
-                    x: frame.x,
-                    y: top + band.y,
-                    w: frame.w,
-                    h: band.h,
-                },
-                kind: band.kind,
-                label: match band.kind {
-                    tiers::BandKind::Declared(stage) => card.stages.get(stage).cloned().unwrap_or_default().into(),
-                    tiers::BandKind::Derived(_) => SharedString::default(),
-                    tiers::BandKind::Other => "Other".into(),
-                    tiers::BandKind::Loose => "Not connected".into(),
-                },
+            .enumerate()
+            .map(|(index, band)| {
+                let members = ranks
+                    .band_of
+                    .iter()
+                    .zip(&modules)
+                    .filter(|(of, _)| **of == index)
+                    .map(|(_, id)| SharedString::from(id.to_string()))
+                    .collect();
+                let name = match band.kind {
+                    tiers::BandKind::Declared(_) | tiers::BandKind::Derived(_) => {
+                        names.get_mut(index).and_then(Option::take)
+                    }
+                    tiers::BandKind::Other | tiers::BandKind::Loose => None,
+                };
+                Band {
+                    rect: Rect {
+                        x: frame.x,
+                        y: top + band.y,
+                        w: frame.w,
+                        h: band.h,
+                    },
+                    kind: band.kind,
+                    named: name.is_some(),
+                    label: match (name, band.kind) {
+                        (Some(name), _) => name.into(),
+                        (None, tiers::BandKind::Declared(stage)) => card.stages.get(stage).cloned().unwrap_or_default().into(),
+                        (None, tiers::BandKind::Derived(_)) => SharedString::default(),
+                        (None, tiers::BandKind::Other) => "Other".into(),
+                        (None, tiers::BandKind::Loose) => "Not connected".into(),
+                    },
+                    members,
+                }
             })
             .collect();
         let mut plan = Self {
@@ -2135,6 +2270,12 @@ impl Overview {
         counts
     }
 
+    /// The row the band at `index` stands for, as its menu offers it.
+    #[cfg(any(test, feature = "automation"))]
+    pub(super) fn band_row(&self, card: &Card, index: usize) -> Option<BandRow> {
+        self.plan.bands.get(index).and_then(|band| band_row(card, band))
+    }
+
     /// How the picture is laid out, for the automation report: its bands top
     /// to bottom with the modules in each, whether the layer went on the grid,
     /// and the tangle of its tiers.
@@ -2158,7 +2299,13 @@ impl Overview {
                     .filter(|block| block.rect.y >= band.rect.y && block.rect.y < band.rect.y + band.rect.h)
                     .map(|block| block.id.as_ref())
                     .collect();
-                serde_json::json!({"kind": kind, "number": number, "label": band.label.as_ref(), "modules": modules})
+                let mut report = serde_json::json!({"kind": kind, "number": number, "label": band.label.as_ref(), "modules": modules});
+                // Only a row the engineer named says so, so a report of the
+                // recorded picture reads as before.
+                if band.named {
+                    report["named"] = true.into();
+                }
+                report
             })
             .collect();
         serde_json::json!({
@@ -4052,11 +4199,13 @@ pub(super) fn render(
             continue;
         }
         let number = match band.kind {
+            _ if band.named => None,
             tiers::BandKind::Declared(stage) => Some(stage + 1),
             tiers::BandKind::Derived(tier) => Some(tier),
             tiers::BandKind::Other | tiers::BandKind::Loose => None,
         };
         let selector = format!("system-block-band-{index}");
+        let title_selector = format!("system-block-band-title-{index}");
         sheet = sheet.child(
             div()
                 .debug_selector(move || selector.clone())
@@ -4070,6 +4219,7 @@ pub(super) fn render(
                 .when(!dots, |el| {
                     el.child(
                         div()
+                            .debug_selector(move || title_selector.clone())
                             .absolute()
                             .left(z(10.))
                             .top(z(8.))
@@ -4087,7 +4237,19 @@ pub(super) fn render(
                                         .child(number.to_string()),
                                 )
                             })
-                            .when(!band.label.is_empty(), |column| {
+                            .when(band.named, |column| {
+                                column.child(
+                                    div()
+                                        .w_full()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(t(13.))
+                                        .line_height(t(16.))
+                                        .line_clamp(2)
+                                        .text_ellipsis()
+                                        .child(band.label.clone()),
+                                )
+                            })
+                            .when(!band.named && !band.label.is_empty(), |column| {
                                 column.child(
                                     div()
                                         .w_full()
@@ -4103,11 +4265,23 @@ pub(super) fn render(
         );
     }
     let (menu_card, menu_overview) = (card.clone(), overview.clone());
-    sheet = sheet.child(div().absolute().inset_0().child(with_test_point_menu(
+    // A right-click on a band's stripe that hits no wire reaches this same
+    // overlay, which sits above the bands, so the band's menu is its fallback.
+    let (row_card, row_overview, row_origin, on_wire) = (card.clone(), overview.clone(), wire_origin.clone(), hit_wire.clone());
+    sheet = sheet.child(div().absolute().inset_0().child(with_test_point_menu_or(
         "system-block-wire-menu",
         div().w(z(plan.size.0)).h(z(plan.size.1)),
         move |view, position| hit_wire(position)
             .map(|pick| points_of(view, &menu_card, &menu_overview, pick)).unwrap_or_default(),
+        move |_, position| {
+            if on_wire(position).is_some() {
+                return Vec::new();
+            }
+            let scale = f32::from(sp(zoom));
+            let offset = position - row_origin.get();
+            let at = (f32::from(offset.x) / scale, f32::from(offset.y) / scale);
+            band_menu(&row_card, &row_overview, at)
+        },
         cx,
     )));
     sheet = sheet
@@ -5562,8 +5736,8 @@ mod tests {
     use super::super::super::super::{model::Assembly, topology::Topology};
     use super::{
         CARD, Card, DOCK, Detail, Go, MOST_TIERS, Overview, Pick, Rect, SIGHT_MARGIN, Tone, ZOOM,
-        between, bounds_of, bundle_name, chain, clicked, excluded, grid, in_sight, place, sight,
-        zoomed,
+        band_menu, between, bounds_of, bundle_name, chain, clicked, excluded, grid, in_sight, place,
+        sight, zoomed,
     };
     use anyhow::Result;
     use serde_json::{Value, json};
@@ -7275,6 +7449,70 @@ mod tests {
         assert_eq!(disk.meta.as_ref(), "store · 0 points");
         assert_labels_clear(&drawn);
         assert_lines_clear(&drawn);
+        Ok(())
+    }
+
+    fn row(name: &str, members: &[&str]) -> super::super::super::super::view_file::ResolvedRowName {
+        super::super::super::super::view_file::ResolvedRowName {
+            parent: "top".into(),
+            name: name.into(),
+            members: members.iter().map(|member| (*member).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_row_name_lands_on_the_one_band_that_holds_every_drawn_member() {
+        let modules = ["a", "b", "c", "d"];
+        let band_of = [0, 0, 1, 2];
+        let named = |names: &[super::super::super::super::view_file::ResolvedRowName]| {
+            super::band_names(3, &band_of, &modules, names)
+        };
+        assert_eq!(named(&[row("Inputs", &["a", "b"])]), [Some("Inputs".to_owned()), None, None]);
+        assert_eq!(named(&[row("Split", &["b", "c"])]), [None, None, None]);
+        assert_eq!(
+            named(&[row("First", &["c"]), row("Second", &["c"])]),
+            [None, Some("First".to_owned()), None]
+        );
+        assert_eq!(named(&[row("Gone", &["removed", "d"])]), [None, None, Some("Gone".to_owned())]);
+        assert_eq!(named(&[row("Nothing drawn", &["removed"])]), [None, None, None]);
+    }
+
+    #[test]
+    fn a_named_row_shows_the_engineers_name_in_place_of_its_stage() -> Result<()> {
+        use super::super::super::super::view_file::{self, Op, ViewFile};
+        let display = json!({
+            "stages": [{"id": "capture", "label": "Capture"}, {"id": "store", "label": "Store"}, {"id": "show", "label": "Show"}],
+            "stage_of": {"slot-screen": "show", "slot-sensor": "capture", "slot-disk": "store", "slot-spare": "nowhere"}
+        });
+        let assembly = piped(&["screen", "sensor", "disk", "spare"], &[("screen", "sensor")], display, &[])?;
+        let view = view_file::apply(
+            &ViewFile::default(),
+            &assembly,
+            &["top".into()],
+            Op::NameRow { parent: "top".into(), members: vec!["disk".into()], name: "Archive".into() },
+        )
+        .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+        let topology = Topology::viewed(&assembly, &view, true);
+        let card = Card::from_assembly(&assembly, "top", &topology).ok_or_else(|| anyhow::anyhow!("Missing top"))?;
+        let drawn = Overview::new(&card, &topology, Some(excluded(&assembly, &topology, "top")), 1.6);
+        let report = drawn.layout_report();
+        assert_eq!(
+            report["bands"][1],
+            json!({"kind": "declared", "number": 2, "label": "Archive", "named": true, "modules": ["disk"]})
+        );
+        assert_eq!(report["bands"][0]["label"], "Capture");
+        assert!(report["bands"][0].get("named").is_none());
+        let row = drawn.band_row(&card, 1).ok_or_else(|| anyhow::anyhow!("Band 1 is not nameable"))?;
+        assert_eq!((row.parent.as_str(), row.members.as_slice(), row.current.as_deref()), ("top", &["disk".to_owned()][..], Some("Archive")));
+        assert!(drawn.band_row(&card, 3).is_none(), "the Other band keeps its word and has no menu");
+        let entries = |at: (f32, f32)| -> Vec<String> { band_menu(&card, &drawn, at).into_iter().map(|choice| choice.selector).collect() };
+        let gutter = |index: usize| drawn.plan.bands.get(index).map(|band| (band.rect.x + 12., band.rect.y + 12.)).unwrap_or_default();
+        assert_eq!(entries(gutter(0)), ["system-menu-name-row"]);
+        assert_eq!(entries(gutter(1)), ["system-menu-name-row", "system-menu-remove-row-name"]);
+        assert!(entries(gutter(3)).is_empty());
+        let disk = drawn.plan.blocks.iter().find(|block| block.id.as_ref() == "disk").ok_or_else(|| anyhow::anyhow!("disk is not drawn"))?;
+        assert!(entries((disk.rect.x + 4., disk.rect.y + 4.)).is_empty(), "a module keeps its own menu");
+        assert!(entries((-10., -10.)).is_empty());
         Ok(())
     }
 

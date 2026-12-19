@@ -206,6 +206,15 @@ impl State {
         }
     }
 
+    /// The layer, the modules and the engineer's name of the band at
+    /// `index` of the Diagram drawn last; None when it cannot be named.
+    #[cfg(feature = "automation")]
+    pub(super) fn band_row(&self, index: usize) -> Option<(String, Vec<String>, Option<String>)> {
+        let card = self.card.as_ref()?;
+        let row = self.overview.as_ref()?.band_row(card, index)?;
+        Some((row.parent, row.members, row.current))
+    }
+
     /// How the Diagram drew its layer last: bands, grid and tangle, and the
     /// change of layer in motion.
     #[cfg(feature = "automation")]
@@ -433,6 +442,28 @@ fn stage_labels(display: Option<&Display>) -> Vec<String> {
     })
 }
 
+/// The engineer's row names of the layer `node`, each member as the module
+/// the layer draws: a member now inside a group of the layer counts as that
+/// group.
+fn row_names(topology: &Topology, node: &str) -> Vec<view_file::ResolvedRowName> {
+    topology
+        .row_names(node)
+        .map(|row| {
+            let mut members: Vec<String> = Vec::new();
+            for member in &row.members {
+                let drawn = match topology.parent(member) {
+                    Some(group) if topology.group(group).is_some() && topology.parent(group) == Some(node) => group,
+                    _ => member.as_str(),
+                };
+                if !members.iter().any(|known| known == drawn) {
+                    members.push(drawn.to_owned());
+                }
+            }
+            view_file::ResolvedRowName { members, ..row.clone() }
+        })
+        .collect()
+}
+
 /// A child of a layer or of a group as the view lists it. A group child has
 /// no definition of its own. `display` holds the stages of the layer the
 /// child sits in.
@@ -513,6 +544,8 @@ struct Card {
     recorded: Option<String>,
     /// The stage labels of the layer, top to bottom; empty without stages.
     stages: Vec<String>,
+    /// The engineer's names for rows of this layer's Diagram, in file order.
+    row_names: Vec<view_file::ResolvedRowName>,
 }
 
 impl Card {
@@ -576,6 +609,7 @@ impl Card {
             hidden: topology.is_hidden(instance_id),
             recorded: recorded_note(topology, instance_id),
             stages: stage_labels(display),
+            row_names: row_names(topology, instance_id),
         })
     }
 
@@ -610,6 +644,7 @@ impl Card {
             hidden: topology.is_hidden(node),
             recorded: None,
             stages: stage_labels(display),
+            row_names: row_names(topology, node),
         })
     }
 

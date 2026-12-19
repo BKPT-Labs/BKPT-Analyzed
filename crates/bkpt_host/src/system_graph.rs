@@ -170,6 +170,9 @@ pub(super) enum Purpose {
     /// A new name for the module or point added by hand that a pane row
     /// showed, as it was in the links file `seen`.
     Relabel { at: declared::EntryRef, current: String, seen: declared::Seen },
+    /// The engineer's name for a row of the Diagram of the layer `parent`
+    /// holding the modules `members`, and its name now if it has one.
+    NameRow { parent: String, members: Vec<String>, current: Option<String> },
 }
 
 /// The inline name field in the tools row.
@@ -596,6 +599,8 @@ impl SystemGraphView {
                 "Reason, such as not fitted on this build",
             ),
             Purpose::Relabel { current, .. } => ("Rename".to_owned(), current.clone(), "Name"),
+            Purpose::NameRow { current: Some(current), .. } => ("Rename row".to_owned(), current.clone(), "Row name"),
+            Purpose::NameRow { current: None, .. } => ("Name row".to_owned(), String::new(), "Row name"),
         };
         let second = matches!(purpose, Purpose::AddModule(_)).then(|| {
             cx.new(|cx| InputState::new(window, cx).placeholder("First point (optional)"))
@@ -773,6 +778,20 @@ impl SystemGraphView {
             "dismiss" => declared::EditOp::Dismiss(declared::Which::Id(field("id")?)),
             "remove" => declared::EditOp::Remove(declared::Which::Id(field("id")?)),
             "relabel" => declared::EditOp::Relabel(declared::Which::Id(field("id")?), field("label")?),
+            op @ ("name_row" | "unname_row") => {
+                let band = request["band"].as_u64().and_then(|band| usize::try_from(band).ok()).ok_or("system-graph-edit needs band")?;
+                let (parent, members, _) = self
+                    .layer_canvas
+                    .band_row(band)
+                    .ok_or(format!("Band {band} of the Diagram drawn last is not a row that can be named"))?;
+                let edit = if op == "name_row" {
+                    view_file::Op::NameRow { parent, members, name: field("name")? }
+                } else {
+                    view_file::Op::UnnameRow { parent, members }
+                };
+                let applied = self.edit_view(edit, cx);
+                return Ok(serde_json::json!({"applied": applied, "error": (!applied).then(|| self.error.clone()).flatten()}));
+            }
             other => return Err(format!("Unknown hand edit {other:?}")),
         };
         let queued = self.write_declared(op, declared::Seen::Any, cx);
@@ -843,7 +862,7 @@ impl SystemGraphView {
                 declared::EditOp::Relabel(declared::Which::At(at.clone()), name.clone()),
                 seen.clone(),
             )),
-            Purpose::Rename(_) | Purpose::Group(_) => None,
+            Purpose::Rename(_) | Purpose::Group(_) | Purpose::NameRow { .. } => None,
         };
         if let Some((op, seen)) = hand(&naming.purpose) {
             if self.write_declared(op, seen, cx) {
@@ -858,6 +877,11 @@ impl SystemGraphView {
                 name,
             },
             Purpose::Group(members) => view_file::Op::Group {
+                members: members.clone(),
+                name,
+            },
+            Purpose::NameRow { parent, members, .. } => view_file::Op::NameRow {
+                parent: parent.clone(),
                 members: members.clone(),
                 name,
             },
