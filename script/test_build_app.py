@@ -250,6 +250,27 @@ class BuildTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 packager.toolkit_manifest({name: {'sha256': 'a'*64}})
 
+    def test_signing_preparation_requires_full_release_sources(self):
+        args = SimpleNamespace(unsigned=True, windows_signer=None, toolkit_dir=None, source_archive=None)
+        with patch.dict(os.environ, BKPT_STUDIO_PREPARE_SIGNING='1'), patch.object(packager, 'release_sources') as release:
+            self.assertIs(packager.package_sources(args), release.return_value)
+            release.assert_called_once_with(packager.ROOT)
+            args.source_archive = Path('source.tar.gz')
+            with self.assertRaises(ValueError):
+                packager.package_sources(args)
+
+    def test_signing_preparation_does_not_create_an_unsigned_installer(self):
+        argv = ['package-bkpt-windows.py', '--out', 'dist/win/current', '--target-dir', 'target',
+                '--inno-compiler', 'ISCC.exe', '--stable', '--unsigned']
+        with patch.dict(os.environ, BKPT_STUDIO_PREPARE_SIGNING='1'), patch.object(sys, 'argv', argv), \
+                patch.object(sys, 'platform', 'win32'), patch.object(packager, 'release_sources') as release, \
+                patch.object(packager, 'candidate_lock'), patch.object(packager, 'candidate_output') as output, \
+                patch.object(packager, 'validate_directories'), patch.object(packager, 'assemble') as assemble:
+            packager.main()
+            output.assert_not_called()
+            self.assertIsNone(assemble.call_args.args[1])
+            self.assertIs(assemble.call_args.args[3], release.return_value)
+
     def test_only_unsigned_editor_packages_can_use_recipient_sources(self):
         archive = Path('download.tar.gz')
         with patch.object(packager, 'release_sources') as release, patch.object(packager, 'editor_sources') as editor:

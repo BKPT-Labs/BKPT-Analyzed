@@ -362,7 +362,9 @@ def replace_candidate(directory):
 
 
 def package_sources(args):
-    if args.unsigned and not args.toolkit_dir and not args.windows_signer:
+    # CI compiles before Azure login. Bind that editor stamp to every release input.
+    if (args.unsigned and not args.toolkit_dir and not args.windows_signer
+            and os.environ.get('BKPT_STUDIO_PREPARE_SIGNING') != '1'):
         return editor_sources(ROOT, args.source_archive)
     if args.source_archive:
         raise ValueError('Source archives are for unsigned editor-only builds')
@@ -496,6 +498,14 @@ def main():
     if args.source_archive:
         args.source_archive = args.source_archive.resolve()
     snapshot = package_sources(args)
+    if os.environ.get('BKPT_STUDIO_PREPARE_SIGNING') == '1':
+        if (not args.unsigned or not args.stable or args.toolkit_dir or args.windows_signer
+                or args.viewalyzer_installer or args.skip_build or args.source_archive):
+            parser.error('Signing preparation requires the stable standalone editor build')
+        with candidate_lock():
+            assemble(args, None, target_dir, snapshot)
+        print('Editor verified and stamped for signed packaging.')
+        return
     with candidate_output(output) as working:
         assemble(args, working, target_dir, snapshot)
     print(f'Windows package created in {output}')
@@ -519,9 +529,10 @@ def assemble(args, output, target_dir, snapshot):
     version = studio_version()
     channel = tomllib.loads((ROOT / 'rust-toolchain.toml').read_text(encoding='utf-8'))['toolchain']['channel']
     cargo = ['cargo', f'+{channel}']
-    output.mkdir(parents=True, exist_ok=True)
-    if any(output.iterdir()):
-        raise ValueError('Use an empty output directory to avoid mixing candidates')
+    if output is not None:
+        output.mkdir(parents=True, exist_ok=True)
+        if any(output.iterdir()):
+            raise ValueError('Use an empty output directory to avoid mixing candidates')
     metadata = run([*cargo, 'metadata', '--locked', '--no-deps', '--format-version', '1'], capture=True)
     subprocess.run([sys.executable, str(ROOT / 'script/check-bkpt-boundary.py')],
                    input=metadata, text=True, encoding='utf-8', check=True)
@@ -576,6 +587,8 @@ def assemble(args, output, target_dir, snapshot):
         if not (binaries / name).is_file():
             raise ValueError(f'Missing runtime file: {binaries / name}')
     verify_release_actions(binaries / 'bkpt-analyzed-studio.exe')
+    if output is None:
+        return
     if args.source_archive:
         copy_file(args.source_archive, output / source_name)
         if digest(output / source_name) != snapshot['sources']['studio_ref']['archive_sha256']:
