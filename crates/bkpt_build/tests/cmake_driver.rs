@@ -251,9 +251,51 @@ async fn configure_and_build_two_images_preserves_source_and_never_accepts_stale
     let cancelled = operation()?;
     cancelled.cancelled.store(true, Ordering::Release);
     assert!(cancelled.execute(&unit, Some(&targets)).await.is_err());
-    let mut foreign = unit.clone();
+    // A setup recreated over the same source, folder and tools keeps the
+    // folder, and has to build its images itself.
+    let stamp = || -> Result<serde_json::Value> {
+        Ok(serde_json::from_slice(&fs::read(unit.build.join(".bkpt-build.json"))?)?)
+    };
+    let cached = |name: &str| -> Result<bool> {
+        Ok(fs::read_to_string(unit.build.join("CMakeCache.txt"))?.lines().any(|line| line.starts_with(name)))
+    };
+    let mut variant = unit.clone();
+    variant.settings.cache_variables.insert("FW_VARIANT".into(), "factory".into());
+    operation()?.execute(&variant, None).await?;
+    assert!(cached("FW_VARIANT")?);
+    let mut recreated = unit.clone();
+    recreated.identity = "fixture/host/Recreated/pair".into();
+    let taking = operation()?;
+    taking.execute(&recreated, None).await?;
+    let said: String = taking
+        .output
+        .lock()
+        .expect("test output")
+        .chunks()
+        .iter()
+        .map(|chunk| String::from_utf8_lossy(&chunk.bytes).into_owned())
+        .collect();
+    assert!(said.contains("An earlier project setup configured this build folder"), "{said}");
+    assert!(!cached("FW_VARIANT")?, "a setting only the earlier setup gave does not survive in the cache");
+    let taken = stamp()?;
+    assert_eq!(taken["freshConfigure"], false);
+    assert_eq!(taken["identity"]["binding"], "fixture/host/Recreated/pair");
+    assert_eq!(taken["requiresRebuild"], true);
+    assert_eq!(taken["linkedArtifacts"], serde_json::json!({}), "images the earlier setup linked are not this one's");
+    let rebuilt = operation()?.execute(&recreated, Some(&targets)).await?;
+    assert_eq!(rebuilt.artifacts.len(), 2);
+    for artifact in rebuilt.artifacts.values() {
+        artifact.verify()?;
+    }
+    assert_eq!(stamp()?["requiresRebuild"], false);
+    let mut foreign = recreated.clone();
     foreign.identity = "another-host".into();
-    assert!(operation()?.execute(&foreign, None).await.is_err());
+    foreign.settings.cache_variables.insert("CMAKE_SYSTEM_PROCESSOR".into(), "arm".into());
+    let refused = operation()?.execute(&foreign, None).await.err().context("another toolchain reused the folder")?;
+    assert!(format!("{refused:#}").contains("compiler or toolchain file"), "{refused:#}");
+    assert_eq!(stamp()?["identity"]["binding"], "fixture/host/Recreated/pair", "a refused setup leaves the folder as it is");
+    operation()?.execute(&unit, Some(&targets)).await?;
+    assert_eq!(stamp()?["identity"]["binding"], "fixture/host/Factory/pair");
     let mut wrong_configuration = unit.clone();
     wrong_configuration.settings.configuration = "Missing".into();
     wrong_configuration.build = root.path().join("wrong-config");

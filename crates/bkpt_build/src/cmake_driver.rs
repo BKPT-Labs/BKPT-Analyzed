@@ -252,6 +252,15 @@ impl Operation {
         let mut lease = BuildLease::acquire(unit)?;
         lease.check_previous_inputs()?;
         lease.mark_dirty()?;
+        if lease.taken_over {
+            // Says why this build starts with a clean; a poisoned buffer only loses the note.
+            if let Ok(mut output) = self.output.lock() {
+                output.append(
+                    Stream::Stdout,
+                    b"An earlier project setup configured this build folder. Studio keeps the folder, discards its CMake cache and rebuilds everything in it.\n".to_vec(),
+                );
+            }
+        }
         let mut hook_results = crate::hooks::Results::default();
         if let Some(produced) = produced {
             hook_results.files = produced.clone();
@@ -320,6 +329,9 @@ impl Operation {
             .entry("CMAKE_EXPORT_COMPILE_COMMANDS".into())
             .or_insert_with(|| "ON".into());
         let mut arguments = unit.configure_arguments();
+        if lease.fresh_configure {
+            arguments.push("--fresh".into());
+        }
         arguments.extend(["-C".into(), display_path(&environment_capture.script)]);
         let configured = self
             .run(&configure_unit, arguments, self.output.clone())
@@ -350,6 +362,7 @@ impl Operation {
         );
         lease.accept_qualification(&qualification)?;
         lease.qualification = Some(qualification.clone());
+        lease.fresh_configure = false;
         lease.mark_dirty()?;
         let mut configured_snapshot = snapshot.clone();
         let mut configured_database = compile_database.clone();
@@ -589,7 +602,10 @@ impl Operation {
         if hook_results.warnings.is_empty() {
             lease.mark_clean(&nonce, targets.is_some())?;
         } else {
-            lease.requires_rebuild = false;
+            // Only a build that ran settles an owed clean; a configure does not.
+            if targets.is_some() {
+                lease.requires_rebuild = false;
+            }
             lease.mark_dirty()?;
             artifacts.clear();
             hook_outputs.clear();
@@ -980,12 +996,7 @@ impl CmakeUnit {
         let state = build.join(".bkpt-build.json");
         if state.exists() {
             let value: Value = serde_json::from_slice(&read_bounded(&state, STATE_LIMIT)?)?;
-            let changed = identity_changes(&value["identity"], &build_identity(self)?);
-            ensure!(
-                changed.is_empty(),
-                "This build folder was configured with a different {}. Use a new build folder so its CMake cache is not reused; the folder is left as it is",
-                changed.join(", ")
-            );
+            folder_claim(&value["identity"], &build_identity(self)?)?;
             if let Some(qualification) = value.get("qualification").filter(|value| !value.is_null())
             {
                 let qualification: Qualification = serde_json::from_value(qualification.clone())?;
@@ -1136,6 +1147,11 @@ struct BuildLease {
     identity: Value,
     qualification: Option<Qualification>,
     requires_rebuild: bool,
+    /// Another project setup configured the folder; this one rebuilds it.
+    taken_over: bool,
+    /// The cache holds settings of the earlier setup, which a plain configure
+    /// would keep. Owed until one configure succeeds, across failed attempts.
+    fresh_configure: bool,
     linked_artifacts: BTreeMap<PathBuf, String>,
 }
 
@@ -1267,10 +1283,48 @@ fn identity_changes(saved: &Value, current: &Value) -> Vec<&'static str> {
         .filter(|(key, _)| saved.get(key) != current.get(key))
         .map(|(_, name)| *name)
         .collect();
-    if changed.is_empty() && saved != current {
+    let unnamed = |identity: &Value| -> BTreeMap<String, Value> {
+        identity
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| !PARTS.iter().any(|(part, _)| part == key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    };
+    if unnamed(saved) != unnamed(current) {
         changed.push("build setup");
     }
     changed
+}
+
+/// A folder that differs only in the ID of the setup that configured it is
+/// the same build: same source, folder, CMake, preset and compilers. The ID
+/// changes when settings are recreated or a newer Studio writes it another
+/// way, and nothing in the CMake cache depends on it, so the folder is taken
+/// over, configured from an empty cache and rebuilt instead of refused, so
+/// no setting of the earlier setup survives. Two units of one project never share
+/// a folder (`validate_output_bindings`); two projects that name the same
+/// source and folder take it from each other, each with a full rebuild.
+fn takes_over(changed: &[&str]) -> bool {
+    changed == ["project setup"]
+}
+
+/// Whether the unit may use a folder stamped `saved`, and if so whether it
+/// takes the folder over from another setup.
+fn folder_claim(saved: &Value, current: &Value) -> Result<bool> {
+    ensure!(
+        saved.is_object(),
+        "Build ownership metadata is damaged; choose a new build folder"
+    );
+    let changed = identity_changes(saved, current);
+    let taken_over = takes_over(&changed);
+    ensure!(
+        changed.is_empty() || taken_over,
+        "This build folder was configured with a different {}. Use a new build folder so its CMake cache is not reused; the folder is left as it is",
+        changed.join(", ")
+    );
+    Ok(taken_over)
 }
 
 #[cfg(test)]
@@ -1281,6 +1335,8 @@ fn a_refused_build_folder_says_what_changed_since_it_was_configured() {
     let mut current = saved.clone();
     current["binding"] = "tank/import-1/main/windows".into();
     assert_eq!(identity_changes(&saved, &current), ["project setup"]);
+    assert!(takes_over(&identity_changes(&saved, &current)), "a setup recreated over the same build keeps its folder");
+    assert!(!takes_over(&identity_changes(&saved, &saved)));
     current["cmake"] = "C:/cmake-4.3/cmake.exe".into();
     current["toolchain"]["CMAKE_C_COMPILER"] = "gcc-14".into();
     current["toolSource"] = json!({"kind": "cube"});
@@ -1288,9 +1344,22 @@ fn a_refused_build_folder_says_what_changed_since_it_was_configured() {
         identity_changes(&saved, &current),
         ["project setup", "CMake executable", "compiler or toolchain file", "tool source"]
     );
+    assert!(!takes_over(&identity_changes(&saved, &current)), "a changed compiler never reuses the cache");
+    let refusal = folder_claim(&saved, &current).err().map(|error| error.to_string()).unwrap_or_default();
+    assert!(refusal.contains("different project setup, CMake executable"), "{refusal}");
     let mut newer = saved.clone();
     newer["schemaVersion"] = 2.into();
     assert_eq!(identity_changes(&saved, &newer), ["build setup"], "a difference this version cannot name is still refused");
+    assert!(!takes_over(&identity_changes(&saved, &newer)));
+    newer["binding"] = "tank/import-1/main/windows".into();
+    assert_eq!(identity_changes(&saved, &newer), ["project setup", "build setup"]);
+    assert!(matches!(folder_claim(&saved, &newer), Err(_)), "a stamp of another version is never taken over");
+    assert!(matches!(folder_claim(&saved, &saved), Ok(false)));
+    let mut recreated = saved.clone();
+    recreated["binding"] = "tank/import-1/main/windows".into();
+    assert!(matches!(folder_claim(&saved, &recreated), Ok(true)));
+    let damaged = folder_claim(&Value::Null, &saved).err().map(|error| error.to_string()).unwrap_or_default();
+    assert!(damaged.contains("damaged"), "{damaged}");
 }
 
 fn build_identity(unit: &CmakeUnit) -> Result<Value> {
@@ -1357,23 +1426,34 @@ impl BuildLease {
         let identity = build_identity(unit)?;
         let mut qualification = None;
         let mut requires_rebuild = false;
+        let mut taken_over = false;
+        let mut fresh_configure = false;
         let mut linked_artifacts = BTreeMap::new();
         if state.exists() {
             let previous: Value = serde_json::from_slice(&read_bounded(&state, STATE_LIMIT)?)
                 .context("Build ownership metadata is damaged; choose a new build directory")?;
-            ensure!(
-                previous["identity"] == identity,
-                "Build directory belongs to another project, platform, configuration or tool binding. Choose a new directory"
-            );
-            requires_rebuild = previous
-                .get("requiresRebuild")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if let Some(value) = previous.get("linkedArtifacts") {
-                linked_artifacts = serde_json::from_value(value.clone())
-                    .context("Linked artifact records are damaged; choose fresh build folders")?;
-            } else {
-                requires_rebuild = true;
+            taken_over = folder_claim(&previous["identity"], &identity)?;
+            fresh_configure = taken_over
+                || previous
+                    .get("freshConfigure")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            requires_rebuild = taken_over
+                || previous
+                    .get("requiresRebuild")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            // Nothing the earlier setup linked counts as built by this one. Its
+            // qualification stays, so a compiler CMake resolves differently is
+            // still refused after configure.
+            if !taken_over {
+                match previous.get("linkedArtifacts") {
+                    Some(value) => {
+                        linked_artifacts = serde_json::from_value(value.clone())
+                            .context("Linked artifact records are damaged; choose fresh build folders")?;
+                    }
+                    None => requires_rebuild = true,
+                }
             }
 
             qualification = previous
@@ -1398,6 +1478,8 @@ impl BuildLease {
             identity,
             qualification,
             requires_rebuild,
+            taken_over,
+            fresh_configure,
             linked_artifacts,
         })
     }
@@ -1421,7 +1503,7 @@ impl BuildLease {
     }
     fn save_state(&self, dirty: bool, operation: &str) -> Result<()> {
         let bytes = serde_json::to_vec(
-            &json!({"identity":self.identity,"requiresConfigure":dirty,"requiresRebuild":self.requires_rebuild,"linkedArtifacts":self.linked_artifacts,"lastSuccessfulOperation":operation,"qualification":self.qualification}),
+            &json!({"identity":self.identity,"requiresConfigure":dirty,"requiresRebuild":self.requires_rebuild,"freshConfigure":self.fresh_configure,"linkedArtifacts":self.linked_artifacts,"lastSuccessfulOperation":operation,"qualification":self.qualification}),
         )?;
         ensure!(
             bytes.len() <= STATE_LIMIT,
