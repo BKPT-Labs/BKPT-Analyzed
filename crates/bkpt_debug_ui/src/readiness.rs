@@ -295,7 +295,7 @@ pub(crate) fn checks(setup: &Setup, snapshot: &Snapshot, single_core: Option<&Co
             TargetSection::Firmware, "Firmware image",
             false,
             format!("Missing: {}", missing.join(", ")),
-            "Build firmware in Setup > Build or choose an explicit file below.",
+            "Run a build task or choose an ELF in CPUs & firmware.",
         )
     } else if found > 0 {
         check(TargetSection::Firmware, "Firmware image", true, format!("{found} ELF file(s) found"), "")
@@ -399,7 +399,7 @@ pub(crate) fn checks(setup: &Setup, snapshot: &Snapshot, single_core: Option<&Co
 /// block Start.
 fn simulator_checks(setup: &Setup, exists: &dyn Fn(&std::path::Path) -> bool) -> Vec<Check> {
     let mut rows = if setup.local.hardware.simulator.trim().is_empty() {
-        vec![check(TargetSection::Probe, "Simulator", false, "No simulator chosen", "Choose a registered simulator from the target menu under Probe")]
+        vec![check(TargetSection::Probe, "Simulator", false, "No simulator chosen", "Choose a registered simulator from Connection")]
     } else {
         let registration = match setup.simulator_instance() {
             Err(error) => check(TargetSection::Simulators, "Simulator", false, error, "Register the simulator in Tools > Simulators, then choose it as the target"),
@@ -412,7 +412,7 @@ fn simulator_checks(setup: &Setup, exists: &dyn Fn(&std::path::Path) -> bool) ->
         };
         let label = setup.simulator_label();
         let model = match setup.simulator_mcu() {
-            None => check(TargetSection::Probe, "Simulated MCU", false, format!("{label} · no MCU chosen"), "Check the simulator and choose the MCU model under Probe"),
+            None => check(TargetSection::Probe, "Simulated MCU", false, format!("{label} · no MCU chosen"), "Check the simulator and choose the MCU model under Simulator"),
             Some(mcu) => check(TargetSection::Probe, "Simulated MCU", true, format!("{label} · {mcu}"), ""),
         };
         vec![registration, model]
@@ -456,8 +456,7 @@ pub(crate) fn ready(checks: &[Check]) -> bool {
     blocker(checks).is_none()
 }
 
-/// The sidebar groups the two firmware checks and the two tool checks.
-/// Optional features are complete even when the user chose to leave them off.
+/// Optional checks do not block a section.
 fn section_complete(section: TargetSection, checks: &[Check], simulated: bool, no_scan: bool) -> bool {
     use TargetSection::*;
     match section {
@@ -475,34 +474,70 @@ impl DebugWorkspace {
     pub(crate) fn readiness_list(&self, checks: &[Check], selected: crate::live_targets::TargetSection, p: &Palette, cx: &mut Context<Self>) -> Div {
         use crate::live_targets::TargetSection;
         let missing = first_missing(checks);
-        let status = if self.live.file_readiness.pending {
-            "Checking files…".to_owned()
+        let mut list = div().flex().flex_col().flex_shrink_0().gap(sp(6.)).p(sp(6.));
+        if self.live.file_readiness.pending {
+            list = list.child(div().text_color(p.text_dim).child("Checking files…"));
         } else if let Some(check) = missing {
-            check.detail.clone()
-        } else {
-            "Ready to debug".to_owned()
-        };
+            let mut warning = div().flex().flex_wrap().items_center().gap(sp(6.)).p(sp(8.))
+                .bg(p.warn_soft).text_color(p.warn)
+                .child(div().flex_1().min_w(sp(140.)).child(check.detail.clone()));
+            let fix = match check.section {
+                Some(TargetSection::Tools) if self.live.file_readiness.tools.as_ref()
+                    .and_then(|result| result.as_ref().ok())
+                    .is_some_and(|tools| tools.gdb.is_some() && (tools.probe.is_none() || tools.gdbserver.is_none())) =>
+                    Some((crate::workspace::ToolSection::Bkpt, "Toolkit paths…")),
+                Some(TargetSection::Tools) if matches!(&self.live.file_readiness.tools, Some(Ok(tools)) if tools.gdb.is_none()) => {
+                    let label = match self.live.setup.as_ref().map(Setup::target_architecture) {
+                        Some("riscv") => "Set RISC-V GDB…",
+                        Some("cortex-m") => "Set Arm GDB…",
+                        _ => "Debugger paths…",
+                    };
+                    Some((crate::workspace::ToolSection::Debug, label))
+                }
+                Some(TargetSection::Tools) => Some((crate::workspace::ToolSection::Debug, "Debugger paths…")),
+                Some(TargetSection::Toolkit) => Some((crate::workspace::ToolSection::Bkpt, "Toolkit paths…")),
+                Some(TargetSection::Simulators) => Some((crate::workspace::ToolSection::Simulators, "Edit simulator…")),
+                _ => None,
+            };
+            if let Some((section, label)) = fix {
+                warning = warning.child(crate::workspace::button("fix-missing-tool", label, p)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if section == crate::workspace::ToolSection::Simulators {
+                            this.open_simulators(cx);
+                        } else {
+                            this.open_tool_section(section, cx);
+                        }
+                    })));
+            } else if !check.hint.is_empty() {
+                warning = warning.child(div().text_color(p.text_dim).child(check.hint));
+            }
+            list = list.child(warning);
+        }
         let simulated = self.live.setup.as_ref().is_some_and(Setup::uses_simulator);
-        let no_scan = self.live.setup.as_ref().is_some_and(|setup| setup.uses_jlink() || setup.target_scan_unavailable().is_some());
         let mut tabs = div().flex().flex_wrap().gap(sp(4.));
         for section in TargetSection::ALL {
+            if matches!(section, TargetSection::Simulators | TargetSection::Tools) { continue; }
+            if simulated && section == TargetSection::Discovery { continue; }
+            let attention = missing.is_some_and(|check| check.section.is_some_and(|step| step.visible() == section))
+                && !section_complete(section, checks, simulated, self.live.setup.as_ref().is_some_and(|setup| setup.target_scan_unavailable().is_some()));
             let selector = format!("target-section-{}", section.id());
-            let attention = !section_complete(section, checks, simulated, no_scan)
-                && checks.iter().any(|check| check.required && !check.done && check.section.is_some_and(|item|item.visible()==section));
-            tabs = tabs.child(div().id(SharedString::from(selector.clone())).debug_selector(move ||selector.clone())
+            let label = match section {
+                TargetSection::Probe if simulated => "Simulator",
+                TargetSection::Discovery => "Target",
+                TargetSection::Recorder => "Recording",
+                _ => section.label(),
+            };
+            tabs = tabs.child(div().id(SharedString::from(selector.clone())).debug_selector(move || selector.clone())
                 .px(sp(8.)).py(sp(5.)).rounded(sp(3.)).cursor_pointer()
-                .when(selected == section, |tab|tab.bg(p.accent_soft))
-                .when(attention, |tab|tab.text_color(p.warn))
-                .hover(|style|style.bg(p.surface_hover)).child(section.label())
-                .on_click(cx.listener(move |this,_,_,cx| {
+                .when(selected == section, |tab| tab.bg(p.accent_soft))
+                .when(attention, |tab| tab.text_color(p.warn))
+                .hover(|style| style.bg(p.surface_hover)).child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
                     this.live.target_section = Some(section);
-                    if section == TargetSection::Simulators {this.open_simulators(cx);}
                     cx.notify();
                 })));
         }
-        div().flex().flex_col().flex_shrink_0().gap(sp(6.)).p(sp(6.))
-            .child(div().text_color(if missing.is_some() {p.warn} else {p.text_dim}).child(status))
-            .child(tabs)
+        list.child(tabs)
     }
 
     /// Whether debug sessions drain the firmware's ViewAlyzer recorder ring.
@@ -599,7 +634,7 @@ impl DebugWorkspace {
         let items: Vec<_> = checks.iter().map(|check| {
             let next = match check.section {
                 _ if check.done => "",
-                Some(TargetSection::Probe) if simulated => "Choose the simulator and MCU under Setup > Debug > Probe",
+                Some(TargetSection::Probe) if simulated => "Choose the simulator and MCU under Setup > Debug > Simulator",
                 Some(TargetSection::Probe) if !needs_probe && setup.uses_jlink() && setup.local.hardware.device.trim().is_empty() =>
                     "Ask for the exact SEGGER device name and use bkpt_setup select_probe with that device and the selected serial",
                 Some(TargetSection::Probe) if !needs_probe && setup.uses_jlink() => check.hint,
@@ -607,7 +642,7 @@ impl DebugWorkspace {
                 Some(TargetSection::Simulators) if !simulated => "",
                 Some(TargetSection::Discovery) if !missing(TargetSection::Cores) => "",
                 Some(TargetSection::Discovery) if !no_scan && scanned =>
-                    "Check the Device Scan result in Setup > Debug > Device before retrying",
+                    "Check the Device Scan result in Setup > Debug > Target before retrying",
                 Some(TargetSection::Cores) if !no_scan && scanned =>
                     "Ask the engineer to choose the CPU for each firmware in Setup > Debug > CPUs & firmware",
                 section => agent_next_step(section, simulated, no_scan),

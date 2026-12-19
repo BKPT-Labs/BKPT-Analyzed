@@ -715,11 +715,10 @@ impl Render for BuildView {
             .p(sp(14.))
             .text_size(sp(12.))
             .text_color(p.text);
-        let Some(root) = &self.root else {
-            return content
-                .child("Open a folder to build firmware.")
-                .into_any_element();
-        };
+        if self.debugger.upgrade().is_some_and(|view| view.read(cx).showing_vendor_tools()) {
+            let paths = self.vendor_paths.get_or_insert_with(|| cx.new(crate::new_project::VendorPaths::new));
+            content = content.child(paths.clone());
+        }
         if self
             .debugger
             .upgrade()
@@ -727,6 +726,11 @@ impl Render for BuildView {
         {
             return self.build_tools_page(content, &p, cx);
         }
+        let Some(root) = &self.root else {
+            return content
+                .child("Open a folder to build firmware.")
+                .into_any_element();
+        };
         let roots: Vec<_> = self
             .project
             .read(cx)

@@ -185,7 +185,8 @@ impl DebugWorkspace {
                     })),
                 );
         } else {
-            header = header.child(div().flex_1().child("Debug setup"));
+            header = header.child(div().text_color(p.text_dim).child("Connection"))
+                .child(self.architecture_choice("target-architecture", false, p, cx));
             if snapshot.debug_probe_reserved && snapshot.phase == bkpt_debug_runtime::Phase::Failed {
                 header = header.child(self.target_button("disconnect", "Release probe", p, cx));
             } else if snapshot.connection.is_some() {
@@ -252,6 +253,12 @@ impl DebugWorkspace {
                 .and_then(|check| check.section)
                 .unwrap_or(TargetSection::Firmware)
         }).visible();
+        let section = match section {
+            TargetSection::Tools | TargetSection::Toolkit => TargetSection::Firmware,
+            TargetSection::Simulators => TargetSection::Probe,
+            TargetSection::Discovery if setup.uses_simulator() => TargetSection::Probe,
+            other => other,
+        };
         shell
             .child(self.readiness_list(&checks, section, p, cx))
             .child(div()
@@ -293,21 +300,11 @@ impl DebugWorkspace {
             .flex_col()
             .min_w_0()
             .p(sp(10.))
-            .gap(sp(10.))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(section.label()),
-            );
-        if let Some(check) = readiness::for_section(checks, section).filter(|_| section != TargetSection::Firmware) {
-            body = body.child(
-                div()
-                    .text_color(if check.done || !check.required { p.text_dim } else { p.warn })
-                    .child(check.detail.clone()),
-            );
-            if !check.done && !check.hint.is_empty() {
-                body = body.child(div().text_color(p.text_dim).child(check.hint));
-            }
+            .gap(sp(10.));
+        if let Some(check) = readiness::for_section(checks, section)
+            .filter(|check| section != TargetSection::Firmware && !readiness::first_missing(checks).is_some_and(|first| std::ptr::eq(first, *check)))
+        {
+            body = body.child(div().text_color(if check.done || !check.required {p.text_dim} else {p.warn}).child(check.detail.clone()));
         }
         if !idle
             && !matches!(
@@ -323,86 +320,26 @@ impl DebugWorkspace {
             ));
         }
         match section {
-            TargetSection::Toolkit | TargetSection::Tools => {
-                if let Some(check) = readiness::for_section(checks, TargetSection::Toolkit).filter(|check| !check.done) {
-                    body = body.child(div().text_color(p.warn).child(check.detail.clone()))
-                        .child(div().text_color(p.text_dim).child(check.hint));
-                }
-                body = body
-                    .child(button("targets-toolkit", "BKPT Tools", p).on_click(
-                        cx.listener(|this, _, _, cx| this.open_tool_section(crate::workspace::ToolSection::Bkpt, cx)),
-                    ))
-                    .child(button("targets-debug-tools", "Debug & analysis", p).on_click(
-                        cx.listener(|this, _, window, cx| this.open_app_settings(window, cx)),
-                    ))
-                    .child(
-                        div()
-                            .text_color(p.text_dim)
-                            .child("Set each tool for this project or use its IDE default."),
-                    );
-                let mut paths: Vec<_> = if section == TargetSection::Toolkit {
-                    self.live
-                        .file_readiness
-                        .engine
-                        .as_ref()
-                        .and_then(|result| result.as_ref().ok())
-                        .map(|path| vec![("Toolkit", path)])
-                        .unwrap_or_default()
-                } else {
-                    self.live
-                        .file_readiness
-                        .tools
-                        .as_ref()
-                        .and_then(|result| result.as_ref().ok())
-                        .map(|tools| {
-                            [
-                                ("GDB", &tools.gdb),
-                                ("Debug server", &tools.gdbserver),
-                                ("Probe tool", &tools.probe),
-                            ]
-                            .into_iter()
-                            .filter_map(|(label, path)| path.as_ref().map(|path| (label, path)))
-                            .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                if section == TargetSection::Tools {
-                    if let Some(path) = self.live.file_readiness.engine.as_ref().and_then(|result| result.as_ref().ok()) {
-                        paths.insert(0, ("Toolkit", path));
-                    }
-                }
-                for (label, path) in paths {
-                    let full_path = path.display().to_string();
-                    body = body.child(
-                        div().flex().flex_col().gap(sp(3.)).child(label).child(
-                            div()
-                                .id(SharedString::from(format!("target-tool-{label}")))
-                                .text_color(p.text_dim)
-                                .truncate()
-                                .child(full_path.clone())
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(full_path.clone()).build(window, cx)
-                                }),
-                        ),
-                    );
-                }
-            }
-            TargetSection::Probe => body = body.child(self.target_probes(setup, idle, p, cx)),
-            TargetSection::Simulators => body = body.child(button("debug-open-simulators", "Manage simulators in Tools", p)
-                .on_click(cx.listener(|this, _, _, cx| this.open_simulators(cx)))) ,
+            TargetSection::Probe | TargetSection::Simulators => body = body.child(self.target_probes(setup, idle, p, cx)),
             TargetSection::Discovery => body = body.child(self.target_scan(setup, idle, p, cx)),
-            TargetSection::Cores | TargetSection::Firmware => {
+            TargetSection::Cores | TargetSection::Firmware | TargetSection::Toolkit | TargetSection::Tools => {
                 body = body.child(self.target_core_options(setup, section, idle, p, cx));
             }
             TargetSection::Recorder => {
+                let recording = self.session_recording(cx);
+                body = body.child(crate::workspace::checkbox("setup-record-session", "Record debug sessions", recording.on, p)
+                    .disabled(recording.locked)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_session_recording(window, cx))))
+                    .child(div().text_color(p.text_dim).child("Replay stops, commands and inspections in Evidence."))
+                    .when_some(recording.error, |body, error| body.child(div().text_color(p.err).child(error)));
+                if recording.configurable {
+                    body = body.child(button("setup-recording-options", "Recording options…", p)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_recording_settings(window, cx))));
+                }
                 let enabled = setup.recorder_enabled();
-                body = body.child(div().child("ViewAlyzer recorder"))
-                    .child(button("recorder-switch", if enabled { "On" } else { "Off" }, p)
-                        .when(enabled, |d| d.bg(p.accent_soft))
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_recorder_enabled(!enabled, cx))))
-                    .child(div().text_color(p.text_dim).child(if enabled {
-                        "Sessions drain the firmware's recorder ring (_VA_RAMBUF) into the trace view"
-                    } else { "Sessions leave the firmware's recorder ring alone" }));
+                body = body.child(crate::workspace::checkbox("recorder-switch", "Capture ViewAlyzer firmware events", enabled, p)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_recorder_enabled(!enabled, cx))))
+                    .child(div().text_color(p.text_dim).child("Read the firmware recorder ring during debugging."));
             }
         }
         body
@@ -413,13 +350,7 @@ impl DebugWorkspace {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(sp(8.))
-            .child(
-                div()
-                    .text_color(p.text_dim)
-                    .child("Architecture & probe type"),
-            )
-            .child(self.architecture_choice("target-architecture", false, p, cx));
+            .gap(sp(8.));
         if setup.uses_simulator() {
             return self.simulator_target(body, setup, idle, p, cx);
         }
@@ -674,9 +605,6 @@ impl DebugWorkspace {
         if setup.session.cores.len() != 1 {
             body = body.child(self.build_firmware_choice(setup, idle, p, cx));
         }
-        if idle && self.live.snapshot.scan.is_none() && setup.target_scan_unavailable().is_none() {
-            body = body.child(self.scan_target_control("firmware-scan-device", p, cx));
-        }
         let active = self.live.snapshot.connection.as_ref().and(self.live.snapshot.launch_setup.as_deref());
         let replay = self.recordings.active();
         let effective = if replay {
@@ -795,14 +723,6 @@ impl DebugWorkspace {
             }
             body = body.child(row.child(self.core_connection(setup, core, idle, p, cx)));
         }
-        if !setup.uses_simulator() {
-            body = body.child(button("manage-flash-commands", "Manage flash commands in Tools…", p)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_external_tools = true;
-                    this.tool_section = crate::workspace::ToolSection::Flash;
-                    cx.notify();
-                })));
-        }
         if idle { body = body.child(self.target_button("configure", "Edit firmware & peripherals…", p, cx)); }
         body
     }
@@ -821,7 +741,7 @@ impl DebugWorkspace {
             let mcu = setup.simulator_mcu();
             return row.child(div().text_color(if mcu.is_some() { p.text_dim } else { p.warn }).child(match mcu {
                 Some(mcu) => format!("Runs on the simulated {mcu} · no CPU selection needed"),
-                None => "Runs on the simulator · choose the MCU model under Probe".into(),
+                None => "Runs on the simulator · choose the MCU model under Simulator".into(),
             }));
         }
         if setup.uses_jlink() {

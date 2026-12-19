@@ -382,7 +382,8 @@ impl BuildView {
             view = view.child(div().text_color(palette.text_dim).child(message.clone()));
         }
         let Some(configuration) = self.draft.as_ref().and_then(|project| project.configurations.iter().find(|item| item.id == self.configuration)) else {
-            return page.child(view.child("Start project setup to choose tools for your target architecture.")
+            if vendor { return page.child(view).into_any_element(); }
+            return page.child(view.child("Build tool overrides apply to managed configurations.")
                 .child(self.back_to_build(cx))).into_any_element();
         };
         view = view.child(div().flex().flex_wrap().items_center().gap(sp(8.))
@@ -402,7 +403,7 @@ impl BuildView {
         } else {
             view = view.child(div().flex().flex_wrap().items_center().gap(sp(8.))
                 .child(format!("STM32CubeCLI supplies the build tools for {}. Local paths are inactive for these applications.", managed.join(", ")))
-                .child(Button::new("manage-vendor-tools").small().label("Change in Vendor tools…")
+                .child(Button::new("manage-vendor-tools").small().label("Change in Vendor CLIs…")
                     .debug_selector(|| "manage-vendor-tools".into())
                     .on_click(cx.listener(|this, _, _, cx| this.open_vendor_tools(cx)))));
         }

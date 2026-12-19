@@ -310,18 +310,23 @@ fn verified_metadata(
                 .commands
                 .values()
                 .all(|command| command.version.is_some()),
-            "In Tools > Vendor tools, enter exact Cube bundle versions, select a project with requirements and a platform lock, or switch to local executables."
+            "In Tools > Vendor CLIs, enter exact Cube bundle versions, select a project with requirements and a platform lock, or switch to local executables."
         );
-        for parent in context.ancestors().skip(1) {
+        check_ancestors(context)?;
+    }
+    Ok((before, manifest))
+}
+
+pub(crate) fn check_ancestors(context: &Path) -> Result<()> {
+    for parent in context.ancestors().skip(1) {
+        for name in METADATA_FILES {
             ensure!(
-                !METADATA_FILES
-                    .iter()
-                    .any(|name| parent.join(".settings").join(name).exists()),
+                !parent.join(".settings").join(name).try_exists()?,
                 "An ancestor contains Cube project settings; choose that project context explicitly"
             );
         }
     }
-    Ok((before, manifest))
+    Ok(())
 }
 
 pub async fn inspect(
@@ -346,7 +351,7 @@ async fn resolve(
     );
     let wrapper = wrapper
         .canonicalize()
-        .context("Choose an installed STM32CubeCLI executable in Setup > Tools > Vendor tools")?;
+        .context("Choose an installed STM32CubeCLI executable in Setup > Tools > Vendor CLIs")?;
     let (before, manifest) = verified_metadata(context, settings)?;
     let environment = system_environment()?;
     let mut binaries = BTreeMap::from([(wrapper.clone(), stamp(&wrapper)?)]);

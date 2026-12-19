@@ -381,11 +381,7 @@ impl DebugWorkspace {
     }
 
     pub fn open_project_setup(&mut self, cx: &mut Context<Self>) {
-        if self.build_view.is_some() && !self.live.editing && self.live.snapshot.connection.is_none() {
-            self.show_build_workflow(cx);
-        } else {
-            self.open_setup(cx);
-        }
+        self.open_setup(cx);
     }
 
     pub fn open_setup(&mut self, cx: &mut Context<Self>) {
@@ -430,6 +426,7 @@ impl DebugWorkspace {
     }
 
     pub(crate) fn open_tool_section(&mut self, section: ToolSection, cx: &mut Context<Self>) {
+        if section == ToolSection::Build { self.show_build = true; }
         self.tool_section = section;
         self.show_external_tools = true;
         self.reveal_panel(PanelKind::Targets, cx);
@@ -439,39 +436,53 @@ impl DebugWorkspace {
     pub(crate) fn target_workflow(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut tabs = div().flex().flex_wrap().items_center().flex_shrink_0().gap(sp(6.)).p(sp(6.))
             .border_b_1().border_color(p.border)
-            .when(self.build_view.is_some(), |tabs| tabs.child(button("target-build", if self.show_build && !self.show_external_tools { "● Build" } else { "Build" }, p).on_click(cx.listener(|this, _, _, cx| this.show_build_workflow(cx)))))
-            .child(button("target-debug", if !self.show_build && !self.show_external_tools { "● Debug" } else { "Debug" }, p).on_click(cx.listener(|this, _, _, cx| { this.show_build = false; this.show_external_tools = false; cx.notify(); })))
-            .child(button("external-tools-tab", if self.show_external_tools { "● Tools" } else { "Tools" }, p).on_click(cx.listener(|this, _, _, cx| {
-                if !this.show_external_tools {
-                    this.tool_section = if this.show_build && this.build_view.is_some() { ToolSection::Build } else { ToolSection::Debug };
-                    this.show_external_tools = true;
+            .child(button("target-debug", "Debug", p)
+                .when(!self.show_build && !self.show_external_tools, |tab| tab.bg(p.accent_soft))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_build = false;
+                    this.show_external_tools = false;
                     cx.notify();
-                }
-            })));
+                })))
+            .child(button("external-tools-tab", "Tools", p)
+                .when(self.show_external_tools, |tab| tab.bg(p.accent_soft))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.show_external_tools {
+                        this.tool_section = ToolSection::Debug;
+                        this.show_external_tools = true;
+                        cx.notify();
+                    }
+                })));
         if self.build_view.is_some() {
-            tabs = tabs.child(div().flex_1())
-                .child(button("bkpt-setup-wizard", "Set up with agent…", p).bg(p.accent_soft)
+            tabs = tabs.child(div().flex_1());
+            if self.show_external_tools || self.show_build {
+                tabs = tabs.child(button("target-build", "Project tasks & settings", p)
+                    .when(self.show_build && !self.show_external_tools, |tab| tab.bg(p.accent_soft))
+                    .on_click(cx.listener(|this, _, _, cx| this.show_build_workflow(cx))));
+            }
+            if self.show_build && !self.show_external_tools {
+                tabs = tabs.child(button("reset-project-setup", "Start over…", p)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DebugEvent::ResetProjectSetup))));
+            }
+            if !self.show_external_tools {
+                tabs = tabs.child(button("bkpt-setup-wizard", "Set up with agent…", p)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_build_workflow(cx);
                         cx.emit(DebugEvent::SetupWithAgent);
-                    })))
-                .child(button("reset-project-setup", "Start over…", p)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_build_workflow(cx);
-                        cx.emit(DebugEvent::ResetProjectSetup);
                     })));
+            }
         }
         let mut page = div().size_full().flex().flex_col().min_h_0().child(tabs);
         if self.show_external_tools {
             let mut sections = div().flex().flex_wrap().flex_shrink_0().gap(sp(4.)).p(sp(6.));
             for (section, id, label) in [
-                (ToolSection::Build, "tools-build", "Build tools"),
                 (ToolSection::Debug, "tools-debug", "Debug & analysis"),
                 (ToolSection::Simulators, "tools-simulators", "Simulators"),
                 (ToolSection::Flash, "tools-flash", "Flash commands"),
                 (ToolSection::Bkpt, "tools-bkpt", "BKPT Tools"),
-                (ToolSection::Vendor, "tools-vendor", "Vendor tools"),
+                (ToolSection::Vendor, "tools-vendor", "Vendor CLIs"),
+                (ToolSection::Build, "tools-build", "Build tools"),
             ] {
+                if section == ToolSection::Build && !self.show_build { continue; }
                 if matches!(section, ToolSection::Build | ToolSection::Vendor) && self.build_view.is_none() { continue; }
                 sections = sections.child(button(id, label, p)
                     .when(self.tool_section == section, |item| item.bg(p.accent_soft))
