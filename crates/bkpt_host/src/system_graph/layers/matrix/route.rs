@@ -2230,6 +2230,8 @@ fn follow(view: &mut SystemGraphView, go: &Go, cx: &mut Context<SystemGraphView>
 
 /// What the route picture currently emphasizes.
 pub(super) struct Shown {
+    /// The open layer's name and counts, drawn above the picture.
+    pub(super) caption: AnyElement,
     pub(super) labels_hidden: bool,
     pub(super) changed: Rc<std::collections::HashSet<String>>,
     pub(super) drag: Rc<std::cell::Cell<Option<super::blocks::PanDrag>>>,
@@ -2256,6 +2258,7 @@ pub(super) fn render(
 ) -> AnyElement {
     let p = current_palette(cx);
     let Shown {
+        caption,
         labels_hidden,
         drag,
         changed,
@@ -2763,6 +2766,7 @@ pub(super) fn render(
     shell(
         Pane {
             prefix: "system-route",
+            caption,
             drag,
             sheet,
             heading,

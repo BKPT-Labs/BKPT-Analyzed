@@ -8,6 +8,7 @@ use super::super::super::{
 use super::super::{NodeId, SystemGraphView, choose, escaped};
 use super::super::super::chat_panel::{ContextChip, ShapeKey, ShapeKind, Shapes, recorder};
 use super::super::super::context_panel;
+use super::super::super::explorer::Found;
 use super::super::super::node_chat;
 use super::super::super::test_points::{Markers, MenuChoice, with_test_point_menu, with_test_point_menu_or};
 use super::{Card, Child, Edge, Entry, Split, enter, enter_from_picture, route, tiers};
@@ -70,6 +71,8 @@ pub(super) enum Pick {
 
 /// What the picture currently emphasizes.
 pub(super) struct Shown {
+    /// The open layer's name and counts, drawn above the picture.
+    pub(super) caption: AnyElement,
     pub(super) labels_hidden: bool,
     /// The press that may become a drag of the picture.
     pub(super) drag: Rc<Cell<Option<PanDrag>>>,
@@ -114,6 +117,9 @@ pub(super) struct Shown {
     /// The modules with a proposal waiting for review on them or inside them.
     pub(super) pending: Rc<HashSet<String>>,
     pub(super) changed: Rc<HashSet<String>>,
+    /// What Find lights, with the connections of this drawing that carry
+    /// one of its signals; `None` while nothing is found.
+    pub(super) found: Option<(Rc<Found>, Rc<HashSet<Pick>>)>,
     pub(super) affected: Rc<HashMap<Pick,bool>>,
     pub(super) changes: std::sync::Arc<super::super::super::changes::Report>,
     pub(super) change_controls: Option<Div>,
@@ -383,6 +389,22 @@ pub(super) enum Tone {
     /// that no single wire joins.
     Chain,
     Dim,
+}
+
+/// The tone of an item while Find lights something: what it lights keeps
+/// full strength, and the rest is dimmed unless the selection picks it or
+/// relates to it.
+pub(super) fn searched(tone: Tone, searching: bool, lit: bool) -> Tone {
+    match tone {
+        Tone::Idle | Tone::Dim if searching => {
+            if lit {
+                Tone::Idle
+            } else {
+                Tone::Dim
+            }
+        }
+        tone => tone,
+    }
 }
 
 /// Fill, ink and edge of a label in each tone.
@@ -2428,6 +2450,63 @@ impl Overview {
         marks
     }
 
+    /// The connections, exits, shared nets and, in a module drawn from its
+    /// own side, the places its points reach, whose wires carry one of
+    /// `nets`: what a Find for a signal lights, mapped as `affected_bundles`
+    /// maps a review.
+    pub(super) fn found_bundles(&self, card: &Card, topology: &Topology, nets: &HashSet<usize>) -> HashSet<Pick> {
+        let mut lit = HashSet::new();
+        if nets.is_empty() {
+            return lit;
+        }
+        let carries = |wires: &[usize]| {
+            wires.iter().any(|index| {
+                card.contacts.get(*index).is_some_and(|contact| match &contact.id {
+                    NodeId::Contact(end) => topology.net(end).is_some_and(|net| nets.contains(&net)),
+                    _ => false,
+                })
+            })
+        };
+        for (index, link) in self.links.iter().enumerate() {
+            if carries(&link.bundle.wires) {
+                lit.insert(Pick::Link(index));
+            }
+        }
+        for exit in &self.exits {
+            if carries(&exit.bundle.wires) {
+                lit.insert(Pick::Exit(exit.module));
+            }
+        }
+        for (index, net) in self.nets.iter().enumerate() {
+            if carries(&net.wires) {
+                lit.insert(Pick::Net(index));
+            }
+        }
+        if let Some(leaf) = &self.leaf {
+            for (index, reach) in leaf.reaches.iter().enumerate() {
+                if carries(&reach.bundle.wires) {
+                    lit.insert(Pick::Module(index));
+                }
+            }
+        }
+        lit
+    }
+
+    /// The modules of this drawing Find lights and how many of its
+    /// connections it lights, for the automation report.
+    #[cfg(any(test, feature = "automation"))]
+    pub(super) fn found_report(&self, found: &Found, lit: &HashSet<Pick>) -> serde_json::Value {
+        let modules: Vec<&str> = self
+            .plan
+            .blocks
+            .iter()
+            .map(|block| block.id.as_ref())
+            .filter(|id| found.modules.contains(*id))
+            .collect();
+        let connections = lit.iter().filter(|pick| !matches!(pick, Pick::Module(_))).count();
+        serde_json::json!({"modules": modules, "connections": connections})
+    }
+
     pub(super) fn pick_of(&self, wire: usize) -> Option<Pick> {
         let wire = self
             .same
@@ -4110,6 +4189,7 @@ pub(super) fn render(
 ) -> AnyElement {
     let p = current_palette(cx);
     let Shown {
+        caption,
         labels_hidden,
         drag,
         icon,
@@ -4130,10 +4210,13 @@ pub(super) fn render(
         hand,
         hand_blocker,
         connect,
-        pending, changed, changes, change_controls, affected, flow_panel,
+        pending, changed, found, changes, change_controls, affected, flow_panel,
         ask,
         chat,
     } = shown;
+    let searching = found.is_some();
+    let lit_picks = found.as_ref().map(|(_, lit)| lit.clone());
+    let is_lit = |pick: Pick| lit_picks.as_ref().is_some_and(|lit| lit.contains(&pick));
     let chosen = picks.clone();
     let z = move |value: f32| sp(value * zoom);
     let t = move |value: f32| sp((value * zoom).max(6.5));
@@ -4154,6 +4237,7 @@ pub(super) fn render(
     let direct_marks = affected.clone();
     let wire_changes = changes.clone();
     let wire_marks = changed.clone();
+    let wire_lit = lit_picks.clone();
     let lit = detail.clone();
     let wire_shapes = shapes.clone();
     let selected = !picks.is_empty();
@@ -4294,9 +4378,12 @@ pub(super) fn render(
                         if !in_sight(sight, &bounds_of(&trace.points)) {
                             continue;
                         }
-                        let tone = lit
-                            .between
-                            .shade(traces.tone(&chosen, trace.pick), trace.pick);
+                        let found_here = wire_lit.as_ref().is_some_and(|lit| lit.contains(&trace.pick));
+                        let tone = searched(
+                            lit.between.shade(traces.tone(&chosen, trace.pick), trace.pick),
+                            wire_lit.is_some(),
+                            found_here,
+                        );
                         let mut direct = direct_marks.get(&trace.pick).copied();
                         let mut both = false;
                         if !wire_marks.is_empty() && let Pick::Link(i) = trace.pick && let Some(link) = traces.links.get(i)
@@ -4305,6 +4392,7 @@ pub(super) fn render(
                             both = wire_marks.contains(a.id.as_ref()) && wire_marks.contains(b.id.as_ref());
                         }
                         let (width, color) = match tone {
+                            Tone::Idle if found_here => (1.5, p.accent),
                             Tone::Idle if direct == Some(true) => (1.25, p.accent),
                             Tone::Idle if direct == Some(false) => (1.25, p.ok),
                             Tone::Idle if both => (1., va_gpui_kit::theme::mix(p.text_dim, p.ok, 0.5)),
@@ -4397,6 +4485,8 @@ pub(super) fn render(
         let chip = ask.as_ref().filter(|_| !dots).map(|name| ContextChip::module(block.id.to_string(), name(&block.id)));
         let asked = chat.as_ref().filter(|chat| chip.as_ref().is_some_and(|chip| chat.is_on(&chip.key, slot)));
         let drawn_zoom = asked.map_or(zoom, |asked| asked.zoom(zoom));
+        let found_here = found.as_ref().is_some_and(|(found, _)| found.modules.contains(block.id.as_ref()))
+            || is_lit(Pick::Module(slot));
         let module = face(
             Face {
                 id: ("system-block", slot).into(),
@@ -4406,9 +4496,10 @@ pub(super) fn render(
                 meta: block.meta.clone(),
                 nets: &block.nets,
                 more: block.more,
-                tone: detail.between.shade(
-                    overview.tone(&picks, Pick::Module(slot)),
-                    Pick::Module(slot),
+                tone: searched(
+                    detail.between.shade(overview.tone(&picks, Pick::Module(slot)), Pick::Module(slot)),
+                    searching,
+                    found_here,
                 ),
                 dashed: block.group,
                 italic: block.renamed,
@@ -4447,7 +4538,8 @@ pub(super) fn render(
             },
             drawn_zoom,
             cx,
-        );
+        )
+        .when(found_here, |module| module.border_2().border_color(p.accent));
         if let Some(asked) = asked {
             // Grown about its middle, over the dimmed picture. The node it
             // covers is left out, with its menu and its click.
@@ -4516,21 +4608,23 @@ pub(super) fn render(
         if !in_sight(sight, &chip.rect) {
             continue;
         }
-        let tone = detail
-            .between
-            .shade(overview.tone(&picks, chip.pick), chip.pick);
+        let chip_lit = is_lit(chip.pick);
+        let tone = searched(detail.between.shade(overview.tone(&picks, chip.pick), chip.pick), searching, chip_lit);
         let caption_hidden = labels_hidden && matches!(chip.pick, Pick::Link(_));
         if caption_hidden && markers.is_empty() {
             continue;
         }
         // Fitted small, a label per line is noise, and at dot size every
         // label is. The lines stay, and the labels of whatever is selected
-        // come back.
-        if matches!(tone, Tone::Idle | Tone::Dim) && (dots || (!roomy && matches!(chip.pick, Pick::Link(_)))) {
+        // or found come back.
+        if matches!(tone, Tone::Idle | Tone::Dim) && !chip_lit && (dots || (!roomy && matches!(chip.pick, Pick::Link(_)))) {
             continue;
         }
         let (fill, ink, mut edge) = label_colors(tone, p);
         if tone == Tone::Idle && let Some(structural)=affected.get(&chip.pick) {edge=if *structural {p.accent} else {p.ok};}
+        if tone == Tone::Idle && chip_lit {
+            edge = p.accent;
+        }
         let target = chip.pick;
         let wires: &[usize] = match chip.pick {
             Pick::Link(index) => overview.links.get(index).map(|link| link.bundle.wires.as_slice()),
@@ -4639,9 +4733,11 @@ pub(super) fn render(
                     ("system-block-net", index),
                     format!("system-block-net-{index}"),
                     Overview::net_label(net),
-                    detail
-                        .between
-                        .shade(overview.tone(&picks, Pick::Net(index)), Pick::Net(index)),
+                    searched(
+                        detail.between.shade(overview.tone(&picks, Pick::Net(index)), Pick::Net(index)),
+                        searching,
+                        is_lit(Pick::Net(index)),
+                    ),
                     net.wires
                         .iter()
                         .any(|wire| overview.outside.binary_search(wire).is_ok()),
@@ -4649,6 +4745,7 @@ pub(super) fn render(
                     p,
                 )
                 .when_some(affected.get(&Pick::Net(index)), |pill,design|pill.border_color(if *design {p.accent} else {p.ok}))
+                .when(is_lit(Pick::Net(index)), |pill| pill.border_color(p.accent))
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     click(this, Pick::Net(index), event, cx)
                 }))
@@ -4729,7 +4826,7 @@ pub(super) fn render(
                             if wired { "wired" } else { "unwired" }
                         ),
                         format!("{total} points {text}"),
-                        overview.tone(&picks, target),
+                        searched(overview.tone(&picks, target), searching, false),
                         false,
                         zoom,
                         p,
@@ -4927,6 +5024,7 @@ pub(super) fn render(
     shell(
         Pane {
             prefix: "system-block",
+            caption,
             drag,
             sheet,
             heading,
@@ -5399,6 +5497,8 @@ pub(super) fn nearest_wire<'a, T: Copy>(
 pub(super) struct Pane {
     /// Selectors are named after it: `{prefix}-view`, `{prefix}-diagram`.
     pub(super) prefix: &'static str,
+    /// A row above the picture, inside its area, that does not scroll.
+    pub(super) caption: AnyElement,
     pub(super) drag: Rc<Cell<Option<PanDrag>>>,
     pub(super) sheet: Div,
     pub(super) heading: Div,
@@ -5477,6 +5577,7 @@ pub(super) fn shell(
     let p = current_palette(cx);
     let Pane {
         prefix,
+        caption,
         drag,
         sheet,
         heading,
@@ -5518,8 +5619,15 @@ pub(super) fn shell(
                 .flex_1()
                 .min_w_0()
                 .min_h(sp(if stacked { 230. } else { 160. }))
-                .relative()
+                .flex()
+                .flex_col()
                 .bg(p.well)
+                .child(caption)
+                .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .relative()
                 .child(
                     div()
                         .id(SharedString::from(diagram.clone()))
@@ -5686,6 +5794,7 @@ pub(super) fn shell(
                     .absolute()
                     .inset_0(),
                 ),
+                ),
         )
         .when(!hidden, |row| row.child(
             div()
@@ -5737,9 +5846,10 @@ mod tests {
     use super::{
         CARD, Card, DOCK, Detail, Go, MOST_TIERS, Overview, Pick, Rect, SIGHT_MARGIN, Tone, ZOOM,
         band_menu, between, bounds_of, bundle_name, chain, clicked, excluded, grid, in_sight, place,
-        sight, zoomed,
+        searched, sight, zoomed,
     };
     use anyhow::Result;
+    use std::collections::HashSet;
     use serde_json::{Value, json};
 
     #[test]
@@ -7245,6 +7355,40 @@ mod tests {
             "scenes":[scene("top", &["T"]), scene("hub", &["P1","P2","P3","P4","P5"]), scene("leaf", &["X"])],
             "connections": connections
         }))?)?)
+    }
+
+    #[test]
+    fn a_found_signal_lights_the_connection_that_carries_it_and_no_other() -> Result<()> {
+        let a = star()?;
+        let topology = Topology::new(&a);
+        let (card, drawn) = overview(&a, "root")?;
+        let found = crate::system_graph::explorer::found_marks(&topology, "p2", &[])
+            .ok_or_else(|| anyhow::anyhow!("P2 lit nothing"))?;
+        let lit = drawn.found_bundles(&card, &topology, &found.nets);
+        let link = |leaf: &str| -> Result<Pick> {
+            let (hub, leaf) = (module(&card, "hub")?, module(&card, leaf)?);
+            let ends = [hub.min(leaf), hub.max(leaf)];
+            drawn
+                .links
+                .iter()
+                .position(|link| link.ends == ends)
+                .map(Pick::Link)
+                .ok_or_else(|| anyhow::anyhow!("no link to {leaf}"))
+        };
+        assert!(lit.contains(&link("l2")?), "{lit:?}");
+        assert!(!lit.contains(&link("l1")?));
+        assert_eq!(lit.len(), 1, "{lit:?}");
+        let report = drawn.found_report(&found, &lit);
+        assert_eq!(report["modules"], json!(["hub"]));
+        assert_eq!(report["connections"], 1);
+        assert!(drawn.found_bundles(&card, &topology, &HashSet::new()).is_empty());
+
+        let searching = |lit| searched(Tone::Idle, true, lit);
+        assert_eq!((searching(true), searching(false)), (Tone::Idle, Tone::Dim));
+        assert_eq!(searched(Tone::Dim, true, true), Tone::Idle);
+        assert_eq!(searched(Tone::Related, true, false), Tone::Related, "the selection wins over the dim");
+        assert_eq!(searched(Tone::Idle, false, false), Tone::Idle, "without a match nothing dims");
+        Ok(())
     }
 
     #[test]

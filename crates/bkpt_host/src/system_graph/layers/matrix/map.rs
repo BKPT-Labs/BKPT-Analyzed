@@ -56,10 +56,6 @@ impl Default for State {
 }
 
 impl State {
-    pub(super) fn zoom(&self) -> f32 {
-        self.zoom
-    }
-
     /// At the fitted size and centred.
     pub(super) fn fitted(&self) -> bool {
         self.zoom == 1. && self.pan == Point::default()
@@ -436,17 +432,17 @@ fn canvas_element(
         .into_any_element()
 }
 
-fn empty(text: SharedString, p: Palette) -> AnyElement {
+fn empty(text: SharedString, caption: AnyElement, p: Palette) -> AnyElement {
     div()
         .id("system-map-empty")
         .debug_selector(|| "system-map-empty".into())
         .flex_1()
         .min_h(sp(195.))
-        .p(sp(12.))
+        .flex()
+        .flex_col()
         .bg(p.well)
-        .text_size(sp(12.))
-        .text_color(p.text_dim)
-        .child(text)
+        .child(caption)
+        .child(div().p(sp(12.)).text_size(sp(12.)).text_color(p.text_dim).child(text))
         .into_any_element()
 }
 
@@ -484,6 +480,7 @@ pub(super) fn selection(
 pub(super) fn render(
     view: &mut SystemGraphView,
     panel: Option<Panel>,
+    caption: AnyElement,
     why_empty: &'static str,
     stacked: bool,
     side: Pixels,
@@ -493,13 +490,13 @@ pub(super) fn render(
 ) -> AnyElement {
     let p = current_palette(cx);
     let Some(panel) = panel else {
-        return empty(why_empty.into(), p);
+        return empty(why_empty.into(), caption, p);
     };
     let Some(layout) = panel.map.clone() else {
         // Loading, or a design that is not read with its files: the same
         // one line the detail list shows.
         let line = panel.rows.first().map(|row| row.name.clone()).unwrap_or_default();
-        return empty(line, p);
+        return empty(line, caption, p);
     };
     let shapes = view.shapes.clone();
     let changed = view.changes.marks.clone();
@@ -583,7 +580,7 @@ pub(super) fn render(
         .border_b_1()
         .border_color(p.border)
         .overflow_hidden()
-        .child(canvas)
+        .child(div().flex_1().min_w_0().min_h_0().flex().flex_col().bg(p.well).child(caption).child(canvas))
         .when(!detail_hidden, |row| row.child(side_pane))
         .into_any_element()
 }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use super::proposals::LinkedFile;
 use super::topology::{SearchHit, SearchTarget, Topology};
 use super::*;
 use gpui_component::input::InputEvent;
@@ -52,6 +53,15 @@ impl State {
         }
         self.revision = Weak::new();
         self.reveal_selection = !collapse;
+    }
+
+    /// Whether Find lights the module or layer `id`, as last worked out.
+    pub(super) fn is_found(&self, id: &str) -> bool {
+        self.find
+            .as_ref()
+            .and_then(|find| find.found.as_ref())
+            .and_then(|cached| cached.found.as_ref())
+            .is_some_and(|found| found.modules.contains(id))
     }
 
     pub(super) fn reveal(&mut self, route: &[String]) {
@@ -248,11 +258,119 @@ struct Find {
     offset: usize,
     hits: Vec<SearchHit>,
     limit: usize,
+    /// The linked files the hits were found among.
+    hits_linked: Option<Rc<[LinkedFile]>>,
     open: bool,
     instances: Option<(usize, usize)>,
     // The occurrence mounted in each part's place, by parent and part. Only
     // built when a result is a part, once per query and assembly revision.
     mounted: HashMap<(String, String), String>,
+    found: Option<FoundFor>,
+}
+
+/// What Find lights in the drawing: the modules that match, with every
+/// layer above one so the way down to a match is lit, and the conductors of
+/// the matching contacts.
+pub(super) struct Found {
+    pub(super) modules: HashSet<String>,
+    pub(super) nets: HashSet<usize>,
+}
+
+/// The marks of one query over one topology and one read of the links file.
+struct FoundFor {
+    query: String,
+    topology: Weak<Topology>,
+    linked: Option<Rc<[LinkedFile]>>,
+    found: Option<Rc<Found>>,
+}
+
+/// What `query` lights: `None` when it is empty or matches nothing, so a
+/// term without a match dims nothing.
+pub(super) fn found_marks(topology: &Topology, query: &str, linked: &[LinkedFile]) -> Option<Found> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return None;
+    }
+    let matches = topology.matches(&query);
+    let nets: HashSet<usize> = matches
+        .contacts
+        .iter()
+        .filter_map(|contact| topology.net(contact))
+        .collect();
+    let linked = linked
+        .iter()
+        .filter(|entry| entry.rank(&query).is_some())
+        .flat_map(|entry| entry.occurrences.iter().map(String::as_str));
+    let modules = super::proposals::pending_marks(
+        matches.occurrences.iter().map(String::as_str).chain(linked),
+        |id| topology.parent(id).map(str::to_owned),
+    );
+    (!modules.is_empty() || !nets.is_empty()).then_some(Found { modules, nets })
+}
+
+fn same_read(first: &Option<Rc<[LinkedFile]>>, second: &Option<Rc<[LinkedFile]>>) -> bool {
+    match (first, second) {
+        (Some(first), Some(second)) => Rc::ptr_eq(first, second),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// The marks of what is typed in Find, worked out again only when the
+/// query, the topology or the read of the links file changed.
+pub(super) fn found(view: &mut SystemGraphView, topology: &Arc<Topology>, cx: &App) -> Option<Rc<Found>> {
+    let linked = view.linked_files();
+    let find = view.explorer.find.as_mut()?;
+    let value = find.input.read(cx).value();
+    let query = value.trim();
+    if let Some(cached) = &find.found
+        && cached.query == query
+        && cached.topology.as_ptr() == Arc::as_ptr(topology)
+        && same_read(&cached.linked, &linked)
+    {
+        return cached.found.clone();
+    }
+    let found = found_marks(topology, query, linked.as_deref().unwrap_or_default()).map(Rc::new);
+    find.found = Some(FoundFor {
+        query: query.to_owned(),
+        topology: Arc::downgrade(topology),
+        linked,
+        found: found.clone(),
+    });
+    found
+}
+
+/// The linked files `query` matches as results, best first, at most
+/// `limit`. Each opens the module it is linked to, as a layer result does.
+fn linked_hits(topology: &Topology, linked: &[LinkedFile], query: &str, limit: usize) -> Vec<SearchHit> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(u8, &LinkedFile)> = linked
+        .iter()
+        .filter_map(|entry| Some((entry.rank(&query)?, entry)))
+        .collect();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.truncate(limit);
+    ranked
+        .into_iter()
+        .filter_map(|(rank, entry)| {
+            let (first, rest) = entry.occurrences.split_first()?;
+            let module = if rest.is_empty() {
+                topology.layer_label(first).to_owned()
+            } else {
+                format!("{} modules", entry.occurrences.len())
+            };
+            Some(SearchHit {
+                instance: first.clone(),
+                additional_instances: rest.to_vec(),
+                label: format!("{} · linked to {module}", entry.label),
+                target: SearchTarget::Layer,
+                rank,
+            })
+        })
+        .collect()
 }
 
 pub(super) fn location(topology: &Topology, instance: &str) -> String {
@@ -444,7 +562,7 @@ pub(super) fn find(
 ) -> Div {
     let palette = current_palette(cx);
     if view.explorer.find.is_none() {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Pin, net, part or layer"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Pin, net, part, layer or linked file"));
         let events = cx.subscribe(&input, |view, input, event: &InputEvent, cx| {
             let Some(find) = &mut view.explorer.find else {
                 return;
@@ -485,12 +603,15 @@ pub(super) fn find(
             offset: 0,
             limit: 0,
             hits: Vec::new(),
+            hits_linked: None,
             open: false,
             instances: None,
             mounted: HashMap::new(),
+            found: None,
         });
     }
     let topology = view.topology(assembly);
+    let linked = view.linked_files();
     let Some(find) = &mut view.explorer.find else {
         return div();
     };
@@ -532,9 +653,19 @@ pub(super) fn find(
         return bar;
     }
     let limit = find.offset.saturating_add(PAGE + 1);
-    if query != find.query || limit != find.limit || find.revision.as_ptr() != Arc::as_ptr(&topology)
+    if query != find.query
+        || limit != find.limit
+        || find.revision.as_ptr() != Arc::as_ptr(&topology)
+        || !same_read(&find.hits_linked, &linked)
     {
-        find.hits = topology.search(query, limit);
+        let mut hits = topology.search(query, limit);
+        hits.extend(linked_hits(&topology, linked.as_deref().unwrap_or_default(), query, limit));
+        // A stable sort: within a rank, linked files follow the layers,
+        // parts and contacts.
+        hits.sort_by_key(|hit| hit.rank);
+        hits.truncate(limit);
+        find.hits = hits;
+        find.hits_linked = linked;
         find.query = query.to_owned();
         find.limit = limit;
         find.revision = Arc::downgrade(&topology);
@@ -575,7 +706,7 @@ pub(super) fn find(
         .rounded(sp(3.))
         .p(sp(3.));
     if find.hits.is_empty() {
-        results = results.child(div().p(sp(6.)).child("No matching layer, part or contact."));
+        results = results.child(div().p(sp(6.)).child("No matching pin, net, part, layer or linked file."));
     }
     for (index, hit) in find.hits.iter().enumerate().skip(find.offset).take(PAGE) {
         let count = hit.additional_instances.len() + 1;
@@ -1299,8 +1430,50 @@ mod tests {
         self, Op, Target,
         tests::{assembly, grouped},
     };
-    use super::{FooterList, Topology, location};
+    use super::{FooterList, Topology, found_marks, location};
+    use crate::system_graph::{links_file::{self, LinksFile}, model::Endpoint, proposals::linked_files};
     use anyhow::Result;
+    use serde_json::json;
+    use std::collections::HashSet;
+
+    fn endpoint(instance: &str, contact: &str) -> Endpoint {
+        Endpoint { instance: instance.into(), contact: contact.into() }
+    }
+
+    #[test]
+    fn a_match_deep_inside_lights_every_layer_above_it_and_the_wires_of_its_signal() -> Result<()> {
+        let a = assembly()?;
+        let topology = Topology::viewed(&a, &grouped(&a)?, false);
+        let found = found_marks(&topology, " J6 ", &[]).ok_or_else(|| anyhow::anyhow!("J6 lit nothing"))?;
+        let mut lit: Vec<&str> = found.modules.iter().map(String::as_str).collect();
+        lit.sort();
+        assert_eq!(lit.len(), 4, "{lit:?}");
+        assert!(lit[..3] == ["root", "root/Service_IO", "root/Service_IO/J6"]);
+        assert!(lit[3].starts_with('~'), "the group J6 sits in is lit: {lit:?}");
+        assert!(found.nets.is_empty());
+
+        let signal = found_marks(&topology, "pa2", &[]).ok_or_else(|| anyhow::anyhow!("PA2 lit nothing"))?;
+        assert_eq!(signal.modules, HashSet::from(["root".to_owned(), "root/CH569_MCU".to_owned()]));
+        let carried = topology.net(&endpoint("root/Service_IO/J6", "1"));
+        assert!(carried.is_some());
+        assert_eq!(signal.nets, carried.into_iter().collect());
+        assert!(!signal.nets.contains(&topology.net(&endpoint("root/Service_IO/SW2", "1")).unwrap_or(usize::MAX)));
+
+        let file: LinksFile = serde_json::from_value(json!({
+            "schema": links_file::SCHEMA,
+            "links": [{"id": "l1", "subject": {"occurrence": "root/Service_IO/SW2"}, "role": "implements",
+                       "target": {"path": "firmware/buttons.c", "symbol": "read_buttons"}, "evidence": "ev"}],
+            "evidence": {"ev": {"origin": "declaration", "review": "accepted", "source": "engineer", "locator": "Studio"}}
+        }))?;
+        let linked = linked_files(&file, &a);
+        let symbol = found_marks(&topology, "READ_BUTT", &linked).ok_or_else(|| anyhow::anyhow!("the symbol lit nothing"))?;
+        assert!(symbol.modules.contains("root/Service_IO/SW2") && symbol.modules.contains("root/Service_IO"));
+        assert!(!symbol.modules.contains("root/Service_IO/J6"));
+
+        assert!(found_marks(&topology, "no such thing", &linked).is_none());
+        assert!(found_marks(&topology, "   ", &linked).is_none());
+        Ok(())
+    }
 
     #[test]
     fn a_group_child_has_a_footer_row_and_locations_follow_the_view() -> Result<()> {

@@ -18,7 +18,7 @@ use gpui_component::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Weak},
@@ -135,13 +135,7 @@ pub(crate) fn groups(file: &LinksFile) -> Vec<Group> {
                 text,
                 locator: locator_of(record),
                 on: link.subject.occurrence.iter().cloned().collect(),
-                definition: link
-                    .subject
-                    .definition
-                    .as_ref()
-                    .and_then(|definition| definition.get("id").or(Some(definition)))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                definition: definition_of(&link.subject).map(str::to_owned),
             },
         );
     }
@@ -178,6 +172,80 @@ fn copies_of(assembly: &super::model::Assembly, definition: &str) -> Vec<String>
         .filter(|instance| instance.definition == definition)
         .map(|instance| instance.id.clone())
         .collect()
+}
+
+/// A file, or a symbol in one, that the links file links to modules, as
+/// Find matches it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LinkedFile {
+    /// The path, the file name and the symbol, lowercased.
+    terms: Vec<String>,
+    /// The file name, and the symbol when the link names one.
+    pub(crate) label: String,
+    /// The occurrences it is linked to, every copy of a linked definition
+    /// included, in the order of the file.
+    pub(crate) occurrences: Vec<String>,
+}
+
+impl LinkedFile {
+    /// How well a lowercased query matches, by the rule of Find's results.
+    pub(crate) fn rank(&self, query: &str) -> Option<u8> {
+        super::topology::rank_terms(&self.terms, query)
+    }
+}
+
+/// Every linked file and symbol of the links file with the occurrences of
+/// `assembly` it is linked to. Links to the same file and symbol are one
+/// entry; a dismissed link, or one to nothing `assembly` has, is left out.
+pub(crate) fn linked_files(file: &LinksFile, assembly: &super::model::Assembly) -> Vec<LinkedFile> {
+    let known: HashSet<&str> = assembly.instances.iter().map(|instance| instance.id.as_str()).collect();
+    let mut linked: Vec<LinkedFile> = Vec::new();
+    let mut places: HashMap<(&str, Option<&str>), usize> = HashMap::new();
+    // A link the engineer dismissed is never offered as context, so Find
+    // leaves it out too.
+    for link in file.known_links().filter(|link| file.review(link) != Some("disputed")) {
+        let occurrences: Vec<String> = match (&link.subject.occurrence, definition_of(&link.subject)) {
+            (Some(occurrence), _) => known
+                .contains(occurrence.as_str())
+                .then(|| occurrence.clone())
+                .into_iter()
+                .collect(),
+            (None, Some(definition)) => copies_of(assembly, definition),
+            (None, None) => Vec::new(),
+        };
+        if occurrences.is_empty() {
+            continue;
+        }
+        let path = link.target.path.as_str();
+        let symbol = link.target.symbol.as_deref().filter(|symbol| !symbol.is_empty());
+        if let Some(entry) = places.get(&(path, symbol)).and_then(|place| linked.get_mut(*place)) {
+            for occurrence in occurrences {
+                if !entry.occurrences.contains(&occurrence) {
+                    entry.occurrences.push(occurrence);
+                }
+            }
+            continue;
+        }
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let mut terms = vec![path.to_lowercase(), name.to_lowercase()];
+        terms.extend(symbol.map(str::to_lowercase));
+        terms.retain(|term| !term.is_empty());
+        let label = match symbol {
+            Some(symbol) => format!("{name} · {symbol}"),
+            None => name.to_owned(),
+        };
+        places.insert((path, symbol), linked.len());
+        linked.push(LinkedFile { terms, label, occurrences });
+    }
+    linked
+}
+
+fn definition_of(subject: &links_file::Subject) -> Option<&str> {
+    subject
+        .definition
+        .as_ref()
+        .and_then(|definition| definition.get("id").or(Some(definition)))
+        .and_then(Value::as_str)
 }
 
 /// Every module with a proposal on it, and every layer above one (`parent`
@@ -327,6 +395,8 @@ struct Shown {
     /// from the list carries it.
     links: Option<String>,
     groups: Rc<[Group]>,
+    /// What Find matches among the linked files, read with the list.
+    linked: Rc<[LinkedFile]>,
 }
 
 pub(in crate::system_graph) struct SelectedFlow {
@@ -394,13 +464,15 @@ impl SystemGraphView {
         }
         self.proposals.stale = false;
         let path = links_file::links_path(&key.design_path);
+        let assembly = self.assembly.clone();
         let task = cx.spawn({
             let key = key.clone();
             async move |this, cx| {
-                let (groups, links) = cx
+                let (groups, linked, links) = cx
                     .background_spawn(async move {
                         let loaded = links_file::load(&path);
-                        (groups(&loaded.file), loaded.hash)
+                        let linked = assembly.map_or_else(Vec::new, |assembly| linked_files(&loaded.file, &assembly));
+                        (groups(&loaded.file), linked, loaded.hash)
                     })
                     .await;
                 this.update(cx, |this, cx| {
@@ -409,13 +481,18 @@ impl SystemGraphView {
                     }
                     this.proposals.pending = None;
                     this.proposals.marks = None;
-                    this.proposals.shown = Some(Shown { key, links, groups: groups.into() });
+                    this.proposals.shown = Some(Shown { key, links, groups: groups.into(), linked: linked.into() });
                     cx.notify();
                 })
                 .log_err();
             }
         });
         self.proposals.pending = Some((key, task));
+    }
+
+    /// The linked files Find matches, as last read from the links file.
+    pub(super) fn linked_files(&self) -> Option<Rc<[LinkedFile]>> {
+        self.proposals.shown.as_ref().map(|shown| shown.linked.clone())
     }
 
     /// The modules and layers with a proposal on them or inside them, worked
@@ -1013,6 +1090,55 @@ mod tests {
         assert!(proposal.on.is_empty());
         let assembly = declared::tests::tankguard()?;
         assert_eq!(super::copies_of(&assembly, "panel"), ["root/panel"]);
+        Ok(())
+    }
+
+    #[test]
+    fn find_reaches_a_linked_file_by_path_name_or_symbol_and_every_copy_of_a_linked_definition() -> Result<()> {
+        let mut assembly = declared::tests::tankguard()?;
+        let mut copy = assembly
+            .instances
+            .iter()
+            .find(|instance| instance.id == "root/panel")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no panel"))?;
+        copy.id = "root/spare_panel".into();
+        assembly.instances.push(copy);
+        let mut file = mixed()?;
+        let more: LinksFile = serde_json::from_value(json!({
+            "schema": links_file::SCHEMA,
+            "links": [
+                {"id": "def-1", "subject": {"definition": {"id": "panel"}}, "role": "documents",
+                 "target": {"path": "docs/Panel Guide.pdf"}, "evidence": "ev-index"},
+                {"id": "gone", "subject": {"occurrence": "root/nowhere"}, "role": "implements",
+                 "target": {"path": "firmware/lost.c"}, "evidence": "ev-index"}
+            ]
+        }))?;
+        file.links.extend(more.links);
+        let linked = super::linked_files(&file, &assembly);
+        let find = |query: &str| -> Vec<(String, Vec<String>)> {
+            linked
+                .iter()
+                .filter(|entry| entry.rank(&query.to_lowercase()).is_some())
+                .map(|entry| (entry.label.clone(), entry.occurrences.clone()))
+                .collect()
+        };
+        let mcu = vec!["root/controller/mcu".to_owned()];
+        let sounder = vec![("sounder.c · sounder_update".to_owned(), mcu.clone())];
+        assert_eq!(find("firmware/sounder.c"), sounder);
+        assert_eq!(find("Sounder_Upd"), sounder);
+        assert_eq!(find("main.c"), [("main.c".to_owned(), mcu.clone())]);
+        let bare = linked
+            .iter()
+            .find(|entry| entry.label == "main.c")
+            .ok_or_else(|| anyhow::anyhow!("main.c is not linked"))?;
+        assert_eq!(bare.rank("main.c"), Some(0), "a bare file name is an exact match");
+        assert_eq!(
+            find("panel guide"),
+            [("Panel Guide.pdf".to_owned(), vec!["root/panel".to_owned(), "root/spare_panel".to_owned()])]
+        );
+        assert!(find("lost").is_empty(), "a link to no module of the drawing is left out");
+        assert!(find("unrelated").is_empty());
         Ok(())
     }
 

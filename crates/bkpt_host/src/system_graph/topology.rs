@@ -68,6 +68,36 @@ pub(super) struct SearchHit {
     pub(super) additional_instances: Vec<String>,
     pub(super) label: String,
     pub(super) target: SearchTarget,
+    /// 0 for an exact term, 1 for a prefix, 2 for a substring.
+    pub(super) rank: u8,
+}
+
+/// Everything a Find query matches, not only the first page of `search`:
+/// the occurrences that match themselves or hold a matching part or
+/// contact, and every matching contact.
+#[derive(Default)]
+pub(super) struct Matches {
+    pub(super) occurrences: HashSet<String>,
+    pub(super) contacts: Vec<Endpoint>,
+}
+
+/// How well lowercased `terms` match a lowercased query, by the rule Find
+/// ranks its results with.
+pub(super) fn rank_terms(terms: &[String], query: &str) -> Option<u8> {
+    terms
+        .iter()
+        .filter_map(|term| {
+            if term == query {
+                Some(0)
+            } else if term.starts_with(query) {
+                Some(1)
+            } else if term.contains(query) {
+                Some(2)
+            } else {
+                None
+            }
+        })
+        .min()
 }
 
 struct SearchEntry {
@@ -90,20 +120,7 @@ impl SearchEntry {
     }
 
     fn rank(&self, query: &str) -> Option<u8> {
-        self.terms
-            .iter()
-            .filter_map(|term| {
-                if term == query {
-                    Some(0)
-                } else if term.starts_with(query) {
-                    Some(1)
-                } else if term.contains(query) {
-                    Some(2)
-                } else {
-                    None
-                }
-            })
-            .min()
+        rank_terms(&self.terms, query)
     }
 }
 
@@ -984,6 +1001,7 @@ impl Topology {
                     additional_instances: Vec::new(),
                     label: entry.label.clone(),
                     target: SearchTarget::Layer,
+                    rank,
                 });
                 if result.len() == limit {
                     return result;
@@ -1006,6 +1024,7 @@ impl Topology {
                         additional_instances: occurrences.cloned().collect(),
                         label: entry.label.clone(),
                         target: entry.target.clone(),
+                        rank,
                     });
                     if result.len() == limit {
                         return result;
@@ -1014,6 +1033,38 @@ impl Topology {
             }
         }
         result
+    }
+
+    /// Every occurrence and contact `query` matches at any rank, by the
+    /// terms `search` ranks, so a highlight never disagrees with the list.
+    pub(super) fn matches(&self, query: &str) -> Matches {
+        let query = query.trim().to_lowercase();
+        let mut found = Matches::default();
+        if query.is_empty() {
+            return found;
+        }
+        for (_, id, entry) in &self.occurrences {
+            if entry.rank(&query).is_some() {
+                found.occurrences.insert(id.clone());
+            }
+        }
+        for definition in &self.definitions {
+            for entry in &definition.entries {
+                if entry.rank(&query).is_none() {
+                    continue;
+                }
+                for instance in &definition.instances {
+                    found.occurrences.insert(instance.clone());
+                    if let SearchTarget::Contact(contact) = &entry.target {
+                        found.contacts.push(Endpoint {
+                            instance: instance.clone(),
+                            contact: contact.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        found
     }
 }
 
@@ -1277,6 +1328,52 @@ mod tests {
 
     fn edited(view: &ViewFile, a: &Assembly, op: Op) -> Result<ViewFile> {
         view_file::apply(view, a, &["root".into()], op).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    #[test]
+    fn find_matches_every_occurrence_and_contact_the_result_list_names() -> Result<()> {
+        let mut a = assembly()?;
+        let top = a
+            .scenes
+            .iter_mut()
+            .find(|scene| scene.id == "assembly")
+            .ok_or_else(|| anyhow::anyhow!("no top scene"))?;
+        let mut header = top.parts.first().cloned().ok_or_else(|| anyhow::anyhow!("no part"))?;
+        header.id = "J7".into();
+        header.label = "Debug header".into();
+        top.parts.push(header);
+        let alias = Op::Alias { occurrence: "left".into(), name: "Fuel pump".into() };
+        let t = Topology::viewed(&a, &edited(&ViewFile::default(), &a, alias)?, false);
+        let sorted = |found: &Matches| {
+            let mut ids: Vec<String> = found.occurrences.iter().cloned().collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(sorted(&t.matches("input board")), ["left", "nested", "right", "spare"]);
+        let aliased = t.matches("FUEL");
+        assert_eq!(sorted(&aliased), ["left"]);
+        assert!(aliased.contacts.is_empty());
+        let signal = t.matches(" sense ");
+        assert_eq!(sorted(&signal), ["left", "nested", "right", "root", "spare"]);
+        assert_eq!(signal.contacts.len(), 2 + 4 * 2);
+        assert!(signal.contacts.contains(&ep("nested", "Q")));
+        assert!(signal.contacts.contains(&ep("root", "A")));
+        let part = t.matches("debug head");
+        assert_eq!(sorted(&part), ["root"]);
+        assert!(part.contacts.is_empty());
+        for empty in ["", "   "] {
+            let nothing = t.matches(empty);
+            assert!(nothing.occurrences.is_empty() && nothing.contacts.is_empty());
+        }
+        for query in ["input", "fuel", "sense", "l", "p", "right", "top", "j7", "missing"] {
+            let listed: HashSet<String> = t
+                .search(query, usize::MAX)
+                .iter()
+                .flat_map(|hit| std::iter::once(&hit.instance).chain(&hit.additional_instances).cloned())
+                .collect();
+            assert_eq!(listed, t.matches(query).occurrences, "{query}");
+        }
+        Ok(())
     }
 
     fn every_endpoint(a: &Assembly) -> Vec<Endpoint> {

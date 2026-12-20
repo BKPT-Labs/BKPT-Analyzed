@@ -2,6 +2,7 @@
 use super::super::{
     context_panel,
     drawing,
+    explorer::{self, Found},
     icon::{self, Icon},
     model::{Assembly, Display, Endpoint},
     topology::Topology,
@@ -17,7 +18,7 @@ use gpui_component::{
     scroll::{Scrollbar, ScrollbarShow},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
     sync::{Arc, Weak},
     time::Instant,
@@ -106,8 +107,7 @@ pub(super) struct State {
     zoom: Option<f32>,
     shown_zoom: f32,
     pan: ScrollHandle,
-    // Dragged sizes of the level list and of the wire list beside the picture.
-    stack: Option<Pixels>,
+    // The dragged size of the wire list beside the picture.
     side: Option<Pixels>,
     viewport: Size<Pixels>,
     // The child plane in the layer stack under the pointer.
@@ -115,6 +115,9 @@ pub(super) struct State {
     mode: Option<Mode>,
     overview: Option<Rc<blocks::Overview>>,
     review_bundles: Option<(std::rc::Weak<blocks::Overview>, Weak<super::super::changes::Report>, Rc<std::collections::HashMap<blocks::Pick,bool>>)>,
+    // What Find lit in the drawing last drawn, worked out once per drawing
+    // and query.
+    found_bundles: Option<(std::rc::Weak<blocks::Overview>, Rc<Found>, Rc<HashSet<blocks::Pick>>)>,
     picks: Vec<blocks::Pick>,
     // The pick came from a search, trace or tree selection and goes when it does.
     pick_follows_focus: bool,
@@ -123,10 +126,15 @@ pub(super) struct State {
     shown_focus: Option<NodeId>,
     focus_wire: Option<usize>,
     proposed_flow: Option<flow_details::Target>,
-    level_scroll: UniformListScrollHandle,
     detail: Option<(Vec<blocks::Pick>, Rc<blocks::Detail>)>,
     detail_scroll: UniformListScrollHandle,
-    levels: Rc<[Level]>,
+    // The layers whose inner layers the layer list shows under them. It is
+    // kept from layer to layer: opening a layer folds nothing, so no row
+    // above the one clicked moves.
+    expanded: HashSet<String>,
+    // The rows of the layer list, made again when the open layer, the
+    // topology or what is expanded changes.
+    rows: Option<Rc<[LayerRow]>>,
     // Places a route must reach, in the order they were added. They are kept
     // while moving between layers and pruned when the assembly changes.
     stops: Vec<route::Stop>,
@@ -221,6 +229,10 @@ impl State {
     pub(super) fn layout_report(&self) -> Option<serde_json::Value> {
         self.overview.as_ref().map(|overview| {
             let mut report = overview.layout_report();
+            report["found"] = match &self.found_bundles {
+                Some((drawn, found, lit)) if drawn.as_ptr() == Rc::as_ptr(overview) => overview.found_report(found, lit),
+                _ => serde_json::Value::Null,
+            };
             report["drill"] = self
                 .drill
                 .as_ref()
@@ -255,7 +267,6 @@ enum Mode {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in super::super) enum Edge {
-    Stack,
     StackWidth,
     Side,
 }
@@ -274,7 +285,6 @@ impl Split {
     pub(in super::super) fn size_at(&self, position: Point<Pixels>) -> Option<Pixels> {
         let (from, size) = self.grab.get()?;
         Some(match self.edge {
-            Edge::Stack => size + (position.y - from.y),
             Edge::StackWidth => size + (position.x - from.x),
             Edge::Side => size - (position.x - from.x),
         })
@@ -319,21 +329,10 @@ fn drag_split(
     };
     let state = &mut view.layer_canvas.matrix;
     match split.edge {
-        Edge::Stack => state.stack = Some(size),
         Edge::StackWidth => state.stack_width = Some(layer_stack_width(Some(size), state.explorer_size.width)),
         Edge::Side => state.side = Some(size),
     }
     cx.notify();
-}
-
-/// One layer on the path from the root to the open layer.
-struct Level {
-    id: String,
-    title: SharedString,
-    inside: usize,
-    /// Parts and points of the layer, as the detail pane counts them.
-    points: usize,
-    group: bool,
 }
 
 /// The picture selection to carry into this render. Another layer starts
@@ -369,17 +368,70 @@ fn kept_picks<T>(keep: bool, same_layer: bool, revised: bool, picks: Vec<T>) -> 
     (same_layer && (!revised || keep)).then_some(picks)
 }
 
-fn levels(route: &[String], topology: &Topology, assembly: &Assembly) -> Rc<[Level]> {
-    route
-        .iter()
-        .map(|id| Level {
-            id: id.clone(),
-            title: topology.layer_label(id).to_owned().into(),
-            inside: topology.children(id).len(),
-            points: assembly.scene(id).map_or(0, |scene| scene.parts.len() + scene.contacts.len()),
-            group: topology.group(id).is_some(),
-        })
-        .collect()
+/// One row of the layer list.
+#[derive(Clone, Debug, PartialEq)]
+struct LayerRow {
+    id: String,
+    title: SharedString,
+    inside: usize,
+    /// Parts and points of the layer, as the detail pane counts them.
+    points: usize,
+    group: bool,
+    hidden: bool,
+    /// The recorded name of an occurrence the engineer renamed.
+    recorded: Option<String>,
+    /// Its place among the open layer's modules, which the picture's
+    /// selection is counted in. Only a module of the open layer has one.
+    slot: Option<usize>,
+}
+
+/// The layer list, top layer first: every layer, and right under it its
+/// inner layers when it is expanded. The top layer always is. A row keeps
+/// its place when a layer at or below it is expanded or folded, so opening
+/// the layer under the pointer moves nothing above the pointer. `route` is
+/// the way from the top layer to the open one; a hidden layer on it is
+/// listed all the same.
+fn layer_rows(
+    topology: &Topology,
+    assembly: &Assembly,
+    expanded: &HashSet<String>,
+    route: &[String],
+    open_modules: &[Child],
+) -> Rc<[LayerRow]> {
+    let open = route.last().map(String::as_str);
+    let mut rows = Vec::new();
+    let mut pending = vec![(assembly.root.clone(), true)];
+    while let Some((id, top)) = pending.pop() {
+        let children = topology.children(&id);
+        if top || expanded.contains(&id) {
+            pending.extend(
+                topology
+                    .branches(&id)
+                    .iter()
+                    .rev()
+                    .filter(|child| children.contains(child) || route.contains(child))
+                    .map(|child| (child.clone(), false)),
+            );
+        }
+        let group = topology.group(&id).is_some();
+        rows.push(LayerRow {
+            title: topology.layer_label(&id).to_owned().into(),
+            inside: children.len(),
+            points: if group {
+                0
+            } else {
+                assembly.scene(&id).map_or(0, |scene| scene.parts.len() + scene.contacts.len())
+            },
+            group,
+            hidden: topology.is_hidden(&id),
+            recorded: recorded_note(topology, &id),
+            slot: (open.is_some() && topology.parent(&id) == open)
+                .then(|| open_modules.iter().position(|module| module.id == id))
+                .flatten(),
+            id,
+        });
+    }
+    rows.into()
 }
 
 #[derive(Clone)]
@@ -1348,6 +1400,7 @@ pub(super) fn render(
     let now = Instant::now();
     let topology = view.topology(assembly);
     let pending = view.pending_marks();
+    let found = explorer::found(view, &topology, cx);
     let hidden_inside = topology.hidden_children(instance).len();
     let hidden_total = topology.hidden_count();
     let show_hidden = view.show_hidden;
@@ -1390,7 +1443,8 @@ pub(super) fn render(
                 stack_width: state.stack_width,
                 own_zoom: state.own_zoom,
                 zoom: state.zoom,
-                stack: state.stack,
+                stack_scroll: state.stack_scroll.clone(),
+                expanded: std::mem::take(&mut state.expanded),
                 side: state.side,
                 viewport: state.viewport,
                 mode: state.mode,
@@ -1430,11 +1484,13 @@ pub(super) fn render(
                 .collect();
         }
         state.overview = None;
-        state.levels = levels(&view.route, &topology, assembly);
-        state.level_scroll.scroll_to_item(
-            state.levels.len().saturating_sub(1),
-            ScrollStrategy::Nearest,
-        );
+        // The open layer shows where it is in the list, with its inner
+        // layers under it, however it was opened.
+        if state.instance != instance {
+            state.expanded.extend(view.route.iter().cloned());
+        }
+        state.expanded.retain(|id| topology.path(id).is_some());
+        state.rows = None;
         state.pick_follows_focus = false;
         state.keep_pick = false;
         state.shown_focus = None;
@@ -1466,12 +1522,7 @@ pub(super) fn render(
     let stack_scroll = state.stack_scroll.clone();
     // A leaf is drawn from its place in the layer above, so the root alone
     // has no picture when nothing is inside it.
-    let above = state
-        .levels
-        .iter()
-        .rev()
-        .nth(1)
-        .map(|level| level.id.clone());
+    let above = view.route.iter().rev().nth(1).cloned();
     let leaf = plain.children.is_empty();
     let available = !leaf || above.is_some();
     let standard = Mode::Diagram;
@@ -1516,7 +1567,6 @@ pub(super) fn render(
     });
     let stop_count = state.stops.len();
     let mapping = route.is_none() && available && mode == Mode::Map;
-    let map_zoom = state.map.zoom();
     let map_fitted = state.map.fitted();
     let detail_hidden = state.detail_hidden;
     let labels_hidden = state.connection_labels_hidden;
@@ -1617,20 +1667,6 @@ pub(super) fn render(
         side = side.min(room).max(sp(120.));
     }
     state.side_shown = side;
-    let level_count = state.levels.len().max(1) as f32;
-    // The level list may take everything but one row of the layers under it,
-    // which then scroll. Until the explorer has been measured it keeps to its
-    // own rows.
-    let stack_room = if explorer_size.height > px(0.) {
-        explorer_size.height - sp(DECK_ROW * 2. + 96.)
-    } else {
-        sp(DECK_ROW * (level_count + 1.))
-    };
-    let stack_height = state
-        .stack
-        .unwrap_or(sp(DECK_ROW * (level_count.min(5.) + 1.)))
-        .min(stack_room)
-        .max(sp(DECK_ROW * 2.));
     let pan = state.pan.clone();
     let route_pan = state.route_pan.clone();
     let pan_drag = state.pan_drag.clone();
@@ -1638,17 +1674,30 @@ pub(super) fn render(
     // Scrolled to once the context rows above the wiring are known.
     let reveal_row = reveal.and_then(|wire| detail.as_ref()?.row_of(wire));
     let detail_scroll = state.detail_scroll.clone();
-    let levels = state.levels.clone();
-    let level_scroll = state.level_scroll.clone();
+    let rows = match &state.rows {
+        Some(rows) => rows.clone(),
+        None => {
+            let rows = layer_rows(&topology, assembly, &state.expanded, &view.route, &plain.children);
+            state.rows = Some(rows.clone());
+            // A row in view stays where it is; one out of view is brought in.
+            if let Some(open) = rows.iter().position(|row| row.id == instance) {
+                stack_scroll.scroll_to_item(open, ScrollStrategy::Nearest);
+            }
+            rows
+        }
+    };
     let radius = view.view_radius;
+    // The controls keep their places from layer to layer. The name and
+    // counts of the open layer are drawn with its picture, below them.
     let mut header = div()
         .w_full()
         .min_w_0()
         .flex()
         .items_center()
-        .justify_between()
+        .justify_end()
         .flex_wrap()
         .gap(sp(8.));
+    let mut header_shown = false;
     let mut stats = format!("{} nodes · {} layers · level {}", card.nodes, card.children.len(), view.route.len());
     if card.copies > 1 {
         stats.push_str(&format!(" · instance {} of {}", card.position, card.copies));
@@ -1668,32 +1717,6 @@ pub(super) fn render(
     if let Some(summary) = counts.and_then(blocks::badge_summary) {
         stats.push_str(&format!(" · {summary}"));
     }
-    header = header.child(
-        div()
-            .min_w_0()
-            .flex()
-            .items_baseline()
-            .gap(sp(14.))
-            .child(
-                div()
-                    .id("system-layer-title")
-                    .debug_selector(|| "system-layer-title".into())
-                    .min_w_0()
-                    .truncate()
-                    .text_size(sp(20.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .tooltip(ui::Tooltip::text(card.title.clone()))
-                    .child(card.title.clone()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .font_family(MONO_FONT)
-                    .text_color(p.text_dim)
-                    .text_size(sp(12.))
-                    .child(stats),
-            ),
-    );
     if available || routing || stop_count > 0 {
         let mut views = div().flex().flex_wrap().items_center().gap(sp(8.));
         let mut segments = Vec::new();
@@ -1771,28 +1794,25 @@ pub(super) fn render(
         } else {
             super::super::look::quiet(fit_button, radius, cx)
         });
+        // The label never changes, so the controls beside it keep their places.
         views = views.child(
             Button::new("system-layer-zoom")
                 .small()
                 .ghost()
                 .font_family(MONO_FONT)
-                .label(format!("{:.0}%", (if mapping { map_zoom } else { zoom }) * 100.))
-                .disabled(!pictured)
+                .label("100%")
+                .disabled(!pictured || mapping)
                 .tooltip(if mapping {
-                    "The wheel zooms the map, dragging moves it. Click to fit it again."
+                    "The wheel zooms the map, dragging moves it. Fit centres it again."
                 } else if cfg!(target_os = "macos") {
-                    "Cmd and the wheel zoom the picture. Click for full size."
+                    "Draw the picture at full size. Cmd and the wheel zoom it."
                 } else {
-                    "Ctrl and the wheel zoom the picture. Click for full size."
+                    "Draw the picture at full size. Ctrl and the wheel zoom it."
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let state = &mut this.layer_canvas.matrix;
-                    if mapping {
-                        state.map.fit();
-                    } else {
-                        state.own_zoom = true;
-                        state.zoom = None;
-                    }
+                    state.own_zoom = true;
+                    state.zoom = None;
                     cx.notify();
                 })),
         );
@@ -1830,9 +1850,11 @@ pub(super) fn render(
             super::super::look::quiet(details, radius, cx)
         });
         header = header.child(views);
+        header_shown = true;
     }
     if hidden_total > 0 {
         header = header.child(hidden_menu(hidden_total, cx));
+        header_shown = true;
     }
     // An overlay the engine could not fully apply is never drawn silently.
     if let Some((note, detail)) = assembly.overlay.as_ref().and_then(super::super::declared::overlay_note) {
@@ -1848,6 +1870,7 @@ pub(super) fn render(
                 .child(note)
                 .when(!detail.is_empty(), |el| el.tooltip(ui::Tooltip::text(detail))),
         );
+        header_shown = true;
     }
     // The detail pane's context is for the one picked module, or the open
     // layer when nothing is picked. Several picks show none.
@@ -1943,11 +1966,84 @@ pub(super) fn render(
     let flow_panel = flow_shown.and_then(|(_, status)| {
         flow_action.map(|action| flow_details::panel(action, status, p, &detail_scroll, cx))
     });
+    let metadata = if card.group {
+        format!(
+            "View file  {}   ·   Your group",
+            view.document
+                .source_path()
+                .map(|path| view_file::file_name(&view_file::view_path(path)))
+                .unwrap_or_default()
+        )
+    } else {
+        match view.document.source_path().and_then(|p| p.file_name()) {
+            Some(file) => format!(
+                "Design file  {}   ·   Definition  {}",
+                file.to_string_lossy(),
+                card.definition
+            ),
+            None => format!("Definition  {}", card.definition),
+        }
+    };
+    let metadata = if card.hidden {
+        format!("{metadata}   ·   Hidden in this view")
+    } else {
+        metadata
+    };
+    // The open layer's name and counts are part of its picture and sit
+    // inside its area, under the line that separates it from the controls.
+    let caption = div()
+        .id("system-layer-heading")
+        .debug_selector(|| "system-layer-heading".into())
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_baseline()
+        .gap(sp(12.))
+        .px(sp(10.))
+        .py(sp(5.))
+        .tooltip(ui::Tooltip::text(metadata))
+        .child(
+            div()
+                .id("system-layer-title")
+                .debug_selector(|| "system-layer-title".into())
+                .min_w_0()
+                .truncate()
+                .text_size(sp(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .tooltip(ui::Tooltip::text(card.title.clone()))
+                .child(card.title.clone()),
+        )
+        .child(
+            div()
+                .id("system-layer-stats")
+                .debug_selector(|| "system-layer-stats".into())
+                .flex_none()
+                .font_family(MONO_FONT)
+                .text_color(p.text_dim)
+                .text_size(sp(12.))
+                .child(stats),
+        )
+        .when_some(card.recorded.clone(), |row, recorded| {
+            row.child(
+                div()
+                    .id("system-layer-recorded")
+                    .debug_selector(|| "system-layer-recorded".into())
+                    .min_w_0()
+                    .truncate()
+                    .text_size(sp(11.))
+                    .font_family(MONO_FONT)
+                    .text_color(p.text_dim)
+                    .child(recorded),
+            )
+        })
+        .into_any_element();
     let field = if let (Some(route), Some(detail)) = (&route, &route_detail) {
         route::render(
             route,
             detail,
             route::Shown {
+                caption,
                 labels_hidden,
                 changed: view.changes.marks.clone(),
                 drag: pan_drag.clone(),
@@ -1982,6 +2078,19 @@ pub(super) fn render(
                 marks
             }
         };
+        let found = found.map(|found| match &view.layer_canvas.matrix.found_bundles {
+            Some((drawn, marks, lit)) if drawn.as_ptr() == Rc::as_ptr(overview) && Rc::ptr_eq(marks, &found) => {
+                (found, lit.clone())
+            }
+            _ => {
+                let lit = Rc::new(overview.found_bundles(&plain, &topology, &found.nets));
+                view.layer_canvas.matrix.found_bundles = Some((Rc::downgrade(overview), found.clone(), lit.clone()));
+                (found, lit)
+            }
+        });
+        if found.is_none() {
+            view.layer_canvas.matrix.found_bundles = None;
+        }
 
         let hand = hand_edit(assembly, &plain, overview, &picks);
         let hand_blocker = view.links_blocker(cx);
@@ -1991,6 +2100,7 @@ pub(super) fn render(
             overview,
             detail,
             blocks::Shown {
+                caption,
                 labels_hidden,
                 drag: pan_drag.clone(),
                 icon: detail_icon.clone(),
@@ -2013,6 +2123,7 @@ pub(super) fn render(
                 connect,
                 pending: pending.clone(),
                 changed: view.changes.marks.clone(),
+                found,
                 changes: view.changes.report.clone(),
                 affected,
                 change_controls,
@@ -2031,7 +2142,7 @@ pub(super) fn render(
         )
     } else if mapping {
         let why_empty = "Open a module or a layer to see its map.";
-        map::render(view, context, why_empty, compact || narrow, side, detail_hidden, pending.clone(), cx)
+        map::render(view, context, caption, why_empty, compact || narrow, side, detail_hidden, pending.clone(), cx)
     } else {
         // A layer with nothing inside and no layer above it to draw it from.
         div()
@@ -2040,41 +2151,19 @@ pub(super) fn render(
             .w_full()
             .min_h(sp(120.))
             .flex_1()
-            .p(sp(12.))
+            .flex()
+            .flex_col()
             .rounded(sp(2.))
             .border_1()
             .border_color(p.border)
             .bg(p.well)
             .text_size(sp(12.))
-            .text_color(p.text_dim)
+            .child(caption)
             .map(|field| match flow_panel {
-                Some((heading, evidence)) => field.flex().flex_col().min_h_0().child(heading).child(evidence),
-                None => field.child("Nothing is inside this layer yet."),
+                Some((heading, evidence)) => field.child(div().p(sp(12.)).min_h_0().flex().flex_col().text_color(p.text_dim).child(heading).child(evidence)),
+                None => field.child(div().p(sp(12.)).text_color(p.text_dim).child("Nothing is inside this layer yet.")),
             })
             .into_any_element()
-    };
-    let metadata = if card.group {
-        format!(
-            "View file  {}   ·   Your group",
-            view.document
-                .source_path()
-                .map(|path| view_file::file_name(&view_file::view_path(path)))
-                .unwrap_or_default()
-        )
-    } else {
-        match view.document.source_path().and_then(|p| p.file_name()) {
-            Some(file) => format!(
-                "Design file  {}   ·   Definition  {}",
-                file.to_string_lossy(),
-                card.definition
-            ),
-            None => format!("Definition  {}", card.definition),
-        }
-    };
-    let metadata = if card.hidden {
-        format!("{metadata}   ·   Hidden in this view")
-    } else {
-        metadata
     };
     let mut main = div()
         .id("system-layer-details")
@@ -2087,18 +2176,7 @@ pub(super) fn render(
         .flex()
         .flex_col()
         .gap(sp(8.))
-        .child(div().id("system-layer-heading").tooltip(ui::Tooltip::text(metadata)).child(header))
-        .when_some(card.recorded.clone(), |main, recorded| {
-            main.child(
-                div()
-                    .id("system-layer-recorded")
-                    .debug_selector(|| "system-layer-recorded".into())
-                    .text_size(sp(11.))
-                    .font_family(MONO_FONT)
-                    .text_color(p.text_dim)
-                    .child(recorded),
-            )
-        })
+        .when(header_shown, |main| main.child(header))
         .child(field);
     // One quiet line says how to read the picture; the rest is in tooltips.
     let legend = |id: &'static str| {
@@ -2158,119 +2236,12 @@ pub(super) fn render(
         .id("system-layer-stack")
         .debug_selector(|| "system-layer-stack".into())
         .flex_none()
-        .when(compact, |stack| {
-            stack
-                .w_full()
-                .h(sp(if card.children.is_empty() { 44. } else { 118. }))
-        })
-        .when(!compact, |stack| {
-            stack.w(stack_width)
-        })
+        .when(compact, |stack| stack.w_full().h(sp(118.)))
+        .when(!compact, |stack| stack.w(stack_width))
         .min_h_0()
         .flex()
         .flex_col()
         .gap(sp(4.));
-    if !compact {
-        stack = stack.child(super::super::look::section_label("Layer stack", p).px(sp(4.)).pb(sp(6.)));
-        let listed = levels.clone();
-        // One empty row after the last plane leaves room for the part of it
-        // drawn below its row.
-        let list = uniform_list(
-            "system-levels",
-            levels.len() + 1,
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                let p = current_palette(cx);
-                range
-                    .map(|depth| {
-                        let Some(level) = listed.get(depth) else {
-                            return div().id(("system-level-end", depth)).h(sp(DECK_ROW)).into_any_element();
-                        };
-                        let open = depth + 1 == listed.len();
-                        let target = level.id.clone();
-                        let selector = format!("system-level-{}", escaped(&level.id));
-                        let pending = pending_inside(this, &level.id);
-                        let mut line = if level.group {
-                            format!("your group · {}", level.inside)
-                        } else {
-                            inside_or_points(level.inside, level.points)
-                        };
-                        let changed = this.changes.marks.contains(&level.id);
-                        if changed { line.push_str(" · changed"); }
-                        if open {
-                            line.push_str(" · open");
-                        }
-                        let row = div()
-                            .id(("system-level", depth))
-                            .debug_selector(move || selector.clone())
-                            .relative()
-                            .h(sp(DECK_ROW))
-                            .w_full()
-                            .when(!open, |row| {
-                                row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                    this.navigate(&target);
-                                    cx.notify();
-                                }))
-                            })
-                            .child(
-                                div().absolute().left_0().top_0().w(sp(PLANE_WIDTH)).h(sp(PLANE_DEPTH)).child(deck_plane(
-                                    level.inside,
-                                    pending,
-                                    if open { PlaneLook::Open } else { PlaneLook::Ancestor },
-                                    changed,
-                                    level.group,
-                                    this.glyph(&level.id),
-                                    p,
-                                )),
-                            )
-                            .child(deck_text(level.title.clone(), line, pending, open, !open, p));
-                        route::with_menu(
-                            ("system-level-menu", depth),
-                            row,
-                            level.title.clone(),
-                            route::Stop::Layer(level.id.clone()),
-                            Some(route::ViewTarget {
-                                node: level.id.clone(),
-                                level: true,
-                            }),
-                            cx,
-                        )
-                        .into_any_element()
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&level_scroll)
-        .size_full();
-        // Every level is listed. The nearest five show at once and the open
-        // layer is scrolled into view.
-        stack = stack.child(
-            div()
-                .id("system-level-list")
-                .debug_selector(|| "system-level-list".into())
-                .flex_none()
-                .w_full()
-                .h(stack_height)
-                .child(list),
-        );
-        stack = stack.child(
-            Split::on(
-                div()
-                    .id("system-stack-split")
-                    .debug_selector(|| "system-stack-split".into()),
-                Edge::Stack,
-                stack_height,
-            )
-            .flex_none()
-            .w_full()
-            .h(px(7.))
-            .flex()
-            .items_center()
-            .cursor_row_resize()
-            .hover(|el| el.bg(p.accent_soft))
-            .tooltip(ui::Tooltip::text("Drag to show more or fewer levels"))
-            .child(div().w_full().h(px(1.)).bg(p.border)),
-        );
-    }
     stack = stack.child(
         div()
             .flex()
@@ -2279,7 +2250,7 @@ pub(super) fn render(
             .gap(sp(6.))
             .px(sp(4.))
             .pb(sp(6.))
-            .child(super::super::look::section_label("Layers inside", p))
+            .child(super::super::look::section_label("Layers", p))
             .when(hidden_inside > 0, |row| {
                 row.child(
                     div()
@@ -2304,102 +2275,133 @@ pub(super) fn render(
                 )
             }),
     );
-    if card.children.is_empty() {
-        stack = stack.child(div().px(sp(4.)).text_color(p.text_dim).text_size(sp(12.)).child(
-            if hidden_inside > 0 {
-                "Everything inside is hidden"
-            } else {
-                "Leaf layer"
-            },
-        ));
-    } else {
-        let planes = card.clone();
+    {
+        let listed = rows.clone();
+        let open: Rc<str> = instance.into();
+        let ancestors: Rc<[String]> = view.route.iter().rev().skip(1).cloned().collect();
+        // One empty row after the last plane leaves room for the part of it
+        // drawn below its row.
         let list = uniform_list(
             "system-planes",
-            card.children.len() + 1,
+            rows.len() + 1,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 let p = current_palette(cx);
                 range
                     .map(|index| {
-                        let Some(child) = planes.children.get(index) else {
+                        let Some(row) = listed.get(index) else {
                             return div().id(("system-plane-end", index)).h(sp(DECK_ROW)).into_any_element();
                         };
-                        let id = child.id.clone();
+                        let id = row.id.clone();
+                        let is_open = *row.id == *open;
+                        let slot = row.slot;
                         let state = &this.layer_canvas.matrix;
-                        let picked = state.picks.contains(&blocks::Pick::Module(index));
-                        let hovered = state.hovered == Some(index);
+                        let picked = slot.is_some_and(|slot| state.picks.contains(&blocks::Pick::Module(slot)));
+                        let hovered = slot.is_some() && state.hovered == slot;
                         let selector = format!("system-plane-{}", escaped(&id));
-                        let mut line = if child.group {
-                            format!("your group · {}", child.children)
+                        let mut line = if row.group {
+                            format!("your group · {}", row.inside)
                         } else {
-                            inside_or_points(child.children, child.nodes)
+                            inside_or_points(row.inside, row.points)
                         };
-                        if child.hidden {
+                        if row.hidden {
                             line.push_str(" · hidden");
                         }
-                        let tip: SharedString = match &child.recorded {
-                            Some(recorded) => format!("{}\n{recorded}", child.title).into(),
-                            None => child.title.clone().into(),
+                        let changed = this.changes.marks.contains(&row.id);
+                        if changed {
+                            line.push_str(" · changed");
+                        }
+                        if this.explorer.is_found(&row.id) {
+                            line.push_str(" · found");
+                        }
+                        if is_open {
+                            line.push_str(" · open");
+                        }
+                        let tip: SharedString = match &row.recorded {
+                            Some(recorded) => format!("{}\n{recorded}", row.title).into(),
+                            None => row.title.clone(),
                         };
-                        let changed = this.changes.marks.contains(&child.id);
-                        if changed { line.push_str(" · changed"); }
-                        let pending = pending_inside(this, &child.id);
-                        let look = if picked {
+                        let pending = pending_inside(this, &row.id);
+                        // The open layer and its modules read at full
+                        // strength; every other layer is there to move to.
+                        let look = if is_open {
+                            PlaneLook::Open
+                        } else if picked {
                             PlaneLook::Picked
                         } else if hovered {
                             PlaneLook::Hovered
-                        } else {
+                        } else if slot.is_some() {
                             PlaneLook::Plain
+                        } else {
+                            PlaneLook::Ancestor
                         };
-                        let dots = if child.children > 0 { child.children } else { child.nodes };
-                        let group = child.group;
-                        let hidden = child.hidden;
-                        let layer = child.id.clone();
-                        plane_menu(
-                            div()
-                                .id(("system-plane", index))
-                                .debug_selector(move || selector.clone())
-                                .relative()
-                                .h(sp(DECK_ROW))
-                                .w_full()
-                                .cursor_pointer()
-                                .on_hover(cx.listener(move |this, on, _, cx| {
-                                    hover_plane(this, index, *on, cx)
-                                }))
-                                .when(hidden, |row| row.opacity(0.5))
-                                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                                    if event.modifiers().secondary(cx) {
+                        // A layer above the open one keeps its full name
+                        // strength, so the way back up reads at a glance.
+                        let faint = slot.is_none() && !is_open && !ancestors.contains(&row.id);
+                        let dots = if row.inside > 0 { row.inside } else { row.points };
+                        let (group, hidden) = (row.group, row.hidden);
+                        let element = div()
+                            .id(("system-plane", index))
+                            .debug_selector(move || selector.clone())
+                            .relative()
+                            .h(sp(DECK_ROW))
+                            .w_full()
+                            .cursor_pointer()
+                            .when_some(slot, |el, slot| {
+                                el.on_hover(cx.listener(move |this, on, _, cx| hover_plane(this, slot, *on, cx)))
+                            })
+                            .when(hidden, |el| el.opacity(0.5))
+                            .on_click(cx.listener({
+                                let id = id.clone();
+                                move |this, event: &ClickEvent, _, cx| {
+                                    let state = &mut this.layer_canvas.matrix;
+                                    if is_open {
+                                        // The open layer folds and unfolds its inner layers.
+                                        if !state.expanded.remove(&id) {
+                                            state.expanded.insert(id.clone());
+                                        }
+                                        state.rows = None;
+                                        cx.notify();
+                                    } else if let Some(slot) = slot.filter(|_| event.modifiers().secondary(cx)) {
                                         this.clear_flow_selection();
                                         let state = &mut this.layer_canvas.matrix;
                                         let picks = std::mem::take(&mut state.picks);
-                                        state.picks =
-                                            blocks::clicked(picks, blocks::Pick::Module(index), true);
+                                        state.picks = blocks::clicked(picks, blocks::Pick::Module(slot), true);
                                         state.pick_follows_focus = false;
                                         state.detail = None;
                                         cx.notify();
                                     } else {
                                         enter(this, &id, cx);
                                     }
-                                }))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(sp(if picked { PICKED_SLIDE } else { 0. }))
-                                        .top_0()
-                                        .w(sp(PLANE_WIDTH))
-                                        .h(sp(PLANE_DEPTH))
-                                        .child(deck_plane(dots, pending, look, changed, group, this.glyph(&child.id), p)),
-                                )
-                                .child(
-                                    deck_text(child.title.clone().into(), line, pending, picked, false, p)
-                                        .when(child.recorded.is_some(), |text| text.italic()),
-                                ),
-                            tip,
-                            Some(layer),
-                            index,
-                            cx,
-                        )
-                        .into_any_element()
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(sp(if picked { PICKED_SLIDE } else { 0. }))
+                                    .top_0()
+                                    .w(sp(PLANE_WIDTH))
+                                    .h(sp(PLANE_DEPTH))
+                                    .child(deck_plane(dots, pending, look, changed, group, this.glyph(&row.id), p)),
+                            )
+                            .child(
+                                deck_text(row.title.clone(), line, pending, is_open || picked, faint, p)
+                                    .when(row.recorded.is_some(), |text| text.italic()),
+                            );
+                        if slot.is_some() {
+                            plane_menu(element, tip, Some(id), index, cx)
+                        } else {
+                            // A layer that is not a module of the open one
+                            // offers the route and a rename, as its level did.
+                            route::with_menu(
+                                ("system-level-menu", index),
+                                element,
+                                tip,
+                                route::Stop::Layer(id.clone()),
+                                Some(route::ViewTarget { node: id, level: true }),
+                                cx,
+                            )
+                            .into_any_element()
+                        }
                     })
                     .collect::<Vec<_>>()
             }),
@@ -2503,12 +2505,56 @@ mod tests {
     }
 
     #[test]
-    fn every_view_node_has_a_card_and_a_level_stack() -> Result<()> {
+    fn opening_a_layer_lists_its_inner_layers_under_it_and_moves_no_row_above_it() -> Result<()> {
+        use super::super::super::view_file::tests::assembly;
+        use super::layer_rows;
+        use std::collections::HashSet;
+        let a = assembly()?;
+        let topology = Topology::new(&a);
+        let root = a.root.clone();
+        let ids = |rows: &[super::LayerRow]| rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+        let card = |id: &str| Card::from_assembly(&a, id, &topology).ok_or_else(|| anyhow::anyhow!("no card for {id}"));
+
+        // The top layer lists its modules whether or not it is expanded.
+        let top = card(&root)?;
+        let folded = layer_rows(&topology, &a, &HashSet::new(), &[root.clone()], &top.children);
+        let mut expected = vec![root.clone()];
+        expected.extend(topology.children(&root).iter().cloned());
+        assert_eq!(ids(&folded), expected);
+        for (slot, module) in top.children.iter().enumerate() {
+            let row = folded.iter().find(|row| row.id == module.id).ok_or_else(|| anyhow::anyhow!("no row"))?;
+            assert_eq!(row.slot, Some(slot), "a module of the open layer is counted as the picture counts it");
+        }
+        assert_eq!(folded[0].slot, None);
+
+        // A module with layers inside, opened: they follow it, and every row
+        // down to it is where it was.
+        let inner = topology
+            .children(&root)
+            .iter()
+            .find(|id| !topology.children(id).is_empty())
+            .ok_or_else(|| anyhow::anyhow!("the fixture has layers inside layers"))?
+            .clone();
+        let at = folded.iter().position(|row| row.id == inner).ok_or_else(|| anyhow::anyhow!("no row"))?;
+        let opened = layer_rows(&topology, &a, &HashSet::from([inner.clone()]), &[root.clone(), inner.clone()], &card(&inner)?.children);
+        assert_eq!(ids(&opened)[..=at], ids(&folded)[..=at]);
+        let inside = topology.children(&inner);
+        assert_eq!(ids(&opened)[at + 1..at + 1 + inside.len()], *inside);
+        assert_eq!(ids(&opened)[at + 1 + inside.len()..], ids(&folded)[at + 1..]);
+        // Only the open layer's own modules take part in the picture's selection.
+        for row in opened.iter() {
+            assert_eq!(row.slot.is_some(), inside.contains(&row.id), "{}", row.id);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_view_node_has_a_card_and_a_place_in_the_layer_list() -> Result<()> {
         use super::super::super::view_file::{
             self, Op, Target,
             tests::{assembly, grouped},
         };
-        use super::levels;
+        use super::layer_rows;
         let a = assembly()?;
         let view = view_file::apply(
             &grouped(&a)?,
@@ -2528,9 +2574,13 @@ mod tests {
                 let path = topology
                     .path(id)
                     .ok_or_else(|| anyhow::anyhow!("no path for {id}"))?;
-                let stack = levels(&path, &topology, &a);
-                assert_eq!(stack.len(), path.len());
-                assert_eq!(stack.last().map(|level| level.group), Some(card.group));
+                // Opened, it is listed with every layer on the way to it, in
+                // that order, also when the view hides it.
+                let rows = layer_rows(&topology, &a, &path.iter().cloned().collect(), &path, &card.children);
+                let on_the_way: Vec<&str> =
+                    rows.iter().filter(|row| path.contains(&row.id)).map(|row| row.id.as_str()).collect();
+                assert_eq!(on_the_way, path.iter().map(String::as_str).collect::<Vec<_>>());
+                assert_eq!(rows.iter().find(|row| row.id == *id).map(|row| row.group), Some(card.group));
             }
         }
         Ok(())
