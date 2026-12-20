@@ -434,9 +434,27 @@ with packager.candidate_output(packager.ROOT / 'dist/win/current') as stage:
             self.assertEqual(command[3:6], ['-p', 'zed', '--bin'])
             self.assertEqual(command[-len(args) + 1:] if len(args) > 1 else [], args[1:])
         spelled = ['build', '--locked', '-p', 'zed', '--bin', 'bkpt-analyzed-studio', '-p', 'cli', '--bin', 'cli']
-        self.assertEqual(build_app.cargo_arguments(spelled)[2:], spelled, 'the default selection may be spelled out')
+        self.assertEqual(build_app.cargo_arguments(spelled)[2:], ['build', '--features', 'bkpt-automation', *spelled[1:]],
+                         'the default selection may be spelled out')
         self.assertIn('release-fast', build_app.cargo_arguments(['build', '--profile', 'release-fast']))
         self.assertEqual(build_app.cargo_arguments(['clean'])[2:], ['clean'])
+
+    def test_a_debug_build_always_has_the_automation_hooks(self):
+        def features(arguments):
+            command = build_app.cargo_arguments(arguments)
+            return [command[index + 1] for index, value in enumerate(command) if value == '--features']
+        spelled = ['-p', 'zed', '--bin', 'bkpt-analyzed-studio', '-p', 'cli', '--bin', 'cli']
+        for debug in ([], ['build'], ['build', '--locked'], ['build', '--profile', 'dev'], ['build', *spelled],
+                      ['run', '--', '/project'], ['build', '--features', 'bkpt-automation']):
+            self.assertEqual(features(debug), ['bkpt-automation'], debug)
+        for optimized in (['build', '--release'], ['build', '-r'], ['build', '--profile', 'release-fast'],
+                          ['run', '--profile=release-fast']):
+            self.assertEqual(features(optimized), [], optimized)
+        self.assertEqual(features(['build', '--release', '--features', 'bkpt-automation']), ['bkpt-automation'])
+        self.assertEqual(features(['build', '--own-variant', '--features', 'call-media']), ['call-media'],
+                         'a selection asked for by name is left as given')
+        self.assertEqual(features(['check', '--own-variant']), [])
+        self.assertEqual(build_app.cargo_arguments(['run', '--', '--features'])[-2:], ['--', '--features'])
         self.assertEqual(build_app.app_profile_directory(['build', '-r']), 'release')
         self.assertEqual(build_app.app_profile_directory(['build', '-vr']), 'release')
         self.assertEqual(build_app.app_profile_directory(['build', '-j8']), 'debug')

@@ -60,7 +60,8 @@ def help_examples():
     executable = 'bkpt-analyzed-studio' + suffix
     build = f'''Debug app for development
   python build_app.py build
-  Includes the BKPT Perf overlay, Timing button and performance commands.
+  Includes the BKPT Perf overlay, Timing button and performance commands,
+  and the automation hooks (the bkpt-automation feature) used to test it.
   App: {target / 'debug' / executable}
 
 Optimized app with a shorter build time
@@ -181,7 +182,7 @@ def argument_parser():
             profile.add_argument('--profile', metavar='NAME', help='Choose build settings: dev = debug, release-fast = optimized app with less time spent building, release = full release optimization. "fast" describes build time, not app speed.')
             command.add_argument('--own-variant', action='store_true', help='Allow another package, feature or test profile selection. Cargo then keeps one more complete copy of every compiled crate, so use it for deliberate one-offs only.')
             command.add_argument('-p', '--package', metavar='NAME', help='Cargo package to build/check/test. Defaults: editor + CLI for build/check, editor for run, the BKPT crates for test. Any other selection needs --own-variant.')
-            command.add_argument('--features', metavar='FEATURES', help='Enable optional Cargo features. bkpt-automation for editor build/run needs nothing more; any other needs --own-variant.')
+            command.add_argument('--features', metavar='FEATURES', help='Enable optional Cargo features. A debug build or run always has bkpt-automation; add it to an optimized one by name. Any other feature needs --own-variant.')
             command.add_argument('--locked', action='store_true', help='Require Cargo.lock to stay unchanged.')
             command.add_argument('-j', '--jobs', metavar='N', help='Limit parallel compiler jobs to control memory use.')
             command.add_argument('--target-dir', metavar='DIR', help='Override the Cargo build cache. Default: CARGO_TARGET_DIR, local target_dir setting, then target/<os>-<machine>.')
@@ -616,9 +617,9 @@ VALUED = ('-j', '--jobs', '--target-dir', '--test', '--bin', '--example', '--ben
 
 
 def cargo_selection(arguments):
-    """The packages and features the Cargo arguments name, whether they name a
-    profile, and what else makes Cargo compile every crate again somewhere new."""
-    packages, features, profile, other = [], [], False, []
+    """The packages and features the Cargo arguments name, the profile they
+    name if any, and what else makes Cargo compile every crate again somewhere new."""
+    packages, features, profile, other = [], [], None, []
     values = iter(arguments)
     for value in values:
         name, joined, attached = value.partition('=')
@@ -636,10 +637,9 @@ def cargo_selection(arguments):
         elif value in ('--workspace', '--all'):
             packages.append(value)
         elif name == '--profile':
-            following()
-            profile = True
+            profile = following()
         elif value == '--release':
-            profile = True
+            profile = 'release'
         elif name in ('--target', '--config', '-Z'):
             following()
             other.append(name)
@@ -652,7 +652,7 @@ def cargo_selection(arguments):
         elif short and value[1:2] == 'Z':
             other.append('-Z')
         elif short and value[1:2] != 'j' and 'r' in value:
-            profile = True
+            profile = 'release'
     return packages, features, profile, other
 
 
@@ -674,8 +674,8 @@ def cargo_arguments(arguments):
     elif command in ('build', 'run'):
         usual = standard and not other and set(features) <= APP_FEATURES
         instead = (f'  {command} already selects the editor{" and CLI" if command == "build" else ""}. '
-                   'Leave the selection out; bkpt-automation is the one feature:\n'
-                   f'    python build_app.py {command} --locked --features bkpt-automation')
+                   'Leave the selection out; a debug build always has bkpt-automation:\n'
+                   f'    python build_app.py {command} --locked')
     else:
         usual = command in NOT_COMPILING
         instead = '  For errors without an app use build, which shares the app build:\n    python build_app.py build --locked'
@@ -687,10 +687,16 @@ def cargo_arguments(arguments):
     if command == 'test' and standard:
         selected = [] if packages else [part for package in TEST_PACKAGES for part in ('-p', package)]
         rest = [*selected, *([] if features else ['--features', TEST_FEATURES]), *rest]
-    elif command in ('build', 'check') and not packages:
+    elif command in ('build', 'run'):
+        # Day to day builds are always tested through the automation hooks, so
+        # debug has one build and not one with them and one without.
+        debug = profile in (None, 'dev') and standard and not features
+        rest = [*(['--features', 'bkpt-automation'] if debug else []), *rest]
+        if not packages:
+            cli = ['-p', 'cli', '--bin', 'cli'] if command == 'build' else []
+            rest = ['-p', 'zed', '--bin', 'bkpt-analyzed-studio', *cli, *rest]
+    elif command == 'check' and not packages:
         rest = ['-p', 'zed', '--bin', 'bkpt-analyzed-studio', '-p', 'cli', '--bin', 'cli', *rest]
-    elif command == 'run' and not packages:
-        rest = ['-p', 'zed', '--bin', 'bkpt-analyzed-studio', *rest]
     return ['cargo', f'+{TOOLCHAIN}', command, *rest, *passed]
 
 
