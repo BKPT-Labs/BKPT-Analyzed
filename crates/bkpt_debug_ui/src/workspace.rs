@@ -2,7 +2,7 @@
 use crate::docking::FileDrag;
 use crate::{layout::default_layout, presentation::Presentations, PanelInstance, PanelKind};
 use gpui::{prelude::*, *};
-use gpui_component::{checkbox::Checkbox, Sizable};
+use gpui_component::{button::{Button, ButtonVariants}, checkbox::Checkbox, Sizable};
 use va_gpui_kit::{
     layout::{Layout, LayoutNode, NodePath},
     theme::{current_palette, sp, Palette, R_SM, UI_FONT},
@@ -464,7 +464,10 @@ impl DebugWorkspace {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(DebugEvent::ResetProjectSetup))));
             }
             if !self.show_external_tools {
-                tabs = tabs.child(button("bkpt-setup-wizard", "Set up with agent…", p)
+                tabs = tabs.child(Button::new("bkpt-setup-wizard")
+                    .small()
+                    .primary()
+                    .label("Set up with agent…")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_build_workflow(cx);
                         cx.emit(DebugEvent::SetupWithAgent);

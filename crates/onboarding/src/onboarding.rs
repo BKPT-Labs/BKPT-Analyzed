@@ -356,10 +356,9 @@ impl Render for Onboarding {
                                                     .size(HeadlineSize::Small),
                                             )
                                             .child(
-                                                Label::new("The editor for what's next")
+                                                Label::new("Next, open your embedded project folder and go to Setup.")
                                                     .color(Color::Muted)
-                                                    .size(LabelSize::Small)
-                                                    .italic(),
+                                                    .size(LabelSize::Small),
                                             ),
                                     ),
                             )

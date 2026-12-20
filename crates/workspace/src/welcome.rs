@@ -168,15 +168,15 @@ const CONTENT: (Section<4>, Section<3>) = (
         title: "Get Started",
         entries: [
             SectionEntry {
-                icon: IconName::Plus,
-                title: "New File",
-                action: &NewFile,
+                icon: IconName::FolderOpen,
+                title: "Open Embedded Project",
+                action: &Open::DEFAULT,
                 visibility_guard: SectionVisibility::Always,
             },
             SectionEntry {
-                icon: IconName::FolderOpen,
-                title: "Open Project",
-                action: &Open::DEFAULT,
+                icon: IconName::Plus,
+                title: "New File",
+                action: &NewFile,
                 visibility_guard: SectionVisibility::Always,
             },
             SectionEntry {
@@ -496,6 +496,14 @@ impl Render for WelcomePage {
                             .min_h_0()
                             .gap_3()
                             .overflow_y_scroll()
+                            .when(!self.fallback_to_recent_projects, |this| {
+                                let guidance = if ai_enabled {
+                                    "Open your project folder, then choose “Set up with agent…” in the Setup view. If Setup is closed, open it from Views."
+                                } else {
+                                    "Open your project folder, then open Setup from Views to configure your build and debugger."
+                                };
+                                this.child(Label::new(guidance).size(LabelSize::Small))
+                            })
                             .child(first_section.render(Default::default(), &self.focus_handle))
                             .child(second_section)
                             .when(ai_enabled && !showing_recent_projects, |this| {

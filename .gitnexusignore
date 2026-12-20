@@ -8,6 +8,7 @@
 !/crates/zed/
 !/crates/editor/
 !/crates/workspace/
+!/crates/onboarding/
 !/crates/project_panel/
 !/crates/paths/
 !/crates/release_channel/

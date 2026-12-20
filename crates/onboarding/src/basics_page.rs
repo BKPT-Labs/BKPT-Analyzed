@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use client::{Client, TelemetrySettings, UserStore, zed_urls};
@@ -13,48 +12,34 @@ use settings::{
     BaseKeymap, CustomAgentServerSettings, Settings, SettingsStore, update_settings_file,
 };
 use theme::{Appearance, SystemAppearance, ThemeRegistry};
-use theme_settings::{ThemeAppearanceMode, ThemeName, ThemeSelection, ThemeSettings};
+use theme_settings::{ThemeAppearanceMode, ThemeName, ThemeSettings};
 use ui::{
     AgentSetupButton, Divider, StatefulInteractiveElement, SwitchField, TintColor,
     ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonSimple, ToggleButtonWithIcon, Tooltip,
     prelude::*,
 };
+use util::ResultExt;
 use vim_mode_setting::VimModeSetting;
 
 use crate::{
     ImportCursorSettings, ImportVsCodeSettings, SettingsImportState,
-    theme_preview::{ThemePreviewStyle, ThemePreviewTile},
+    theme_preview::ThemePreviewTile,
 };
 
-const LIGHT_THEMES: [&str; 3] = ["One Light", "Ayu Light", "Gruvbox Light"];
-const DARK_THEMES: [&str; 3] = ["One Dark", "Ayu Dark", "Gruvbox Dark"];
-const FAMILY_NAMES: [SharedString; 3] = [
-    SharedString::new_static("One"),
-    SharedString::new_static("Ayu"),
-    SharedString::new_static("Gruvbox"),
-];
-
-fn get_theme_family_themes(theme_name: &str) -> Option<(&'static str, &'static str)> {
-    for i in 0..LIGHT_THEMES.len() {
-        if LIGHT_THEMES[i] == theme_name || DARK_THEMES[i] == theme_name {
-            return Some((LIGHT_THEMES[i], DARK_THEMES[i]));
-        }
-    }
-    None
-}
+const BKPT_DARK: &str = "BKPT Dark";
+const BKPT_LIGHT: &str = "BKPT Light";
+const THEME_PREVIEWS: [&str; 4] = [BKPT_DARK, "BKPT Graphite", "BKPT Graphite Soft", BKPT_LIGHT];
 
 fn render_theme_section(tab_index: &mut isize, cx: &mut App) -> impl IntoElement {
-    let theme_selection = ThemeSettings::get_global(cx).theme.clone();
-    let system_appearance = theme::SystemAppearance::global(cx);
-
+    let theme_selection = &ThemeSettings::get_global(cx).theme;
+    let system_appearance = *SystemAppearance::global(cx);
+    let current_theme_name = theme_selection.name(system_appearance);
     let theme_mode = theme_selection
         .mode()
-        .unwrap_or_else(|| match *system_appearance {
-            Appearance::Light => ThemeAppearanceMode::Light,
-            Appearance::Dark => ThemeAppearanceMode::Dark,
-        });
+        .unwrap_or_else(|| theme_settings::appearance_to_mode(cx.theme().appearance()));
+    let registry = ThemeRegistry::global(cx);
 
-    return v_flex()
+    v_flex()
         .gap_2()
         .child(
             h_flex().justify_between().child(Label::new("Theme")).child(
@@ -74,8 +59,7 @@ fn render_theme_section(tab_index: &mut isize, cx: &mut App) -> impl IntoElement
                         ToggleButtonSimple::new(
                             MODE_NAMES[mode as usize].clone(),
                             move |_, _, cx| {
-                                write_mode_change(mode, cx);
-
+                                write_theme_change(mode, None, cx);
                                 telemetry::event!(
                                     "Welcome Theme mode Changed",
                                     from = theme_mode,
@@ -95,150 +79,94 @@ fn render_theme_section(tab_index: &mut isize, cx: &mut App) -> impl IntoElement
         .child(
             h_flex()
                 .gap_2()
-                .justify_between()
-                .children(render_theme_previews(tab_index, &theme_selection, cx)),
-        );
-
-    fn render_theme_previews(
-        tab_index: &mut isize,
-        theme_selection: &ThemeSelection,
-        cx: &mut App,
-    ) -> [impl IntoElement; 3] {
-        let system_appearance = SystemAppearance::global(cx);
-        let theme_registry = ThemeRegistry::global(cx);
-
-        let theme_seed = 0xBEEF as f32;
-        let theme_mode = theme_selection
-            .mode()
-            .unwrap_or_else(|| match *system_appearance {
-                Appearance::Light => ThemeAppearanceMode::Light,
-                Appearance::Dark => ThemeAppearanceMode::Dark,
-            });
-        let appearance = match theme_mode {
-            ThemeAppearanceMode::Light => Appearance::Light,
-            ThemeAppearanceMode::Dark => Appearance::Dark,
-            ThemeAppearanceMode::System => *system_appearance,
-        };
-        let current_theme_name: SharedString = theme_selection.name(appearance).0.into();
-
-        let theme_names = match appearance {
-            Appearance::Light => LIGHT_THEMES,
-            Appearance::Dark => DARK_THEMES,
-        };
-
-        let themes = theme_names.map(|theme| theme_registry.get(theme).unwrap());
-
-        [0, 1, 2].map(|index| {
-            let theme = &themes[index];
-            let is_selected = theme.name == current_theme_name;
-            let name = theme.name.clone();
-            let colors = cx.theme().colors();
-
-            v_flex()
-                .w_full()
-                .items_center()
-                .gap_1()
-                .child(
-                    h_flex()
-                        .id(name)
-                        .relative()
-                        .w_full()
-                        .border_2()
-                        .border_color(colors.border_transparent)
-                        .rounded(ThemePreviewTile::ROOT_RADIUS)
-                        .map(|this| {
-                            if is_selected {
-                                this.border_color(colors.border_selected)
+                .children(THEME_PREVIEWS.into_iter().filter_map(|name| {
+                    let theme = registry.get(name).log_err()?;
+                    let appearance = theme.appearance();
+                    let selected = name == current_theme_name.0.as_ref();
+                    let colors = cx.theme().colors();
+                    let previous = current_theme_name.0.clone();
+                    *tab_index += 1;
+                    Some(
+                        v_flex()
+                            .id(name)
+                            .debug_selector(|| name.to_owned())
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .tab_index(*tab_index - 1)
+                            .border_2()
+                            .rounded(ThemePreviewTile::ROOT_RADIUS)
+                            .p_1()
+                            .border_color(if selected {
+                                colors.border_selected
                             } else {
-                                this.opacity(0.8).hover(|s| s.border_color(colors.border))
-                            }
-                        })
-                        .tab_index({
-                            *tab_index += 1;
-                            *tab_index - 1
-                        })
-                        .focus(|mut style| {
-                            style.border_color = Some(colors.border_focused);
-                            style
-                        })
-                        .on_click({
-                            let theme_name = theme.name.clone();
-                            let current_theme_name = current_theme_name.clone();
-
-                            move |_, _, cx| {
-                                write_theme_change(theme_name.clone(), theme_mode, cx);
+                                colors.border_transparent
+                            })
+                            .when(!selected, |tile| {
+                                tile.hover(|style| style.border_color(colors.border))
+                            })
+                            .focus(|style| style.border_color(colors.border_focused))
+                            .on_click(move |_, _, cx| {
+                                write_theme_change(theme_mode, Some((name, appearance)), cx);
                                 telemetry::event!(
                                     "Welcome Theme Changed",
-                                    from = current_theme_name,
-                                    to = theme_name
+                                    from = previous.as_ref(),
+                                    to = name
                                 );
-                            }
-                        })
-                        .map(|this| {
-                            if theme_mode == ThemeAppearanceMode::System {
-                                let (light, dark) = (
-                                    theme_registry.get(LIGHT_THEMES[index]).unwrap(),
-                                    theme_registry.get(DARK_THEMES[index]).unwrap(),
-                                );
-                                this.child(
-                                    ThemePreviewTile::new(light, theme_seed)
-                                        .style(ThemePreviewStyle::SideBySide(dark)),
-                                )
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h_20()
+                                    .child(ThemePreviewTile::new(theme, 0xBEEF as f32)),
+                            )
+                            .child(Label::new(name).size(LabelSize::Small).color(if selected {
+                                Color::Default
                             } else {
-                                this.child(
-                                    ThemePreviewTile::new(theme.clone(), theme_seed)
-                                        .style(ThemePreviewStyle::Bordered),
-                                )
-                            }
-                        }),
-                )
-                .child(
-                    Label::new(FAMILY_NAMES[index].clone())
-                        .color(Color::Muted)
-                        .size(LabelSize::Small),
-                )
-        })
-    }
+                                Color::Muted
+                            })),
+                    )
+                })),
+        )
+}
 
-    fn write_mode_change(mode: ThemeAppearanceMode, cx: &mut App) {
-        let fs = <dyn Fs>::global(cx);
-        update_settings_file(fs, cx, move |settings, _cx| {
-            theme_settings::set_mode(settings, mode);
-        });
-    }
-
-    fn write_theme_change(
-        theme: impl Into<Arc<str>>,
-        theme_mode: ThemeAppearanceMode,
-        cx: &mut App,
-    ) {
-        let fs = <dyn Fs>::global(cx);
-        let theme = theme.into();
-        update_settings_file(fs, cx, move |settings, cx| match theme_mode {
-            ThemeAppearanceMode::System => {
-                let (light_theme, dark_theme) =
-                    get_theme_family_themes(&theme).unwrap_or((theme.as_ref(), theme.as_ref()));
-
-                settings.theme.theme = Some(settings::ThemeSelection::Dynamic {
-                    mode: ThemeAppearanceMode::System,
-                    light: ThemeName(light_theme.into()),
-                    dark: ThemeName(dark_theme.into()),
-                });
+fn write_theme_change(
+    mode: ThemeAppearanceMode,
+    choice: Option<(&'static str, Appearance)>,
+    cx: &mut App,
+) {
+    let fs = <dyn Fs>::global(cx);
+    update_settings_file(fs, cx, move |settings, cx| {
+        let system = *SystemAppearance::global(cx);
+        let use_bkpt_pair = match &settings.theme.theme {
+            Some(settings::ThemeSelection::Dynamic { light, dark, .. }) => {
+                light.0.as_ref() == settings::DEFAULT_LIGHT_THEME
+                    && dark.0.as_ref() == settings::DEFAULT_DARK_THEME
             }
-            ThemeAppearanceMode::Light => theme_settings::set_theme(
-                settings,
-                theme,
-                Appearance::Light,
-                *SystemAppearance::global(cx),
-            ),
-            ThemeAppearanceMode::Dark => theme_settings::set_theme(
-                settings,
-                theme,
-                Appearance::Dark,
-                *SystemAppearance::global(cx),
-            ),
-        });
-    }
+            _ => true,
+        };
+        if use_bkpt_pair {
+            let mut light = ThemeName(BKPT_LIGHT.into());
+            let mut dark = ThemeName(BKPT_DARK.into());
+            if let Some(settings::ThemeSelection::Static(name)) = &settings.theme.theme {
+                let appearance = ThemeRegistry::global(cx)
+                    .get(&name.0)
+                    .map_or_else(|_| cx.theme().appearance(), |theme| theme.appearance());
+                match appearance {
+                    Appearance::Light => light = name.clone(),
+                    Appearance::Dark => dark = name.clone(),
+                }
+            }
+            settings.theme.theme = Some(settings::ThemeSelection::Dynamic { mode, light, dark });
+        }
+        if let Some((name, appearance)) = choice {
+            theme_settings::set_theme(settings, name, appearance, system);
+        } else {
+            theme_settings::set_mode(settings, mode);
+        }
+    });
 }
 
 fn render_telemetry_section(tab_index: &mut isize, cx: &App) -> impl IntoElement {
@@ -706,8 +634,12 @@ fn render_ai_section(user_store: &Entity<UserStore>, cx: &mut App) -> impl IntoE
         .gap_0p5()
         .child(Label::new("Agent Setup"))
         .child(
-            Label::new("Install your favorite agents and start your first thread.")
-                .color(Color::Muted),
+            Label::new(if project::DisableAiSettings::get_global(cx).disable_ai {
+                "AI is disabled in your settings."
+            } else {
+                "In the Setup view, choose “Set up with agent…” to review a prompt for the BKPT agent."
+            })
+            .color(Color::Muted),
         )
         .child(grid)
 }

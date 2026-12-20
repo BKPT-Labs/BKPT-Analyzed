@@ -158,6 +158,83 @@
       }
     },
     {
+      "name": "BKPT Graphite Soft",
+      "appearance": "dark",
+      "style": {
+        "border": "#464646",
+        "border.variant": "#404040",
+        "border.focused": "#d3d3d38c",
+        "border.selected": "#d3d3d38c",
+        "background": "#303030",
+        "surface.background": "#323232",
+        "elevated_surface.background": "#373737",
+        "panel.background": "#323232",
+        "element.background": "#3e3e3e",
+        "element.hover": "#484848",
+        "element.active": "#d6d6d625",
+        "element.selected": "#d6d6d625",
+        "element.disabled": "#323232",
+        "text": "#d6d6d6",
+        "text.muted": "#acacac",
+        "text.placeholder": "#ababab",
+        "text.disabled": "#888888",
+        "text.accent": "#d6d6d6",
+        "icon": "#d6d6d6",
+        "icon.muted": "#acacac",
+        "icon.disabled": "#888888",
+        "icon.accent": "#d6d6d6",
+        "title_bar.background": "#2b2b2b",
+        "title_bar.inactive_background": "#2b2b2b",
+        "status_bar.background": "#323232",
+        "toolbar.background": "#373737",
+        "tab_bar.background": "#373737",
+        "tab.active_background": "#2b2b2b",
+        "tab.inactive_background": "#373737",
+        "editor.background": "#2b2b2b",
+        "editor.foreground": "#d6d6d6",
+        "editor.gutter.background": "#2b2b2b",
+        "editor.active_line.background": "#ffffff0b",
+        "editor.highlighted_line.background": "#d6d6d625",
+        "editor.line_number": "#969696",
+        "editor.active_line_number": "#d6d6d6",
+        "editor.hover_line_number": "#acacac",
+        "terminal.background": "#2b2b2b",
+        "terminal.foreground": "#d6d6d6",
+        "debugger.accent": "#d6d6d6",
+        "success": "#80c99c",
+        "warning": "#dfba7f",
+        "error": "#f18a8a",
+        "info": "#69c0cc",
+        "success.background": "#80c99c24",
+        "warning.background": "#dfba7f24",
+        "error.background": "#f18a8a24",
+        "info.background": "#69c0cc24",
+        "syntax": {
+          "keyword": {
+            "color": "#c9a8db"
+          },
+          "string": {
+            "color": "#adca91"
+          },
+          "number": {
+            "color": "#daba8d"
+          },
+          "comment": {
+            "color": "#9d9d9d"
+          },
+          "function": {
+            "color": "#98b6e4"
+          },
+          "type": {
+            "color": "#dac59e"
+          },
+          "property": {
+            "color": "#91c6c6"
+          }
+        }
+      }
+    },
+    {
       "name": "BKPT Light",
       "appearance": "light",
       "style": {
