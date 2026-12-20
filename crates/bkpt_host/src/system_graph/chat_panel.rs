@@ -174,6 +174,30 @@ pub(crate) fn anchor_of(chips: &[ContextChip]) -> Option<String> {
         .map(|chip| chip.subject.instance().to_owned())
 }
 
+/// The modules a set of chips names, each with the module at the other end
+/// when the chip is a wire between two. The open layer is the frame of the
+/// picture, not a module in it.
+fn named_modules(chips: &[ContextChip]) -> Vec<(String, Option<String>)> {
+    chips
+        .iter()
+        .filter_map(|chip| match &chip.subject {
+            Subject::Layer { .. } => None,
+            Subject::Pair { instance, peer, .. } => Some((instance.clone(), Some(peer.clone()))),
+            Subject::Module { instance } | Subject::Contact { instance, .. } | Subject::Item { instance, .. } => {
+                Some((instance.clone(), None))
+            }
+        })
+        .collect()
+}
+
+/// The modules a chat is about while it works: the ones its last message
+/// named, else the ones it was started on. A reply seldom names its module
+/// again, and the engineer still looks for the thread where it began.
+pub(crate) fn chat_scope(last: &[ContextChip], first: &[ContextChip]) -> Vec<(String, Option<String>)> {
+    let named = named_modules(last);
+    if named.is_empty() { named_modules(first) } else { named }
+}
+
 /// How the selection line of a message begins. The agent's skill and tool
 /// description name it, and the transcript finds the line by it.
 pub(crate) const SELECTION_OPENING: &str = "Selected in System Graph: ";
@@ -614,6 +638,8 @@ pub struct ChatPanel {
     next_number: usize,
     touches: VecDeque<AgentTouch>,
     animation: Option<Task<()>>,
+    /// `animation` is the frames of a moving border, not a wait for the marks to run out.
+    frames: bool,
     epoch: Instant,
     shown_cards: (Vec<AgentCard>, usize),
     /// The debuggers that have the current badges.
@@ -878,6 +904,7 @@ impl ChatPanel {
             next_number: 2,
             touches: VecDeque::new(),
             animation: None,
+            frames: false,
             epoch: Instant::now(),
             shown_cards: (Vec::new(), 0),
             pushed: HashSet::new(),
@@ -1327,6 +1354,8 @@ impl ChatPanel {
                 let from = chat.first + chat.rows.borrow().len();
                 chat.sync(from.saturating_sub(1), cx);
                 self.push_cards(cx);
+                // A reply sent from the agent panel starts a turn this page did not send.
+                self.animate(cx);
             }
             AcpThreadEvent::EntryUpdated(index) => chat.update_row(*index, cx),
             AcpThreadEvent::EntriesRemoved(_) => {
@@ -1375,19 +1404,22 @@ impl ChatPanel {
     }
 
     /// A badge in the debugger's activity strip was clicked: that chat is
-    /// current and its input has focus. Returns the module to show.
-    pub(crate) fn reveal_chat(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
-        let position = self.position_of(key)?;
+    /// current and its input has focus. Returns the module to show, and
+    /// why Zed's agent panel could not show the chat's thread.
+    pub(crate) fn reveal_chat(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> (Option<String>, Result<(), String>) {
+        let Some(position) = self.position_of(key) else {
+            return (None, Ok(()));
+        };
         self.open_chat(position, cx).log_err();
-        let chat = self.chats.get(position)?;
-        if let Some(handle) = &chat.handle {
-            agent_bridge::reveal(handle, window, cx).log_err();
-        }
+        let Some(chat) = self.chats.get(position) else {
+            return (None, Ok(()));
+        };
+        let revealed = chat.handle.as_ref().map_or(Ok(()), |handle| agent_bridge::reveal(handle, window, cx));
         let touched = chat.handle.as_ref().and_then(|handle| {
             recent_touches(&self.touches, &handle.conversation, Instant::now(), Duration::MAX)
                 .find_map(|touch| touch.instance.clone())
         });
-        touched.or_else(|| anchor_of(&chat.outline))
+        (touched.or_else(|| anchor_of(&chat.outline)), revealed)
     }
 
     /// The host saw a `bkpt_system` call or link proposal.
@@ -1487,8 +1519,8 @@ impl ChatPanel {
             .is_none_or(|debugger| debugger.read(cx).agent_highlights_enabled())
     }
 
-    /// The modules and wires with the moving border now: touched lately by
-    /// a chat whose thread is generating.
+    /// The modules and wires with the moving border now: what a chat whose
+    /// thread is generating is about, and what it touched lately.
     fn working(&self, cx: &App) -> (Vec<String>, Vec<(String, String)>) {
         let now = Instant::now();
         let mut modules = Vec::new();
@@ -1499,6 +1531,17 @@ impl ChatPanel {
             };
             if handle.status(cx) == ThreadStatus::Idle {
                 continue;
+            }
+            let first = chat.sent_chips.borrow().iter().min_by_key(|(entry, _)| **entry).map(|(_, chips)| chips.clone());
+            for (instance, peer) in chat_scope(&chat.outline, first.as_deref().unwrap_or(&[])) {
+                for module in [Some(&instance), peer.as_ref()].into_iter().flatten() {
+                    if !modules.contains(module) {
+                        modules.push(module.clone());
+                    }
+                }
+                if let Some(peer) = peer {
+                    wires.push((instance, peer));
+                }
             }
             for touch in recent_touches(&self.touches, &handle.conversation, now, TOUCH_WINDOW) {
                 for instance in touch.instance.iter().chain(touch.peer.iter()) {
@@ -1514,14 +1557,37 @@ impl ChatPanel {
         (modules, wires)
     }
 
+    /// Whether a window shows the graph now. The page is drawn nowhere else.
+    fn graph_presented(&self, cx: &App) -> bool {
+        self.debuggers
+            .borrow()
+            .iter()
+            .filter_map(WeakEntity::upgrade)
+            .any(|debugger| debugger.read(cx).panel_is_active(bkpt_debug_ui::PanelKind::CapabilityGraph))
+    }
+
+    /// A window shows the graph again: a turn still going is drawn moving
+    /// again. The frames end with the redraw a pending wait would have made.
+    pub(crate) fn resume_border(&mut self, cx: &mut Context<Self>) {
+        if !self.working(cx).0.is_empty() {
+            self.animate(cx);
+        }
+    }
+
     /// Redraws the page, and only the page, while a border moves; stops
-    /// when nothing is being worked on, after one last redraw.
+    /// when nothing is being worked on, after one last redraw, and while no
+    /// window shows the graph.
     fn animate(&mut self, cx: &mut Context<Self>) {
-        if self.animation.is_some() {
+        let waits = !self.highlights_enabled(cx) || cx.reduce_motion() || !self.graph_presented(cx);
+        // A wait gives way to the frames once they may run, or a turn that
+        // starts during it would stand still; the frames end with the same redraw.
+        if self.animation.is_some() && (self.frames || waits) {
             return;
         }
-        if !self.highlights_enabled(cx) || cx.reduce_motion() {
-            // Nothing moves: one redraw when the marks run out.
+        self.frames = !waits;
+        if waits {
+            // Nothing moves, or no window shows it move: one redraw when the
+            // marks run out, which the activity strip's badges also follow.
             self.animation = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(TOUCH_WINDOW).await;
                 this.update(cx, |this, cx| {
@@ -1541,10 +1607,15 @@ impl ChatPanel {
                         cx.notify();
                         // Turning "AI highlights" off or reduced motion on
                         // while it runs stops the frames at once.
-                        let going = !this.working(cx).0.is_empty() && this.highlights_enabled(cx) && !cx.reduce_motion();
+                        let working = !this.working(cx).0.is_empty();
+                        let going = border_moves(working, this.highlights_enabled(cx), cx.reduce_motion(), this.graph_presented(cx));
                         if !going {
                             this.animation = None;
                             this.push_cards(cx);
+                            if working {
+                                // The frames stopped mid-turn: the marks still run out.
+                                this.animate(cx);
+                            }
                         }
                         going
                     })
@@ -1844,6 +1915,13 @@ fn row_report(position: usize, row: &TranscriptRow, chips: Option<&Rc<[ContextCh
     })
 }
 
+/// Whether the working border keeps moving: something is worked on, the
+/// marks are wanted and may move, and a window shows the graph. A turn is
+/// not forgotten while the graph is hidden; only its frames stop.
+fn border_moves(working: bool, highlights: bool, reduce_motion: bool, presented: bool) -> bool {
+    working && highlights && !reduce_motion && presented
+}
+
 impl Render for ChatPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = current_palette(cx);
@@ -1865,11 +1943,33 @@ mod tests {
     // Named, not globbed: `gpui::*` would bring its own `test` attribute.
     use super::{
         AgentCardState, AgentTouch, ChatSummary, ContextChip, ContextRequest, MAX_BADGES, MAX_NAMED,
-        MAX_TOUCHES, anchor_of, badge_label, badges, compose, external_summaries, front_trim,
+        MAX_TOUCHES, anchor_of, badge_label, badges, border_moves, chat_scope, compose, external_summaries, front_trim,
         recent_touches, remember_touch, requests, selection_line, split_attached,
     };
     use gpui::WeakEntity;
     use std::collections::HashMap;
+
+    #[test]
+    fn the_border_moves_only_while_a_window_shows_the_graph() {
+        assert!(border_moves(true, true, false, true));
+        assert!(!border_moves(true, true, false, false), "no frames while no window shows the graph");
+        assert!(!border_moves(false, true, false, true), "the turn ended");
+        assert!(!border_moves(true, false, false, true), "AI highlights are off");
+        assert!(!border_moves(true, true, true, true), "reduced motion");
+    }
+
+    #[test]
+    fn a_working_chat_is_marked_on_what_it_names_or_else_where_it_began() {
+        let pump = ContextChip::module("pump".into(), "Pump driver".into());
+        let layer = ContextChip::layer("tankguard".into(), "TankGuard".into());
+        let began = [pump.clone()];
+        assert_eq!(chat_scope(&began, &began), [("pump".to_owned(), None)]);
+        assert_eq!(chat_scope(&[], &began), [("pump".to_owned(), None)], "a reply that names nothing stays on the module the thread began on");
+        assert_eq!(chat_scope(&[layer.clone()], &began), [("pump".to_owned(), None)], "the open layer is no module to mark");
+        let sensor = ContextChip::module("sensor".into(), "Level sensor".into());
+        assert_eq!(chat_scope(&[layer, sensor], &began), [("sensor".to_owned(), None)], "a message about another module moves the mark there");
+        assert!(chat_scope(&[], &[]).is_empty());
+    }
 
     #[test]
     fn a_failed_message_comes_back_ahead_of_the_next_draft() {

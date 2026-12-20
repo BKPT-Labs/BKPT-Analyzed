@@ -254,11 +254,12 @@ impl Operation {
         lease.mark_dirty()?;
         if lease.taken_over {
             // Says why this build starts with a clean; a poisoned buffer only loses the note.
-            if let Ok(mut output) = self.output.lock() {
-                output.append(
+            match self.output.lock() {
+                Ok(mut output) => output.append(
                     Stream::Stdout,
                     b"An earlier project setup configured this build folder. Studio keeps the folder, discards its CMake cache and rebuilds everything in it.\n".to_vec(),
-                );
+                ),
+                Err(error) => log::warn!("The build output could not take the note on the taken-over build folder: {error}"),
             }
         }
         let mut hook_results = crate::hooks::Results::default();

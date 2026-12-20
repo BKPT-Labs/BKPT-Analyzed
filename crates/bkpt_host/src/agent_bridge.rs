@@ -16,7 +16,7 @@ use markdown::Markdown;
 use serde_json::Value;
 use settings::Settings as _;
 use std::{path::PathBuf, time::Duration};
-use workspace::{PathList, Workspace};
+use workspace::{MultiWorkspace, PathList, Workspace};
 
 const THREAD_READY_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const NOT_CONNECTED: &str = "The agent thread has not connected yet";
@@ -364,34 +364,89 @@ pub(crate) fn subscribe<T: 'static>(
 /// of the same thread, also after the panel let go of it while idle.
 pub(crate) fn reveal(handle: &ChatHandle, window: &mut Window, cx: &mut App) -> Result<(), String> {
     let workspace = handle.workspace.upgrade().ok_or("Workspace closed")?;
-    let panel = agent_panel(&workspace, cx)?;
-    workspace.update(cx, |workspace, cx| workspace.focus_panel::<AgentPanel>(window, cx));
-    let view = handle.view.clone();
-    panel.update(cx, |panel, cx| panel.show_conversation_view(view, true, window, cx));
-    Ok(())
+    show_conversation(workspace, handle.view.clone(), window, cx)
 }
 
-/// Shows an existing thread that this window's agent panel holds, such as
-/// an external agent's, the way `reveal` shows a System Graph chat.
+/// Shows an existing thread that an agent panel holds, such as an external
+/// agent's, the way `reveal` shows a System Graph chat: this window's panel
+/// first, then the other windows' panels.
 pub(crate) fn reveal_thread(
     workspace: &Entity<Workspace>,
     thread: &WeakEntity<AcpThread>,
     window: &mut Window,
     cx: &mut App,
 ) -> Result<(), String> {
-    let panel = agent_panel(workspace, cx)?;
-    let view = panel
-        .read(cx)
-        .conversation_views()
+    // The windows' own workspaces, not their hosts: the host that asks may be in an update.
+    let others: Vec<Entity<Workspace>> = window_roots(window, cx)
         .into_iter()
-        .find(|view| {
+        .flat_map(|(_, multi)| multi.read(cx).workspaces().cloned().collect::<Vec<_>>())
+        .collect();
+    let mut panel_missing = None;
+    for candidate in std::iter::once(workspace.clone()).chain(others.into_iter().filter(|other| other != workspace)) {
+        let panel = match agent_panel(&candidate, cx) {
+            Ok(panel) => panel,
+            Err(error) => {
+                panel_missing.get_or_insert(error);
+                continue;
+            }
+        };
+        let view = panel.read(cx).conversation_views().into_iter().find(|view| {
             view.read(cx)
                 .root_thread_view()
                 .is_some_and(|root| root.read(cx).thread.entity_id() == thread.entity_id())
-        })
-        .ok_or("The agent's thread is not open in this window")?;
-    workspace.update(cx, |workspace, cx| workspace.focus_panel::<AgentPanel>(window, cx));
-    panel.update(cx, |panel, cx| panel.show_conversation_view(view, true, window, cx));
+        });
+        if let Some(view) = view {
+            return show_conversation(candidate, view, window, cx);
+        }
+    }
+    Err(panel_missing.unwrap_or_else(|| "The agent's thread is not open in any window".to_owned()))
+}
+
+/// Every window with its root. This window's root comes from `window`:
+/// reading a window through its handle while it is being updated panics.
+fn window_roots(window: &Window, cx: &App) -> Vec<(gpui::AnyWindowHandle, Entity<MultiWorkspace>)> {
+    let current = window.window_handle();
+    let here = window.root::<MultiWorkspace>().flatten().map(|root| (current, root));
+    let elsewhere = cx
+        .windows()
+        .into_iter()
+        .filter(|handle| *handle != current)
+        .filter_map(|handle| Some((handle, handle.downcast::<MultiWorkspace>()?.entity(cx).ok()?)));
+    here.into_iter().chain(elsewhere).collect()
+}
+
+/// Shows a conversation view in `workspace`'s agent panel, which holds it.
+/// When that workspace is in another window than `window`, or is not the
+/// one its window shows, its window comes to the front and shows it with
+/// its own `Window`, once the update of this one is over.
+fn show_conversation(workspace: Entity<Workspace>, view: Entity<ConversationView>, window: &mut Window, cx: &mut App) -> Result<(), String> {
+    let panel = agent_panel(&workspace, cx)?;
+    let multi = workspace.read(cx).multi_workspace().and_then(WeakEntity::upgrade);
+    let home = multi.as_ref().and_then(|multi| {
+        window_roots(window, cx).into_iter().find(|(_, root)| root == multi).map(|(handle, _)| handle)
+    });
+    let here = home.is_none_or(|home| home == window.window_handle());
+    let in_front = multi.as_ref().is_none_or(|multi| multi.read(cx).workspace() == &workspace);
+    if here && in_front {
+        workspace.update(cx, |workspace, cx| workspace.focus_panel::<AgentPanel>(window, cx));
+        panel.update(cx, |panel, cx| panel.show_conversation_view(view, true, window, cx));
+        return Ok(());
+    }
+    // A workspace whose window is not found is shown in the one the caller drew it in.
+    let home = home.unwrap_or_else(|| window.window_handle());
+    cx.defer(move |cx| {
+        let shown = home.update(cx, |_, window, cx| {
+            window.activate_window();
+            if let Some(multi) = multi {
+                multi.update(cx, |multi, cx| multi.activate(workspace.clone(), None, window, cx));
+            }
+            workspace.update(cx, |workspace, cx| workspace.focus_panel::<AgentPanel>(window, cx));
+            panel.update(cx, |panel, cx| panel.show_conversation_view(view, true, window, cx));
+        });
+        if let Err(error) = shown {
+            log::warn!("The window holding the agent's thread closed before it was shown: {error:#}");
+        }
+    });
     Ok(())
 }
 

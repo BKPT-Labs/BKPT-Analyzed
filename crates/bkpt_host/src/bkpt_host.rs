@@ -1966,7 +1966,8 @@ impl BkptHost {
         match key {
             Some(key) => {
                 let key = key.to_string();
-                let instance = page.update(cx, |page, cx| page.reveal_chat(&key, window, cx));
+                let (instance, revealed) = page.update(cx, |page, cx| page.reveal_chat(&key, window, cx));
+                revealed.log_err();
                 if let Some(instance) = instance {
                     graph.update(cx, |graph, cx| graph.show_module(&instance, cx));
                 }
@@ -2115,7 +2116,14 @@ impl BkptHost {
                 let graph_shown = debugger.read(cx).panel_is_active(PanelKind::CapabilityGraph);
                 if std::mem::replace(&mut this.graph_shown, graph_shown) != graph_shown {
                     let workspace = this.workspace.clone();
-                    cx.defer(move |cx| notify_graph_composer(&workspace, cx));
+                    // The working border stops while no window shows the graph and moves again once one does.
+                    let page = graph_shown.then(|| this.owners.chat_panel.get().cloned()).flatten();
+                    cx.defer(move |cx| {
+                        notify_graph_composer(&workspace, cx);
+                        if let Some(page) = page {
+                            page.update(cx, |page, cx| page.resume_border(cx));
+                        }
+                    });
                 }
                 if std::mem::replace(&mut this.bench_views_shown, shown) && !shown {
                     this.bench_views_closed(cx);
