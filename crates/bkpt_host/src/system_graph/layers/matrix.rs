@@ -76,6 +76,11 @@ fn idle_wire(p: Palette) -> Rgba {
 /// One plane of the layer deck. A plane is drawn taller than its row, so
 /// each covers the lower part of the one above.
 const DECK_ROW: f32 = 30.;
+/// How far a layer's inner layers sit in from it in the layer list: enough
+/// for the connector that joins them to run clear of their planes.
+const LAYER_INDENT: f32 = 10.;
+/// Where a connector runs, from the left of the plane its layers sit under.
+const RAIL_AT: f32 = 6.;
 const PLANE_WIDTH: f32 = 100.;
 const PLANE_DEPTH: f32 = 48.;
 /// How far a picked plane slides out of the deck.
@@ -383,6 +388,12 @@ struct LayerRow {
     /// Its place among the open layer's modules, which the picture's
     /// selection is counted in. Only a module of the open layer has one.
     slot: Option<usize>,
+    /// One entry for each layer above it, the top layer's side first:
+    /// whether the layer on its way at that depth, itself at the last, has
+    /// a listed layer after it in the layer they sit in. The connector at
+    /// that depth runs on past this row when it has, and ends here or
+    /// above when it has not.
+    rails: Vec<bool>,
 }
 
 /// The layer list, top layer first: every layer, and right under it its
@@ -400,18 +411,21 @@ fn layer_rows(
 ) -> Rc<[LayerRow]> {
     let open = route.last().map(String::as_str);
     let mut rows = Vec::new();
-    let mut pending = vec![(assembly.root.clone(), true)];
-    while let Some((id, top)) = pending.pop() {
+    let mut pending = vec![(assembly.root.clone(), Vec::new())];
+    while let Some((id, rails)) = pending.pop() {
         let children = topology.children(&id);
-        if top || expanded.contains(&id) {
-            pending.extend(
-                topology
-                    .branches(&id)
-                    .iter()
-                    .rev()
-                    .filter(|child| children.contains(child) || route.contains(child))
-                    .map(|child| (child.clone(), false)),
-            );
+        if rails.is_empty() || expanded.contains(&id) {
+            let inner = topology
+                .branches(&id)
+                .iter()
+                .rev()
+                .filter(|child| children.contains(child) || route.contains(child));
+            // Pushed last first, so the first one pushed is the last listed.
+            pending.extend(inner.enumerate().map(|(position, child)| {
+                let mut rails = rails.clone();
+                rails.push(position > 0);
+                (child.clone(), rails)
+            }));
         }
         let group = topology.group(&id).is_some();
         rows.push(LayerRow {
@@ -428,6 +442,7 @@ fn layer_rows(
             slot: (open.is_some() && topology.parent(&id) == open)
                 .then(|| open_modules.iter().position(|module| module.id == id))
                 .flatten(),
+            rails,
             id,
         });
     }
@@ -930,7 +945,7 @@ fn icon_preview(glyph: Option<Arc<Icon>>, group: bool, p: Palette) -> Div {
         .flex_none()
         .w(sp(44.))
         .h(sp(26.))
-        .child(deck_plane(0, 0, PlaneLook::Plain, false, group, glyph, p))
+        .child(deck_plane(0, 0, PlaneLook::Elsewhere, false, group, glyph, p))
 }
 
 fn hover_plane(
@@ -1179,7 +1194,45 @@ enum PlaneLook {
     Picked,
     /// The child under the pointer: the accent outline.
     Hovered,
+    /// A module of the open layer.
     Plain,
+    /// A layer that is neither open, above the open one nor one of its
+    /// modules: the faintest, there to move to.
+    Elsewhere,
+}
+
+/// The connectors of one row of the layer list: a thin line down the left
+/// of the layers inside a layer, ending in a hook at the last of them.
+fn layer_rails(rails: Vec<bool>, p: Palette) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let unit = bounds.size.height / DECK_ROW;
+            // A little above the row, so the line meets the plane it comes from.
+            let top = bounds.top() - unit * 4.;
+            for (depth, continues) in rails.iter().enumerate() {
+                let x = bounds.left() + unit * (depth as f32 * LAYER_INDENT + RAIL_AT);
+                if *continues {
+                    drawing::stroke([point(x, top), point(x, bounds.bottom())], 1., p.text_faint, window);
+                } else if depth + 1 == rails.len() {
+                    // The last layer inside: the line turns to its plane's corner.
+                    let corner = point(
+                        bounds.left() + unit * ((depth as f32 + 1.) * LAYER_INDENT + 3.),
+                        bounds.top() + unit * 22.,
+                    );
+                    drawing::rounded_stroke(
+                        &[point(x, top), point(x, corner.y), corner],
+                        f32::from(unit * 5.),
+                        1.,
+                        p.text_faint,
+                        window,
+                    );
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 /// One plane of the layer deck: a slanted face with the modules inside it
@@ -1201,8 +1254,8 @@ fn deck_plane(dots: usize, pending: usize, look: PlaneLook, changed: bool, dashe
             let edge = match look {
                 _ if changed => p.warn,
                 PlaneLook::Open | PlaneLook::Picked | PlaneLook::Hovered => p.accent,
-                PlaneLook::Ancestor => p.text_faint,
-                PlaneLook::Plain => p.border,
+                PlaneLook::Ancestor | PlaneLook::Plain => p.text_faint,
+                PlaneLook::Elsewhere => p.border,
             };
             // Opaque, so the plane below covers the one above cleanly.
             let solid = Rgba { a: 1., ..p.well };
@@ -1270,7 +1323,7 @@ fn deck_plane(dots: usize, pending: usize, look: PlaneLook, changed: bool, dashe
                 return;
             }
             let columns = (count as f32).sqrt().ceil();
-            let dim = if look == PlaneLook::Ancestor { p.text_faint } else { p.text_dim };
+            let dim = if matches!(look, PlaneLook::Ancestor | PlaneLook::Elsewhere) { p.text_faint } else { p.text_dim };
             for index in 0..count {
                 let x = (index as f32 % columns + 0.5) / columns * 0.8 + 0.1;
                 let y = ((index as f32 / columns).floor() + 0.5) / columns * 0.8 + 0.1;
@@ -2331,12 +2384,16 @@ pub(super) fn render(
                             PlaneLook::Hovered
                         } else if slot.is_some() {
                             PlaneLook::Plain
-                        } else {
+                        } else if ancestors.contains(&row.id) {
                             PlaneLook::Ancestor
+                        } else {
+                            PlaneLook::Elsewhere
                         };
                         // A layer above the open one keeps its full name
                         // strength, so the way back up reads at a glance.
-                        let faint = slot.is_none() && !is_open && !ancestors.contains(&row.id);
+                        let faint = look == PlaneLook::Elsewhere;
+                        let indent = row.rails.len() as f32 * LAYER_INDENT;
+                        let rails = row.rails.clone();
                         let dots = if row.inside > 0 { row.inside } else { row.points };
                         let (group, hidden) = (row.group, row.hidden);
                         let element = div()
@@ -2374,10 +2431,11 @@ pub(super) fn render(
                                     }
                                 }
                             }))
+                            .when(!rails.is_empty(), |el| el.child(layer_rails(rails, p)))
                             .child(
                                 div()
                                     .absolute()
-                                    .left(sp(if picked { PICKED_SLIDE } else { 0. }))
+                                    .left(sp(indent + if picked { PICKED_SLIDE } else { 0. }))
                                     .top_0()
                                     .w(sp(PLANE_WIDTH))
                                     .h(sp(PLANE_DEPTH))
@@ -2385,6 +2443,7 @@ pub(super) fn render(
                             )
                             .child(
                                 deck_text(row.title.clone(), line, pending, is_open || picked, faint, p)
+                                    .left(sp(indent + PLANE_WIDTH - 2.))
                                     .when(row.recorded.is_some(), |text| text.italic()),
                             );
                         if slot.is_some() {
@@ -2545,6 +2604,15 @@ mod tests {
         for row in opened.iter() {
             assert_eq!(row.slot.is_some(), inside.contains(&row.id), "{}", row.id);
         }
+        // A connector runs past every inner layer but the last, where it ends,
+        // and the one of the layer above runs on while layers follow there.
+        assert!(opened[0].rails.is_empty());
+        let after = at + 1 < folded.len();
+        assert_eq!(opened[at].rails, vec![after]);
+        for (position, row) in opened[at + 1..at + 1 + inside.len()].iter().enumerate() {
+            assert_eq!(row.rails, vec![after, position + 1 < inside.len()], "{}", row.id);
+        }
+        assert!(opened.last().is_some_and(|row| row.rails.iter().all(|more| !more)));
         Ok(())
     }
 
