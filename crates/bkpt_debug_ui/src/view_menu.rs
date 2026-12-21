@@ -497,7 +497,7 @@ fn feature_visible(architecture: &str, feature: &str, support: Option<&bkpt_debu
     match support {
         Some(TargetSupport::Unsupported) => false,
         Some(TargetSupport::Supported) => true,
-        _ => !(architecture == "riscv" && matches!(feature, "swo_itm" | "pc_sampling" | "hardware_trace")),
+        _ => !(architecture == "riscv" && matches!(feature, "swo_itm" | "pc_sampling" | "hardware_trace" | "system_registers")),
     }
 }
 

@@ -481,6 +481,7 @@ fn read(
         match query {
             Q::Locals => observation.op == "variables.locals",
             Q::Stack => observation.op == "stack.list",
+            Q::SystemRegisters => observation.op == "registers.system" && selection.saved_context.is_none(),
             Q::Registers => observation.op == "registers.read",
             Q::Breakpoints => observation.op == "breakpoint.list",
             Q::Disassembly => {
@@ -601,6 +602,11 @@ fn read(
                 .map(stack_frame)
                 .collect(),
         ),
+        Q::SystemRegisters => {
+            let bank = crate::reads::system_registers(decode(&value)?);
+            if !bank.valid() { return Err("Invalid recorded system register bank".into()); }
+            D::SystemRegisters(bank)
+        }
         Q::Registers => D::Registers(
             decode::<r::Registers>(&value)?
                 .registers
@@ -978,6 +984,29 @@ mod tests {
         playback.observations[0].context_id = None;
         playback.observations[0].core_id = Some("cpu-b".into());
         assert!(read(&playback, &context, &m::InspectionQuery::Disassembly).is_err());
+    }
+
+    #[test]
+    fn system_registers_follow_the_recorded_core_across_stack_frames() {
+        let (setup, mut playback) = fixture();
+        let snapshot = snapshot(&playback, &setup).unwrap();
+        let context = inspection_context(&snapshot, &selection(2, None)).unwrap();
+        let query = m::InspectionQuery::SystemRegisters;
+        let mut bank = observation("cpu-a", 0, None, "");
+        bank.op = "registers.system".into();
+        bank.value = json!({"profile":"armv7-m","core":"Cortex-M4","security":false,"fpu":true,
+            "registers":[{"group":"Fault status","name":"CFSR","address":0xe000ed28u32,"value":512}]});
+        playback.observations.push(bank);
+        let m::InspectionData::SystemRegisters(result) = read(&playback, &context, &query).unwrap() else {
+            panic!("expected recorded system register data");
+        };
+        assert_eq!(result.registers[0].value, 512);
+        let duplicate = playback.observations[0].value["registers"][0].clone();
+        playback.observations[0].value["registers"].as_array_mut().unwrap().push(duplicate);
+        assert!(read(&playback, &context, &query).is_err());
+        playback.observations[0].value["registers"].as_array_mut().unwrap().truncate(1);
+        playback.observations[0].core_id = Some("cpu-b".into());
+        assert!(read(&playback, &context, &query).is_err());
     }
 
     #[test]

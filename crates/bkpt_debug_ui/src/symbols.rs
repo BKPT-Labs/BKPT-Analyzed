@@ -23,11 +23,43 @@ impl DebugWorkspace {
             && self.live.setup.as_ref().is_some_and(|setup| setup.has_draft_firmware())
     }
 
+    pub(crate) fn schedule_symbol_search(&mut self, panel: PanelInstance, cx: &mut Context<Self>) {
+        let Some(input) = self.live.inputs.get(&panel.id) else {
+            return;
+        };
+        if self
+            .live
+            .symbol_requested
+            .get(&panel.id)
+            .is_some_and(|(context, filter)| {
+                context.role == input.selection.core_role
+                    && filter == input.text.read(cx).value().as_str()
+            })
+        {
+            self.live.symbol_searches.remove(&panel.id);
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
+            if let Err(error) = this.update(cx, |this, cx| {
+                this.refresh_symbols(panel, cx);
+            }) {
+                log::debug!("Symbols closed during search: {error}");
+            }
+        });
+        self.live.symbol_searches.insert(panel.id, Some(task));
+    }
+
     pub(crate) fn refresh_symbols(&mut self, panel: PanelInstance, cx: &mut Context<Self>) {
+        self.live.symbol_searches.remove(&panel.id);
         let Some(input) = self.live.inputs.get(&panel.id) else {
             return;
         };
         if self.live.snapshot.busy.is_some() || self.awaiting_firmware() {
+            // The next idle snapshot retries the latest input, including an empty filter.
+            self.live.symbol_searches.insert(panel.id, None);
             return;
         }
         let role = input.selection.core_role.clone();
@@ -36,7 +68,7 @@ impl DebugWorkspace {
         let image = input.selection.image_id.as_ref().map(|i| i.0.clone());
         self.live
             .symbol_requested
-            .insert(panel.id, self.catalog_context(&role));
+            .insert(panel.id, (self.catalog_context(&role), filter.clone()));
         self.command(
             Command::Symbols {
                 panel: panel.id,
@@ -69,16 +101,24 @@ impl DebugWorkspace {
             let Some(input) = self.live.inputs.get(&panel.id) else {
                 continue;
             };
+            if let Some(search) = self.live.symbol_searches.get(&panel.id) {
+                if search.is_none() {
+                    self.refresh_symbols(panel, cx);
+                }
+                continue;
+            }
             let context = self.catalog_context(&input.selection.core_role);
             if self.live.snapshot.symbols.get(&panel.id).is_some_and(|catalog| {
                 !catalog.loading && catalog.error.is_none()
                     && catalog.context.role == context.role
                     && catalog.context.current(self.live.snapshot.connection.as_ref())
             }) {
-                self.live.symbol_requested.insert(panel.id, context);
+                self.live.symbol_requested.entry(panel.id).or_insert_with(|| {
+                    (context, self.live.snapshot.symbols[&panel.id].filter.clone())
+                });
                 continue;
             }
-            if self.live.symbol_requested.get(&panel.id) != Some(&context) {
+            if self.live.symbol_requested.get(&panel.id).map(|(requested, _)| requested) != Some(&context) {
                 self.refresh_symbols(panel, cx);
             }
         }
@@ -142,11 +182,18 @@ impl DebugWorkspace {
                     .gap(sp(6.))
                     .p(sp(6.))
                     .items_center()
-                    .child(div().flex_1().min_w_0().child(Input::new(&input.text)))
-                    .child(button(("symbol-search", panel.id.0), "Search", p).on_click(
+                    .child(div().flex_1().min_w_0()
+                        .on_action(|_: &gpui_component::input::Enter, _, cx| cx.stop_propagation())
+                        .debug_selector(move || format!("symbol-filter-{}", panel.id.0))
+                        .child(Input::new(&input.text).cleanable(true)))
+                    .child(button(("symbol-search", panel.id.0), "Refresh", p).on_click(
                         cx.listener(move |this, _, _, cx| this.refresh_symbols(panel, cx)),
                     )),
             );
+        if self.has_memory_pin(panel.id) {
+            body = body.child(div().id(("symbol-editor", panel.id.0)).min_h_0().overflow_y_scroll()
+                .child(self.memory_header(panel, p, cx)));
+        }
         let mut rows = div()
             .id(("symbol-rows", panel.id.0))
             .flex_1()
@@ -209,6 +256,8 @@ impl DebugWorkspace {
                         .any(|i| i.image == symbol.image_id && i.name == symbol.name);
                     let context = catalog.context.clone();
                     let chosen = symbol.clone();
+                    let edit = symbol.clone();
+                    let edit_context = context.clone();
                     let detail = format!(
                         "{}\n{} · {}\n0x{:08x} · {} bytes · {}",
                         symbol.name,
@@ -256,6 +305,15 @@ impl DebugWorkspace {
                                     .when_some(this.image_security_tag(&catalog.context.role, &symbol.image_id), |row, tag| row.child(image_badge(tag, p)))
                                     .child(format!("0x{:08x}", symbol.address))
                                     .child(if symbol.size == 0 { "addr".into() } else { format!("{} B", symbol.size) })))
+                            .when(symbol.size > 0 && !this.recordings.active(), |row| row.child(
+                                Button::new(SharedString::from(format!("symbol-edit-{}-{index}", panel.id.0)))
+                                    .ghost().xsmall().label("Edit")
+                                    .disabled(!current || catalog.loading || edit_context.session.is_none() || this.live.memory.writing(panel.id))
+                                    .tooltip("Inspect and edit bytes here while attached")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.edit_symbol_here(panel.id, &edit_context, &edit, cx);
+                                    }))
+                            ))
                             .child(this.symbol_menu(
                                 panel,
                                 index,
@@ -380,7 +438,6 @@ impl DebugWorkspace {
                 frame: 0,
                 saved_context: None,
             };
-            input.allow_side_effects = true;
             input.text.update(cx, |input, cx| {
                 input.set_value(address, window, cx)
             });
@@ -397,4 +454,79 @@ pub(crate) fn image_badge(image: &str, p: &Palette) -> Div {
         .text_color(p.text_dim)
         .text_size(sp(10.))
         .child(image.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DebugWorkspace, PanelKind};
+    use gpui::{
+        AppContext, Context, EntityInputHandler, IntoElement, Render, TestAppContext, Window, div,
+    };
+
+    struct Host;
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[gpui::test]
+    fn symbol_filter_submits_typing_and_clearing_without_enter(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let workspace = cx.new(|_| DebugWorkspace::new());
+        let window = cx.add_window(|_, _| Host);
+        let panel = cx
+            .update_window(window.into(), |_, window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.live.setup = Some(bkpt_debug_runtime::config::Setup::draft(
+                        std::env::temp_dir(),
+                    ));
+                    ws.live.snapshot = crate::agent_activity::tests::snapshot();
+                    ws.reveal_panel(PanelKind::Symbols, cx);
+                    ws.inputs(window, cx);
+                    // Replay echoes the exact filter sent through Command::Symbols without a probe.
+                    ws.recordings.path = Some("test".into());
+                    ws.presentations.views[&PanelKind::Symbols].slots[0].1
+                })
+            })
+            .unwrap();
+        for query in ["trigger", ""] {
+            if query.is_empty() {
+                workspace.update(cx, |ws, _| {
+                    ws.live.snapshot.busy = Some("Refreshing".into())
+                });
+            }
+            cx.update_window(window.into(), |_, window, cx| {
+                workspace.read(cx).live.inputs[&panel.id]
+                    .text
+                    .clone()
+                    .update(cx, |input, cx| {
+                        let len = input.value().len();
+                        input.replace_text_in_range(Some(0..len), query, window, cx);
+                    });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(250));
+            cx.run_until_parked();
+            if query.is_empty() {
+                workspace.update(cx, |ws, cx| {
+                    assert_eq!(ws.live.snapshot.symbols[&panel.id].filter, "trigger");
+                    ws.live.snapshot.busy = None;
+                    ws.sync_symbols(cx);
+                });
+            }
+            workspace.read_with(cx, |ws, _| {
+                assert_eq!(
+                    ws.live
+                        .snapshot
+                        .symbols
+                        .get(&panel.id)
+                        .map(|catalog| catalog.filter.as_str()),
+                    Some(query)
+                );
+            });
+        }
+    }
 }

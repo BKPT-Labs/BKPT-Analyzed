@@ -38,6 +38,7 @@ pub enum InspectionQuery {
     ChildrenPage { expression: String, from: u32 },
     Stack,
     Registers,
+    SystemRegisters,
     Disassembly,
     MemoryExpression { expression: String, length: u32, allow_side_effects: bool },
     Memory {
@@ -277,6 +278,8 @@ impl DebugSession {
             InspectionQuery::Children(text) => capabilities.children && valid_text(text),
             InspectionQuery::ChildrenPage { expression, from } => capabilities.children && valid_text(expression) && from.checked_add(32).is_some(),
             InspectionQuery::Stack => capabilities.stack,
+            InspectionQuery::SystemRegisters => capabilities.registers
+                && state.selection.saved_context.is_none(),
             InspectionQuery::Registers => capabilities.registers && state.selection.frame == 0,
             InspectionQuery::Disassembly => capabilities.disassembly && capabilities.stack,
             InspectionQuery::MemoryExpression { expression, length, .. } => capabilities.memory && valid_text(expression) && (1..=4096).contains(length),

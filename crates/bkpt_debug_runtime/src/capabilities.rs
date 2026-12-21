@@ -156,6 +156,7 @@ impl State {
             InspectionQuery::Expression(_) => "expression.read",
             InspectionQuery::Children(_) | InspectionQuery::ChildrenPage { .. } => "variables.children",
             InspectionQuery::Stack => "stack.list",
+            InspectionQuery::SystemRegisters => "registers.system",
             InspectionQuery::Registers => "registers.read",
             InspectionQuery::Disassembly => {
                 self.require_operation(role, "stack.list")?;

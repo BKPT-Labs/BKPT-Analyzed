@@ -994,7 +994,9 @@ impl DebugWorkspace {
                     if input.selection.image_id.is_some() { self.code_sources.pinned_images.insert(panel.id); }
                     else { self.code_sources.pinned_images.remove(&panel.id); }
                 }
-                input.allow_side_effects = v["allowSideEffects"].as_bool().unwrap_or(false);
+                if let Some(allowed) = v["allowSideEffects"].as_bool() {
+                    input.allow_side_effects = allowed;
+                }
                 input.text.update(cx, |input, cx| {
                     input.set_value(text("text").to_owned(), window, cx)
                 });

@@ -7,20 +7,70 @@ use bkpt_debug_runtime::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
+    Sizable,
+    scroll::{Scrollbar, ScrollbarShow},
     input::{Input, InputEvent, InputState},
     tooltip::Tooltip,
 };
 use va_gpui_kit::theme::{MONO_FONT, Palette, sp};
 
 const PAGE: u64 = 128;
+const ROW_HEIGHT: f32 = 23.;
+// Keep recently viewed neighbors at this halt so reversing direction need not
+// read the target again. Never prefetch a page the user hasn't scrolled to.
+const RETAIN_PAGES: u64 = 3;
 
 struct Pin {
     parent: PanelId,
     read: PanelId,
     symbol: Symbol,
     catalog: SymbolContext,
-    offset: u64,
+    scroll: UniformListScrollHandle,
+    visible_pages: std::ops::Range<u64>,
+    pages: std::collections::BTreeMap<u64, PanelId>,
     requested: Option<HaltContext>,
+}
+
+impl Pin {
+    fn matching_image<'a>(
+        &self,
+        connection: &'a m::Connection,
+    ) -> Result<&'a m::CoreState, &'static str> {
+        let core = connection
+            .cores()
+            .get(&self.catalog.role)
+            .ok_or("Waiting for this core to attach")?;
+        let image = m::config::ImageId(self.symbol.image_id.clone());
+        let expected = self
+            .catalog
+            .identities
+            .get(&image)
+            .filter(|id| !id.is_empty())
+            .ok_or("Cannot verify the pinned ELF. Select the symbol again.")?;
+        let actual = core
+            .artifacts
+            .get(&image)
+            .filter(|id| !id.is_empty())
+            .ok_or("The pinned image is unavailable on this core.")?;
+        if expected != actual {
+            return Err("The attached ELF differs from the pinned ELF. Select the symbol again.");
+        }
+        Ok(core)
+    }
+
+    fn rebind(&mut self, connection: &m::Connection) {
+        if !connection.synchronized() || self.catalog.current(Some(connection)) {
+            return;
+        }
+        // Offline and attached catalogs carry the same per-image ELF identity.
+        // Preserve the exact symbol (including duplicate names), never an old read.
+        if let Ok(core) = self.matching_image(connection) {
+            self.catalog.session = Some(connection.session_id().to_owned());
+            self.catalog.source_revision = Some(core.source_revision);
+            self.catalog.identities = core.artifacts.clone();
+            self.requested = None;
+        }
+    }
 }
 
 fn page(address: u32, size: u64, offset: u64) -> Option<(u64, u32)> {
@@ -39,10 +89,27 @@ pub(crate) struct MemoryView {
     feedback: std::collections::BTreeMap<PanelId, String>,
 }
 impl MemoryView {
+    pub(super) fn reject_write(&mut self, ticket: u64, reason: &str) {
+        if let Some(edit) = self
+            .editor
+            .as_mut()
+            .filter(|edit| edit.ticket == Some(ticket))
+        {
+            edit.ticket = None;
+            edit.error = Some(reason.to_owned());
+        }
+    }
+
+    pub(super) fn writing(&self, parent: PanelId) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|e| e.parent == parent && e.ticket.is_some())
+    }
+
     pub(super) fn owns(&self, parent: PanelId, read: PanelId) -> bool {
         self.pins
             .iter()
-            .any(|p| p.parent == parent && p.read == read)
+            .any(|p| p.parent == parent && p.pages.values().any(|id| *id == read))
     }
 }
 pub(super) struct ByteEditor {
@@ -88,14 +155,60 @@ impl DebugWorkspace {
         else {
             return;
         };
+        self.pin_symbol(parent, catalog, symbol, cx);
+    }
+
+    pub(super) fn edit_symbol_here(
+        &mut self,
+        parent: PanelId,
+        catalog: &SymbolContext,
+        symbol: &Symbol,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.memory.writing(parent)
+            || symbol.size == 0
+            || !catalog.current(self.live.snapshot.connection.as_ref())
+            || self
+                .live
+                .inputs
+                .get(&parent)
+                .is_none_or(|i| i.selection.core_role != catalog.role)
+        {
+            return;
+        }
+        if let Some(existing) = self
+            .live
+            .memory
+            .pins
+            .iter()
+            .find(|pin| pin.parent == parent)
+        {
+            self.remove_pin(existing.read, cx);
+        }
+        self.pin_symbol(parent, catalog, symbol, cx);
+    }
+
+    fn pin_symbol(
+        &mut self,
+        parent: PanelId,
+        catalog: &SymbolContext,
+        symbol: &Symbol,
+        cx: &mut Context<Self>,
+    ) {
+        let image = m::config::ImageId(symbol.image_id.clone());
         if let Some(pin) = self.live.memory.pins.iter_mut().find(|p| {
             p.parent == parent
-                && p.catalog == *catalog
+                && p.catalog.role == catalog.role
                 && p.symbol.name == symbol.name
                 && p.symbol.image_id == symbol.image_id
                 && p.symbol.address == symbol.address
+                && p.symbol.size == symbol.size
                 && p.symbol.elf == symbol.elf
+                && (p.catalog == *catalog || catalog.identities.get(&image).is_some_and(|id| {
+                    !id.is_empty() && p.catalog.identities.get(&image) == Some(id)
+                }))
         }) {
+            pin.catalog = catalog.clone();
             pin.requested = None;
         } else {
             let read = self.presentations.inspector_id();
@@ -104,7 +217,9 @@ impl DebugWorkspace {
                 read,
                 catalog: catalog.clone(),
                 symbol: symbol.clone(),
-                offset: 0,
+                scroll: Default::default(),
+                visible_pages: 0..1,
+                pages: Default::default(),
                 requested: None,
             });
         }
@@ -131,6 +246,9 @@ impl DebugWorkspace {
         let mut commands = Vec::new();
         let mut closed = Vec::new();
         for pin in &mut self.live.memory.pins {
+            if let Some(connection) = connection.filter(|_| !self.recordings.active()) {
+                pin.rebind(connection);
+            }
             let allowed = self.recordings.active()
                 || self
                     .live
@@ -144,44 +262,79 @@ impl DebugWorkspace {
                         && visible.iter().any(|p| p.id == pin.parent)
                 })
                 .and_then(|c| HaltContext::capture(c, &pin.catalog.role));
-            if current.is_none() {
-                if pin.requested.take().is_some() {
-                    closed.push(pin.read);
-                }
+            if current != pin.requested || current.is_none() {
+                closed.extend(std::mem::take(&mut pin.pages).into_values());
+                pin.requested = None;
+            }
+            if current.is_none() || self.live.snapshot.busy.is_some() {
                 continue;
             }
-            if current == pin.requested || self.live.snapshot.busy.is_some() {
-                continue;
-            }
-            let Some((address, length)) = page(pin.symbol.address, pin.symbol.size, pin.offset)
-            else {
-                continue;
-            };
-            let selection = m::Selection {
-                core_role: pin.catalog.role.clone(),
-                image_id: Some(pin.symbol.image_id.as_str().into()),
-                frame: 0,
-                saved_context: None,
-            };
-            let generation = self.live.intents.begin(pin.read, selection.clone());
             pin.requested = current;
-            self.live.snapshot.panels.remove(&pin.read);
-            commands.push(Command::InspectAt {
-                panel: pin.read,
-                selection,
-                generation,
-                query: m::InspectionQuery::Memory {
-                    address,
-                    length,
-                    allow_side_effects: allowed,
-                },
+            pin.pages.retain(|index, read| {
+                if *index >= pin.visible_pages.start.saturating_sub(RETAIN_PAGES)
+                    && *index < pin.visible_pages.end + RETAIN_PAGES
+                {
+                    true
+                } else {
+                    closed.push(*read);
+                    false
+                }
             });
+            for index in pin.visible_pages.clone() {
+                let Some((address, length)) =
+                    page(pin.symbol.address, pin.symbol.size, index * PAGE)
+                else {
+                    continue;
+                };
+                if pin.pages.contains_key(&index) {
+                    continue;
+                }
+                let read = if index == 0 {
+                    pin.read
+                } else {
+                    self.presentations.inspector_id()
+                };
+                pin.pages.insert(index, read);
+                let selection = m::Selection {
+                    core_role: pin.catalog.role.clone(),
+                    image_id: Some(pin.symbol.image_id.as_str().into()),
+                    frame: 0,
+                    saved_context: None,
+                };
+                commands.push((
+                    read,
+                    selection,
+                    m::InspectionQuery::Memory {
+                        address,
+                        length,
+                        allow_side_effects: allowed,
+                    },
+                ));
+            }
         }
         for read in closed {
+            if self
+                .live
+                .memory
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.read == read && e.ticket.is_none())
+            {
+                self.live.memory.editor = None;
+            }
             self.close_variable_read(read, cx);
         }
-        for command in commands {
-            self.command(command, cx);
+        for (panel, selection, query) in commands {
+            let generation = self.live.intents.begin(panel, selection.clone());
+            self.command(
+                Command::InspectAt {
+                    panel,
+                    selection,
+                    query,
+                    generation,
+                },
+                cx,
+            );
         }
     }
 
@@ -196,7 +349,7 @@ impl DebugWorkspace {
             .memory
             .editor
             .as_ref()
-            .is_some_and(|e| e.parent == parent)
+            .is_some_and(|e| e.parent == parent && (discard || e.ticket.is_none()))
         {
             self.live.memory.editor = None;
         }
@@ -206,7 +359,10 @@ impl DebugWorkspace {
             .pins
             .iter_mut()
             .filter(|p| p.parent == parent)
-            .filter_map(|p| p.requested.take().map(|_| p.read))
+            .flat_map(|p| {
+                p.requested = None;
+                std::mem::take(&mut p.pages).into_values()
+            })
             .collect();
         for read in reads {
             self.close_variable_read(read, cx);
@@ -218,26 +374,31 @@ impl DebugWorkspace {
         }
     }
 
-    fn change_pin(&mut self, read: PanelId, offset: Option<u64>, cx: &mut Context<Self>) {
-        self.close_variable_read(read, cx);
+    fn remove_pin(&mut self, read: PanelId, cx: &mut Context<Self>) {
+        let Some(index) = self.live.memory.pins.iter().position(|p| p.read == read) else {
+            return;
+        };
         if self
             .live
             .memory
-            .editor
-            .as_ref()
-            .is_some_and(|e| e.read == read)
+            .writing(self.live.memory.pins[index].parent)
         {
-            self.live.memory.editor = None;
+            return;
         }
-        if let Some(offset) = offset {
-            if let Some(pin) = self.live.memory.pins.iter_mut().find(|p| p.read == read) {
-                pin.offset = offset;
-                pin.requested = None;
+        let pin = self.live.memory.pins.remove(index);
+        for id in pin.pages.into_values() {
+            if self
+                .live
+                .memory
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.read == id)
+            {
+                self.live.memory.editor = None;
             }
-            self.sync_memory_pins(cx);
-        } else {
-            self.live.memory.pins.retain(|p| p.read != read);
+            self.close_variable_read(id, cx);
         }
+        self.live.memory.feedback.remove(&pin.parent);
         cx.notify();
     }
 
@@ -281,11 +442,26 @@ impl DebugWorkspace {
         }
         let text = bit.map_or_else(|| format!("{byte:02X}"), |b| ((byte >> b) & 1).to_string());
         let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
-        let events = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.write_byte(cx);
-            }
-        });
+        let events =
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::PressEnter { .. } => this.write_byte(cx),
+                    InputEvent::Blur
+                        if this
+                            .live
+                            .memory
+                            .editor
+                            .as_ref()
+                            .is_some_and(|edit| edit.ticket.is_none()) =>
+                    {
+                        this.live.memory.editor = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            );
         let focus = input.focus_handle(cx);
         focus.focus(window, cx);
         window.on_next_frame(move |window, cx| {
@@ -435,6 +611,172 @@ impl DebugWorkspace {
         }
     }
 
+    fn toggle_memory_radix(&mut self, id: PanelId, cx: &mut Context<Self>) {
+        let previous = self.bytes_per_row(id);
+        if !self.live.memory.bits.remove(&id) {
+            self.live.memory.bits.insert(id);
+        }
+        let width = self.bytes_per_row(id);
+        for pin in self.live.memory.pins.iter().filter(|pin| pin.parent == id) {
+            let offset = pin.scroll.0.borrow().base_handle.offset().y;
+            let top = (-offset / sp(ROW_HEIGHT)).floor() as usize;
+            pin.scroll
+                .scroll_to_item_strict(top * previous / width, ScrollStrategy::Top);
+        }
+        if self
+            .live
+            .memory
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.parent == id && e.ticket.is_none())
+        {
+            self.live.memory.editor = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn bytes_per_row(&self, parent: PanelId) -> usize {
+        if self.live.memory.bits.contains(&parent) {
+            4
+        } else {
+            16
+        }
+    }
+
+    fn pin_rows(&self, pin: &Pin, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let parent = pin.parent;
+        let key = pin.read;
+        let width = self.bytes_per_row(parent) as u64;
+        let count = pin.symbol.size.div_ceil(width) as usize;
+        let palette = *p;
+        let list = uniform_list(
+            ("symbol-bytes", key.0),
+            count,
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                let Some(pin) = this.live.memory.pins.iter().find(|pin| pin.read == key) else {
+                    return Vec::new();
+                };
+                let pages =
+                    range.start as u64 * width / PAGE..(range.end as u64 * width).div_ceil(PAGE);
+                // GPUI also measures row zero on every layout, even far down the list.
+                let cancel = this.live.memory.editor.as_ref().is_some_and(|edit| {
+                    edit.ticket.is_none()
+                        && pin.pages.values().any(|id| *id == edit.read)
+                        && !range.contains(
+                            &((edit.address.saturating_sub(pin.symbol.address) as usize)
+                                / width as usize),
+                        )
+                });
+                if range != (0..1) && !range.is_empty() && (pages != pin.visible_pages || cancel) {
+                    cx.defer_in(window, move |this, _, cx| {
+                        if let Some(pin) =
+                            this.live.memory.pins.iter_mut().find(|pin| pin.read == key)
+                        {
+                            pin.visible_pages = pages;
+                            if cancel {
+                                this.live.memory.editor = None;
+                            }
+                            this.sync_memory_pins(cx);
+                            cx.notify();
+                        }
+                    });
+                }
+                let p = &palette;
+                range
+                    .map(|index| {
+                        let offset = index as u64 * width;
+                        let start = u64::from(pin.symbol.address) + offset;
+                        let end = start + width.min(pin.symbol.size - offset);
+                        let mut row = div()
+                            .id(SharedString::from(format!("pin-{}-{index}", key.0)))
+                            .flex()
+                            .items_center()
+                            .h(sp(ROW_HEIGHT))
+                            .overflow_x_scroll()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(MONO_FONT)
+                                    .text_color(p.text_dim)
+                                    .child(format!("+{offset:04X} ")),
+                            );
+                        let read = pin.pages.get(&(offset / PAGE)).copied();
+                        match read
+                            .and_then(|id| Some((id, this.live.snapshot.panels.get(&id)?.status())))
+                        {
+                            Some((
+                                read,
+                                PanelStatus::Ready {
+                                    context,
+                                    data: InspectionData::Memory(blocks),
+                                },
+                            )) => {
+                                for block in blocks {
+                                    let Some(base) =
+                                        bkpt_debug_runtime::parse_address(&block.address)
+                                    else {
+                                        continue;
+                                    };
+                                    let first = start.max(base);
+                                    let last = end.min(
+                                        base.saturating_add((block.contents.len() / 2) as u64),
+                                    );
+                                    if first >= last {
+                                        continue;
+                                    }
+                                    let bytes =
+                                        2 * (first - base) as usize..2 * (last - base) as usize;
+                                    if let Some(hex) = block.contents.get(bytes) {
+                                        row = row.children(this.memory_cells(
+                                            parent,
+                                            read,
+                                            context,
+                                            first,
+                                            hex,
+                                            start..end,
+                                            p,
+                                            cx,
+                                        ));
+                                    }
+                                }
+                                row
+                            }
+                            Some((
+                                _,
+                                PanelStatus::Failed(reason) | PanelStatus::Unavailable(reason),
+                            )) => row.text_color(p.danger).child(reason.clone()),
+                            _ => row.text_color(p.text_dim).child("Reading…"),
+                        }
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&pin.scroll)
+        .size_full();
+        div()
+            .id(("pin-viewport", key.0))
+            .debug_selector(move || format!("memory-rows-{}", key.0))
+            .relative()
+            .h(sp(ROW_HEIGHT * count.min(7) as f32))
+            .flex_shrink_0()
+            .pr(Scrollbar::width())
+            .child(list)
+            .when(count > 7, |viewport| {
+                viewport.child(
+                    div().absolute().inset_0().child(
+                        Scrollbar::vertical(&pin.scroll)
+                            .id(("pin-scroll", key.0))
+                            .scrollbar_show(ScrollbarShow::Always),
+                    ),
+                )
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn has_memory_pin(&self, parent: PanelId) -> bool {
+        self.live.memory.pins.iter().any(|pin| pin.parent == parent)
+    }
+
     pub(super) fn memory_header(
         &self,
         panel: PanelInstance,
@@ -443,227 +785,171 @@ impl DebugWorkspace {
     ) -> Div {
         let id = panel.id;
         let bits = self.live.memory.bits.contains(&id);
-        let mut top = div().flex().flex_col().gap(sp(3.)).p(sp(6.)).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(sp(8.))
+        let input = self.live.inputs.get(&id);
+        let allowed = input.is_some_and(|i| i.allow_side_effects);
+        let edit = self.live.memory.editor.as_ref().filter(|e| e.parent == id);
+        let hint = if self.recordings.active() {
+            "Recorded memory"
+        } else if !allowed {
+            "Raw reads are off"
+        } else if self
+            .live
+            .snapshot
+            .connection
+            .as_ref()
+            .and_then(|c| input.and_then(|i| HaltContext::capture(c, &i.selection.core_role)))
+            .is_none()
+        {
+            "Halt the target to edit memory"
+        } else if self.live.snapshot.control.driver != DebugActor::Human {
+            "Take control to edit memory"
+        } else if !self
+            .live
+            .snapshot
+            .toolkit_operations
+            .iter()
+            .any(|op| op.name == "memory.write")
+        {
+            "Toolkit does not advertise memory writes"
+        } else if let Some(edit) = edit {
+            if edit.ticket.is_some() {
+                "Writing…"
+            } else if edit.bit.is_some() {
+                "Enter writes the containing byte · Esc cancels"
+            } else {
+                "Enter writes · Esc cancels"
+            }
+        } else {
+            "Double-click to edit"
+        };
+        let mut top = div()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .gap(sp(3.))
+            .p(sp(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(sp(8.))
+                    .child(
+                        button(
+                            ("memory-radix", id.0),
+                            if bits { "Show bytes" } else { "Show bits" },
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_memory_radix(id, cx);
+                        })),
+                    )
+                    .child(div().text_color(p.text_dim).child(hint)),
+            );
+        if !self.recordings.active() {
+            top = top
                 .child(
-                    button(
-                        ("memory-radix", id.0),
-                        if bits { "Show bytes" } else { "Show bits" },
+                    crate::workspace::checkbox(
+                        ("memory-side-effects", id.0),
+                        "Allow raw reads and write verification",
+                        allowed,
                         p,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.live.memory.bits.remove(&id) {
-                            this.live.memory.bits.insert(id);
+                        if let Some(input) = this.live.inputs.get_mut(&id) {
+                            input.allow_side_effects = !input.allow_side_effects;
                         }
+                        if this
+                            .live
+                            .memory
+                            .editor
+                            .as_ref()
+                            .is_some_and(|e| e.parent == id && e.ticket.is_none())
+                        {
+                            this.live.memory.editor = None;
+                        }
+                        this.sync_memory_pins(cx);
                         cx.notify();
                     })),
                 )
                 .child(
                     div()
                         .text_color(p.text_dim)
-                        .child(if self.recordings.active() {
-                            "Recorded memory"
-                        } else if self
-                            .live
-                            .snapshot
-                            .connection
-                            .as_ref()
-                            .and_then(|c| {
-                                self.live
-                                    .inputs
-                                    .get(&id)
-                                    .and_then(|i| HaltContext::capture(c, &i.selection.core_role))
-                            })
-                            .is_none()
-                        {
-                            "Halt the target to edit memory"
-                        } else if self.live.snapshot.control.driver != DebugActor::Human {
-                            "Take control to edit memory"
-                        } else if !self
-                            .live
-                            .snapshot
-                            .toolkit_operations
-                            .iter()
-                            .any(|op| op.name == "memory.write")
-                        {
-                            "Toolkit does not advertise memory writes"
-                        } else {
-                            "Double-click a byte or bit to edit"
-                        }),
-                ),
-        );
+                        .child("Peripheral reads can clear flags or consume data."),
+                );
+        }
         let mut pins = div()
             .id(("pinned-memory", id.0))
-            .max_h(sp(188.))
+            .max_h(sp(228.))
+            .min_h_0()
             .overflow_y_scroll()
             .flex()
-            .flex_col();
+            .flex_col()
+            .gap(sp(3.));
         for pin in self.live.memory.pins.iter().filter(|pin| pin.parent == id) {
             let read = pin.read;
-            let mut row = div()
+            let title = div()
                 .flex()
-                .flex_shrink_0()
                 .items_center()
                 .gap(sp(5.))
-                .p(sp(4.))
-                .bg(p.surface)
                 .child(
                     div()
-                        .flex_shrink_0()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(pin.symbol.name.clone()),
                 )
+                .child(div().text_color(p.text_dim).child(format!(
+                    "{} · 0x{:08X} · {} B",
+                    pin.symbol.image_id, pin.symbol.address, pin.symbol.size
+                )))
                 .child(
-                    div()
-                        .text_color(p.text_dim)
-                        .child(format!("{} · {} B", pin.symbol.image_id, pin.symbol.size)),
-                );
-            let range = page(pin.symbol.address, pin.symbol.size, pin.offset);
-            let current = pin.catalog.current(self.live.snapshot.connection.as_ref())
-                && pin
-                    .requested
-                    .as_ref()
-                    .is_some_and(|h| h.current(self.live.snapshot.connection.as_ref()));
-            let state = self.live.snapshot.panels.get(&read).map(|s| s.status());
-            let mut cells = div()
-                .id(("symbol-bytes", read.0))
-                .flex_1()
-                .min_w_0()
-                .overflow_x_scroll()
-                .flex()
-                .items_center();
-            let message = match (range, state) {
-                (None, _) => Some("No addressable storage"),
-                _ if !pin.catalog.current(self.live.snapshot.connection.as_ref()) => {
-                    Some("Image changed. Send symbol again.")
-                }
-                (
-                    Some((base, length)),
-                    Some(PanelStatus::Ready {
-                        context,
-                        data: InspectionData::Memory(blocks),
-                    }),
-                ) if current => {
-                    for block in blocks {
-                        if let Some(start) = bkpt_debug_runtime::parse_address(&block.address) {
-                            cells = cells.children(self.memory_cells(
-                                id,
-                                read,
-                                context,
-                                start,
-                                &block.contents,
-                                base..base + u64::from(length),
-                                p,
-                                cx,
-                            ));
-                        }
-                    }
-                    None
-                }
-                (_, Some(PanelStatus::Failed(reason) | PanelStatus::Unavailable(reason))) => {
-                    Some(reason.as_str())
-                }
-                _ if !self.recordings.active()
-                    && self
-                        .live
-                        .inputs
-                        .get(&id)
-                        .is_none_or(|i| !i.allow_side_effects) =>
-                {
-                    Some("Enable raw reads below")
-                }
-                _ if !current => Some("Waiting for a halted target"),
-                _ => Some("Reading…"),
-            };
-            if let Some(message) = message {
-                cells = cells.child(div().text_color(p.text_dim).child(message.to_owned()));
-            }
-            row = row.child(cells);
-            if pin.symbol.size > PAGE {
-                let offset = pin.offset;
-                row = row.child(format!("+{offset:X}"));
-                for (label, next) in [
-                    ("‹", offset.checked_sub(PAGE)),
-                    (
-                        "›",
-                        offset.checked_add(PAGE).filter(|v| *v < pin.symbol.size),
-                    ),
-                ] {
-                    if let Some(next) = next {
-                        row = row.child(
-                            button(
-                                SharedString::from(format!("page-{}-{label}", read.0)),
-                                label,
-                                p,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| this.change_pin(read, Some(next), cx),
-                            )),
-                        );
-                    }
-                }
-            }
-            pins = pins.child(
-                row.child(
                     button(("unpin", read.0), "×", p)
                         .tooltip(|window, cx| Tooltip::new("Remove this symbol").build(window, cx))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.change_pin(read, None, cx)),
-                        ),
-                ),
-            );
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_pin(read, cx))),
+                );
+            let connection = self.live.snapshot.connection.as_ref();
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .px(sp(4.))
+                .bg(p.surface)
+                .child(title);
+            if page(pin.symbol.address, pin.symbol.size, 0).is_none() {
+                card = card.child("No addressable storage");
+            } else if connection.is_none() {
+                card = card.child("Waiting for attachment");
+            } else if !pin.catalog.current(connection) {
+                let message = if self.recordings.active() {
+                    "This pin belongs to another session."
+                } else {
+                    connection.and_then(|c| pin.matching_image(c).err())
+                        .unwrap_or("Waiting for the current session")
+                };
+                card = card.child(message);
+            } else if pin
+                .requested
+                .as_ref()
+                .is_some_and(|halt| halt.current(connection))
+            {
+                card = card.child(self.pin_rows(pin, p, cx));
+            } else if allowed || self.recordings.active() {
+                card = card.child("Waiting for a halted target");
+            }
+            pins = pins.child(card);
         }
         top = top.child(pins);
-        if let Some(message) = self.live.memory.feedback.get(&id) {
+        if let Some(error) = edit.and_then(|e| e.error.as_ref()) {
+            top = top.child(div().text_color(p.danger).child(error.clone()));
+        } else if let Some(message) = self
+            .live
+            .memory
+            .feedback
+            .get(&id)
+            .filter(|_| edit.is_none())
+        {
             top = top.child(div().text_color(p.text_dim).child(message.clone()));
-        }
-        if let Some(e) = self.live.memory.editor.as_ref().filter(|e| e.parent == id) {
-            let label = format!(
-                "0x{:08X}{}",
-                e.address,
-                e.bit.map_or(String::new(), |b| format!(" · bit {b}"))
-            );
-            top = top.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(sp(5.))
-                    .child(label)
-                    .child(div().w(sp(70.)).child(Input::new(&e.input)))
-                    .child(
-                        button(
-                            ("write-byte", id.0),
-                            if e.ticket.is_some() {
-                                "Writing…"
-                            } else {
-                                "Write"
-                            },
-                            p,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.write_byte(cx))),
-                    )
-                    .child(
-                        button(("cancel-byte", id.0), "Cancel", p).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.live.memory.editor = None;
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            );
-            if e.bit.is_some() {
-                top = top.child(
-                    div()
-                        .text_color(p.text_dim)
-                        .child("Bit edits read and write the containing byte."),
-                );
-            }
-            if let Some(error) = &e.error {
-                top = top.child(div().text_color(p.danger).child(error.clone()));
-            }
         }
         top
     }
@@ -710,12 +996,49 @@ impl DebugWorkspace {
                 let bit = bits.then_some(7 - index);
                 let value =
                     bit.map_or_else(|| format!("{byte:02X}"), |b| ((byte >> b) & 1).to_string());
-                let editing = self
-                    .live
-                    .memory
-                    .editor
-                    .as_ref()
-                    .is_some_and(|e| e.read == read && e.address == address && e.bit == bit);
+                if let Some(editor) = self.live.memory.editor.as_ref().filter(|e| {
+                    e.read == read && e.address == address && e.bit == bit && &e.context == context
+                }) {
+                    group = group.child(
+                        div()
+                            .id(("inline-byte", read.0))
+                            .debug_selector(move || format!("memory-editor-{}", read.0))
+                            .flex_shrink_0()
+                            .w(sp(if bits { 18. } else { 28. }))
+                            .h(sp(21.))
+                            .bg(p.accent_soft)
+                            .border_b_1()
+                            .border_color(p.accent)
+                            // Single-line Input propagates Enter after emitting PressEnter.
+                            .on_action(|_: &gpui_component::input::Enter, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_action(cx.listener(
+                                |this, _: &gpui_component::input::Escape, _, cx| {
+                                    if this
+                                        .live
+                                        .memory
+                                        .editor
+                                        .as_ref()
+                                        .is_some_and(|e| e.ticket.is_none())
+                                    {
+                                        this.live.memory.editor = None;
+                                        cx.notify();
+                                    }
+                                    cx.stop_propagation();
+                                },
+                            ))
+                            .child(
+                                Input::new(&editor.input)
+                                    .xsmall()
+                                    .appearance(false)
+                                    .disabled(editor.ticket.is_some())
+                                    .p_0()
+                                    .size_full(),
+                            ),
+                    );
+                    continue;
+                }
                 group = group.child(
                     div()
                         .id(SharedString::from(format!(
@@ -724,7 +1047,6 @@ impl DebugWorkspace {
                         )))
                         .debug_selector(move || format!("memory-cell-{}-{address}-{index}", read.0))
                         .child(value)
-                        .when(editing, |d| d.bg(p.accent_soft))
                         .when(writable, |d| {
                             let context = context.clone();
                             d.cursor_pointer()
@@ -785,6 +1107,89 @@ mod tests {
     }
 
     #[gpui::test]
+    fn memory_pin_before_attach_follows_only_the_same_image(cx: &mut TestAppContext) {
+        use bkpt_debug_model::{DebugSession, RunState};
+        cx.update(gpui_component::init);
+        let ws = cx.new(|_| DebugWorkspace::new());
+        let window = cx.add_window(|_, _| Host);
+        cx.update_window(window.into(), |_, window, cx| {
+            ws.update(cx, |ws, cx| {
+                let setup = bkpt_debug_runtime::config::Setup::draft(std::env::temp_dir());
+                let mut session = DebugSession::new(setup.session.clone()).unwrap();
+                ws.live.setup = Some(setup);
+                let role = "application".into();
+                let mut offline = ws.catalog_context(&role);
+                offline.identities.insert("app".into(), "build".into());
+                let symbol = bkpt_debug_runtime::Symbol {
+                    name: "stack".into(),
+                    address: 0x20000020,
+                    size: 512,
+                    image_id: "app".into(),
+                    elf: "app.elf".into(),
+                    function: false,
+                    r#type: "object".into(),
+                    section: Some("bss".into()),
+                };
+                ws.pin_memory_symbol(&offline, &symbol, window, cx);
+                let pin = &ws.live.memory.pins[0];
+                let (parent, read) = (pin.parent, pin.read);
+                assert!(pin.pages.is_empty());
+                assert!(ws.live.inputs[&parent].allow_side_effects);
+                ws.live.inputs.get_mut(&parent).unwrap().allow_side_effects = false;
+                let attached = crate::agent_activity::tests::snapshot();
+                let mut core = attached.connection.as_ref().unwrap().cores()[&role].clone();
+                ws.live.snapshot = attached;
+                ws.sync_memory_pins(cx);
+                let current = ws.catalog_context(&role);
+                assert_eq!(ws.live.memory.pins[0].catalog, current);
+                assert!(ws.live.memory.pins[0].pages.is_empty());
+                ws.live.inputs.get_mut(&parent).unwrap().allow_side_effects = true;
+                ws.sync_memory_pins(cx);
+                assert!(ws.live.memory.owns(parent, read));
+                ws.pin_memory_symbol(&current, &symbol, window, cx);
+                assert_eq!(ws.live.memory.pins.len(), 1);
+                ws.live.snapshot.connection = None;
+                ws.sync_memory_pins(cx);
+                assert!(ws.live.memory.pins[0].pages.is_empty());
+
+                ws.pin_memory_symbol(&offline, &symbol, window, cx);
+                assert_eq!(ws.live.memory.pins.len(), 1);
+                assert_eq!(ws.live.memory.pins[0].read, read);
+
+                core.state = RunState::Running;
+                core.source_revision += 1;
+                session
+                    .connect("next".into(), 0, vec![core.clone()])
+                    .unwrap();
+                ws.live.snapshot.connection = session.connection().cloned();
+                ws.sync_memory_pins(cx);
+                assert!(ws.live.memory.pins[0].pages.is_empty());
+                core.state = RunState::Halted;
+                core.stop_id += 1;
+                core.state_revision += 1;
+                session
+                    .connect("next".into(), 0, vec![core.clone()])
+                    .unwrap();
+                ws.live.snapshot.connection = session.connection().cloned();
+                ws.sync_memory_pins(cx);
+                let pin = &ws.live.memory.pins[0];
+                assert_eq!(pin.requested.as_ref().unwrap().session, "next");
+                assert_eq!(pin.pages[&0], read);
+
+                core.artifacts.insert("app".into(), "rebuilt".into());
+                session.connect("changed".into(), 0, vec![core]).unwrap();
+                ws.live.snapshot.connection = session.connection().cloned();
+                ws.sync_memory_pins(cx);
+                let pin = &ws.live.memory.pins[0];
+                assert!(pin.pages.is_empty());
+                assert!(pin.requested.is_none());
+                assert!(!pin.catalog.current(ws.live.snapshot.connection.as_ref()));
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn sending_two_same_named_symbols_retains_the_address_browser(cx: &mut TestAppContext) {
         cx.update(gpui_component::init);
         let ws = cx.new(|_| DebugWorkspace::new());
@@ -808,6 +1213,9 @@ mod tests {
                 };
                 ws.pin_memory_symbol(&ctx, &sym, window, cx);
                 let parent = ws.live.memory.pins[0].parent;
+                assert!(ws.live.inputs[&parent].allow_side_effects);
+                ws.live.inputs.get_mut(&parent).unwrap().allow_side_effects = false;
+                ws.sync_memory_pins(cx);
                 ws.live.inputs[&parent]
                     .text
                     .update(cx, |i, cx| i.set_value("0x20001000", window, cx));
@@ -848,9 +1256,9 @@ mod tests {
 
     impl Render for PanelFixture {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            use gpui::ParentElement;
+            use gpui::{ParentElement, Styled};
             let palette = va_gpui_kit::theme::current_palette(cx);
-            gpui::div().child(self.0.update(cx, |ws, cx| {
+            gpui::div().size_full().child(self.0.update(cx, |ws, cx| {
                 let panel = ws.presentations.views[&self.1].slots[0].1;
                 ws.inspection(panel, &palette, cx)
             }))
@@ -876,7 +1284,7 @@ mod tests {
             ws.pin_memory_symbol(&context,&symbol,window,cx);
             let pin = &ws.live.memory.pins[0];
             let (parent,read) = (pin.parent,pin.read);
-            ws.live.inputs.get_mut(&parent).unwrap().allow_side_effects = true;
+            assert!(ws.live.inputs[&parent].allow_side_effects);
             ws.sync_memory_pins(cx);
             let halt = ws.live.memory.pins[0].requested.as_ref().unwrap();
             let selection = m::Selection{core_role:halt.role.clone(),image_id:Some("app".into()),frame:0,saved_context:None};
@@ -940,7 +1348,130 @@ mod tests {
                     if bit.is_some() { "0" } else { "A5" }
                 );
             });
+            cx.update_window(window.into(), |_, w, cx| {
+                w.refresh();
+                w.draw(cx).clear(cx);
+                let editor = w
+                    .debug_element_bounds(&format!("memory-editor-{}", read.0))
+                    .unwrap();
+                assert!(
+                    editor.contains(&pos),
+                    "editor should replace the clicked cell"
+                );
+            })
+            .unwrap();
+            if bit.is_none() {
+                cx.simulate_keystrokes(window.into(), "enter");
+                ws.read_with(cx, |ws, _| {
+                    let edit = ws.live.memory.editor.as_ref().unwrap();
+                    assert!(edit.ticket.is_none());
+                    assert_eq!(edit.error.as_deref(), Some("Debug workspace is not ready"));
+                });
+            }
+            cx.simulate_keystrokes(window.into(), "escape");
+            ws.read_with(cx, |ws, _| assert!(ws.live.memory.editor.is_none()));
         }
+    }
+
+    #[gpui::test]
+    fn memory_rows_follow_symbol_scroll_and_preserve_address_in_bits(cx: &mut TestAppContext) {
+        use gpui::ScrollStrategy;
+        cx.update(gpui_component::init);
+        let ws = cx.new(|_| DebugWorkspace::new());
+        let setup_window = cx.add_window(|_, _| Host);
+        let parent = cx
+            .update_window(setup_window.into(), |_, window, cx| {
+                ws.update(cx, |ws, cx| {
+                    ws.live.setup = Some(bkpt_debug_runtime::config::Setup::draft(
+                        std::env::temp_dir(),
+                    ));
+                    ws.live.snapshot = crate::agent_activity::tests::snapshot();
+                    ws.reveal_panel(PanelKind::Symbols, cx);
+                    ws.inputs(window, cx);
+                    let parent = ws.presentations.views[&PanelKind::Symbols].slots[0].1.id;
+                    assert!(ws.live.inputs[&parent].allow_side_effects);
+                    ws.live.inputs.get_mut(&parent).unwrap().allow_side_effects = false;
+                    let context = ws.catalog_context(&"application".into());
+                    let symbol = bkpt_debug_runtime::Symbol {
+                        name: "stack".into(),
+                        size: 512,
+                        address: 0x20000000,
+                        r#type: "object".into(),
+                        image_id: "app".into(),
+                        elf: "app.elf".into(),
+                        function: false,
+                        section: Some("bss".into()),
+                    };
+                    ws.live.snapshot.symbols.insert(
+                        parent,
+                        bkpt_debug_runtime::SymbolCatalog {
+                            context: context.clone(),
+                            symbols: vec![symbol].into(),
+                            filter: String::new(),
+                            image: None,
+                            generation: 1,
+                            loading: false,
+                            truncated: false,
+                            error: None,
+                        },
+                    );
+                    parent
+                })
+            })
+            .unwrap();
+        let (window, scroll) = {
+            let content = cx.new(|_| PanelFixture(ws.clone(), PanelKind::Symbols));
+            let window = cx.add_window(move |w, cx| gpui_component::Root::new(content, w, cx));
+            let pos = cx
+                .update_window(window.into(), |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    window
+                        .debug_element_bounds(&format!("symbol-edit-{}-0", parent.0))
+                        .unwrap()
+                        .center()
+                })
+                .unwrap();
+            gpui::VisualTestContext::from_window(window.into(), cx)
+                .simulate_click(pos, Default::default());
+            let scroll = ws.update(cx, |ws, cx| {
+                assert_eq!(ws.live.memory.pins[0].parent, parent);
+                assert!(ws.live.memory.pins[0].pages.is_empty());
+                ws.live.inputs.get_mut(&parent).unwrap().allow_side_effects = true;
+                ws.sync_memory_pins(cx);
+                let pin = &ws.live.memory.pins[0];
+                assert_eq!(pin.pages.len(), 1);
+                pin.scroll.clone()
+            });
+            (window, scroll)
+        };
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        draw(cx);
+        scroll.scroll_to_item_strict(16, ScrollStrategy::Top);
+        draw(cx);
+        let read = ws.update(cx, |ws, cx| {
+            assert_eq!(ws.live.memory.pins[0].visible_pages, 2..3);
+            let read = ws.live.memory.pins[0].pages[&2];
+            ws.toggle_memory_radix(parent, cx);
+            read
+        });
+        draw(cx);
+        ws.update(cx, |ws, cx| {
+            let pin = &ws.live.memory.pins[0];
+            assert_eq!(pin.visible_pages, 2..3);
+            assert_eq!(pin.pages[&2], read);
+            assert_eq!(pin.pages.len(), 2);
+            ws.live.inputs.get_mut(&parent).unwrap().allow_side_effects = false;
+            ws.sync_memory_pins(cx);
+            assert!(ws.live.memory.pins[0].pages.is_empty());
+        });
     }
 
     #[test]

@@ -90,6 +90,13 @@ fn breakdown(report: &FaultReport, role: &CoreRole, register: &str, p: &Palette)
             .map(String::as_str)
     }
     .unwrap_or("Unavailable");
+    register_fields(role, register, raw, report.arch.profile.as_deref().unwrap_or(""),
+        report.arch.security == Some(true), report.arch.fpu == Some(true), p)
+}
+
+pub(super) fn register_fields(
+    role: &CoreRole, register: &str, raw: &str, profile: &str, security: bool, fpu: bool, p: &Palette,
+) -> Div {
     let value = bkpt_debug_runtime::parse_address(raw).and_then(|v| u32::try_from(v).ok());
     let mut body = card(p).child(
         div()
@@ -100,7 +107,6 @@ fn breakdown(report: &FaultReport, role: &CoreRole, register: &str, p: &Palette)
         return body;
     };
     body = body.child(format!("{name}  ·  {address}"));
-    let profile = report.arch.profile.as_deref().unwrap_or("");
     for &(low, high, name, desc, feature) in fields {
         if register == "CFSR" && matches!(low, 0 | 8 | 16) {
             body = body.child(div().mt(sp(4.)).text_color(p.text_dim).child(match low {
@@ -114,8 +120,8 @@ fn breakdown(report: &FaultReport, role: &CoreRole, register: &str, p: &Palette)
             "Armv8-M Mainline" => profile == "armv8-m-mainline",
             "Armv8-M" => profile.starts_with("armv8-m"),
             "Armv7-M / Armv8-M" => profile == "armv7-m" || profile.starts_with("armv8-m"),
-            "Security" => report.arch.security == Some(true),
-            "FPU" => report.arch.fpu == Some(true),
+            "Security" => security,
+            "FPU" => fpu,
             _ => true,
         };
         let decoded = value.map(|v| crate::fault_registers::field_value(v, low, high));

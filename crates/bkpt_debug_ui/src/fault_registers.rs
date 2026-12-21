@@ -3,6 +3,40 @@
 type Field = (u8, u8, &'static str, &'static str, &'static str);
 pub(super) fn register(name: &str) -> Option<(&'static str, &'static str, &'static [Field])> {
     Some(match name {
+        "CPUID" => ("CPU identification", "0xE000ED00", &[
+            (24, 31, "IMPLEMENTER", "Processor implementer code.", ""),
+            (20, 23, "VARIANT", "Major revision number.", ""),
+            (16, 19, "ARCHITECTURE", "Architecture encoding.", ""),
+            (4, 15, "PARTNO", "Processor part number.", ""),
+            (0, 3, "REVISION", "Minor revision number.", ""),
+        ]),
+        "AIRCR" => ("Application interrupt and reset control", "0xE000ED0C", &[
+            (15, 15, "ENDIANNESS", "Data endianness. One indicates big endian.", ""),
+            (8, 10, "PRIGROUP", "Priority grouping for preemption and subpriority.", "Mainline"),
+        ]),
+        "SCR" => ("System control", "0xE000ED10", &[
+            (1, 1, "SLEEPONEXIT", "Sleep on return to thread mode.", ""),
+            (2, 2, "SLEEPDEEP", "Select deep sleep.", ""),
+            (4, 4, "SEVONPEND", "A newly pending exception signals an event.", ""),
+        ]),
+        "CCR" => ("Configuration and control", "0xE000ED14", &[
+            (3, 3, "UNALIGN_TRP", "Trap unaligned data accesses.", ""),
+            (4, 4, "DIV_0_TRP", "Trap integer division by zero.", "Mainline"),
+            (9, 9, "STKALIGN", "Align exception stacks to eight bytes.", ""),
+        ]),
+        "MPU_TYPE" => ("Memory protection unit type", "0xE000ED90", &[
+            (8, 15, "DREGION", "Number of supported data regions.", ""),
+        ]),
+        "MPU_CTRL" => ("Memory protection control", "0xE000ED94", &[
+            (0, 0, "ENABLE", "Memory protection enabled.", ""),
+            (1, 1, "HFNMIENA", "Apply protection during HardFault and NMI.", ""),
+            (2, 2, "PRIVDEFENA", "Use the default map for privileged accesses.", ""),
+        ]),
+        "DSCSR" => ("Debug security control and status", "0xE000EE08", &[
+            (16, 16, "CDS", "The halted processor is in Secure state when set.", "Security"),
+            (1, 1, "SBRSEL", "Select the Secure bank when SBRSELEN is set.", "Security"),
+            (0, 0, "SBRSELEN", "Override the current security state for banked debug reads.", "Security"),
+        ]),
         "CFSR" => (
             "Configurable Fault Status",
             "0xE000ED28",

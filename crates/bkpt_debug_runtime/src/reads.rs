@@ -148,6 +148,18 @@ pub(crate) fn expression_variable(expression: &str, result: &r::Children) -> m::
     }
 }
 
+pub(crate) fn system_registers(bank: r::SystemRegisters) -> m::SystemRegisters {
+    m::SystemRegisters {
+        profile: bank.profile,
+        core: bank.core,
+        security: bank.security,
+        fpu: bank.fpu,
+        registers: bank.registers.into_iter().map(|word| m::SystemRegister {
+            name: word.name, group: word.group, address: word.address, value: word.value,
+        }).collect(),
+    }
+}
+
 pub(crate) async fn inspect(client: Client, request: &m::InspectionRequest, expression_children: bool) -> Result<ReadReply> {
     let s = &request.context.selection;
     let options = CallOptions {
@@ -295,6 +307,11 @@ pub(crate) async fn inspect(client: Client, request: &m::InspectionRequest, expr
                     .map(crate::replay::stack_frame)
                     .collect(),
             );
+            converted(reply, None, data)
+        }
+        Q::SystemRegisters => {
+            let reply = client.call::<op::SystemRegisters>(a::Empty {}, options).await?;
+            let data = D::SystemRegisters(system_registers(reply.result.clone()));
             converted(reply, None, data)
         }
         Q::Registers => {

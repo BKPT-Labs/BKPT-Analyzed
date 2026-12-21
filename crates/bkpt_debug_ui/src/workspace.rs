@@ -208,7 +208,16 @@ impl DebugWorkspace {
         discard: bool,
         cx: &mut Context<Self>,
     ) {
-        if lane.kind == PanelKind::Memory { self.close_memory_lane(lane.id, discard, cx); }
+        if lane.kind == PanelKind::Peripherals && discard {
+            self.peripheral_ui.open.retain(|(id, _)| *id != lane.id);
+            self.peripheral_ui.scroll.remove(&lane.id);
+            self.live.snapshot.peripherals.remove(&lane.id);
+        }
+        if matches!(lane.kind, PanelKind::Memory | PanelKind::Symbols) {
+            self.close_memory_lane(lane.id, discard, cx);
+            self.live.symbol_searches.remove(&lane.id);
+            self.live.symbol_requested.remove(&lane.id);
+        }
         self.close_stack_inspector(lane.id, cx);
         self.stack_input_errors.remove(&lane.id);
         self.live.intents.hide(lane.id);
@@ -218,7 +227,8 @@ impl DebugWorkspace {
             self.live.inputs.remove(&lane.id);
         }
         self.live.snapshot.panels.remove(&lane.id);
-        if self.live.runtime.is_some() {
+        // The runtime drops the SVD catalog on ClosePanel. Hidden tabs still own it.
+        if self.live.runtime.is_some() && (discard || lane.kind != PanelKind::Peripherals) {
             self.command(bkpt_debug_runtime::Command::ClosePanel(lane.id), cx);
         }
     }

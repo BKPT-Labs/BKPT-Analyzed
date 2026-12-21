@@ -16,6 +16,7 @@ use va_gpui_kit::theme::{sp, Palette, MONO_FONT};
 
 #[derive(Default)]
 pub(crate) struct PeripheralUi {
+    pub(crate) scroll: BTreeMap<PanelId, ScrollHandle>,
     pub(crate) open: BTreeSet<(PanelId, String)>,
 }
 impl DebugWorkspace {
@@ -37,6 +38,7 @@ impl DebugWorkspace {
             return;
         }
         let filter = input.text.read(cx).value().to_string();
+        self.peripheral_ui.scroll.entry(panel.id).or_default();
         self.command(
             Command::Peripherals {
                 panel: panel.id,
@@ -154,6 +156,7 @@ impl DebugWorkspace {
         }
         let mut tree = div()
             .id(("svd-tree", panel.id.0))
+            .when_some(self.peripheral_ui.scroll.get(&panel.id), |tree, handle| tree.track_scroll(handle))
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -523,4 +526,41 @@ fn svd_description(description: &str, p: &Palette) -> Div {
         .overflow_hidden()
         .text_color(p.text_dim)
         .child(description.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CoreRole, DebugWorkspace, PanelKind};
+    use gpui::AppContext;
+
+    #[gpui::test]
+    fn svd_catalog_lives_until_the_lane_is_discarded(cx: &mut gpui::TestAppContext) {
+        use std::sync::Arc;
+        let workspace = cx.new(|_| DebugWorkspace::new());
+        workspace.update(cx, |ws, cx| {
+            let role: CoreRole = "application".into();
+            let panel = PanelKind::Peripherals.primary();
+            let catalog = Arc::new(bkpt_debug_runtime::PeripheralCatalog {
+                role,
+                path: "test.svd".into(),
+                generation: 2,
+                filter: "STATUS".into(),
+                loading: false,
+                registers: vec![],
+                error: None,
+            });
+            ws.live.snapshot.peripherals.insert(panel.id, catalog.clone());
+            let key = (panel.id, "PORT".to_string());
+            ws.peripheral_ui.open.insert(key.clone());
+            ws.peripheral_ui.scroll.entry(panel.id).or_default();
+            ws.close_lane(panel, false, cx);
+            assert!(Arc::ptr_eq(&catalog, &ws.live.snapshot.peripherals[&panel.id]));
+            assert!(ws.peripheral_ui.open.contains(&key));
+            assert!(ws.peripheral_ui.scroll.contains_key(&panel.id));
+            ws.close_lane(panel, true, cx);
+            assert!(!ws.live.snapshot.peripherals.contains_key(&panel.id));
+            assert!(!ws.peripheral_ui.open.contains(&key));
+            assert!(!ws.peripheral_ui.scroll.contains_key(&panel.id));
+        });
+    }
 }

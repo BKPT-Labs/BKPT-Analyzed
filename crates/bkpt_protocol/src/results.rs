@@ -16,6 +16,12 @@ macro_rules! records {
 }
 
 records! {
+    SystemRegister { group: String, name: String, address: u32, value: u32 }
+    SystemRegisters {
+        profile: String, core: String, security: bool, fpu: bool,
+        #[schemars(length(min = 1, max = 64))]
+        registers: Vec<SystemRegister>
+    }
     SecurityBank {
         available: bool, reason: Option<String>, msp: Option<String>, psp: Option<String>,
         control: Option<String>, faultmask: Option<String>, basepri: Option<String>,
@@ -791,6 +797,7 @@ pub fn result_schema(name: &str) -> Option<Value> {
         "run.continue" | "run.pause" | "run.step" | "run.wait" | "run.to" => schema!(RunResult),
         "registers.read" => schema!(Registers),
         "security.read" => schema!(Security),
+        "registers.system" => schema!(SystemRegisters),
         "stack.list" => schema!(Stack),
         "context.open" => schema!(ContextOpened),
         "context.close" => schema!(ContextClosed),

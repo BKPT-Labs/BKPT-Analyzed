@@ -50,6 +50,7 @@ bindings! {
     ExpressionWrite: "expression.write", a::ExpressionWrite => r::Expression;
     Children: "variables.children", a::Children => r::Children;
     Registers: "registers.read", a::Empty => r::Registers;
+    SystemRegisters: "registers.system", a::Empty => r::SystemRegisters;
     SecurityRead: "security.read", a::Empty => r::Security;
     Memory: "memory.read", a::Memory => r::Memory;
     MemoryWrite: "memory.write", a::MemoryWrite => r::MemoryWrite;

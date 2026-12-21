@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{workspace::{button, checkbox}, DebugWorkspace, PanelInstance, PanelKind};
+use crate::{workspace::button, DebugWorkspace, PanelInstance, PanelKind};
 use bkpt_debug_model::{InspectionData, PanelStatus};
 use bkpt_debug_runtime::Command;
 use gpui::{prelude::*, *};
@@ -23,6 +23,60 @@ impl PanelKind {
     }
 }
 impl DebugWorkspace {
+    fn system_register_rows(
+        &self, panel: PanelInstance, input: &crate::live::PaneInput,
+        bank: &bkpt_debug_model::SystemRegisters, stop: u64, p: &Palette, cx: &mut Context<Self>,
+    ) -> Div {
+        let mut rows = div().flex().flex_col().flex_shrink_0().gap(sp(2.));
+        let mut title = format!("{} · stop {stop}", bank.core);
+        if let Some(word) = bank.registers.iter().find(|word| word.name == "DSCSR") {
+            title.push_str(if word.value & (1 << 16) != 0 { " · Halted in Secure state" } else { " · Halted in Non-secure state" });
+        }
+        let profile = bank.profile.clone();
+        rows = rows.child(div().id(("register-halt", panel.id.0)).text_size(sp(10.)).text_color(p.text_dim)
+            .child(title).tooltip(move |window, cx| Tooltip::new(format!("Halt snapshot · {profile}")).build(window, cx)));
+        let mut group = "";
+        for word in &bank.registers {
+            if group != word.group {
+                group = &word.group;
+                rows = rows.child(div().mt(sp(2.)).font_weight(FontWeight::SEMIBOLD).child(word.group.clone()));
+            }
+            let raw = format!("0x{:08X}", word.value);
+            let name = word.name.clone();
+            let expanded = input.expanded_register.as_ref() == Some(&name);
+            let fields = crate::fault_registers::register(&name);
+            let id = SharedString::from(format!("core-word-{}-{name}", panel.id.0));
+            let label = fields.map_or(name.as_str(), |(label, _, _)| label);
+            let mut detail = format!("{label} · 0x{:08X}", word.address);
+            if name == "DFSR" {
+                detail.push_str("\nStop handling may have cleared these flags. Fault Analyzer retains caught status.");
+            }
+            let row = div().id(id.clone()).debug_selector(move || id.to_string())
+                .flex().items_center().gap(sp(3.)).py(sp(1.)).font_family(MONO_FONT)
+                .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+                .child(div().w(sp(9.)).child(if fields.is_none() { "" } else if expanded { "▾" } else { "›" }))
+                .child(div().w(sp(58.)).flex_shrink_0().child(name.clone()))
+                .child(div().flex_shrink_0().child(raw.clone()))
+                .child(div().flex_1().min_w_0().truncate().text_right().text_color(p.text_dim)
+                    .child(format!("0x{:08X}", word.address)))
+                .when(fields.is_some(), |row| row.cursor_pointer()
+                    .hover(|style| style.bg(p.surface_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(input) = this.live.inputs.get_mut(&panel.id) {
+                            input.expanded_register = (!expanded).then(|| name.clone());
+                            cx.notify();
+                        }
+                    })));
+            rows = rows.child(row);
+            if expanded && fields.is_some() {
+                rows = rows.child(crate::fault_analyzer::register_fields(
+                    &input.selection.core_role, &word.name, &raw, &bank.profile, bank.security, bank.fpu, p,
+                ));
+            }
+        }
+        rows
+    }
+
     pub(crate) fn breakpoint_row_label(&self, role: &bkpt_debug_model::config::CoreRole, point: &bkpt_debug_model::Breakpoint) -> String {
         if point.number.starts_with("watch:") {
             let mut label=format!("{} · {}", watchpoint_kind(point.kind.as_deref()), point.location);
@@ -63,29 +117,25 @@ impl DebugWorkspace {
                 .child("Configure a session in Setup to inspect this view.")
                 .into_any_element();
         };
-        if panel.kind == PanelKind::Memory {
-            body = body.child(self.memory_header(panel, p, cx))
-                .child(
-                    checkbox(
-                        ("memory-side-effects", panel.id.0),
-                        "Allow raw reads with side effects",
-                        input.allow_side_effects,
-                        p,
-                    )
+        if panel.kind == PanelKind::Registers && self.system_registers_available(input) {
+            let mut tabs = div().flex().items_center().gap(sp(4.)).p(sp(2.)).flex_shrink_0();
+            for (label, core) in [("General", false), ("Core", true)] {
+                let selected = input.core_registers == core;
+                tabs = tabs.child(button(SharedString::from(format!("registers-{}-{label}", panel.id.0)), label, p)
+                    .when(selected, |tab| tab.bg(p.accent_soft).font_weight(FontWeight::SEMIBOLD))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(input) = this.live.inputs.get_mut(&panel.id) {
-                            input.allow_side_effects = !input.allow_side_effects;
+                            if input.core_registers == core { return; }
+                            input.core_registers = core;
+                            this.refresh(panel, cx);
+                            cx.notify();
                         }
-                        this.sync_memory_pins(cx);
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    div()
-                        .px(sp(8.))
-                        .text_color(p.text_dim)
-                        .child("Peripheral reads can clear flags or consume data."),
-                );
+                    })));
+            }
+            body = body.child(tabs);
+        }
+        if panel.kind == PanelKind::Memory {
+            body = body.child(self.memory_header(panel, p, cx));
         }
         if matches!(
             panel.kind,
@@ -109,7 +159,7 @@ impl DebugWorkspace {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p(sp(8.))
+            .p(if panel.kind == PanelKind::Registers { sp(3.) } else { sp(8.) })
             .flex()
             .flex_col()
             .gap(sp(3.));
@@ -117,6 +167,16 @@ impl DebugWorkspace {
             rows = rows.child(self.rtos_strip(panel, p, cx));
         }
         if panel.kind == PanelKind::Watch {
+            if !self.recordings.active() {
+                rows = rows.child(div().flex_shrink_0().text_color(p.text_dim)
+                    .child(if self.symbol_watch_intents(&input.selection.core_role).is_empty() {
+                        "Live watches · use + in Symbols to add a signal"
+                    } else {
+                        "Live watches"
+                    }))
+                    .child(div().id(("watch-signals", panel.id.0)).max_h(sp(180.)).flex_shrink_0().overflow_y_scroll()
+                        .child(self.live_symbol_rows(Some(&input.selection.core_role), p, cx)));
+            }
             rows = rows.child(self.watch_controls(panel, p, cx));
         }
         if panel.kind == PanelKind::CallStack && !matches!(
@@ -220,7 +280,8 @@ impl DebugWorkspace {
                 rows.text_color(p.text_dim).child(reason.clone())
             }
             Some(PanelStatus::Ready { context, data }) => {
-                rows = rows.when(!matches!(panel.kind, PanelKind::Breakpoints | PanelKind::CallStack), |rows| rows.child(
+                rows = rows.when(!matches!(panel.kind, PanelKind::Breakpoints | PanelKind::CallStack)
+                    && !matches!(data, InspectionData::SystemRegisters(_)), |rows| rows.child(
                     div()
                         .text_size(sp(10.))
                         .text_color(p.text_faint)
@@ -328,6 +389,9 @@ impl DebugWorkspace {
                                 );
                         }
                     }
+                    InspectionData::SystemRegisters(bank) => {
+                        rows = rows.child(self.system_register_rows(panel, input, bank, context.stop_id, p, cx));
+                    }
                     InspectionData::Registers(values) => {
                         for value in values {
                             rows = rows.child(register_row(value,p));
@@ -344,8 +408,9 @@ impl DebugWorkspace {
                                         block.image_id.as_ref().filter(|_|self.live.setup.as_ref().and_then(|s|s.session.core(&input.selection.core_role)).is_some_and(|c|c.images.len()>1)).map_or(String::new(),|i|format!(" · {i}")))),
                             );
                             if let Some(start) = bkpt_debug_runtime::parse_address(&block.address) {
-                                for (index, line) in block.contents.as_bytes().chunks(32).enumerate() {
-                                    let offset = index * 16;
+                                let width = self.bytes_per_row(panel.id);
+                                for (index, line) in block.contents.as_bytes().chunks(width * 2).enumerate() {
+                                    let offset = index * width;
                                     let Some(address) = start.checked_add(offset as u64) else { break; };
                                     if let Ok(hex) = std::str::from_utf8(line) {
                                         rows = rows.child(div().id(SharedString::from(format!("raw-{}-{address}",panel.id.0))).flex().overflow_x_scroll().flex_shrink_0().items_center()
@@ -527,6 +592,74 @@ fn breakpoint_label(point: &bkpt_debug_model::Breakpoint, core: Option<&str>, im
 #[cfg(test)]
 mod tests {
     use super::breakpoint_label;
+    use crate::{DebugWorkspace, PanelKind};
+    use gpui::{AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, Window};
+
+    struct RegistersPane(Entity<DebugWorkspace>);
+    impl Render for RegistersPane {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = va_gpui_kit::theme::current_palette(cx);
+            gpui::div().size_full().child(self.0.update(cx, |ws, cx| {
+                ws.inputs(window, cx);
+                let panel = ws.presentations.views[&PanelKind::Registers].slots[0].1;
+                ws.inspection(panel, &palette, cx)
+            }))
+        }
+    }
+
+    #[gpui::test]
+    fn core_tab_expands_fault_fields_and_returns_to_general(cx: &mut TestAppContext) {
+        use bkpt_debug_model as m;
+        cx.update(gpui_component::init);
+        let ws = cx.new(|_| DebugWorkspace::new());
+        ws.update(cx, |ws, _| {
+            ws.live.setup = Some(bkpt_debug_runtime::config::Setup::draft(std::env::temp_dir()));
+            ws.layout.open(PanelKind::Registers.primary(), true);
+        });
+        let window = cx.add_window({
+            let ws = ws.clone();
+            move |_, _| RegistersPane(ws)
+        });
+        let point = |selector: &str, cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, w, cx| {
+                w.refresh();
+                w.draw(cx).clear(cx);
+                w.debug_element_bounds(selector).unwrap().center()
+            }).unwrap()
+        };
+        let panel = cx.update_window(window.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            ws.read(cx).presentations.views[&PanelKind::Registers].slots[0].1.id
+        }).unwrap();
+        let click = |selector: &str, cx: &mut TestAppContext| {
+            let position = point(selector, cx);
+            gpui::VisualTestContext::from_window(window.into(), cx).simulate_click(position, Default::default());
+        };
+        click(&format!("registers-{}-Core", panel.0), cx);
+        ws.update(cx, |ws, _| {
+            assert!(ws.live.inputs[&panel].core_registers);
+            let selection = ws.live.inputs[&panel].selection.clone();
+            let context = m::InspectionContext {
+                incarnation: 1, session_id: "test".into(), endpoint: "cpu-a".into(), selection: selection.clone(),
+                state_revision: 1, stop_id: 1, source_revision: 1, artifacts: Default::default(),
+            };
+            let data = m::InspectionData::SystemRegisters(m::SystemRegisters {
+                core: "Cortex-M4".into(), profile: "armv7-m".into(), security: false, fpu: true,
+                registers: vec![m::SystemRegister {
+                    name: "CFSR".into(), group: "Fault status".into(), address: 0xe000ed28, value: 512,
+                }],
+            });
+            ws.live.snapshot.panels.insert(panel, m::PanelState::observed(selection, m::PanelStatus::Ready { context, data }));
+        });
+        click(&format!("core-word-{}-CFSR", panel.0), cx);
+        point("fault-field-application-CFSR-PRECISERR", cx);
+        click(&format!("registers-{}-General", panel.0), cx);
+        ws.update(cx, |ws, _| {
+            assert!(!ws.live.inputs[&panel].core_registers);
+            assert!(!ws.live.snapshot.panels.contains_key(&panel));
+        });
+    }
+
     #[test]
     fn relative_source_path_preserves_directories_and_host_style() {
         use super::{binding_path, BindingPath::*};

@@ -425,7 +425,6 @@ impl DebugWorkspace {
         let panel = *panel;
         if let Some(input) = self.live.inputs.get_mut(&panel.id) {
             input.selection = selection;
-            input.allow_side_effects = true;
             input.text.update(cx, |input, cx| {
                 input.set_value(format!("0x{address:x}"), window, cx)
             });

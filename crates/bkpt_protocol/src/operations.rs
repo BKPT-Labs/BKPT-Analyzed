@@ -1114,6 +1114,15 @@ directory!(
         "Observe hardware security state and accessible banked registers while halted"
     ),
     (
+        SystemRegisters,
+        "registers.system",
+        Empty,
+        "core",
+        true,
+        "inspect",
+        "Read the selected halted Cortex-M system register bank"
+    ),
+    (
         FaultAnalyze,
         "fault.analyze",
         FaultAnalyze,

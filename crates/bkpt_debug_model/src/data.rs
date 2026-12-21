@@ -115,6 +115,33 @@ impl Breakpoint {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SystemRegister {
+    pub group: String,
+    pub name: String,
+    pub address: u32,
+    pub value: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SystemRegisters {
+    pub profile: String,
+    pub core: String,
+    pub security: bool,
+    pub fpu: bool,
+    pub registers: Vec<SystemRegister>,
+}
+
+impl SystemRegisters {
+    pub fn valid(&self) -> bool {
+        let mut names = std::collections::BTreeSet::new();
+        self.profile.len() <= 64 && self.core.len() <= 64
+            && (1..=64).contains(&self.registers.len())
+            && self.registers.iter().all(|word| word.group.len() <= 64 && !word.name.is_empty()
+                && word.name.len() <= 64 && names.insert(&word.name))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum InspectionData {
     Variables(Vec<Variable>),
     Globals(Vec<GlobalVariable>, bool),
@@ -122,6 +149,7 @@ pub enum InspectionData {
     Children(VariableChildren),
     Stack(Vec<StackFrame>),
     Registers(Vec<Register>),
+    SystemRegisters(SystemRegisters),
     Disassembly(Vec<Instruction>),
     Memory(Vec<MemoryBlock>),
     Breakpoints(Vec<Breakpoint>),
@@ -183,6 +211,7 @@ impl InspectionData {
                             && r.image_id.as_ref().is_none_or(|id| id.len() <= 64)
                     })
             }
+            Self::SystemRegisters(bank) => bank.valid(),
             Self::Registers(rows) => {
                 rows.len() <= 512
                     && rows

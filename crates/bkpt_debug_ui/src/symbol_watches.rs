@@ -443,9 +443,11 @@ impl DebugWorkspace {
                 let remove_role = role.clone();
                 let mut row = div()
                     .id(SharedString::from(id.clone()))
-                    .h(sp(28.))
+                    .min_h(sp(28.))
+                    .w_full()
                     .flex_shrink_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(sp(6.))
                     .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))

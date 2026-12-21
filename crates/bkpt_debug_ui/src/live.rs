@@ -76,6 +76,8 @@ pub(crate) struct PaneInput {
     pub selection: m::Selection,
     pub text: Entity<InputState>,
     pub allow_side_effects: bool,
+    pub core_registers: bool,
+    pub expanded_register: Option<String>,
     pub _submit: Option<Subscription>,
 }
 #[derive(Default)]
@@ -86,7 +88,8 @@ pub(crate) struct Live {
     pub agent_feedback: crate::agent_activity::AgentFeedback,
     pub events: crate::events::EventsUi,
     pub trace_ui:crate::hardware_trace::TraceUi,
-    pub symbol_requested: BTreeMap<m::PanelId,bkpt_debug_runtime::SymbolContext>,
+    pub symbol_requested: BTreeMap<m::PanelId, (bkpt_debug_runtime::SymbolContext, String)>,
+    pub symbol_searches: BTreeMap<m::PanelId, Option<Task<()>>>,
     pub symbol_scroll: BTreeMap<m::PanelId,UniformListScrollHandle>,
     pub watch_restored: std::collections::BTreeSet<(String,CoreRole)>,
     pub pending_symbol_watches: BTreeMap<CoreRole, Vec<bkpt_debug_runtime::SymbolWatch>>,
@@ -185,6 +188,8 @@ impl DebugWorkspace {
         self.live.watch_controls=None;
         self.live.pending_symbol_watches.clear();
         self.live.inputs.clear();
+        self.live.symbol_searches.clear();
+        self.peripheral_ui = Default::default();
         self.live.memory = Default::default();
         // Bench readings are not part of the debug setup, and their source keeps reporting.
         let previous_trace_ui = std::mem::take(&mut self.live.trace_ui);
@@ -511,6 +516,10 @@ impl DebugWorkspace {
         if matches!(command, Command::Run(..) | Command::RunGroup(..) | Command::Disconnect) {
             self.return_to_live_code(cx);
         }
+        let value_ticket = match &command {
+            Command::ValueAction(request) => Some(request.ticket),
+            _ => None,
+        };
         let result = self
             .live
             .runtime
@@ -518,6 +527,9 @@ impl DebugWorkspace {
             .ok_or("Debug workspace is not ready".into())
             .and_then(|runtime| runtime.send(command));
         if let Err(reason) = result {
+            if let Some(ticket) = value_ticket {
+                self.live.memory.reject_write(ticket, &reason);
+            }
             self.live.watch_controls=None;
             self.live.snapshot.record_error(reason);
         }
@@ -692,20 +704,24 @@ impl DebugWorkspace {
                 .or_insert_with(|| {
                     let text = cx.new(|cx| InputState::new(window, cx).placeholder(
                         if panel.kind == PanelKind::CallStack { EXPRESSION_PLACEHOLDER }
-                        else if panel.kind==PanelKind::Symbols {"Search data symbols · Enter"}
+                        else if panel.kind==PanelKind::Symbols {"Search data symbols"}
                         else if panel.kind==PanelKind::Peripherals {"Search peripherals / registers · Enter"}
                         else if panel.kind==PanelKind::Memory {"Address or symbol · Enter to read"} else { "" }
                     ));
                     let submit = matches!(panel.kind,PanelKind::CallStack|PanelKind::Symbols|PanelKind::Peripherals|PanelKind::Memory).then(|| {
                         cx.subscribe_in(&text, window, move |this, _, event: &gpui_component::input::InputEvent, window, cx| {
-                            if matches!(event, gpui_component::input::InputEvent::PressEnter { .. }) {
+                            if panel.kind == PanelKind::Symbols && matches!(event, gpui_component::input::InputEvent::Change) {
+                                this.schedule_symbol_search(panel, cx);
+                            } else if matches!(event, gpui_component::input::InputEvent::PressEnter { .. }) {
                                 if panel.kind==PanelKind::CallStack {this.submit_stack_expression(panel.id, None, window, cx);}
                                 else {this.refresh(panel,cx);}
                             }
                         })
                     });
                     PaneInput {
-                        allow_side_effects: false,
+                        allow_side_effects: matches!(panel.kind, PanelKind::Memory | PanelKind::Symbols),
+                        core_registers: false,
+                        expanded_register: None,
                         selection: m::Selection {
                             core_role: role,
                             image_id: None,
@@ -732,7 +748,7 @@ impl DebugWorkspace {
                 }
             });
             if let Some(inspector) = self.live.stack_inspectors.get_mut(&(parent, frame)) {
-                inspector.input = Some(PaneInput { selection, text, allow_side_effects: false, _submit: Some(submit) });
+                inspector.input = Some(PaneInput { selection, text, allow_side_effects: false, core_registers: false, expanded_register: None, _submit: Some(submit) });
             }
         }
         for inspector in self.live.stack_inspectors.values_mut() {
@@ -752,6 +768,12 @@ impl DebugWorkspace {
             form.update(cx, |form, _| form.reserve_build_images(targets));
         }
     }
+    pub(crate) fn system_registers_available(&self, input: &PaneInput) -> bool {
+        self.core_feature_visible(Some(&input.selection.core_role), "system_registers")
+            && (self.recordings.active() || self.live.snapshot.connection.is_none()
+                || self.live.snapshot.toolkit_operations.iter().any(|op| op.name == "registers.system"))
+    }
+
     pub(crate) fn refresh(&mut self, panel: PanelInstance, cx: &mut Context<Self>) {
         if panel.kind==PanelKind::Symbols {self.refresh_symbols(panel,cx);return;}
         if panel.kind==PanelKind::Peripherals {self.refresh_peripherals(panel,cx);return;}
@@ -765,6 +787,7 @@ impl DebugWorkspace {
         let query = match panel.kind {
             PanelKind::Source => m::InspectionQuery::Disassembly,
             PanelKind::CallStack => m::InspectionQuery::Stack,
+            PanelKind::Registers if input.core_registers && self.system_registers_available(input) => m::InspectionQuery::SystemRegisters,
             PanelKind::Registers => m::InspectionQuery::Registers,
             PanelKind::Breakpoints => m::InspectionQuery::Breakpoints,
             PanelKind::Watch => m::InspectionQuery::Expression(text),
@@ -837,7 +860,18 @@ impl DebugWorkspace {
     pub(crate) fn refresh_automatic(&mut self, panel: PanelInstance, cx: &mut Context<Self>) {
         if self.recordings.active() { self.refresh(panel, cx); return; }
         if panel.kind==PanelKind::Symbols {self.refresh_symbols(panel,cx);return;}
-        if panel.kind==PanelKind::Peripherals {if !self.live.snapshot.peripherals.contains_key(&panel.id) {self.refresh_peripherals(panel,cx);}return;}
+        if panel.kind == PanelKind::Peripherals {
+            let current = self.live.inputs.get(&panel.id).is_some_and(|input| {
+                let role = &input.selection.core_role;
+                self.live.snapshot.peripherals.get(&panel.id).is_some_and(|catalog| {
+                    &catalog.role == role && self.live.setup.as_ref().and_then(|setup| setup.svd(role)).as_ref() == Some(&catalog.path)
+                })
+            });
+            if !current {
+                self.refresh_peripherals(panel, cx);
+            }
+            return;
+        }
         if matches!(panel.kind, PanelKind::Memory | PanelKind::Watch) {
             return;
         }
