@@ -1852,8 +1852,9 @@ impl SystemGraphView {
     }
 }
 
-/// A module or layer the menu also offers view edits for. A Layer stack
-/// row (`level`) offers only the route and a rename.
+/// A module or layer the menu also offers view edits for. A row of the
+/// Layers list that is not a module of the open layer (`level`) offers only
+/// the route and a rename.
 #[derive(Clone)]
 pub(super) struct ViewTarget {
     pub(super) node: String,

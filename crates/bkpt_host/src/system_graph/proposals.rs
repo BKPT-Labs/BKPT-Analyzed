@@ -492,7 +492,10 @@ impl SystemGraphView {
 
     /// The linked files Find matches, as last read from the links file.
     pub(super) fn linked_files(&self) -> Option<Rc<[LinkedFile]>> {
-        self.proposals.shown.as_ref().map(|shown| shown.linked.clone())
+        let shown = self.proposals.shown.as_ref()?;
+        // The read of the graph shown before stays until this one's arrives.
+        let (design_path, _) = self.document.source_identity()?;
+        (shown.key.design_path.as_path() == design_path).then(|| shown.linked.clone())
     }
 
     /// The modules and layers with a proposal on them or inside them, worked

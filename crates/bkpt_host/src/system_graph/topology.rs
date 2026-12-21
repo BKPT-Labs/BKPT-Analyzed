@@ -1049,19 +1049,21 @@ impl Topology {
             }
         }
         for definition in &self.definitions {
+            let mut matched = false;
             for entry in &definition.entries {
                 if entry.rank(&query).is_none() {
                     continue;
                 }
-                for instance in &definition.instances {
-                    found.occurrences.insert(instance.clone());
-                    if let SearchTarget::Contact(contact) = &entry.target {
-                        found.contacts.push(Endpoint {
-                            instance: instance.clone(),
-                            contact: contact.clone(),
-                        });
-                    }
+                matched = true;
+                if let SearchTarget::Contact(contact) = &entry.target {
+                    found.contacts.extend(definition.instances.iter().map(|instance| Endpoint {
+                        instance: instance.clone(),
+                        contact: contact.clone(),
+                    }));
                 }
+            }
+            if matched {
+                found.occurrences.extend(definition.instances.iter().cloned());
             }
         }
         found

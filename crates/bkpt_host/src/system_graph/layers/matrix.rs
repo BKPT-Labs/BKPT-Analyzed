@@ -81,6 +81,9 @@ const DECK_ROW: f32 = 30.;
 const LAYER_INDENT: f32 = 10.;
 /// Where a connector runs, from the left of the plane its layers sit under.
 const RAIL_AT: f32 = 6.;
+/// The deepest a row sits in. Layers further down keep this step, so their
+/// names still have room in a narrow list.
+const LAYER_DEPTH_SHOWN: usize = 4;
 const PLANE_WIDTH: f32 = 100.;
 const PLANE_DEPTH: f32 = 48.;
 /// How far a picked plane slides out of the deck.
@@ -137,6 +140,9 @@ pub(super) struct State {
     // kept from layer to layer: opening a layer folds nothing, so no row
     // above the one clicked moves.
     expanded: HashSet<String>,
+    // The layers opened since the list was last made for a changed graph. A
+    // hidden one stays listed, so leaving it moves no row either.
+    visited: HashSet<String>,
     // The rows of the layer list, made again when the open layer, the
     // topology or what is expanded changes.
     rows: Option<Rc<[LayerRow]>>,
@@ -397,29 +403,29 @@ struct LayerRow {
 }
 
 /// The layer list, top layer first: every layer, and right under it its
-/// inner layers when it is expanded. The top layer always is. A row keeps
-/// its place when a layer at or below it is expanded or folded, so opening
-/// the layer under the pointer moves nothing above the pointer. `route` is
-/// the way from the top layer to the open one; a hidden layer on it is
-/// listed all the same.
+/// inner layers when it is expanded. A row keeps its place when a layer at
+/// or below it is expanded or folded, so opening the layer under the pointer
+/// moves nothing above the pointer. `open` is the open layer. A hidden layer
+/// in `visited` is listed all the same.
 fn layer_rows(
     topology: &Topology,
     assembly: &Assembly,
     expanded: &HashSet<String>,
-    route: &[String],
+    visited: &HashSet<String>,
+    open: &str,
     open_modules: &[Child],
 ) -> Rc<[LayerRow]> {
-    let open = route.last().map(String::as_str);
     let mut rows = Vec::new();
     let mut pending = vec![(assembly.root.clone(), Vec::new())];
     while let Some((id, rails)) = pending.pop() {
         let children = topology.children(&id);
-        if rails.is_empty() || expanded.contains(&id) {
+        if expanded.contains(&id) {
+            let shown: HashSet<&str> = children.iter().map(String::as_str).collect();
             let inner = topology
                 .branches(&id)
                 .iter()
                 .rev()
-                .filter(|child| children.contains(child) || route.contains(child));
+                .filter(|child| shown.contains(child.as_str()) || visited.contains(child.as_str()));
             // Pushed last first, so the first one pushed is the last listed.
             pending.extend(inner.enumerate().map(|(position, child)| {
                 let mut rails = rails.clone();
@@ -439,7 +445,7 @@ fn layer_rows(
             group,
             hidden: topology.is_hidden(&id),
             recorded: recorded_note(topology, &id),
-            slot: (open.is_some() && topology.parent(&id) == open)
+            slot: (topology.parent(&id) == Some(open))
                 .then(|| open_modules.iter().position(|module| module.id == id))
                 .flatten(),
             rails,
@@ -831,7 +837,7 @@ fn hidden_menu(count: usize, cx: &Context<SystemGraphView>) -> AnyElement {
 }
 
 /// The Icon row of the side panel: what the layer or module looks like in
-/// the Layer stack, and a menu of pictures to choose from.
+/// the Layers list, and a menu of pictures to choose from.
 fn icon_row(
     target: String,
     glyph: Option<Arc<Icon>>,
@@ -845,7 +851,7 @@ fn icon_row(
         .ghost()
         .label("Choose…")
         .debug_selector(|| "system-icon-menu".into())
-        .tooltip("The picture this layer has in the Layer stack and in Layers inside")
+        .tooltip("The picture this layer has in the Layers list")
         .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, cx| {
             let Some(view) = owner.upgrade() else {
                 return menu;
@@ -1210,6 +1216,7 @@ fn layer_rails(rails: Vec<bool>, p: Palette) -> impl IntoElement {
             let unit = bounds.size.height / DECK_ROW;
             // A little above the row, so the line meets the plane it comes from.
             let top = bounds.top() - unit * 4.;
+            let rails = &rails[rails.len().saturating_sub(LAYER_DEPTH_SHOWN)..];
             for (depth, continues) in rails.iter().enumerate() {
                 let x = bounds.left() + unit * (depth as f32 * LAYER_INDENT + RAIL_AT);
                 if *continues {
@@ -1498,6 +1505,7 @@ pub(super) fn render(
                 zoom: state.zoom,
                 stack_scroll: state.stack_scroll.clone(),
                 expanded: std::mem::take(&mut state.expanded),
+                visited: std::mem::take(&mut state.visited),
                 side: state.side,
                 viewport: state.viewport,
                 mode: state.mode,
@@ -1538,10 +1546,15 @@ pub(super) fn render(
         }
         state.overview = None;
         // The open layer shows where it is in the list, with its inner
-        // layers under it, however it was opened.
+        // layers under it, however it was opened. A changed graph can put a
+        // group back above it, and leaves the open layer folded as it was.
         if state.instance != instance {
             state.expanded.extend(view.route.iter().cloned());
+        } else {
+            state.expanded.extend(view.route.iter().rev().skip(1).cloned());
+            state.visited.clear();
         }
+        state.visited.extend(view.route.iter().cloned());
         state.expanded.retain(|id| topology.path(id).is_some());
         state.rows = None;
         state.pick_follows_focus = false;
@@ -1730,7 +1743,7 @@ pub(super) fn render(
     let rows = match &state.rows {
         Some(rows) => rows.clone(),
         None => {
-            let rows = layer_rows(&topology, assembly, &state.expanded, &view.route, &plain.children);
+            let rows = layer_rows(&topology, assembly, &state.expanded, &state.visited, instance, &plain.children);
             state.rows = Some(rows.clone());
             // A row in view stays where it is; one out of view is brought in.
             if let Some(open) = rows.iter().position(|row| row.id == instance) {
@@ -2136,7 +2149,7 @@ pub(super) fn render(
                 (found, lit.clone())
             }
             _ => {
-                let lit = Rc::new(overview.found_bundles(&plain, &topology, &found.nets));
+                let lit = Rc::new(overview.found_bundles(&plain, &topology, &found));
                 view.layer_canvas.matrix.found_bundles = Some((Rc::downgrade(overview), found.clone(), lit.clone()));
                 (found, lit)
             }
@@ -2392,7 +2405,7 @@ pub(super) fn render(
                         // A layer above the open one keeps its full name
                         // strength, so the way back up reads at a glance.
                         let faint = look == PlaneLook::Elsewhere;
-                        let indent = row.rails.len() as f32 * LAYER_INDENT;
+                        let indent = row.rails.len().min(LAYER_DEPTH_SHOWN) as f32 * LAYER_INDENT;
                         let rails = row.rails.clone();
                         let dots = if row.inside > 0 { row.inside } else { row.points };
                         let (group, hidden) = (row.group, row.hidden);
@@ -2574,9 +2587,11 @@ mod tests {
         let ids = |rows: &[super::LayerRow]| rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
         let card = |id: &str| Card::from_assembly(&a, id, &topology).ok_or_else(|| anyhow::anyhow!("no card for {id}"));
 
-        // The top layer lists its modules whether or not it is expanded.
         let top = card(&root)?;
-        let folded = layer_rows(&topology, &a, &HashSet::new(), &[root.clone()], &top.children);
+        let nothing = HashSet::new();
+        let only_top = layer_rows(&topology, &a, &nothing, &nothing, &root, &top.children);
+        assert_eq!(ids(&only_top), [root.clone()], "the top layer folds like any other");
+        let folded = layer_rows(&topology, &a, &HashSet::from([root.clone()]), &nothing, &root, &top.children);
         let mut expected = vec![root.clone()];
         expected.extend(topology.children(&root).iter().cloned());
         assert_eq!(ids(&folded), expected);
@@ -2595,7 +2610,14 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("the fixture has layers inside layers"))?
             .clone();
         let at = folded.iter().position(|row| row.id == inner).ok_or_else(|| anyhow::anyhow!("no row"))?;
-        let opened = layer_rows(&topology, &a, &HashSet::from([inner.clone()]), &[root.clone(), inner.clone()], &card(&inner)?.children);
+        let opened = layer_rows(
+            &topology,
+            &a,
+            &HashSet::from([root.clone(), inner.clone()]),
+            &nothing,
+            &inner,
+            &card(&inner)?.children,
+        );
         assert_eq!(ids(&opened)[..=at], ids(&folded)[..=at]);
         let inside = topology.children(&inner);
         assert_eq!(ids(&opened)[at + 1..at + 1 + inside.len()], *inside);
@@ -2644,7 +2666,8 @@ mod tests {
                     .ok_or_else(|| anyhow::anyhow!("no path for {id}"))?;
                 // Opened, it is listed with every layer on the way to it, in
                 // that order, also when the view hides it.
-                let rows = layer_rows(&topology, &a, &path.iter().cloned().collect(), &path, &card.children);
+                let on_path: std::collections::HashSet<String> = path.iter().cloned().collect();
+                let rows = layer_rows(&topology, &a, &on_path, &on_path, id, &card.children);
                 let on_the_way: Vec<&str> =
                     rows.iter().filter(|row| path.contains(&row.id)).map(|row| row.id.as_str()).collect();
                 assert_eq!(on_the_way, path.iter().map(String::as_str).collect::<Vec<_>>());

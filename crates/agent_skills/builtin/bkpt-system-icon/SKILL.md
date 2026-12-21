@@ -5,7 +5,7 @@ description: Draw a layer icon for the BKPT Studio System Graph as a bkpt.system
 
 ## What a layer icon is
 
-System Graph draws every layer as a slanted plane, stacked like sheets. A layer icon is the small line drawing that sits on that plane in the Layer stack and in "Layers inside". You draw it flat, seen from the top, on a 24 by 24 grid. Studio lays it on the plane itself, so every icon gets the same slant, line weight and theme color. Never draw the plane outline and never apply the slant yourself in the icon file.
+System Graph draws every layer as a slanted plane, stacked like sheets. A layer icon is the small line drawing that sits on that plane in the Layers list. You draw it flat, seen from the top, on a 24 by 24 grid. Studio lays it on the plane itself, so every icon gets the same slant, line weight and theme color. Never draw the plane outline and never apply the slant yourself in the icon file.
 
 ## The file
 

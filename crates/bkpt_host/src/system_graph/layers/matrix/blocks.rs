@@ -2451,29 +2451,36 @@ impl Overview {
     }
 
     /// The connections, exits, shared nets and, in a module drawn from its
-    /// own side, the places its points reach, whose wires carry one of
-    /// `nets`: what a Find for a signal lights, mapped as `affected_bundles`
+    /// own side, the places its points reach, whose wires or one-way flows
+    /// carry what a Find for a signal matched, mapped as `affected_bundles`
     /// maps a review.
-    pub(super) fn found_bundles(&self, card: &Card, topology: &Topology, nets: &HashSet<usize>) -> HashSet<Pick> {
+    pub(super) fn found_bundles(&self, card: &Card, topology: &Topology, found: &Found) -> HashSet<Pick> {
         let mut lit = HashSet::new();
-        if nets.is_empty() {
+        if found.nets.is_empty() && found.flows.is_empty() {
             return lit;
         }
         let carries = |wires: &[usize]| {
             wires.iter().any(|index| {
                 card.contacts.get(*index).is_some_and(|contact| match &contact.id {
-                    NodeId::Contact(end) => topology.net(end).is_some_and(|net| nets.contains(&net)),
+                    NodeId::Contact(end) => topology.net(end).is_some_and(|net| found.nets.contains(&net)),
                     _ => false,
                 })
             })
         };
+        let bundled = |bundle: &Bundle| {
+            carries(&bundle.wires)
+                || bundle
+                    .flows
+                    .as_ref()
+                    .is_some_and(|flows| flows.chains.iter().any(|(flow, _)| found.flows.contains(flow)))
+        };
         for (index, link) in self.links.iter().enumerate() {
-            if carries(&link.bundle.wires) {
+            if bundled(&link.bundle) {
                 lit.insert(Pick::Link(index));
             }
         }
         for exit in &self.exits {
-            if carries(&exit.bundle.wires) {
+            if bundled(&exit.bundle) {
                 lit.insert(Pick::Exit(exit.module));
             }
         }
@@ -2482,9 +2489,19 @@ impl Overview {
                 lit.insert(Pick::Net(index));
             }
         }
+        for &(module, wire) in &self.local {
+            if carries(&[wire]) {
+                lit.insert(Pick::Module(module));
+            }
+        }
+        for (wired, points) in [(true, &self.wired), (false, &self.unwired)] {
+            if carries(points) {
+                lit.insert(Pick::Points { wired });
+            }
+        }
         if let Some(leaf) = &self.leaf {
             for (index, reach) in leaf.reaches.iter().enumerate() {
-                if carries(&reach.bundle.wires) {
+                if bundled(&reach.bundle) {
                     lit.insert(Pick::Module(index));
                 }
             }
@@ -4214,7 +4231,11 @@ pub(super) fn render(
         ask,
         chat,
     } = shown;
-    let searching = found.is_some();
+    // A layer the term matches nothing in keeps its usual look: dimming all
+    // of it would say nothing about where the match is.
+    let searching = found.as_ref().is_some_and(|(found, lit)| {
+        !lit.is_empty() || overview.plan.blocks.iter().any(|block| found.modules.contains(block.id.as_ref()))
+    });
     let lit_picks = found.as_ref().map(|(_, lit)| lit.clone());
     let is_lit = |pick: Pick| lit_picks.as_ref().is_some_and(|lit| lit.contains(&pick));
     let chosen = picks.clone();
@@ -4826,7 +4847,7 @@ pub(super) fn render(
                             if wired { "wired" } else { "unwired" }
                         ),
                         format!("{total} points {text}"),
-                        searched(overview.tone(&picks, target), searching, false),
+                        searched(overview.tone(&picks, target), searching, is_lit(target)),
                         false,
                         zoom,
                         p,
@@ -4850,7 +4871,7 @@ pub(super) fn render(
                     p,
                 )
                 .tooltip(ui::Tooltip::text(
-                    "Wires to modules you hid. They are listed under This layer; use Show beside Layers inside to draw them.",
+                    "Wires to modules you hid. They are listed under This layer; use Show beside Layers to draw them.",
                 )),
             );
         }
@@ -7364,7 +7385,7 @@ mod tests {
         let (card, drawn) = overview(&a, "root")?;
         let found = crate::system_graph::explorer::found_marks(&topology, "p2", &[])
             .ok_or_else(|| anyhow::anyhow!("P2 lit nothing"))?;
-        let lit = drawn.found_bundles(&card, &topology, &found.nets);
+        let lit = drawn.found_bundles(&card, &topology, &found);
         let link = |leaf: &str| -> Result<Pick> {
             let (hub, leaf) = (module(&card, "hub")?, module(&card, leaf)?);
             let ends = [hub.min(leaf), hub.max(leaf)];
@@ -7381,13 +7402,42 @@ mod tests {
         let report = drawn.found_report(&found, &lit);
         assert_eq!(report["modules"], json!(["hub"]));
         assert_eq!(report["connections"], 1);
-        assert!(drawn.found_bundles(&card, &topology, &HashSet::new()).is_empty());
+        let nothing = crate::system_graph::explorer::Found {
+            modules: HashSet::new(),
+            nets: HashSet::new(),
+            flows: HashSet::new(),
+        };
+        assert!(drawn.found_bundles(&card, &topology, &nothing).is_empty());
 
         let searching = |lit| searched(Tone::Idle, true, lit);
         assert_eq!((searching(true), searching(false)), (Tone::Idle, Tone::Dim));
         assert_eq!(searched(Tone::Dim, true, true), Tone::Idle);
         assert_eq!(searched(Tone::Related, true, false), Tone::Related, "the selection wins over the dim");
         assert_eq!(searched(Tone::Idle, false, false), Tone::Idle, "without a match nothing dims");
+        Ok(())
+    }
+
+    #[test]
+    fn find_lights_the_one_way_flow_of_a_matching_port_and_no_other() -> Result<()> {
+        let a = flowing()?;
+        let topology = Topology::new(&a);
+        let (card, drawn) = overview(&a, "top")?;
+        let found = crate::system_graph::explorer::found_marks(&topology, "clock", &[])
+            .ok_or_else(|| anyhow::anyhow!("clock lit nothing"))?;
+        let lit = drawn.found_bundles(&card, &topology, &found);
+        let flow_link = |first: &str, second: &str| -> Result<Pick> {
+            let (first, second) = (module(&card, first)?, module(&card, second)?);
+            let ends = [first.min(second), first.max(second)];
+            drawn
+                .links
+                .iter()
+                .position(|link| link.ends == ends && link.bundle.flows.is_some())
+                .map(Pick::Link)
+                .ok_or_else(|| anyhow::anyhow!("no flow link"))
+        };
+        assert!(lit.contains(&flow_link("a", "c")?), "{lit:?}");
+        assert!(!lit.contains(&flow_link("a", "b")?));
+        assert_eq!(lit.len(), 1, "the wire between a and c carries no match: {lit:?}");
         Ok(())
     }
 

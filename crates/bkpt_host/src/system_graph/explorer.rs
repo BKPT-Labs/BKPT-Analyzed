@@ -269,11 +269,12 @@ struct Find {
 }
 
 /// What Find lights in the drawing: the modules that match, with every
-/// layer above one so the way down to a match is lit, and the conductors of
-/// the matching contacts.
+/// layer above one so the way down to a match is lit, and the conductors and
+/// one-way flows of the matching contacts.
 pub(super) struct Found {
     pub(super) modules: HashSet<String>,
     pub(super) nets: HashSet<usize>,
+    pub(super) flows: HashSet<usize>,
 }
 
 /// The marks of one query over one topology and one read of the links file.
@@ -297,6 +298,13 @@ pub(super) fn found_marks(topology: &Topology, query: &str, linked: &[LinkedFile
         .iter()
         .filter_map(|contact| topology.net(contact))
         .collect();
+    let contacts: HashSet<&Endpoint> = matches.contacts.iter().collect();
+    let flows: HashSet<usize> = topology
+        .flow_hops()
+        .enumerate()
+        .filter(|(_, hops)| hops.iter().any(|(from, to)| contacts.contains(from) || contacts.contains(to)))
+        .map(|(flow, _)| flow)
+        .collect();
     let linked = linked
         .iter()
         .filter(|entry| entry.rank(&query).is_some())
@@ -305,7 +313,7 @@ pub(super) fn found_marks(topology: &Topology, query: &str, linked: &[LinkedFile
         matches.occurrences.iter().map(String::as_str).chain(linked),
         |id| topology.parent(id).map(str::to_owned),
     );
-    (!modules.is_empty() || !nets.is_empty()).then_some(Found { modules, nets })
+    (!modules.is_empty() || !nets.is_empty() || !flows.is_empty()).then_some(Found { modules, nets, flows })
 }
 
 fn same_read(first: &Option<Rc<[LinkedFile]>>, second: &Option<Rc<[LinkedFile]>>) -> bool {
