@@ -795,6 +795,7 @@ const BKPT_WORKFLOW_CONTENT: &str = include_str!("builtin/bkpt-workflow/SKILL.md
 const BKPT_VIEWALYZER_CONTENT: &str = include_str!("builtin/bkpt-viewalyzer/SKILL.md");
 const SOFTWARE_ARCHITECTURE_CONTENT: &str = include_str!("builtin/software-architecture/SKILL.md");
 const FIRMWARE_ARCHITECTURE_CONTENT: &str = include_str!("builtin/firmware-architecture/SKILL.md");
+const SYSTEM_ARCHITECTURE_CONTENT: &str = include_str!("builtin/system-architecture/SKILL.md");
 
 /// Returns the set of skills that are compiled into the Zed binary.
 pub fn builtin_skills() -> Vec<Skill> {
@@ -838,6 +839,7 @@ const BUILTIN_SKILL_ENTRIES: &[(&str, &str)] = &[
     ("bkpt-viewalyzer", BKPT_VIEWALYZER_CONTENT),
     ("software-architecture", SOFTWARE_ARCHITECTURE_CONTENT),
     ("firmware-architecture", FIRMWARE_ARCHITECTURE_CONTENT),
+    ("system-architecture", SYSTEM_ARCHITECTURE_CONTENT),
 ];
 
 /// Look up the full embedded content of a built-in skill by its
@@ -1211,6 +1213,42 @@ mod tests {
         )
         .expect("embedded instructions");
         assert!(workflow.contains("`bkpt_system` operation `context`"));
+    }
+
+    #[test]
+    fn system_architecture_skill_guides_design_above_the_code() {
+        let skills = super::builtin_skills();
+        let skill = skills.iter().find(|skill| skill.name == "system-architecture").expect("system architecture skill");
+        assert!(!skill.disable_model_invocation);
+        let body = skill.embedded_body.expect("instructions for chat");
+        assert!(body.starts_with("# System architecture"));
+        let content = super::builtin_skill_content(&skill.skill_file_path).expect("instructions for manual invocation");
+        assert!(content.contains(body));
+        for sentence in [
+            "A system design is a set of decisions the engineer owns",
+            "Ask a few questions at a time",
+            "Never present an assumption or a guess as a fact about their system.",
+            "Give each module one job, named for what it does, not for a part.",
+            "Do not choose parts, vendors, pins or protocols the engineer has not chosen.",
+            "Every connection states its direction and what it carries",
+            "Supplies, grounds, clocks, resets and the debug connection are interfaces too.",
+            "Suggest probe points on the signals that would explain a failure.",
+            "needs a defined safe state and something independent enough to force it",
+            "Do not add redundancy on your own",
+            "say that you added it and why, so it is easy to discard",
+            "apply `firmware-architecture` and `software-architecture` to its inside",
+            "suggest with `bkpt-system-design`",
+        ] {
+            assert!(content.contains(sentence), "{sentence}");
+        }
+        assert!(!content.contains('\u{2014}'));
+        let embedded = |name: &str| {
+            skills.iter().find(|skill| skill.name == name)
+                .and_then(|skill| super::builtin_skill_content(&skill.skill_file_path))
+                .expect("embedded skill")
+        };
+        assert!(embedded("bkpt-workflow").contains("| `system-architecture` |"), "the workflow routes system-level design to it");
+        assert!(embedded("bkpt-system-design").contains("apply `system-architecture`"), "the graph skill points to it for what to suggest");
     }
 
     #[test]

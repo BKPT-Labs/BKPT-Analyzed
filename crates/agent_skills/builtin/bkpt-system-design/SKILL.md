@@ -7,6 +7,8 @@ description: Design a system forward with the engineer in Studio's System Graph 
 
 Use this skill when the engineer describes a system to design, or when a message carries a line that begins "System Graph edit mode:". Design suggests what should exist, as ghosts the engineer keeps or discards. Mapping records what already exists from its sources as evidence proposals; for that, use `bkpt-system-graph`.
 
+This skill is how to put suggestions on the graph. For what to suggest and what to ask first, apply `system-architecture`.
+
 ## Where things stand
 
 1. Read the line that begins "System Graph edit mode:": the design, the open layer and the open suggestion batches, marked yours or another chat's. Read the line that begins "Engineer's System Graph edits:" for what the engineer did since you were last told, in order.
