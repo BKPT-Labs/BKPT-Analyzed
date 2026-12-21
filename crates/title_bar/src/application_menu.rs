@@ -217,6 +217,7 @@ impl ApplicationMenu {
 
         div()
             .id(format!("{}-menu-item", menu_name))
+            .debug_selector(|| format!("APP_MENU-{menu_name}"))
             .occlude()
             .child(
                 PopoverMenu::new(format!("{}-menu-popover", menu_name))

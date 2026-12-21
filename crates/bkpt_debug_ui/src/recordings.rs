@@ -514,6 +514,9 @@ impl DebugWorkspace {
                     .text_color(p.text_dim)
                     .child(status),
             )
+            .when_some(self.update_button(p, cx), |bar, button| {
+                bar.child(button).child(div().flex_1().min_w_0())
+            })
             .child(
                 control("recorded-sessions", "Sessions", p)
                     .on_click(cx.listener(|this, _, _, cx| this.show_recordings(cx))),

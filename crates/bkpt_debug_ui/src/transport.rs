@@ -6,7 +6,7 @@ use bkpt_debug_runtime::{Command, DebugActor, GroupAction, HandoffPhase, RunActi
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, Icon, IconName, Sizable,
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     menu::{DropdownMenu, PopupMenuItem},
 };
 use va_gpui_kit::theme::{Palette, alpha, mix, sp};
@@ -105,6 +105,30 @@ impl DebugWorkspace {
     pub fn show_debug_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.live.snapshot.record_error(error);
         cx.notify();
+    }
+
+    pub fn set_update_badge(&mut self, update: Option<(SharedString, &'static str)>, cx: &mut Context<Self>) {
+        if self.update_badge != update {
+            self.update_badge = update;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn update_button(&self, p: &Palette, cx: &App) -> Option<impl IntoElement + use<>> {
+        let (version, url) = self.update_badge.clone()?;
+        let (background, foreground, hover, active) = match p.kind {
+            va_gpui_kit::theme::ThemeKind::Light => (0x1261cc, 0xffffff, 0x0e52af, 0x0b438f),
+            _ => (0xffbd29, 0x251800, 0xffce5c, 0xefa411),
+        };
+        let style = ButtonCustomVariant::new(cx)
+            .color(rgb(background).into()).foreground(rgb(foreground).into())
+            .hover(rgb(hover).into()).active(rgb(active).into());
+        Some(div().flex_none().child(
+            Button::new("studio-update").custom(style).small().rounded(sp(14.))
+                .px(sp(14.)).font_weight(FontWeight::SEMIBOLD).label("Update")
+                .tooltip(format!("Studio {version} is available. Open the download page."))
+                .on_click(move |_, _, cx| cx.open_url(url)),
+        ))
     }
 
     pub(crate) fn transport(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -232,7 +256,10 @@ impl DebugWorkspace {
             .flex().flex_wrap().items_stretch().flex_1().min_w_0()
             .child(prepare)
             .child(execution)
-            .child(div().flex_1().min_w(sp(8.)))
+            .child(div().flex_1().min_w(sp(8.)).when_some(self.update_button(p, cx), |space, button| {
+                space.flex().flex_auto().flex_shrink_0().px(sp(5.)).items_center()
+                    .justify_center().min_h(sp(BAR_H)).child(button)
+            }))
             .children(self.transport_tools.clone().map(|tools| {
                 div().id("debug-host-tools").flex().items_stretch().max_w_full().min_h(sp(BAR_H))
                     .border_r_1().border_color(p.border).child(tools)
@@ -710,6 +737,43 @@ mod tests {
             position, button: MouseButton::Left, click_count: 1, ..Default::default()
         }), cx);
         window.refresh(); window.draw(cx).clear(cx);
+    }
+
+    #[gpui::test]
+    fn studio_update_opens_downloads_from_live_and_replay_controls(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let workspace = cx.new(|_| DebugWorkspace::new());
+        let downloads = "https://bkptlabs.com/analyzed#download";
+        for replay in [false, true] {
+            for width in [400., 920., 1400.] {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.recordings.path = replay.then(|| "session.sqlite".into());
+                    workspace.set_update_badge(Some(("0.2.0".into(), downloads)), cx);
+                });
+                let content = cx.new(|_| ToolbarView(workspace.clone(), width));
+                let window = cx.add_window(move |window, cx| gpui_component::Root::new(content, window, cx));
+                cx.update_window(window.into(), |_, window, cx| {
+                    cx.open_url("about:blank");
+                    click(window, cx, "studio-update");
+                    let badge = window.debug_element_bounds("studio-update").expect("Update");
+                    assert!(badge.left() >= px(0.) && badge.right() <= px(width));
+                    if width > 1000. {
+                        assert!(badge.center().x > px(width * 0.3) && badge.center().x < px(width * 0.7), "{badge:?}");
+                    }
+                    let views = window.debug_element_bounds("debug-layout-trigger").expect("Views");
+                    assert!(!badge.intersects(&views));
+                    if !replay {
+                        let actions = window.debug_element_bounds("debug-session-actions").expect("Actions");
+                        assert!(!badge.intersects(&actions));
+                    }
+                    workspace.update(cx, |workspace, cx| workspace.set_update_badge(None, cx));
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    assert!(window.debug_element_bounds("studio-update").is_none());
+                }).expect("render toolbar");
+                assert_eq!(cx.opened_url().as_deref(), Some(downloads));
+            }
+        }
     }
 
     #[gpui::test]

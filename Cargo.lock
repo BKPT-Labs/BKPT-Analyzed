@@ -2539,6 +2539,7 @@ dependencies = [
  "agent_ui",
  "anyhow",
  "async-io",
+ "auto_update",
  "bkpt-client",
  "bkpt-debug-model",
  "bkpt-debug-runtime",

@@ -49,7 +49,8 @@ services are separate services subject to their providers' terms; inclusion of
 open-source client code does not grant a service subscription or endorsement.
 
 This informational notice does not require agreement to additional editor terms.
-Automatic application updates are disabled. Install updates manually.
+Studio checks for releases on startup and daily unless disabled in Settings.
+Download and install updates manually.
 
 ADDITIONAL LICENSE FOR THE ORIGINAL BKPT INSPECTION MESSAGE DEFINITIONS
 This grant applies to the definitions identified in

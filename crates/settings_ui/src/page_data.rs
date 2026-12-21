@@ -503,10 +503,10 @@ fn general_page(cx: &App) -> SettingsPage {
 
     fn auto_update_section() -> [SettingsPageItem; 2] {
         [
-            SettingsPageItem::SectionHeader("Auto Update"),
+            SettingsPageItem::SectionHeader("Studio Updates"),
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Auto Update",
-                description: "Whether or not to automatically check for updates.",
+                title: "Automatically Check for Updates",
+                description: "Check for new Studio releases on startup and daily. Download and install updates manually.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("auto_update"),

@@ -16,6 +16,7 @@ doctest = false
 automation = ["bkpt-debug-ui/automation", "bkpt_system_graph/automation", "gpui/test-support"]
 
 [dependencies]
+auto_update.workspace = true
 async-io.workspace = true
 va-presentation.workspace = true
 va-view-session.workspace = true

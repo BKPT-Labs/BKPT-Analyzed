@@ -1953,6 +1953,13 @@ pub fn init(cx: &mut App) {
     });
     gpui_component::init(cx);
     theme_bridge::init(cx);
+    let installed = option_env!("BKPT_STUDIO_VERSION").map(str::to_owned);
+    #[cfg(feature = "automation")]
+    let installed = installed.or_else(|| {
+        std::env::var_os("BKPT_ZED_AUTOMATION_DIR")?;
+        std::env::var("BKPT_ZED_TEST_STUDIO_VERSION").ok()
+    });
+    auto_update::studio::init(installed, cx);
     cx.on_action(|_: &ZoomIn, cx| theme_settings::WorkbenchZoom::step(cx, 1));
     cx.on_action(|_: &ZoomOut, cx| theme_settings::WorkbenchZoom::step(cx, -1));
     cx.on_action(|_: &ResetZoom, cx| theme_settings::WorkbenchZoom::step(cx, 0));
@@ -2193,6 +2200,11 @@ impl BkptHost {
         let capture_toolbar = cx.new(|cx| viewalyzer_capture::SourceToolbar::new(capture.clone(), &debugger, window.window_handle(), cx));
         debugger.update(cx, |view, cx| {
             view.set_transport_tools(capture_toolbar.into(), cx);
+            use auto_update::studio::AvailableUpdate;
+            view.set_update_badge(AvailableUpdate::get(cx), cx);
+            cx.observe_global::<AvailableUpdate>(|view, cx| {
+                view.set_update_badge(AvailableUpdate::get(cx), cx);
+            }).detach();
             view.configure_app_settings(settings_path.clone(), cx);
             view.set_source(source, cx);
             let build_menu = builds.downgrade();
@@ -2781,6 +2793,84 @@ impl Render for BkptHost {
 
 #[cfg(test)]
 mod tests {
+    #[gpui::test]
+    fn studio_update_checks_follow_settings_and_the_published_feed(cx: &mut gpui::TestAppContext) {
+        use auto_update::studio::{self, AvailableUpdate};
+        use gpui::http_client::{FakeHttpClient, Response};
+        use serde_json::json;
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use std::time::Duration;
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let client = FakeHttpClient::create(move |request| {
+            let index = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                assert_eq!(request.uri().scheme_str(), Some("https"));
+                assert_eq!(request.uri().host(), Some("dl.bkptlabs.com"));
+                assert_eq!(request.uri().path(), "/analyzed/latest.json");
+                let version = match index {
+                    0 => "0.1.9",
+                    1 => "0.1.8",
+                    _ => "0.1.10",
+                };
+                let mut feed = json!({"product":"analyzed", "version":version, "files":{"future-platform":{}}});
+                for (platform, suffix) in [("win", ".exe"), ("mac", ".dmg"), ("linux", ".AppImage")] {
+                    let artifact = |ending: &str| json!({
+                        "url": format!("https://dl.bkptlabs.com/analyzed/{version}/{platform}/Studio{ending}"),
+                        "sha256": "a".repeat(64)
+                    });
+                    let mut file = artifact(suffix);
+                    file["source"] = artifact("-source.tar.gz");
+                    file["additional"] = artifact("-additional-sources.zip");
+                    feed["files"][platform] = file;
+                }
+                match index {
+                    2 => feed["product"] = json!("viewalyzer"),
+                    3 => feed["files"]["linux"]["source"]["sha256"] = json!("bad"),
+                    4 => feed["files"]["mac"]["url"] = json!("https://example.org/Studio.dmg"),
+                    5 => {
+                        feed["pending"] = json!(["mac"]);
+                        feed["files"].as_object_mut().expect("files").remove("mac");
+                    }
+                    7 => return Ok(Response::builder().status(503).body("".into())?),
+                    _ => {}
+                }
+                Ok(Response::new(feed.to_string().into()))
+            }
+        });
+        cx.update(|cx| {
+            settings::init(cx);
+            cx.set_http_client(client);
+            studio::init(Some("0.1.9".into()), cx);
+            assert!(auto_update::AutoUpdater::get(cx).is_none());
+        });
+        let day = Duration::from_secs(86_400);
+        for index in 0..8 {
+            if index > 0 {
+                cx.background_executor.advance_clock(day);
+            }
+            cx.run_until_parked();
+            assert_eq!(requests.load(Ordering::SeqCst), index + 1);
+            let update = cx.update(|cx| AvailableUpdate::get(cx));
+            let available = match (std::env::consts::OS, std::env::consts::ARCH) {
+                ("windows" | "linux", "x86_64") => index >= 5,
+                ("macos", "aarch64") => index >= 6,
+                _ => false,
+            };
+            assert_eq!(update, available.then(|| ("0.1.10".into(), "https://bkptlabs.com/analyzed#download")));
+        }
+        for enabled in [false, true] {
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.set_user_settings(&json!({"auto_update": enabled}).to_string(), cx).expect("valid setting");
+            });
+            cx.run_until_parked();
+            cx.background_executor.advance_clock(day);
+            cx.run_until_parked();
+            assert_eq!(requests.load(Ordering::SeqCst), if enabled { 10 } else { 8 });
+        }
+    }
+
     #[test]
     fn a_design_file_path_stays_inside_the_project() {
         let root = std::path::Path::new("project");
