@@ -6,6 +6,7 @@ members = [
     "crates/bkpt_build",
     "crates/bkpt_process",
     "crates/bkpt_host",
+    "crates/bkpt_system_graph",
     "crates/bkpt_debug_ui",
     "crates/bkpt_ui_kit",
     "vendor/gpui-component",
@@ -303,6 +304,7 @@ va-view-session = { path = "vendor/viewalyzer/va-view-session" }
 va-gpui-kit = { path = "crates/bkpt_ui_kit" }
 gpui-component = { path = "vendor/gpui-component" }
 bkpt_host = { path = "crates/bkpt_host" }
+bkpt_system_graph = { path = "crates/bkpt_system_graph" }
 bkpt_build = { path = "crates/bkpt_build" }
 bkpt_process = { path = "crates/bkpt_process" }
 bkpt_toolkit_client = { path = "crates/bkpt_toolkit_client" }
@@ -1150,6 +1152,7 @@ bkpt-debug-ui = { opt-level = 1 }
 bkpt-debug-runtime = { opt-level = 1 }
 bkpt-debug-model = { opt-level = 1 }
 bkpt_host = { opt-level = 1 }
+bkpt_system_graph = { opt-level = 1 }
 va-gpui-kit = { opt-level = 2 }
 # proc-macros start
 gpui_macros = { opt-level = 3 }

@@ -99,7 +99,7 @@ fn file_digest(root: &Path, path: &Path) -> Result<(String, Option<u64>)> {
     if metadata.is_symlink() {
         return Ok((digest(unix(&std::fs::read_link(path)?)?.as_bytes()), None));
     }
-    document::ensure_inside(root, path)?;
+    sidecar::ensure_inside(root, path)?;
     ensure!(
         metadata.is_file(),
         "Cannot fingerprint non-file {}",
@@ -164,7 +164,7 @@ pub(super) async fn collect(
         format!("{base}:{}", git_path(&key.design)?),
         format!("{base}:{}", git_path(&links_path)?),
     ];
-    document::ensure_inside(&key.root, &links_path)?;
+    sidecar::ensure_inside(&key.root, &links_path)?;
     let saved = read_optional(&key.design)?.context("The open design no longer exists on disk")?;
     ensure!(
         digest(&saved) == key.source,
@@ -369,7 +369,7 @@ async fn annotate_symbols(
             let Some((lines, symbols)) = anchors.get(path.as_str()) else {
                 continue;
             };
-            if (!absolute.exists() || document::ensure_inside(repo, &absolute).is_ok())
+            if (!absolute.exists() || sidecar::ensure_inside(repo, &absolute).is_ok())
                 && let Ok(saved) = read_optional(&absolute)
                 && matches_fingerprint(&absolute, saved.as_deref(), &file.fingerprint)
                 && let Ok(new) = std::str::from_utf8(saved.as_deref().unwrap_or_default())

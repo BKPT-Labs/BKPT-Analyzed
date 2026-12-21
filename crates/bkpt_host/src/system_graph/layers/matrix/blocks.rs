@@ -12,6 +12,8 @@ use super::super::super::explorer::Found;
 use super::super::super::node_chat;
 use super::super::super::test_points::{Markers, MenuChoice, with_test_point_menu, with_test_point_menu_or};
 use super::{Card, Child, Edge, Entry, Split, enter, enter_from_picture, route, tiers};
+pub(super) use super::tiers::Rect;
+use super::{drill::ZOOM, tiers::{chain_end, depths, neighbours}};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, Sizable,
@@ -41,7 +43,6 @@ pub(super) const CHIP: f32 = 20.;
 pub(super) const LANE: f32 = 16.;
 const MIN_FRAME: f32 = 460.;
 const DETAIL_ROW: f32 = 24.;
-pub(super) const ZOOM: (f32, f32) = (0.05, 2.);
 /// A layer whose derived tiers are more than this goes on a grid: a long
 /// chain reads better side by side than as a tall column.
 const MOST_TIERS: usize = 16;
@@ -825,29 +826,6 @@ struct Exit {
     bundle: Bundle,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct Rect {
-    pub(super) x: f32,
-    pub(super) y: f32,
-    pub(super) w: f32,
-    pub(super) h: f32,
-}
-
-impl Rect {
-    pub(super) fn middle(&self) -> f32 {
-        self.y + self.h / 2.
-    }
-    pub(super) fn right(&self) -> f32 {
-        self.x + self.w
-    }
-    pub(super) fn overlaps(&self, other: &Rect, margin: f32) -> bool {
-        self.x < other.right() + margin
-            && other.x < self.right() + margin
-            && self.y < other.y + other.h + margin
-            && other.y < self.y + self.h + margin
-    }
-}
-
 struct Block {
     rect: Rect,
     id: SharedString,
@@ -1133,25 +1111,6 @@ pub(super) fn excluded(assembly: &Assembly, topology: &Topology, instance: &str)
         .count()
 }
 
-pub(super) fn depths(from: usize, near: &[Vec<usize>]) -> Vec<Option<usize>> {
-    let mut depth = vec![None; near.len()];
-    let mut pending = VecDeque::new();
-    if let Some(start) = depth.get_mut(from) {
-        *start = Some(0);
-        pending.push_back(from);
-    }
-    while let Some(module) = pending.pop_front() {
-        let next = depth[module].map_or(0, |steps| steps + 1);
-        for &other in &near[module] {
-            if depth[other].is_none() {
-                depth[other] = Some(next);
-                pending.push_back(other);
-            }
-        }
-    }
-    depth
-}
-
 /// Column and row of every module. Linked modules read left to right from one
 /// end of their longest chain. Modules without a link fill rows underneath.
 pub(super) fn place(count: usize, links: &[[usize; 2]]) -> (Vec<(usize, f32)>, usize, f32) {
@@ -1222,26 +1181,6 @@ pub(super) fn place(count: usize, links: &[[usize; 2]]) -> (Vec<(usize, f32)>, u
         base += loose.len().div_ceil(width) as f32;
     }
     (slots, columns, base)
-}
-
-pub(super) fn neighbours(count: usize, links: &[[usize; 2]]) -> Vec<Vec<usize>> {
-    let mut near = vec![Vec::new(); count];
-    for &[first, second] in links {
-        if first < count && second < count && first != second {
-            near[first].push(second);
-            near[second].push(first);
-        }
-    }
-    near
-}
-
-/// The module farthest from `start` along the links, lowest first on a tie.
-pub(super) fn chain_end(start: usize, near: &[Vec<usize>]) -> usize {
-    let reach = depths(start, near);
-    (0..near.len())
-        .filter(|module| reach[*module].is_some())
-        .max_by(|first, second| reach[*first].cmp(&reach[*second]).then(second.cmp(first)))
-        .unwrap_or(start)
 }
 
 /// Modules in the order a walk along their links meets them, from one end of

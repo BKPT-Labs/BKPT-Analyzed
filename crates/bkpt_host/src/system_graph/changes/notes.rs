@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) fn annotations(design: &Path, root: &Path) -> Result<(Annotations, Option<String>)> {
     let path = design.with_extension("bkpt-changes.json");
-    document::ensure_inside(root, &path)?;
+    sidecar::ensure_inside(root, &path)?;
     let Some(bytes) = read_optional(&path)? else {
         return Ok((
             Annotations {
@@ -161,7 +161,7 @@ fn save_annotations(key: &Key, edit: impl FnOnce(&mut Annotations) -> Result<()>
         bytes.len() <= MAP_LIMIT,
         "The review notes file exceeds 1 MiB"
     );
-    document::replace_sidecar(
+    sidecar::replace_sidecar(
         &key.design.with_extension("bkpt-changes.json"),
         &bytes,
         seen.as_deref(),

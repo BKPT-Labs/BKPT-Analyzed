@@ -602,7 +602,7 @@ def stage_firmware(arguments, config, env):
 # command therefore builds one fixed selection unless --own-variant asks for
 # another; a test run is narrowed by target and test name, which change nothing.
 TEST_PACKAGES = ('agent_skills', 'bkpt_agent', 'bkpt_build', 'bkpt-client', 'bkpt-debug-model', 'bkpt-debug-runtime',
-                 'bkpt-debug-ui', 'bkpt_firmware_client', 'bkpt_host', 'bkpt_process', 'bkpt-protocol',
+                 'bkpt-debug-ui', 'bkpt_firmware_client', 'bkpt_host', 'bkpt_process', 'bkpt-protocol', 'bkpt_system_graph',
                  'bkpt_toolkit_client', 'va-gpui-kit')
 TEST_FEATURES = 'bkpt_host/automation'
 APP_FEATURES = {'bkpt-automation', 'zed/bkpt-automation'}

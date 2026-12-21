@@ -4,17 +4,18 @@
 //! pixels, as the picture's scroll container keeps it (offsets run from
 //! minus the scrollable range to zero).
 
-use super::blocks::{Rect, ZOOM};
+use super::tiers::Rect;
 use std::time::Duration;
 
+pub const ZOOM: (f32, f32) = (0.05, 2.);
 /// Toward the box of the module being opened, on the layer that holds it.
-pub(super) const IN: Duration = Duration::from_millis(260);
+pub const IN: Duration = Duration::from_millis(260);
 /// Settling on the layer just opened.
-pub(super) const OUT: Duration = Duration::from_millis(320);
+pub const OUT: Duration = Duration::from_millis(320);
 /// Any other change of layer.
-pub(super) const FADE: Duration = Duration::from_millis(180);
+pub const FADE: Duration = Duration::from_millis(180);
 /// How faint the picture is between the two layers.
-pub(super) const DIM: f32 = 0.15;
+pub const DIM: f32 = 0.15;
 /// How much closer than at rest an opened layer starts.
 const ARRIVAL: f32 = 1.2;
 /// How much of the area the box of the module being opened comes to fill.
@@ -23,7 +24,7 @@ const FILL: f32 = 0.9;
 const STEP: f32 = 0.02;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Phase {
+pub enum Phase {
     /// Zooming toward a module's box before its layer opens.
     In,
     /// The new layer settling to its resting zoom and place.
@@ -33,7 +34,7 @@ pub(super) enum Phase {
 }
 
 impl Phase {
-    pub(super) fn length(self) -> Duration {
+    pub fn length(self) -> Duration {
         match self {
             Self::In => IN,
             Self::Out => OUT,
@@ -42,7 +43,7 @@ impl Phase {
     }
 
     #[cfg(feature = "automation")]
-    pub(super) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::In => "in",
             Self::Out => "out",
@@ -53,37 +54,37 @@ impl Phase {
 
 /// How the picture is shown: its zoom and its scroll offset in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Shot {
-    pub(super) zoom: f32,
-    pub(super) offset: (f32, f32),
+pub struct Shot {
+    pub zoom: f32,
+    pub offset: (f32, f32),
 }
 
 /// What a picture area and a picture are, in pixels and picture units.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Frame {
+pub struct Frame {
     /// The picture area in pixels.
-    pub(super) area: (f32, f32),
+    pub area: (f32, f32),
     /// The picture in picture units.
-    pub(super) size: (f32, f32),
+    pub size: (f32, f32),
     /// Pixels per picture unit at zoom 1.
-    pub(super) unit: f32,
+    pub unit: f32,
 }
 
 /// How a picture lies along one direction of its area, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Span {
+pub struct Span {
     /// The size of what the area scrolls over.
-    pub(super) extent: f32,
+    pub extent: f32,
     /// Where the picture starts within it.
-    pub(super) inset: f32,
+    pub inset: f32,
     /// How far it scrolls.
-    pub(super) range: f32,
+    pub range: f32,
 }
 
 /// A picture `length` pixels long in an area `area` pixels long. A centred
 /// picture lies in an extent at least as long as the area, in its middle
 /// where it is shorter; otherwise the extent is the picture itself.
-pub(super) fn span(area: f32, length: f32, centred: bool) -> Span {
+pub fn span(area: f32, length: f32, centred: bool) -> Span {
     let (area, length) = (area.max(0.), length.max(0.));
     let extent = if centred { length.max(area) } else { length };
     Span {
@@ -96,13 +97,13 @@ pub(super) fn span(area: f32, length: f32, centred: bool) -> Span {
 /// The offset that keeps the picture point under the pointer there when the
 /// picture is scaled by `scale`, with the picture starting `before` into
 /// its extent before and `after` after.
-pub(super) fn anchored(pointer: f32, offset: f32, scale: f32, before: f32, after: f32) -> f32 {
+pub fn anchored(pointer: f32, offset: f32, scale: f32, before: f32, after: f32) -> f32 {
     pointer - after - (pointer - offset - before) * scale
 }
 
 /// Where a change of layer was asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Origin {
+pub enum Origin {
     /// A module's box, its chevron, or "Open module" for the box selected.
     Picture,
     /// Anything else: it opens at once and at most settles.
@@ -111,13 +112,13 @@ pub(super) enum Origin {
 
 /// Whether opening from `origin` first zooms toward the box, given that
 /// motion is wanted and the box is drawn.
-pub(super) fn zooms_in(origin: Origin, moves: bool) -> bool {
+pub fn zooms_in(origin: Origin, moves: bool) -> bool {
     origin == Origin::Picture && moves
 }
 
 /// Whether a motion survives the engineer opening a layer by any route: a
 /// zoom toward a module is dropped, so it never opens that module later.
-pub(super) fn survives_navigation(phase: Phase) -> bool {
+pub fn survives_navigation(phase: Phase) -> bool {
     phase != Phase::In
 }
 
@@ -170,7 +171,7 @@ impl Frame {
 
 /// What a motion does next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Next {
+pub enum Next {
     Run,
     /// It is over and the picture rests where it ended.
     Rest,
@@ -179,7 +180,7 @@ pub(super) enum Next {
 }
 
 /// What a motion of `phase` does `elapsed` after it started.
-pub(super) fn next(phase: Phase, elapsed: Duration) -> Next {
+pub fn next(phase: Phase, elapsed: Duration) -> Next {
     match phase {
         _ if elapsed < phase.length() => Next::Run,
         Phase::In => Next::Open,
@@ -188,20 +189,20 @@ pub(super) fn next(phase: Phase, elapsed: Duration) -> Next {
 }
 
 /// What cutting a motion short leaves: its end state at once.
-pub(super) fn cut(phase: Phase) -> Next {
+pub fn cut(phase: Phase) -> Next {
     next(phase, phase.length())
 }
 
 /// Whether a change of layer moves at all: not with reduced motion, not
 /// outside the Diagram, not before the picture area is measured, and not
 /// without the box it moves toward or out of.
-pub(super) fn moves(reduced: bool, diagram: bool, measured: bool, has_box: bool) -> bool {
+pub fn moves(reduced: bool, diagram: bool, measured: bool, has_box: bool) -> bool {
     !reduced && diagram && measured && has_box
 }
 
 /// How a change of the open layer moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Change {
+pub enum Change {
     /// Into a module of the layer that was open.
     Child,
     /// Up to the layer that holds the one that was open.
@@ -212,7 +213,7 @@ pub(super) enum Change {
 
 /// The kind of change from layer `from` to layer `to`, given the layer each
 /// sits in.
-pub(super) fn change(from: &str, to: &str, parent_of_from: Option<&str>, parent_of_to: Option<&str>) -> Change {
+pub fn change(from: &str, to: &str, parent_of_from: Option<&str>, parent_of_to: Option<&str>) -> Change {
     if from == to {
         Change::Same
     } else if parent_of_to == Some(from) {
@@ -226,7 +227,7 @@ pub(super) fn change(from: &str, to: &str, parent_of_from: Option<&str>, parent_
 
 /// Cubic ease in and out of the time `elapsed` into `length`: 0 at the
 /// start, 1 at the end and after it.
-pub(super) fn eased(elapsed: Duration, length: Duration) -> f32 {
+pub fn eased(elapsed: Duration, length: Duration) -> f32 {
     if length.is_zero() {
         return 1.;
     }
@@ -240,7 +241,7 @@ pub(super) fn eased(elapsed: Duration, length: Duration) -> f32 {
 
 /// The shot that brings `rect` to the middle of the area, filling about
 /// nine tenths of it.
-pub(super) fn toward(frame: Frame, rect: Rect) -> Shot {
+pub fn toward(frame: Frame, rect: Rect) -> Shot {
     let fill = |area: f32, length: f32| area * FILL / (length * frame.unit).max(f32::EPSILON);
     let zoom = fill(frame.area.0, rect.w).min(fill(frame.area.1, rect.h)).clamp(ZOOM.0, ZOOM.1);
     frame.centred(zoom, (rect.x + rect.w / 2., rect.y + rect.h / 2.))
@@ -248,7 +249,7 @@ pub(super) fn toward(frame: Frame, rect: Rect) -> Shot {
 
 /// Where a layer coming up out of the module `rect` starts: inside that
 /// box, as close as the zoom limit allows.
-pub(super) fn inside(frame: Frame, rect: Rect) -> Shot {
+pub fn inside(frame: Frame, rect: Rect) -> Shot {
     let cover = |area: f32, length: f32| area / (length * frame.unit).max(f32::EPSILON);
     let zoom = cover(frame.area.0, rect.w).max(cover(frame.area.1, rect.h)).clamp(ZOOM.0, ZOOM.1);
     frame.centred(zoom, (rect.x + rect.w / 2., rect.y + rect.h / 2.))
@@ -256,7 +257,7 @@ pub(super) fn inside(frame: Frame, rect: Rect) -> Shot {
 
 /// Where a layer just opened starts: a little closer than at `rest`, with
 /// the same point in the middle.
-pub(super) fn arriving(frame: Frame, rest: Shot) -> Shot {
+pub fn arriving(frame: Frame, rest: Shot) -> Shot {
     let zoom = (rest.zoom * ARRIVAL).clamp(ZOOM.0, ZOOM.1);
     let middle = frame.middle(rest);
     frame.centred(zoom, (middle.0.clamp(0., frame.size.0), middle.1.clamp(0., frame.size.1)))
@@ -264,7 +265,7 @@ pub(super) fn arriving(frame: Frame, rest: Shot) -> Shot {
 
 /// The shot and opacity of `phase` at eased progress `progress`. At the end
 /// it is exactly `to`.
-pub(super) fn at(phase: Phase, frame: Frame, from: Shot, to: Shot, progress: f32) -> (Shot, f32) {
+pub fn at(phase: Phase, frame: Frame, from: Shot, to: Shot, progress: f32) -> (Shot, f32) {
     let progress = progress.clamp(0., 1.);
     let opacity = match phase {
         Phase::In => 1. + (DIM - 1.) * progress,

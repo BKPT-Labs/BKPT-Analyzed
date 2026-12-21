@@ -1,10 +1,71 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use super::blocks::{Rect, chain_end, depths, neighbours};
 use std::{
     cmp::{Ordering, Reverse},
     collections::{BinaryHeap, HashMap, VecDeque},
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn middle(&self) -> f32 {
+        self.y + self.h / 2.
+    }
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+    pub fn overlaps(&self, other: &Rect, margin: f32) -> bool {
+        self.x < other.right() + margin
+            && other.x < self.right() + margin
+            && self.y < other.y + other.h + margin
+            && other.y < self.y + self.h + margin
+    }
+}
+
+pub fn depths(from: usize, near: &[Vec<usize>]) -> Vec<Option<usize>> {
+    let mut depth = vec![None; near.len()];
+    let mut pending = VecDeque::new();
+    if let Some(start) = depth.get_mut(from) {
+        *start = Some(0);
+        pending.push_back(from);
+    }
+    while let Some(module) = pending.pop_front() {
+        let next = depth[module].map_or(0, |steps| steps + 1);
+        for &other in &near[module] {
+            if depth[other].is_none() {
+                depth[other] = Some(next);
+                pending.push_back(other);
+            }
+        }
+    }
+    depth
+}
+
+pub fn neighbours(count: usize, links: &[[usize; 2]]) -> Vec<Vec<usize>> {
+    let mut near = vec![Vec::new(); count];
+    for &[first, second] in links {
+        if first < count && second < count && first != second {
+            near[first].push(second);
+            near[second].push(first);
+        }
+    }
+    near
+}
+
+/// The module farthest from `start` along the links, lowest first on a tie.
+pub fn chain_end(start: usize, near: &[Vec<usize>]) -> usize {
+    let reach = depths(start, near);
+    (0..near.len())
+        .filter(|module| reach[*module].is_some())
+        .max_by(|first, second| reach[*first].cmp(&reach[*second]).then(second.cmp(first)))
+        .unwrap_or(start)
+}
 
 /// Ports keep this far from the corners of a box.
 const CORNER: f32 = 14.;
@@ -25,7 +86,7 @@ const EPSILON: f32 = 1e-3;
 
 /// Which way a link's flows go between its two ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Way {
+pub enum Way {
     /// From `ends[0]` to `ends[1]`.
     Forward,
     Backward,
@@ -34,43 +95,43 @@ pub(super) enum Way {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Link {
-    pub(super) ends: [usize; 2],
-    pub(super) way: Way,
-    pub(super) label_width: f32,
+pub struct Link {
+    pub ends: [usize; 2],
+    pub way: Way,
+    pub label_width: f32,
 }
 
 /// Declared stages of the open layer: how many, and each module's stage if it has one.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Stages<'a> {
-    pub(super) count: usize,
-    pub(super) of: &'a [Option<usize>],
+pub struct Stages<'a> {
+    pub count: usize,
+    pub of: &'a [Option<usize>],
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Metrics {
-    pub(super) card_width: f32,
+pub struct Metrics {
+    pub card_width: f32,
     /// Least space between boxes across, and between rows.
-    pub(super) gap: (f32, f32),
+    pub gap: (f32, f32),
     /// Pitch of parallel lines in a gap.
-    pub(super) lane: f32,
-    pub(super) label_height: f32,
+    pub lane: f32,
+    pub label_height: f32,
     /// Height of a box's own face. A box may be laid out taller, with docks
     /// under its face; a level line between neighbours stays on the faces.
-    pub(super) face_height: f32,
+    pub face_height: f32,
     /// Most modules in one row; a longer tier wraps.
-    pub(super) across: usize,
+    pub across: usize,
 }
 
-pub(super) struct Input<'a> {
+pub struct Input<'a> {
     /// One per module: its box height (a module with a dock under it is taller).
-    pub(super) heights: &'a [f32],
-    pub(super) links: &'a [Link],
-    pub(super) metrics: Metrics,
+    pub heights: &'a [f32],
+    pub links: &'a [Link],
+    pub metrics: Metrics,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BandKind {
+pub enum BandKind {
     /// A declared stage, by index.
     Declared(usize),
     /// A derived tier, numbered from 1.
@@ -80,47 +141,47 @@ pub(super) enum BandKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Band {
-    pub(super) kind: BandKind,
-    pub(super) y: f32,
-    pub(super) h: f32,
+pub struct Band {
+    pub kind: BandKind,
+    pub y: f32,
+    pub h: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Route {
+pub struct Route {
     /// From the box of `ends[0]` to the box of `ends[1]`, right angles only.
-    pub(super) points: Vec<(f32, f32)>,
-    pub(super) label: Rect,
+    pub points: Vec<(f32, f32)>,
+    pub label: Rect,
     /// Its flows run from a lower band to a higher one (against the order).
-    pub(super) against: bool,
+    pub against: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Tangle {
-    pub(super) against: usize,
-    pub(super) skipping: usize,
-    pub(super) cycles: usize,
+pub struct Tangle {
+    pub against: usize,
+    pub skipping: usize,
+    pub cycles: usize,
 }
 
 /// Which band each module is in, before any geometry.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Ranks {
-    pub(super) band_of: Vec<usize>,
-    pub(super) bands: Vec<BandKind>,
+pub struct Ranks {
+    pub band_of: Vec<usize>,
+    pub bands: Vec<BandKind>,
     /// One per link.
-    pub(super) against: Vec<bool>,
-    pub(super) tangle: Tangle,
+    pub against: Vec<bool>,
+    pub tangle: Tangle,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Layout {
-    pub(super) size: (f32, f32),
+pub struct Layout {
+    pub size: (f32, f32),
     /// One per module, in the order of `Input::heights`.
-    pub(super) nodes: Vec<Rect>,
+    pub nodes: Vec<Rect>,
     /// Top to bottom, each as wide as the layout.
-    pub(super) bands: Vec<Band>,
+    pub bands: Vec<Band>,
     /// One per link; None when an end is out of range or both ends are the same module.
-    pub(super) routes: Vec<Option<Route>>,
+    pub routes: Vec<Option<Route>>,
 }
 
 fn usable(link: &Link, count: usize) -> Option<[usize; 2]> {
@@ -138,7 +199,7 @@ fn flow(link: &Link, ends: [usize; 2]) -> Option<(usize, usize)> {
     }
 }
 
-pub(super) fn ranks(count: usize, links: &[Link], stages: Option<Stages>) -> Ranks {
+pub fn ranks(count: usize, links: &[Link], stages: Option<Stages>) -> Ranks {
     let ends: Vec<Option<[usize; 2]>> = links.iter().map(|link| usable(link, count)).collect();
     let pairs: Vec<[usize; 2]> = ends.iter().flatten().copied().collect();
     let near = neighbours(count, &pairs);
@@ -562,7 +623,7 @@ fn sane(metrics: Metrics) -> Metrics {
     }
 }
 
-pub(super) fn layout(input: &Input, ranks: &Ranks) -> Layout {
+pub fn layout(input: &Input, ranks: &Ranks) -> Layout {
     let count = input.heights.len();
     if count == 0 {
         return Layout::default();

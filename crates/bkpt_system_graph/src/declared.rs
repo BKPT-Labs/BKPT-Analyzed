@@ -19,81 +19,81 @@ const CHANGED: &str = "The links file changed since this hand edit was shown. Re
 /// entry is kept as written, with its nested fields and key order, and only
 /// the entry an edit names is rewritten.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-pub(super) struct Declared {
+pub struct Declared {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) modules: Vec<Value>,
+    pub modules: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) contacts: Vec<Value>,
+    pub contacts: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) relations: Vec<Value>,
+    pub relations: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) disputes: Vec<Value>,
+    pub disputes: Vec<Value>,
     #[serde(flatten)]
-    pub(super) rest: Map<String, Value>,
+    pub rest: Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct Module {
-    pub(super) id: String,
-    pub(super) parent: String,
-    pub(super) slot: String,
-    pub(super) label: String,
+pub struct Module {
+    pub id: String,
+    pub parent: String,
+    pub slot: String,
+    pub label: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) contacts: Vec<ModulePoint>,
-    pub(super) evidence: String,
+    pub contacts: Vec<ModulePoint>,
+    pub evidence: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct ModulePoint {
-    pub(super) id: String,
-    pub(super) label: String,
+pub struct ModulePoint {
+    pub id: String,
+    pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) access: Option<String>,
+    pub access: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct Point {
-    pub(super) id: String,
-    pub(super) occurrence: String,
-    pub(super) contact: String,
-    pub(super) label: String,
+pub struct Point {
+    pub id: String,
+    pub occurrence: String,
+    pub contact: String,
+    pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) access: Option<String>,
-    pub(super) evidence: String,
+    pub access: Option<String>,
+    pub evidence: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
-pub(crate) struct End {
-    pub(super) occurrence: String,
-    pub(super) contact: String,
+pub struct End {
+    pub occurrence: String,
+    pub contact: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct Relation {
-    pub(super) id: String,
-    pub(super) kind: String,
-    pub(super) from: End,
-    pub(super) to: End,
-    pub(super) evidence: String,
+pub struct Relation {
+    pub id: String,
+    pub kind: String,
+    pub from: End,
+    pub to: End,
+    pub evidence: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
-pub(super) struct RelationRef {
-    pub(super) owner: String,
-    pub(super) id: String,
+pub struct RelationRef {
+    pub owner: String,
+    pub id: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct Dispute {
-    pub(super) id: String,
-    pub(super) relation: RelationRef,
-    pub(super) reason: String,
-    pub(super) evidence: String,
+pub struct Dispute {
+    pub id: String,
+    pub relation: RelationRef,
+    pub reason: String,
+    pub evidence: String,
 }
 
 /// The four lists of hand edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Section {
+pub enum Section {
     Modules,
     Contacts,
     Relations,
@@ -105,14 +105,14 @@ const SECTIONS: [Section; 4] = [Section::Modules, Section::Contacts, Section::Re
 /// The exact entry an engineer saw: where it was and what it said. An edit
 /// of it is refused when the file no longer has that entry there.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct EntryRef {
-    pub(super) section: Section,
-    pub(super) index: usize,
-    pub(super) content: Value,
+pub struct EntryRef {
+    pub section: Section,
+    pub index: usize,
+    pub content: Value,
 }
 
 impl EntryRef {
-    pub(super) fn id(&self) -> &str {
+    pub fn id(&self) -> &str {
         self.content.get("id").and_then(Value::as_str).unwrap_or_default()
     }
 }
@@ -122,7 +122,7 @@ fn parsed<T: serde::de::DeserializeOwned>(value: &Value) -> Option<T> {
 }
 
 impl Declared {
-    pub(super) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.modules.is_empty()
             && self.contacts.is_empty()
             && self.relations.is_empty()
@@ -130,7 +130,7 @@ impl Declared {
             && self.rest.is_empty()
     }
 
-    pub(super) fn list(&self, section: Section) -> &Vec<Value> {
+    pub fn list(&self, section: Section) -> &Vec<Value> {
         match section {
             Section::Modules => &self.modules,
             Section::Contacts => &self.contacts,
@@ -139,7 +139,7 @@ impl Declared {
         }
     }
 
-    pub(super) fn list_mut(&mut self, section: Section) -> &mut Vec<Value> {
+    pub fn list_mut(&mut self, section: Section) -> &mut Vec<Value> {
         match section {
             Section::Modules => &mut self.modules,
             Section::Contacts => &mut self.contacts,
@@ -159,7 +159,7 @@ impl Declared {
         })
     }
 
-    pub(super) fn modules(&self) -> impl Iterator<Item = Module> + '_ {
+    pub fn modules(&self) -> impl Iterator<Item = Module> + '_ {
         self.modules.iter().filter_map(parsed)
     }
 
@@ -168,7 +168,7 @@ impl Declared {
     }
 
     /// How many entries cite `evidence`.
-    pub(super) fn citing(&self, evidence: &str) -> usize {
+    pub fn citing(&self, evidence: &str) -> usize {
         SECTIONS
             .into_iter()
             .flat_map(|section| self.list(section))
@@ -181,7 +181,7 @@ impl Declared {
     }
 
     /// The entry named only by its id, when exactly one has it.
-    pub(super) fn by_id(&self, id: &str) -> Result<EntryRef, String> {
+    pub fn by_id(&self, id: &str) -> Result<EntryRef, String> {
         let mut found = self.all().filter(|entry| entry.id() == id);
         match (found.next(), found.next()) {
             (Some(entry), None) => Ok(entry),
@@ -193,7 +193,7 @@ impl Declared {
     }
 
     /// The occurrence a declared module becomes.
-    pub(super) fn module_occurrence(module: &Module) -> String {
+    pub fn module_occurrence(module: &Module) -> String {
         format!("{}/{}", module.parent, module.slot)
     }
 }
@@ -201,7 +201,7 @@ impl Declared {
 /// What the engineer is told when the engine could not apply every hand
 /// edit: a short line and the engine's own text. `None` when it applied
 /// them all, or there were none.
-pub(super) fn overlay_note(overlay: &Value) -> Option<(String, String)> {
+pub fn overlay_note(overlay: &Value) -> Option<(String, String)> {
     let count = |key: &str| overlay.get(key).and_then(Value::as_u64).unwrap_or(0);
     let omitted = count("omitted_total");
     let left_out = if omitted > 0 { format!(", {omitted} not drawn") } else { String::new() };
@@ -241,7 +241,7 @@ pub(super) fn overlay_note(overlay: &Value) -> Option<(String, String)> {
 }
 
 /// The engine's message for each hand edit it could not apply, by entry id.
-pub(super) fn overlay_errors(overlay: &Value) -> Vec<(String, String)> {
+pub fn overlay_errors(overlay: &Value) -> Vec<(String, String)> {
     overlay
         .get("errors")
         .and_then(Value::as_array)
@@ -257,7 +257,7 @@ pub(super) fn overlay_errors(overlay: &Value) -> Vec<(String, String)> {
 }
 
 /// Each dispute of a disputed recorded wire: its entry id, reason and badge.
-pub(super) fn disputes_of(disputed: &Value) -> Vec<(String, String, Option<Badge>)> {
+pub fn disputes_of(disputed: &Value) -> Vec<(String, String, Option<Badge>)> {
     let one = |entry: &Value| {
         let id = entry
             .get("id")
@@ -277,7 +277,7 @@ pub(super) fn disputes_of(disputed: &Value) -> Vec<(String, String, Option<Badge
 /// The entry id of a module added by hand, from the definition the engine
 /// projects for it: `declared.<id>@<revision>`, with `#<occurrence>` when
 /// points were added to it.
-pub(super) fn module_entry(definition: &str) -> Option<&str> {
+pub fn module_entry(definition: &str) -> Option<&str> {
     let rest = definition.strip_prefix("declared.")?;
     rest.split(['@', '#']).next().filter(|id| plain_id(id))
 }
@@ -285,7 +285,7 @@ pub(super) fn module_entry(definition: &str) -> Option<&str> {
 /// What the picture and the pane say about where a claim came from. A claim
 /// taken from a source file has none.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Badge {
+pub enum Badge {
     /// Added by a person; there is no source to check it against.
     Declared,
     /// Added by the agent and waiting for a person.
@@ -297,7 +297,7 @@ pub(super) enum Badge {
 }
 
 impl Badge {
-    pub(super) fn label(&self) -> String {
+    pub fn label(&self) -> String {
         match self {
             Self::Declared => "Declared".to_owned(),
             Self::Proposed => "Proposed".to_owned(),
@@ -308,7 +308,7 @@ impl Badge {
     }
 
     /// The badge as one letter, when the name beside it needs the room.
-    pub(super) fn short(&self) -> &'static str {
+    pub fn short(&self) -> &'static str {
         match self {
             Self::Declared => "D",
             Self::Proposed => "P",
@@ -317,7 +317,7 @@ impl Badge {
         }
     }
 
-    pub(super) fn tip(&self) -> String {
+    pub fn tip(&self) -> String {
         match self {
             Self::Declared => "Added by hand. No source file to check it against.".to_owned(),
             Self::Proposed => "Proposed by the agent. Accept or Dismiss it in the detail pane.".to_owned(),
@@ -339,7 +339,7 @@ impl Badge {
         }
     }
 
-    pub(super) fn strongest(first: Option<Badge>, second: Option<Badge>) -> Option<Badge> {
+    pub fn strongest(first: Option<Badge>, second: Option<Badge>) -> Option<Badge> {
         match (first, second) {
             (Some(first), Some(second)) => Some(if second.rank() > first.rank() { second } else { first }),
             (first, second) => first.or(second),
@@ -364,14 +364,14 @@ fn sources(conflict: &Value) -> String {
         .join(", ")
 }
 
-pub(super) fn unreviewed_source_flow(provenance: &Value) -> bool {
+pub fn unreviewed_source_flow(provenance: &Value) -> bool {
     provenance["source_preview"] == true
         && provenance["kind"] == "functional_transfer"
         && provenance["review"] == "unreviewed"
 }
 
 /// The badge of a claim from its provenance as the engine projects it.
-pub(super) fn badge(provenance: &Value) -> Option<Badge> {
+pub fn badge(provenance: &Value) -> Option<Badge> {
     if let Some(conflict) = provenance.get("conflict").filter(|conflict| conflict.is_object()) {
         return Some(Badge::Differs(sources(conflict)));
     }
@@ -389,7 +389,7 @@ pub(super) fn badge(provenance: &Value) -> Option<Badge> {
 
 /// A wire, or a signal that flows one way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Kind {
+pub enum Kind {
     #[default]
     Wire,
     Flow,
@@ -403,7 +403,7 @@ impl Kind {
         }
     }
 
-    pub(super) fn parse(text: &str) -> Option<Self> {
+    pub fn parse(text: &str) -> Option<Self> {
         match text {
             "continuity" | "wire" => Some(Self::Wire),
             "functional_transfer" | "flow" => Some(Self::Flow),
@@ -415,14 +415,14 @@ impl Kind {
 /// Which hand edit a review, change or removal is for: the exact entry the
 /// engineer saw, or, from the Diagram and automation, the one with this id.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Which {
+pub enum Which {
     At(EntryRef),
     Id(String),
 }
 
 /// One hand edit.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum EditOp {
+pub enum EditOp {
     /// A module in `parent`, with an optional first point.
     AddModule { parent: String, label: String, point: Option<String> },
     /// A point on one occurrence; `probe` when a lead can sit on it.
@@ -439,14 +439,14 @@ pub(crate) enum EditOp {
 
 impl EditOp {
     /// The edits the agent may propose. Everything else is the engineer's.
-    pub(super) fn proposable(&self) -> bool {
+    pub fn proposable(&self) -> bool {
         matches!(self, Self::AddModule { .. } | Self::AddPoint { .. } | Self::Connect { .. } | Self::Dispute { .. })
     }
 }
 
 /// Who makes an edit.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Author {
+pub enum Author {
     /// Accepted at once.
     Engineer,
     /// Unreviewed until the engineer accepts it; `basis` is what it read.
@@ -456,7 +456,7 @@ pub(crate) enum Author {
 /// What the edit must find on disk before it is written: anything, or the
 /// links file with the digest the engineer's view was drawn from.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Seen {
+pub enum Seen {
     Any,
     Digest(Option<String>),
 }
@@ -464,7 +464,7 @@ pub(crate) enum Seen {
 /// What the open design has, for checking an edit before it is written by
 /// the rules the engine applies.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Graph {
+pub struct Graph {
     occurrences: HashSet<String>,
     contacts: HashMap<String, HashSet<String>>,
     /// Recorded relations, by owner and id, a dispute can name.
@@ -472,7 +472,7 @@ pub(crate) struct Graph {
 }
 
 impl Graph {
-    pub(super) fn of(assembly: &Assembly) -> Self {
+    pub fn of(assembly: &Assembly) -> Self {
         let mut graph = Self::default();
         for instance in &assembly.instances {
             graph.occurrences.insert(instance.id.clone());
@@ -511,11 +511,11 @@ impl Graph {
         self.has_point(&end.occurrence, &end.contact)
     }
 
-    pub(super) fn has_occurrence(&self, occurrence: &str) -> bool {
+    pub fn has_occurrence(&self, occurrence: &str) -> bool {
         self.occurrences.contains(occurrence)
     }
 
-    pub(super) fn has_point(&self, occurrence: &str, contact: &str) -> bool {
+    pub fn has_point(&self, occurrence: &str, contact: &str) -> bool {
         self.contacts
             .get(occurrence)
             .is_some_and(|contacts| contacts.contains(contact))
@@ -533,7 +533,7 @@ impl Graph {
 }
 
 /// An id the engine accepts: letters, digits, dot, dash and underscore.
-pub(super) fn plain_id(id: &str) -> bool {
+pub fn plain_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID_BYTES
         && id.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-'))
@@ -541,7 +541,7 @@ pub(super) fn plain_id(id: &str) -> bool {
 
 /// A readable id from a name, unique among `taken`: `Second buzzer` is
 /// `second-buzzer`, then `second-buzzer-2`.
-pub(super) fn slug(name: &str, fallback: &str, taken: &HashSet<String>) -> String {
+pub fn slug(name: &str, fallback: &str, taken: &HashSet<String>) -> String {
     let mut base = String::new();
     for character in name.trim().chars() {
         if character.is_ascii_alphanumeric() {
@@ -604,7 +604,7 @@ fn within_limits(file: &LinksFile) -> Result<(), String> {
 }
 
 /// The review an entry's evidence gives it, `unreviewed` when it says none.
-pub(super) fn review_of(file: &LinksFile, entry: &Value) -> String {
+pub fn review_of(file: &LinksFile, entry: &Value) -> String {
     entry
         .get("evidence")
         .and_then(Value::as_str)
@@ -617,7 +617,7 @@ pub(super) fn review_of(file: &LinksFile, entry: &Value) -> String {
 
 /// The entry `which` names, refused when the file no longer has it as the
 /// engineer saw it.
-pub(super) fn resolve(file: &LinksFile, which: &Which) -> Result<EntryRef, String> {
+pub fn resolve(file: &LinksFile, which: &Which) -> Result<EntryRef, String> {
     match which {
         Which::Id(id) => file.declared.by_id(id),
         Which::At(at) => match file.declared.list(at.section).get(at.index) {
@@ -786,7 +786,7 @@ fn same_entry(file: &LinksFile, op: &EditOp) -> Option<EntryRef> {
 /// One hand edit of the links file, checked against the open design by the
 /// rules the engine applies. Saying again what is already there writes
 /// nothing; the engineer saying what the agent proposed accepts it.
-pub(super) fn apply(file: &LinksFile, op: EditOp, author: &Author, graph: &Graph) -> Result<Applied, String> {
+pub fn apply(file: &LinksFile, op: EditOp, author: &Author, graph: &Graph) -> Result<Applied, String> {
     if let Some(locked) = &file.locked {
         return Err(links_file::Refusal::Locked { file: locked.clone() }.to_string());
     }
@@ -929,32 +929,32 @@ pub(super) fn apply(file: &LinksFile, op: EditOp, author: &Author, graph: &Graph
 
 /// A hand edit as the pane lists it on a module.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Listed {
-    pub(super) at: EntryRef,
-    pub(super) text: String,
+pub struct Listed {
+    pub at: EntryRef,
+    pub text: String,
     /// The name of a module or point, which the engineer can change.
-    pub(super) label: Option<String>,
-    pub(super) review: String,
+    pub label: Option<String>,
+    pub review: String,
     /// What the agent read, for a proposal.
-    pub(super) basis: Option<String>,
+    pub basis: Option<String>,
 }
 
 impl Listed {
-    pub(super) fn id(&self) -> &str {
+    pub fn id(&self) -> &str {
         self.at.id()
     }
 }
 
 /// The hand edits on `instance` or inside it, modules and points first, and
 /// every dispute (the pane lists those under the wires they name).
-pub(super) fn listed(file: &LinksFile, instance: &str) -> Vec<Listed> {
+pub fn listed(file: &LinksFile, instance: &str) -> Vec<Listed> {
     file.declared.all().filter_map(|at| listing(file, at, Some(instance))).collect()
 }
 
 /// The occurrences a hand edit is about, the one to open first: a module
 /// added by hand and the layer it is in, a point's module, both ends of a
 /// wire, and the owner of a disputed wire.
-pub(super) fn occurrences(at: &EntryRef) -> Vec<String> {
+pub fn occurrences(at: &EntryRef) -> Vec<String> {
     match at.section {
         Section::Modules => parsed::<Module>(&at.content)
             .map(|module| vec![Declared::module_occurrence(&module), module.parent])
@@ -968,7 +968,7 @@ pub(super) fn occurrences(at: &EntryRef) -> Vec<String> {
 }
 
 /// Every hand edit of the links file that waits for the engineer's review.
-pub(super) fn proposed(file: &LinksFile) -> Vec<Listed> {
+pub fn proposed(file: &LinksFile) -> Vec<Listed> {
     file.declared
         .all()
         .filter_map(|at| listing(file, at, None))
@@ -1031,7 +1031,7 @@ fn listing(file: &LinksFile, at: EntryRef, instance: Option<&str>) -> Option<Lis
 /// thread. `seen` is the links file the edit was decided on; the file is
 /// written only if it did not change since it was read here, and only
 /// inside the project folder `root`.
-pub(super) fn edit_beside(
+pub fn edit_beside(
     design: &Path,
     root: &Path,
     op: EditOp,
@@ -1040,8 +1040,8 @@ pub(super) fn edit_beside(
     seen: Seen,
 ) -> anyhow::Result<Applied> {
     let path = links_file::links_path(design);
-    super::document::ensure_inside(root, design)?;
-    super::document::ensure_inside(root, &path)?;
+    super::sidecar::ensure_inside(root, design)?;
+    super::sidecar::ensure_inside(root, &path)?;
     let loaded = links_file::load(&path);
     if let Some(warning) = loaded.warning {
         anyhow::bail!(warning);
@@ -1065,7 +1065,7 @@ pub(super) fn edit_beside(
 
 /// Records a hand edit the agent proposes, unreviewed, when the design file
 /// still has the digest it was planned against.
-pub(crate) fn propose_beside(
+pub fn propose_beside(
     design: &Path,
     root: &Path,
     design_sha256: &str,
@@ -1084,13 +1084,13 @@ pub(crate) fn propose_beside(
     }))
 }
 
-#[cfg(test)]
-pub(super) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod tests {
     use super::*;
     use anyhow::Result;
 
     /// The projection of TankGuard's controller as the engine draws it.
-    pub(in super::super) fn tankguard() -> Result<Assembly> {
+    pub fn tankguard() -> Result<Assembly> {
         let scene = |id: &str, contacts: &[&str]| {
             let contacts: Vec<Value> = contacts
                 .iter()
@@ -1115,24 +1115,29 @@ pub(super) mod tests {
         }))?)?)
     }
 
+    #[cfg(test)]
     fn file() -> LinksFile {
         LinksFile::default()
     }
 
+    #[cfg(test)]
     fn applied(file: &LinksFile, op: EditOp, author: &Author, graph: &Graph) -> Result<Applied> {
         apply(file, op, author, graph).map_err(anyhow::Error::msg)
     }
 
+    #[cfg(test)]
     fn end(occurrence: &str, contact: &str) -> End {
         End { occurrence: occurrence.into(), contact: contact.into() }
     }
 
     /// The graph after the engine drew `occurrence` with `contacts`.
+    #[cfg(test)]
     fn drawn(graph: &mut Graph, occurrence: &str, contacts: &[&str]) {
         graph.occurrences.insert(occurrence.into());
         graph.contacts.insert(occurrence.into(), contacts.iter().map(|contact| (*contact).to_owned()).collect());
     }
 
+    #[cfg(test)]
     fn at(file: &LinksFile, id: &str) -> Result<Which> {
         Ok(Which::At(file.declared.by_id(id).map_err(anyhow::Error::msg)?))
     }

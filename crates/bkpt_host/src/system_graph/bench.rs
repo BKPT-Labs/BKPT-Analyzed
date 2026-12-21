@@ -1,21 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use super::{Assembly, Instrument, SystemGraphView, view_file::ViewFile};
+use super::{Assembly, Instrument, Origin, SystemGraphView, view_file::ViewFile};
 use crate::bench_runtime::{BenchGraph, Device, Placement};
 use anyhow::Result;
 use gpui::{App, WeakEntity};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, Weak};
-
-#[derive(Clone, Copy, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Origin {
-    #[default]
-    Declared,
-    Simulated,
-    Observed,
-}
 
 /// A discovered instrument as the graph saves it.
 fn discovered(device: &Device) -> Instrument {

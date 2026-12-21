@@ -11,24 +11,24 @@ use std::{
 };
 
 #[derive(Default)]
-pub(super) struct Cache {
+pub struct Cache {
     source: Weak<Assembly>,
     view: Weak<ViewFile>,
     show_hidden: bool,
     index: Arc<Topology>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     empty: Arc<ViewFile>,
 }
 
 impl Cache {
     /// The topology last handed out, to tell whether results computed from
     /// it are still current.
-    pub(super) fn latest(&self) -> &Arc<Topology> {
+    pub fn latest(&self) -> &Arc<Topology> {
         &self.index
     }
 
-    #[cfg(test)]
-    pub(super) fn get(&mut self, assembly: &Arc<Assembly>) -> Arc<Topology> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn get(&mut self, assembly: &Arc<Assembly>) -> Arc<Topology> {
         let empty = self.empty.clone();
         self.viewed(assembly, &empty, false)
     }
@@ -36,7 +36,7 @@ impl Cache {
     /// A new `Topology` exactly when the assembly, the overlay or
     /// `show_hidden` changes, so caches keyed on the returned Arc notice
     /// every one of those edits.
-    pub(super) fn viewed(
+    pub fn viewed(
         &mut self,
         assembly: &Arc<Assembly>,
         view: &Arc<ViewFile>,
@@ -56,34 +56,34 @@ impl Cache {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum SearchTarget {
+pub enum SearchTarget {
     Layer,
     Part(String),
     Contact(String),
 }
 
 #[derive(Clone)]
-pub(super) struct SearchHit {
-    pub(super) instance: String,
-    pub(super) additional_instances: Vec<String>,
-    pub(super) label: String,
-    pub(super) target: SearchTarget,
+pub struct SearchHit {
+    pub instance: String,
+    pub additional_instances: Vec<String>,
+    pub label: String,
+    pub target: SearchTarget,
     /// 0 for an exact term, 1 for a prefix, 2 for a substring.
-    pub(super) rank: u8,
+    pub rank: u8,
 }
 
 /// Everything a Find query matches, not only the first page of `search`:
 /// the occurrences that match themselves or hold a matching part or
 /// contact, and every matching contact.
 #[derive(Default)]
-pub(super) struct Matches {
-    pub(super) occurrences: HashSet<String>,
-    pub(super) contacts: Vec<Endpoint>,
+pub struct Matches {
+    pub occurrences: HashSet<String>,
+    pub contacts: Vec<Endpoint>,
 }
 
 /// How well lowercased `terms` match a lowercased query, by the rule Find
 /// ranks its results with.
-pub(super) fn rank_terms(terms: &[String], query: &str) -> Option<u8> {
+pub fn rank_terms(terms: &[String], query: &str) -> Option<u8> {
     terms
         .iter()
         .filter_map(|term| {
@@ -216,24 +216,24 @@ impl Place {
 /// A flow as one layer sees it: from which child to which, as indexes into
 /// `children(layer)`; `None` is outside the layer's children.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct LayerFlow {
-    pub(super) chain: usize,
-    pub(super) from: Option<usize>,
-    pub(super) to: Option<usize>,
-    pub(super) label: String,
-    pub(super) badge: Option<super::declared::Badge>,
+pub struct LayerFlow {
+    pub chain: usize,
+    pub from: Option<usize>,
+    pub to: Option<usize>,
+    pub label: String,
+    pub badge: Option<super::declared::Badge>,
 }
 
 /// One conductor as recorded: its contacts, one representative contact per
 /// occurrence it is on, and the member pairs its connection records join.
-pub(super) struct Wiring<'a> {
-    pub(super) members: &'a [Endpoint],
-    pub(super) visits: &'a [(usize, usize)],
-    pub(super) records: &'a [[usize; 2]],
+pub struct Wiring<'a> {
+    pub members: &'a [Endpoint],
+    pub visits: &'a [(usize, usize)],
+    pub records: &'a [[usize; 2]],
 }
 
 #[derive(Default)]
-pub(super) struct Topology {
+pub struct Topology {
     labels: HashMap<String, String>,
     children: HashMap<String, Vec<String>>,
     intervals: HashMap<Arc<str>, Range<usize>>,
@@ -259,12 +259,12 @@ pub(super) struct Topology {
 }
 
 impl Topology {
-    #[cfg(test)]
-    pub(super) fn new(assembly: &Assembly) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new(assembly: &Assembly) -> Self {
         Self::viewed(assembly, &ViewFile::default(), false)
     }
 
-    pub(super) fn viewed(assembly: &Assembly, view: &ViewFile, show_hidden: bool) -> Self {
+    pub fn viewed(assembly: &Assembly, view: &ViewFile, show_hidden: bool) -> Self {
         let resolved = view_file::resolve(view, assembly);
         let aliases: HashMap<&str, &str> = resolved
             .aliases
@@ -592,7 +592,7 @@ impl Topology {
     /// The drawn route through this particular hop, if its upstream and downstream
     /// terminals identify one bundle in this layer. Sharing a chain is insufficient
     /// when its other branches start or end on different modules.
-    pub(super) fn proposed_flow_bundle(&self, layer: &str, from: &Endpoint, to: &Endpoint) -> Option<(usize, Option<String>, Option<String>)> {
+    pub fn proposed_flow_bundle(&self, layer: &str, from: &Endpoint, to: &Endpoint) -> Option<(usize, Option<String>, Option<String>)> {
         let (chain, flow) = self.flows.iter().enumerate().find(|(_, flow)| {
             flow.hops.iter().any(|(a, b)| a == from && b == to)
         })?;
@@ -632,7 +632,7 @@ impl Topology {
     /// is one whose end is inside the layer on a child it does not list,
     /// such as a hidden one. A chain with no start or no end, a cycle, is
     /// taken record by record, so every recorded flow is drawn.
-    pub(super) fn flows_in(&self, layer: &str) -> Vec<LayerFlow> {
+    pub fn flows_in(&self, layer: &str) -> Vec<LayerFlow> {
         let children = self.children(layer);
         let Some(range) = self.intervals.get(layer).cloned() else {
             return Vec::new();
@@ -667,15 +667,15 @@ impl Topology {
         found
     }
 
-    pub(super) fn conductor_count(&self) -> usize {
+    pub fn conductor_count(&self) -> usize {
         self.components.len()
     }
 
-    pub(super) fn flow_hops(&self) -> impl Iterator<Item=&[(Endpoint,Endpoint)]> {
+    pub fn flow_hops(&self) -> impl Iterator<Item=&[(Endpoint,Endpoint)]> {
         self.flows.iter().map(|flow|flow.hops.as_slice())
     }
 
-    pub(super) fn wiring(&self, net: usize) -> Option<Wiring<'_>> {
+    pub fn wiring(&self, net: usize) -> Option<Wiring<'_>> {
         self.components.get(net).map(|net| Wiring {
             members: &net.members,
             visits: &net.by_occurrence,
@@ -684,12 +684,12 @@ impl Topology {
     }
 
     /// Visit positions of the occurrence and everything inside it.
-    pub(super) fn interval(&self, instance: &str) -> Option<Range<usize>> {
+    pub fn interval(&self, instance: &str) -> Option<Range<usize>> {
         self.intervals.get(instance).cloned()
     }
 
     /// The occurrence at a visit position and its parent's visit position.
-    pub(super) fn visit(&self, position: usize) -> Option<(&str, Option<usize>)> {
+    pub fn visit(&self, position: usize) -> Option<(&str, Option<usize>)> {
         self.visits
             .get(position)
             .map(|(id, parent)| (&**id, *parent))
@@ -697,7 +697,7 @@ impl Topology {
 
     /// The listed children: hidden ones are left out unless "show hidden"
     /// is on.
-    pub(super) fn children(&self, instance: &str) -> &[String] {
+    pub fn children(&self, instance: &str) -> &[String] {
         self.listed
             .get(instance)
             .or_else(|| self.children.get(instance))
@@ -706,7 +706,7 @@ impl Topology {
     }
 
     /// Every child, hidden or not. Interval math needs the list without gaps.
-    pub(super) fn branches(&self, instance: &str) -> &[String] {
+    pub fn branches(&self, instance: &str) -> &[String] {
         self.children
             .get(instance)
             .map(Vec::as_slice)
@@ -714,7 +714,7 @@ impl Topology {
     }
 
     /// The view ancestry from the top layer, through groups.
-    pub(super) fn path(&self, id: &str) -> Option<Vec<String>> {
+    pub fn path(&self, id: &str) -> Option<Vec<String>> {
         if !self.intervals.contains_key(id) {
             return None;
         }
@@ -731,14 +731,14 @@ impl Topology {
         Some(route)
     }
 
-    pub(super) fn parent(&self, id: &str) -> Option<&str> {
+    pub fn parent(&self, id: &str) -> Option<&str> {
         self.parents.get(id).map(String::as_str)
     }
 
     /// The recorded occurrence a view node stands for: a group stands for
     /// the layer it sits in. A recorded id comes back as it is, whatever
     /// its spelling.
-    pub(super) fn recorded_occurrence<'a>(&'a self, id: &'a str) -> &'a str {
+    pub fn recorded_occurrence<'a>(&'a self, id: &'a str) -> &'a str {
         let mut at = id;
         while self.groups.contains_key(at) {
             match self.parents.get(at) {
@@ -749,32 +749,32 @@ impl Topology {
         at
     }
 
-    pub(super) fn group(&self, id: &str) -> Option<&ResolvedGroup> {
+    pub fn group(&self, id: &str) -> Option<&ResolvedGroup> {
         self.groups.get(id)
     }
 
     /// The recorded name when an alias replaced it, otherwise the shown name.
-    pub(super) fn recorded_label<'a>(&'a self, id: &'a str) -> &'a str {
+    pub fn recorded_label<'a>(&'a self, id: &'a str) -> &'a str {
         self.recorded_labels
             .get(id)
             .map(String::as_str)
             .unwrap_or_else(|| self.layer_label(id))
     }
 
-    pub(super) fn is_aliased(&self, id: &str) -> bool {
+    pub fn is_aliased(&self, id: &str) -> bool {
         self.recorded_labels.contains_key(id)
     }
 
     /// How many occurrences and groups the view hides anywhere.
-    pub(super) fn hidden_count(&self) -> usize {
+    pub fn hidden_count(&self) -> usize {
         self.hidden.len()
     }
 
-    pub(super) fn is_hidden(&self, id: &str) -> bool {
+    pub fn is_hidden(&self, id: &str) -> bool {
         self.hidden.contains(id)
     }
 
-    pub(super) fn hidden_children(&self, id: &str) -> Vec<&str> {
+    pub fn hidden_children(&self, id: &str) -> Vec<&str> {
         self.branches(id)
             .iter()
             .filter(|child| self.hidden.contains(*child))
@@ -783,36 +783,36 @@ impl Topology {
     }
 
     /// Every node of the view tree in visit order, groups included.
-    pub(super) fn branch_ids(&self) -> impl Iterator<Item = &str> {
+    pub fn branch_ids(&self) -> impl Iterator<Item = &str> {
         self.visits.iter().map(|(id, _)| &**id)
     }
 
     /// The picture chosen for a layer or group, if any.
-    pub(super) fn icon(&self, node: &str) -> Option<&IconRef> {
+    pub fn icon(&self, node: &str) -> Option<&IconRef> {
         self.icons.get(node).map(|(reference, _)| reference)
     }
 
     /// Every chosen picture with the index of its view file entry.
-    pub(super) fn icon_choices(&self) -> impl Iterator<Item = (&str, &IconRef, usize)> {
+    pub fn icon_choices(&self) -> impl Iterator<Item = (&str, &IconRef, usize)> {
         self.icons
             .iter()
             .map(|(node, (reference, entry))| (node.as_str(), reference, *entry))
     }
 
-    pub(super) fn issues(&self) -> &[Issue] {
+    pub fn issues(&self) -> &[Issue] {
         &self.issues
     }
 
     /// The engineer's row names of the layer or group `parent`, in file order.
-    pub(super) fn row_names<'a>(&'a self, parent: &'a str) -> impl Iterator<Item = &'a ResolvedRowName> {
+    pub fn row_names<'a>(&'a self, parent: &'a str) -> impl Iterator<Item = &'a ResolvedRowName> {
         self.row_names.iter().filter(move |row| row.parent == parent)
     }
 
-    pub(super) fn layer_label<'a>(&'a self, id: &'a str) -> &'a str {
+    pub fn layer_label<'a>(&'a self, id: &'a str) -> &'a str {
         self.labels.get(id).map(String::as_str).unwrap_or(id)
     }
 
-    pub(super) fn branches_under(&self, parent: &str) -> HashMap<&str, &str> {
+    pub fn branches_under(&self, parent: &str) -> HashMap<&str, &str> {
         let mut result = HashMap::new();
         for child in self.branches(parent) {
             let mut pending = vec![child.as_str()];
@@ -826,7 +826,7 @@ impl Topology {
 
     /// Show a real descendant endpoint when its net leaves that child branch
     /// and the selected enclosure has no contact of its own on the net.
-    pub(super) fn crossing_descendant_contacts<'a>(
+    pub fn crossing_descendant_contacts<'a>(
         &'a self,
         parent: &'a str,
     ) -> impl Iterator<Item = &'a Endpoint> {
@@ -859,18 +859,18 @@ impl Topology {
             .and_then(|&index| self.components.get(index))
     }
 
-    pub(super) fn component(&self, endpoint: &Endpoint) -> &[Endpoint] {
+    pub fn component(&self, endpoint: &Endpoint) -> &[Endpoint] {
         self.conductor(endpoint)
             .map(|net| net.members.as_slice())
             .unwrap_or_default()
     }
 
-    pub(super) fn occurrence_count(&self, endpoint: &Endpoint) -> usize {
+    pub fn occurrence_count(&self, endpoint: &Endpoint) -> usize {
         self.conductor(endpoint)
             .map_or(0, |net| net.by_occurrence.len())
     }
 
-    pub(super) fn contact_in_branch(&self, endpoint: &Endpoint, child: &str) -> Option<&Endpoint> {
+    pub fn contact_in_branch(&self, endpoint: &Endpoint, child: &str) -> Option<&Endpoint> {
         let net = self.conductor(endpoint)?;
         let range = self.intervals.get(child)?;
         let first = net.by_occurrence.partition_point(|&(n, _)| n < range.start);
@@ -879,27 +879,27 @@ impl Topology {
     }
 
     /// The strongest badge of the hand edits on the conductor of `endpoint`.
-    pub(super) fn badge(&self, endpoint: &Endpoint) -> Option<&super::declared::Badge> {
+    pub fn badge(&self, endpoint: &Endpoint) -> Option<&super::declared::Badge> {
         self.conductor(endpoint)?.badge.as_ref()
     }
 
     /// Whether a one-way flow starts or ends at the contact.
-    pub(super) fn carries_flow(&self, endpoint: &Endpoint) -> bool {
+    pub fn carries_flow(&self, endpoint: &Endpoint) -> bool {
         self.flows.iter().any(|flow| flow.hops.iter().any(|(from, to)| from == endpoint || to == endpoint))
     }
 
-    pub(super) fn touches_child(&self, endpoint: &Endpoint, child: &str) -> bool {
+    pub fn touches_child(&self, endpoint: &Endpoint, child: &str) -> bool {
         self.contact_in_branch(endpoint, child).is_some()
     }
 
     /// Identity of the conductor a contact is on. Two contacts with the same
     /// identity are two ends of one conductor, whatever their labels say.
-    pub(super) fn net(&self, endpoint: &Endpoint) -> Option<usize> {
+    pub fn net(&self, endpoint: &Endpoint) -> Option<usize> {
         self.membership.get(endpoint).copied()
     }
 
     /// Whether the conductor has an end outside `layer` and everything in it.
-    pub(super) fn continues_outside(&self, endpoint: &Endpoint, layer: &str) -> bool {
+    pub fn continues_outside(&self, endpoint: &Endpoint, layer: &str) -> bool {
         let (Some(net), Some(range)) = (self.conductor(endpoint), self.intervals.get(layer)) else {
             return false;
         };
@@ -915,7 +915,7 @@ impl Topology {
     /// The pairs of `layer`'s child branches that this conductor's connection
     /// records join directly, as indexes into `children(layer)`. A record
     /// that ends on the layer itself or outside it joins no pair.
-    pub(super) fn joined_children(&self, endpoint: &Endpoint, layer: &str) -> Vec<[usize; 2]> {
+    pub fn joined_children(&self, endpoint: &Endpoint, layer: &str) -> Vec<[usize; 2]> {
         let Some(net) = self.conductor(endpoint) else {
             return Vec::new();
         };
@@ -937,7 +937,7 @@ impl Topology {
     /// The child branches of `layer` this conductor reaches, as ids in
     /// `children(layer)` order: what `touches_child` says of every child,
     /// found from the conductor's few ends instead of every child.
-    pub(super) fn touched_children(&self, endpoint: &Endpoint, layer: &str) -> Vec<&str> {
+    pub fn touched_children(&self, endpoint: &Endpoint, layer: &str) -> Vec<&str> {
         let Some(net) = self.conductor(endpoint) else {
             return Vec::new();
         };
@@ -969,14 +969,14 @@ impl Topology {
             .then_some(at)
     }
 
-    pub(super) fn cross_signals(&self) -> impl Iterator<Item = &Endpoint> {
+    pub fn cross_signals(&self) -> impl Iterator<Item = &Endpoint> {
         self.components
             .iter()
             .filter(|net| net.by_occurrence.len() > 1)
             .filter_map(|net| net.members.first())
     }
 
-    pub(super) fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+    pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
         let query = query.trim().to_lowercase();
         if query.is_empty() || limit == 0 {
             return Vec::new();
@@ -1037,7 +1037,7 @@ impl Topology {
 
     /// Every occurrence and contact `query` matches at any rank, by the
     /// terms `search` ranks, so a highlight never disagrees with the list.
-    pub(super) fn matches(&self, query: &str) -> Matches {
+    pub fn matches(&self, query: &str) -> Matches {
         let query = query.trim().to_lowercase();
         let mut found = Matches::default();
         if query.is_empty() {
@@ -1678,8 +1678,8 @@ mod tests {
     #[test]
     fn a_flow_to_a_hidden_child_is_neither_drawn_nor_shown_as_leaving_the_layer() -> Result<()> {
         let assembly = flowing(&[("a", "p", "c", "p"), ("a", "q", "b", "q")])?;
-        let view = crate::system_graph::view_file::parse(&serde_json::to_vec(&json!({
-            "schema": crate::system_graph::view_file::SCHEMA,
+        let view = crate::view_file::parse(&serde_json::to_vec(&json!({
+            "schema": crate::view_file::SCHEMA,
             "hidden": [{"target": {"occurrence": "c"}}]
         }))?)
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;

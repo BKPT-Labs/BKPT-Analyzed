@@ -6,13 +6,13 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-pub(super) const SCHEMA: &str = "bkpt.system-icon.v1";
-pub(super) const MAX_BYTES: usize = 8 * 1024;
+pub const SCHEMA: &str = "bkpt.system-icon.v1";
+pub const MAX_BYTES: usize = 8 * 1024;
 const MAX_SHAPES: usize = 24;
 const MAX_POINTS: usize = 48;
 const GRID: f32 = 24.;
 /// The most icon files read from a graph's icons folder.
-pub(super) const MAX_FILES: usize = 64;
+pub const MAX_FILES: usize = 64;
 /// Where the drawing sits on the unit square of the plane, like the
 /// default squares and dots.
 const INSET: (f32, f32) = (0.09, 0.82);
@@ -22,8 +22,8 @@ const RING_SEGMENTS: usize = 24;
 /// A layer icon: a flat line drawing on a 24 by 24 grid. Studio lays it on
 /// the slanted plane, so every icon gets the same slant, weight and ink.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Icon {
-    pub(super) name: String,
+pub struct Icon {
+    pub name: String,
     strokes: Vec<Vec<[f32; 2]>>,
     loops: Vec<Vec<[f32; 2]>>,
     rings: Vec<[f32; 3]>,
@@ -48,7 +48,7 @@ struct File {
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) enum IconError {
+pub enum IconError {
     TooLarge,
     NotJson(String),
     Schema(String),
@@ -95,7 +95,7 @@ fn on_grid(value: f32) -> bool {
 }
 
 /// Parses and checks an icon file. Unknown fields are ignored.
-pub(super) fn parse(bytes: &[u8]) -> Result<Icon, IconError> {
+pub fn parse(bytes: &[u8]) -> Result<Icon, IconError> {
     if bytes.len() > MAX_BYTES {
         return Err(IconError::TooLarge);
     }
@@ -155,7 +155,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Icon, IconError> {
 impl Icon {
     /// Every line to draw, in grid units: strokes as they are, loops and
     /// rings closed.
-    pub(super) fn lines(&self) -> &[Vec<[f32; 2]>] {
+    pub fn lines(&self) -> &[Vec<[f32; 2]>] {
         &self.drawn
     }
 
@@ -181,7 +181,7 @@ impl Icon {
         lines
     }
 
-    pub(super) fn dots(&self) -> &[[f32; 2]] {
+    pub fn dots(&self) -> &[[f32; 2]] {
         &self.dots
     }
 
@@ -202,7 +202,7 @@ impl Icon {
 
 /// Where a grid point lands on the unit square of the plane, inset like the
 /// default picture.
-pub(super) fn on_plane(point: [f32; 2]) -> (f32, f32) {
+pub fn on_plane(point: [f32; 2]) -> (f32, f32) {
     (
         INSET.0 + point[0] / GRID * INSET.1,
         INSET.0 + point[1] / GRID * INSET.1,
@@ -212,7 +212,7 @@ pub(super) fn on_plane(point: [f32; 2]) -> (f32, f32) {
 /// The slant every layer picture uses: a point of the unit square (top
 /// corner (0, 0), right (1, 0), bottom (1, 1), left (0, 1)) as multiples of
 /// the half width and half height from the picture's centre.
-pub(super) fn slant(x: f32, y: f32) -> (f32, f32) {
+pub fn slant(x: f32, y: f32) -> (f32, f32) {
     (x - y, x + y - 1.)
 }
 
@@ -223,14 +223,14 @@ macro_rules! premade {
 }
 
 /// The icons built into Studio, by name.
-pub(super) const PREMADE: &[(&str, &str)] = premade!(
+pub const PREMADE: &[(&str, &str)] = premade!(
     "power", "battery", "clock", "processor", "memory", "storage", "fpga", "sensor", "radio",
     "motor", "connector", "usb", "network", "display", "controls", "led", "debug", "drone",
     "camera",
 );
 
 /// A built-in icon, parsed the first time any is asked for.
-pub(super) fn premade(name: &str) -> Option<Arc<Icon>> {
+pub fn premade(name: &str) -> Option<Arc<Icon>> {
     static PARSED: OnceLock<BTreeMap<&'static str, Arc<Icon>>> = OnceLock::new();
     PARSED
         .get_or_init(|| {
@@ -243,19 +243,19 @@ pub(super) fn premade(name: &str) -> Option<Arc<Icon>> {
         .cloned()
 }
 
-pub(super) fn is_premade(name: &str) -> bool {
+pub fn is_premade(name: &str) -> bool {
     PREMADE.iter().any(|(premade, _)| *premade == name)
 }
 
 /// A chosen icon: a premade name, or `icons/<file>.icon.json` beside the
 /// view file. Anything else is not an icon reference.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum IconRef {
+pub enum IconRef {
     Premade(String),
     File(String),
 }
 
-pub(super) fn reference(icon: &str) -> Option<IconRef> {
+pub fn reference(icon: &str) -> Option<IconRef> {
     if is_premade(icon) {
         return Some(IconRef::Premade(icon.to_owned()));
     }
@@ -272,13 +272,13 @@ pub(super) fn reference(icon: &str) -> Option<IconRef> {
 /// The icons found in a graph's icons folder, by file name. Files that do
 /// not parse are kept with the reason, for the report.
 #[derive(Debug, Default)]
-pub(super) struct IconSet {
-    pub(super) icons: BTreeMap<String, Arc<Icon>>,
-    pub(super) refused: BTreeMap<String, String>,
+pub struct IconSet {
+    pub icons: BTreeMap<String, Arc<Icon>>,
+    pub refused: BTreeMap<String, String>,
 }
 
 /// Reads `<folder>/icons/*.icon.json`, at most 64 files of at most 8 KiB.
-pub(super) fn load_folder(folder: &std::path::Path) -> IconSet {
+pub fn load_folder(folder: &std::path::Path) -> IconSet {
     let mut set = IconSet::default();
     let Ok(entries) = std::fs::read_dir(folder.join("icons")) else {
         return set;

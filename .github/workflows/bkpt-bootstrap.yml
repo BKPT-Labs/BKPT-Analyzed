@@ -35,7 +35,7 @@ jobs:
       - name: Install the pinned compiler
         run: rustup toolchain install --profile minimal --component rustfmt
       - name: Check formatting
-        run: cargo fmt -p bkpt_host -p bkpt_toolkit_client -p bkpt_build -p bkpt_process --check
+        run: cargo fmt -p bkpt_host -p bkpt_system_graph -p bkpt_toolkit_client -p bkpt_build -p bkpt_process --check
       - name: Enforce the engine boundary
         shell: bash
         run: cargo metadata --locked --no-deps --format-version 1 | python script/check-bkpt-boundary.py

@@ -1,62 +1,61 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::bench;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-pub(super) type Position = [f32; 3];
+pub type Position = [f32; 3];
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Assembly {
-    pub(super) schema: String,
+pub struct Assembly {
+    pub schema: String,
     #[serde(default)]
-    pub(super) connections: Vec<Connection>,
-    pub(super) name: String,
-    pub(super) basis: String,
-    pub(super) root: String,
-    pub(super) instances: Vec<Instance>,
-    pub(super) scenes: Vec<Scene>,
+    pub connections: Vec<Connection>,
+    pub name: String,
+    pub basis: String,
+    pub root: String,
+    pub instances: Vec<Instance>,
+    pub scenes: Vec<Scene>,
     /// Which hand edits of the links file the engine applied, when any were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) overlay: Option<serde_json::Value>,
+    pub overlay: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) flow_review: Option<FlowReview>,
+    pub flow_review: Option<FlowReview>,
     /// Recorded wires a hand edit disputes: left out of `connections`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) disputed: Vec<serde_json::Value>,
+    pub disputed: Vec<serde_json::Value>,
     /// Some connection is a one-way flow, set when the drawing is read.
     #[serde(skip)]
-    pub(super) flows: bool,
+    pub flows: bool,
 }
 
 /// The set of source connections the engine can accept in one engineer review.
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub(super) struct FlowReview {
-    pub(super) fingerprint: String,
-    pub(super) pending: usize,
+pub struct FlowReview {
+    pub fingerprint: String,
+    pub pending: usize,
 }
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq, Hash)]
-#[cfg_attr(test, derive(Debug))]
+#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(deny_unknown_fields)]
-pub(super) struct Endpoint {
-    pub(super) instance: String,
-    pub(super) contact: String,
+pub struct Endpoint {
+    pub instance: String,
+    pub contact: String,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
-pub(super) enum Connection {
+pub enum Connection {
     Documented(RecordedConnection),
     Unspecified([Endpoint; 2]),
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RecordedConnection {
-    pub(super) endpoints: [Endpoint; 2],
-    pub(super) provenance: serde_json::Value,
+pub struct RecordedConnection {
+    pub endpoints: [Endpoint; 2],
+    pub provenance: serde_json::Value,
 }
 impl Connection {
-    pub(super) fn admitted(&self) -> bool {
+    pub fn admitted(&self) -> bool {
         match self {
             Self::Unspecified(_) => true,
             Self::Documented(record) => {
@@ -87,7 +86,7 @@ impl Connection {
 
     /// A one-way flow from its first end to its second, not a conductor.
     /// It joins exactly its ends and is never part of a wire net.
-    pub(super) fn directed(&self) -> bool {
+    pub fn directed(&self) -> bool {
         match self {
             Self::Unspecified(_) => false,
             Self::Documented(record) => {
@@ -97,106 +96,115 @@ impl Connection {
         }
     }
 
-    pub(super) fn ends(&self) -> &[Endpoint; 2] {
+    pub fn ends(&self) -> &[Endpoint; 2] {
         match self {
             Self::Documented(record) => &record.endpoints,
             Self::Unspecified(ends) => ends,
         }
     }
 }
+#[derive(Clone, Copy, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    #[default]
+    Declared,
+    Simulated,
+    Observed,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Instrument {
+pub struct Instrument {
     #[serde(default)]
-    pub(super) origin: bench::Origin,
-    pub(super) id: String,
-    pub(super) label: String,
-    pub(super) channels: Vec<String>,
+    pub origin: Origin,
+    pub id: String,
+    pub label: String,
+    pub channels: Vec<String>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Binding {
+pub struct Binding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) reference: Option<Endpoint>,
+    pub reference: Option<Endpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) provenance: Option<String>,
+    pub provenance: Option<String>,
     #[serde(skip)]
-    pub(super) confirmed: bool,
+    pub confirmed: bool,
     #[serde(skip)]
-    pub(super) reference_confirmed: bool,
-    pub(super) instrument: String,
-    pub(super) channel: String,
+    pub reference_confirmed: bool,
+    pub instrument: String,
+    pub channel: String,
     #[serde(default)]
-    pub(super) net_only: bool,
+    pub net_only: bool,
     #[serde(rename = "anchor", alias = "tip")]
-    pub(super) tip: Endpoint,
+    pub tip: Endpoint,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Instance {
-    pub(super) id: String,
-    pub(super) definition: String,
+pub struct Instance {
+    pub id: String,
+    pub definition: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) parent: Option<String>,
+    pub parent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) mount: Option<String>,
+    pub mount: Option<String>,
 }
 impl Instance {
     /// The definition as the design names it. An occurrence with hand edits
     /// is drawn from its own copy, `<definition>#<occurrence>`, which is an
     /// internal name: everything keyed by definition uses this one.
-    pub(super) fn kind(&self) -> &str {
+    pub fn kind(&self) -> &str {
         base_definition(&self.definition)
     }
 }
 
 /// `controller@1` for `controller@1#root/controller`.
-pub(super) fn base_definition(definition: &str) -> &str {
+pub fn base_definition(definition: &str) -> &str {
     definition.split('#').next().unwrap_or(definition)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Scene {
+pub struct Scene {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) provenance: Option<serde_json::Value>,
+    pub provenance: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) basis: Option<String>,
-    pub(super) id: String,
-    pub(super) name: String,
-    pub(super) parts: Vec<Part>,
-    pub(super) links: Vec<[String; 2]>,
-    pub(super) contacts: Vec<Contact>,
+    pub basis: Option<String>,
+    pub id: String,
+    pub name: String,
+    pub parts: Vec<Part>,
+    pub links: Vec<[String; 2]>,
+    pub contacts: Vec<Contact>,
     /// Presentation hints of the definition, when the design gives any.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
-    pub(super) display: Option<Display>,
+    pub display: Option<Display>,
 }
 
 /// How a definition asks to be drawn. Optional throughout: a hint that does
 /// not parse is dropped, never an error.
 #[derive(Clone, Default, Serialize)]
-#[cfg_attr(test, derive(Debug, PartialEq))]
-pub(super) struct Display {
+#[cfg_attr(any(test, feature = "test-support"), derive(Debug, PartialEq))]
+pub struct Display {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) kind: Option<String>,
+    pub kind: Option<String>,
     /// The bands of this definition's own picture, top to bottom.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) stages: Vec<Stage>,
+    pub stages: Vec<Stage>,
     /// Slot ID of a child to the ID of its stage.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) stage_of: BTreeMap<String, String>,
+    pub stage_of: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Serialize)]
-#[cfg_attr(test, derive(Debug, PartialEq))]
-pub(super) struct Stage {
-    pub(super) id: String,
-    pub(super) label: String,
+#[cfg_attr(any(test, feature = "test-support"), derive(Debug, PartialEq))]
+pub struct Stage {
+    pub id: String,
+    pub label: String,
 }
 
 impl Display {
     /// The position of the stage `slot` sits in, when it names a known one.
-    pub(super) fn stage_index(&self, slot: &str) -> Option<usize> {
+    pub fn stage_index(&self, slot: &str) -> Option<usize> {
         let stage = self.stage_of.get(slot)?;
         self.stages.iter().position(|known| &known.id == stage)
     }
@@ -254,16 +262,16 @@ impl Display {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Part {
-    pub(super) id: String,
-    pub(super) label: String,
-    pub(super) shape: Shape,
-    pub(super) at: Position,
-    pub(super) size: Position,
+pub struct Part {
+    pub id: String,
+    pub label: String,
+    pub shape: Shape,
+    pub at: Position,
+    pub size: Position,
 }
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Shape {
+pub enum Shape {
     Board,
     Enclosure,
     Package,
@@ -271,7 +279,7 @@ pub(super) enum Shape {
 }
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum ContactKind {
+pub enum ContactKind {
     #[default]
     Physical,
     Net,
@@ -283,21 +291,21 @@ impl ContactKind {
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Contact {
+pub struct Contact {
     #[serde(default, skip_serializing_if = "ContactKind::is_physical")]
-    pub(super) kind: ContactKind,
+    pub kind: ContactKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) provenance: Option<serde_json::Value>,
+    pub provenance: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) evidence: Vec<String>,
-    pub(super) id: String,
-    pub(super) at: Position,
-    pub(super) label: String,
-    pub(super) signal: String,
+    pub evidence: Vec<String>,
+    pub id: String,
+    pub at: Position,
+    pub label: String,
+    pub signal: String,
 }
 
 impl Assembly {
-    pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
         ensure!(bytes.len() <= 1024 * 1024, "Assembly exceeds 1 MiB");
         let mut value: Self = serde_json::from_slice(bytes)?;
         value.flows = value.connections.iter().any(Connection::directed);
@@ -400,13 +408,13 @@ impl Assembly {
         ensure!(value.connections.len() <= 8192, "Assembly exceeds wiring bounds");
         Ok(value)
     }
-    pub(super) fn scene(&self, id: &str) -> Option<&Scene> {
+    pub fn scene(&self, id: &str) -> Option<&Scene> {
         let instance = self.instances.iter().find(|i| i.id == id)?;
         self.scenes.iter().find(|s| s.id == instance.definition)
     }
     /// Every contact a recorded wire chain reaches from `start`.
-    #[cfg(test)]
-    pub(super) fn reachable<'a>(&'a self, start: &Endpoint) -> Vec<&'a Endpoint> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reachable<'a>(&'a self, start: &Endpoint) -> Vec<&'a Endpoint> {
         let mut neighbors: HashMap<&Endpoint, Vec<&Endpoint>> = HashMap::new();
         for edge in self.connections.iter().filter(|edge| edge.admitted()) {
             let [a, b] = edge.ends();

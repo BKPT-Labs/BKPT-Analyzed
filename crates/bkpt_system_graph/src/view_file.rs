@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) const SCHEMA: &str = "bkpt.system-view.v1";
+pub const SCHEMA: &str = "bkpt.system-view.v1";
 const SCHEMA_FAMILY: &str = "bkpt.system-view.v";
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_GROUPS: usize = 256;
@@ -31,36 +31,36 @@ const MAX_NAME_BYTES: usize = 128;
 /// writer serializes this model, so entries that no longer match stay in the
 /// file.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct ViewFile {
-    pub(super) schema: String,
+pub struct ViewFile {
+    pub schema: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) graph: Option<String>,
+    pub graph: Option<String>,
     #[serde(default)]
-    pub(super) aliases: Vec<Entry<Alias>>,
+    pub aliases: Vec<Entry<Alias>>,
     #[serde(default)]
-    pub(super) groups: Vec<Entry<Group>>,
+    pub groups: Vec<Entry<Group>>,
     #[serde(default)]
-    pub(super) hidden: Vec<Entry<Hidden>>,
+    pub hidden: Vec<Entry<Hidden>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) icons: Vec<Entry<IconChoice>>,
+    pub icons: Vec<Entry<IconChoice>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) test_points: Vec<Entry<TestPoint>>,
+    pub test_points: Vec<Entry<TestPoint>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) assignments: Vec<Entry<Assignment>>,
+    pub assignments: Vec<Entry<Assignment>>,
     /// Instruments with a channel on a test point, kept so they show while
     /// they are not found on the bench.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) bench_instruments: Vec<Entry<RememberedInstrument>>,
+    pub bench_instruments: Vec<Entry<RememberedInstrument>>,
     /// The engineer's names for rows of a layer's Diagram, each known by
     /// the modules in it, since a row's number changes with the design.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) row_names: Vec<Entry<RowName>>,
+    pub row_names: Vec<Entry<RowName>>,
     #[serde(flatten)]
-    pub(super) rest: Map<String, Value>,
+    pub rest: Map<String, Value>,
     /// The file name of a sidecar Studio could not read or that a newer
     /// Studio wrote. Edits are refused so that file is never overwritten.
     #[serde(skip)]
-    pub(super) locked: Option<String>,
+    pub locked: Option<String>,
 }
 
 impl Default for ViewFile {
@@ -84,7 +84,7 @@ impl Default for ViewFile {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(untagged)]
-pub(super) enum Entry<T> {
+pub enum Entry<T> {
     Known(T),
     /// An entry in a form this version does not know, re-emitted unchanged.
     Opaque(Value),
@@ -110,82 +110,82 @@ impl<T> Entry<T> {
 /// whole entry opaque.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Target {
+pub enum Target {
     Occurrence(String),
     Group(String),
     Definition(String),
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-pub(super) struct Recorded {
+pub struct Recorded {
     #[serde(default)]
-    pub(super) name: String,
+    pub name: String,
     #[serde(default)]
-    pub(super) definition: String,
+    pub definition: String,
     #[serde(flatten)]
-    pub(super) rest: Map<String, Value>,
+    pub rest: Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct Alias {
-    pub(super) target: Target,
-    pub(super) name: String,
+pub struct Alias {
+    pub target: Target,
+    pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) recorded: Option<Recorded>,
+    pub recorded: Option<Recorded>,
     #[serde(flatten)]
-    pub(super) rest: Map<String, Value>,
+    pub rest: Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct Group {
-    pub(super) id: String,
-    pub(super) name: String,
+pub struct Group {
+    pub id: String,
+    pub name: String,
     #[serde(rename = "in")]
-    pub(super) parent: Target,
+    pub parent: Target,
     #[serde(default)]
-    pub(super) members: Vec<Entry<Member>>,
+    pub members: Vec<Entry<Member>>,
     #[serde(flatten)]
-    pub(super) rest: Map<String, Value>,
+    pub rest: Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct Member {
-    pub(super) target: Target,
+pub struct Member {
+    pub target: Target,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) recorded: Option<Recorded>,
+    pub recorded: Option<Recorded>,
     #[serde(flatten)]
-    pub(super) rest: Map<String, Value>,
+    pub rest: Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct RowName {
-    pub(super) name: String,
+pub struct RowName {
+    pub name: String,
     #[serde(rename = "in")]
-    pub(super) parent: Target,
+    pub parent: Target,
     #[serde(default)]
-    pub(super) members: Vec<Entry<Member>>,
+    pub members: Vec<Entry<Member>>,
     #[serde(flatten)]
-    pub(super) rest: Map<String, Value>,
+    pub rest: Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct Hidden {
-    pub(super) target: Target,
+pub struct Hidden {
+    pub target: Target,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) recorded: Option<Recorded>,
+    pub recorded: Option<Recorded>,
     #[serde(flatten)]
-    pub(super) rest: Map<String, Value>,
+    pub rest: Map<String, Value>,
 }
 
 impl ViewFile {
-    pub(super) fn locked(file: String) -> Self {
+    pub fn locked(file: String) -> Self {
         Self {
             locked: Some(file),
             ..Self::default()
         }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.aliases.is_empty()
             && self.groups.is_empty()
             && self.hidden.is_empty()
@@ -199,13 +199,13 @@ impl ViewFile {
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Unreadable {
+pub enum Unreadable {
     Newer(String),
     Broken(String),
 }
 
 impl Unreadable {
-    pub(super) fn warning(&self, file: &str) -> String {
+    pub fn warning(&self, file: &str) -> String {
         match self {
             Self::Newer(schema) => format!(
                 "This view file was written by a newer BKPT Studio ({schema}). It is left untouched and view edits are off for this graph."
@@ -217,7 +217,7 @@ impl Unreadable {
     }
 }
 
-pub(super) fn parse(bytes: &[u8]) -> Result<ViewFile, Unreadable> {
+pub fn parse(bytes: &[u8]) -> Result<ViewFile, Unreadable> {
     let broken = |error: String| Unreadable::Broken(error);
     if bytes.len() > MAX_BYTES {
         return Err(broken("it exceeds 1 MiB".into()));
@@ -266,7 +266,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<ViewFile, Unreadable> {
 /// The names alone. The Tree and layout tabs show the recorded
 /// structure: a group or a hidden module never moves a wire there. Row
 /// names only title the Diagram's rows, which those tabs do not draw.
-pub(super) fn names_only(view: &ViewFile) -> ViewFile {
+pub fn names_only(view: &ViewFile) -> ViewFile {
     ViewFile {
         groups: Vec::new(),
         hidden: Vec::new(),
@@ -275,17 +275,17 @@ pub(super) fn names_only(view: &ViewFile) -> ViewFile {
     }
 }
 
-pub(super) fn to_bytes(view: &ViewFile) -> serde_json::Result<Vec<u8>> {
+pub fn to_bytes(view: &ViewFile) -> serde_json::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(view)?;
     bytes.push(b'\n');
     Ok(bytes)
 }
 
-pub(super) fn view_path(graph: &Path) -> PathBuf {
+pub fn view_path(graph: &Path) -> PathBuf {
     graph.with_extension("view.json")
 }
 
-pub(super) fn file_name(path: &Path) -> String {
+pub fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
@@ -293,7 +293,7 @@ pub(super) fn file_name(path: &Path) -> String {
 
 /// The view tree id of a group. `~` cannot occur in a generated occurrence
 /// path, so it never collides with an occurrence id.
-pub(super) fn group_node(key: &str) -> String {
+pub fn group_node(key: &str) -> String {
     format!("~{key}")
 }
 
@@ -308,7 +308,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Section {
+pub enum Section {
     Icon,
     Alias,
     Group,
@@ -319,45 +319,45 @@ pub(super) enum Section {
 /// One entry of the file, for the report's Forget button. `member` names a
 /// member of a group or row name entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct EntryRef {
-    pub(super) section: Section,
-    pub(super) index: usize,
-    pub(super) member: Option<usize>,
+pub struct EntryRef {
+    pub section: Section,
+    pub index: usize,
+    pub member: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Issue {
-    pub(super) entry: EntryRef,
-    pub(super) text: String,
+pub struct Issue {
+    pub entry: EntryRef,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct ResolvedGroup {
-    pub(super) key: String,
-    pub(super) name: String,
-    pub(super) parent: String,
-    pub(super) members: Vec<String>,
+pub struct ResolvedGroup {
+    pub key: String,
+    pub name: String,
+    pub parent: String,
+    pub members: Vec<String>,
 }
 
 /// A row name as the view shows it: the view node of its layer and the view
 /// nodes of its members still in the graph, in file order.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct ResolvedRowName {
-    pub(super) parent: String,
-    pub(super) name: String,
-    pub(super) members: Vec<String>,
+pub struct ResolvedRowName {
+    pub parent: String,
+    pub name: String,
+    pub members: Vec<String>,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Resolved {
-    pub(super) aliases: Vec<(String, String)>,
-    pub(super) groups: Vec<ResolvedGroup>,
-    pub(super) row_names: Vec<ResolvedRowName>,
+pub struct Resolved {
+    pub aliases: Vec<(String, String)>,
+    pub groups: Vec<ResolvedGroup>,
+    pub row_names: Vec<ResolvedRowName>,
     /// Occurrence ids and group nodes.
-    pub(super) hidden: HashSet<String>,
+    pub hidden: HashSet<String>,
     /// The chosen picture of a view node, with its entry for the report.
-    pub(super) icons: Vec<(String, IconRef, usize)>,
-    pub(super) issues: Vec<Issue>,
+    pub icons: Vec<(String, IconRef, usize)>,
+    pub issues: Vec<Issue>,
 }
 
 fn hint(recorded: Option<&Recorded>, id: &str) -> String {
@@ -369,7 +369,7 @@ fn hint(recorded: Option<&Recorded>, id: &str) -> String {
 
 const OPAQUE: &str = "uses a form this BKPT Studio does not know. It is kept unchanged in the view file and not applied.";
 
-pub(super) fn resolve(view: &ViewFile, assembly: &Assembly) -> Resolved {
+pub fn resolve(view: &ViewFile, assembly: &Assembly) -> Resolved {
     let mut resolved = Resolved::default();
     if view.locked.is_some() {
         return resolved;
@@ -692,14 +692,14 @@ pub(super) fn resolve(view: &ViewFile, assembly: &Assembly) -> Resolved {
 /// The picture chosen for a layer or group: a built-in icon by name, or a
 /// file in the icons folder beside the view file.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct IconChoice {
-    pub(super) target: Target,
-    pub(super) icon: String,
+pub struct IconChoice {
+    pub target: Target,
+    pub icon: String,
     #[serde(flatten)]
-    pub(super) rest: Map<String, Value>,
+    pub rest: Map<String, Value>,
 }
 
-pub(super) enum Op {
+pub enum Op {
     Alias { occurrence: String, name: String },
     Unalias { occurrence: String },
     /// Occurrence ids of one layer.
@@ -729,7 +729,7 @@ pub(super) enum Op {
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Refusal {
+pub enum Refusal {
     TooFewMembers,
     AcrossLayers,
     AlreadyGrouped { member: String, group: String },
@@ -977,8 +977,8 @@ fn fresh_group_key(view: &ViewFile, assembly: &Assembly) -> String {
 }
 
 /// One view edit, checked against the topology the view shows now.
-#[cfg(test)]
-pub(super) fn apply(
+#[cfg(any(test, feature = "test-support"))]
+pub fn apply(
     view: &ViewFile,
     assembly: &Assembly,
     open_route: &[String],
@@ -996,7 +996,7 @@ pub(super) fn apply(
 /// One view edit. `topology` is the view of `view` over `assembly`, built
 /// by the caller once. `open_route` is the view path of the open layer, so
 /// the open layer and the layers around it are never hidden.
-pub(super) fn apply_in(
+pub fn apply_in(
     view: &ViewFile,
     assembly: &Assembly,
     topology: &Topology,
@@ -1397,22 +1397,22 @@ fn applied(
 
 /// One thing the view hides, for the Hidden menu.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct HiddenRow {
-    pub(super) label: String,
+pub struct HiddenRow {
+    pub label: String,
     /// The layers it sits in, from the top, as shown.
-    pub(super) location: String,
+    pub location: String,
     /// What shows it again.
-    pub(super) show: HiddenShow,
+    pub show: HiddenShow,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum HiddenShow {
+pub enum HiddenShow {
     Node(String),
     Kind(String),
 }
 
 impl HiddenShow {
-    pub(super) fn op(&self) -> Op {
+    pub fn op(&self) -> Op {
         match self {
             Self::Node(node) => Op::Unhide(vec![node.clone()]),
             Self::Kind(definition) => Op::ShowKind(definition.clone()),
@@ -1424,7 +1424,7 @@ impl HiddenShow {
 /// per hidden occurrence or group with where it is, and one per by-kind rule
 /// with how many occurrences it hides. Entries that apply to nothing are
 /// left to the report.
-pub(super) fn hidden_rows(view: &ViewFile, assembly: &Assembly, topology: &Topology) -> Vec<HiddenRow> {
+pub fn hidden_rows(view: &ViewFile, assembly: &Assembly, topology: &Topology) -> Vec<HiddenRow> {
     let mut rows = Vec::new();
     let mut listed = HashSet::new();
     let location = |node: &str| {
@@ -1482,62 +1482,62 @@ pub(super) fn hidden_rows(view: &ViewFile, assembly: &Assembly, topology: &Topol
 /// A contact on one occurrence. `net` says the contact is a net rather than
 /// a physical pin or pad.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
-pub(crate) struct Place {
-    pub(super) occurrence: String,
-    pub(super) contact: String,
+pub struct Place {
+    pub occurrence: String,
+    pub contact: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) net: bool,
+    pub net: bool,
 }
 
 /// A named point where a probe lead can touch. Without `at` it is a label
 /// only, typed by the engineer for a point the graph does not hold.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct TestPoint {
-    pub(super) id: String,
-    pub(super) label: String,
+pub struct TestPoint {
+    pub id: String,
+    pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) at: Option<Place>,
+    pub at: Option<Place>,
     /// The engineer's own words, when the agent recorded this point from them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) stated_to_agent: Option<String>,
+    pub stated_to_agent: Option<String>,
     #[serde(flatten)]
-    pub(super) rest: Map<String, Value>,
+    pub rest: Map<String, Value>,
 }
 
 /// An instrument as discovery last named it, with its channels.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(crate) struct RememberedInstrument {
-    pub(crate) id: String,
-    pub(crate) label: String,
+pub struct RememberedInstrument {
+    pub id: String,
+    pub label: String,
     #[serde(default)]
-    pub(crate) model: String,
+    pub model: String,
     #[serde(default)]
-    pub(crate) serial: String,
+    pub serial: String,
     #[serde(default)]
-    pub(crate) channels: Vec<String>,
+    pub channels: Vec<String>,
     #[serde(flatten)]
-    pub(crate) rest: Map<String, Value>,
+    pub rest: Map<String, Value>,
 }
 
 /// One instrument channel on one test point, with the test point its
 /// reference lead clips to.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct Assignment {
-    pub(super) instrument: String,
-    pub(super) channel: String,
-    pub(super) test_point: String,
+pub struct Assignment {
+    pub instrument: String,
+    pub channel: String,
+    pub test_point: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) reference: Option<String>,
+    pub reference: Option<String>,
     /// The engineer's own words, when the agent recorded this hookup from
     /// them. An edit by the engineer makes the hookup theirs and clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) stated_to_agent: Option<String>,
+    pub stated_to_agent: Option<String>,
     #[serde(flatten)]
-    pub(super) rest: Map<String, Value>,
+    pub rest: Map<String, Value>,
 }
 
 impl ViewFile {
-    pub(super) fn test_point(&self, id: &str) -> Option<&TestPoint> {
+    pub fn test_point(&self, id: &str) -> Option<&TestPoint> {
         self.test_points
             .iter()
             .filter_map(Entry::known)
@@ -1546,13 +1546,13 @@ impl ViewFile {
 
     /// The point on exactly this place: a pin and a net on the same contact
     /// are different points.
-    pub(super) fn test_point_at(&self, place: &Place) -> Option<&TestPoint> {
+    pub fn test_point_at(&self, place: &Place) -> Option<&TestPoint> {
         self.known_test_points()
             .find(|point| point.at.as_ref() == Some(place))
     }
 
     /// The first point on a contact, whether it is a pin or a net.
-    pub(super) fn test_point_on(&self, occurrence: &str, contact: &str) -> Option<&TestPoint> {
+    pub fn test_point_on(&self, occurrence: &str, contact: &str) -> Option<&TestPoint> {
         self.known_test_points().find(|point| {
             point
                 .at
@@ -1561,22 +1561,22 @@ impl ViewFile {
         })
     }
 
-    pub(super) fn assignment(&self, instrument: &str, channel: &str) -> Option<&Assignment> {
+    pub fn assignment(&self, instrument: &str, channel: &str) -> Option<&Assignment> {
         self.assignments
             .iter()
             .filter_map(Entry::known)
             .find(|assignment| assignment.instrument == instrument && assignment.channel == channel)
     }
 
-    pub(super) fn known_test_points(&self) -> impl Iterator<Item = &TestPoint> {
+    pub fn known_test_points(&self) -> impl Iterator<Item = &TestPoint> {
         self.test_points.iter().filter_map(Entry::known)
     }
 
-    pub(super) fn known_assignments(&self) -> impl Iterator<Item = &Assignment> {
+    pub fn known_assignments(&self) -> impl Iterator<Item = &Assignment> {
         self.assignments.iter().filter_map(Entry::known)
     }
 
-    pub(super) fn remembered_instruments(&self) -> impl Iterator<Item = &RememberedInstrument> {
+    pub fn remembered_instruments(&self) -> impl Iterator<Item = &RememberedInstrument> {
         self.bench_instruments.iter().filter_map(Entry::known)
     }
 }
@@ -1584,7 +1584,7 @@ impl ViewFile {
 /// An edit of the test points and of which channel is on them. None needs
 /// the graph, so a label-only point works with no graph open.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum TestPointOp {
+pub enum TestPointOp {
     Add { label: String, at: Option<Place> },
     /// A typed label that a channel is put on at once: one edit, one undo step.
     AddAssigned {
@@ -1806,7 +1806,7 @@ fn forget_unassigned(next: &mut ViewFile) {
 /// One test point edit, refused like a view edit when the file is locked or
 /// would grow past its limits. Adding a point where one already is returns
 /// the file unchanged.
-pub(super) fn apply_test_points(view: &ViewFile, op: TestPointOp) -> Result<ViewFile, Refusal> {
+pub fn apply_test_points(view: &ViewFile, op: TestPointOp) -> Result<ViewFile, Refusal> {
     if let Some(file) = &view.locked {
         return Err(Refusal::Locked { file: file.clone() });
     }
@@ -1822,7 +1822,7 @@ pub(super) fn apply_test_points(view: &ViewFile, op: TestPointOp) -> Result<View
 /// The label-only points of a view no graph held, with the channels on them
 /// and their instruments, carried into the view of a graph opened after
 /// them. A channel the graph's view already puts somewhere keeps that.
-pub(super) fn carry_labels(from: &ViewFile, into: &ViewFile) -> Result<ViewFile, Refusal> {
+pub fn carry_labels(from: &ViewFile, into: &ViewFile) -> Result<ViewFile, Refusal> {
     let mut next = into.clone();
     if let Some(file) = &next.locked {
         return Err(Refusal::Locked { file: file.clone() });
@@ -1856,15 +1856,15 @@ fn remove<T>(entries: &mut Vec<T>, index: usize) -> bool {
     }
 }
 
-#[cfg(test)]
-pub(super) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod tests {
     use super::*;
     use anyhow::Result;
     use serde_json::json;
 
     /// root holds three modules and a nested layer; `Service_IO` holds a
     /// switch, a connector and a fiducial whose part also sits on root.
-    pub(in super::super) fn assembly() -> Result<Assembly> {
+    pub fn assembly() -> Result<Assembly> {
         let contact = |id: &str| json!({"id": id, "label": id, "signal": id, "at": [0, 0, 0]});
         Ok(Assembly::parse(&serde_json::to_vec(&json!({
             "schema": "bkpt.system-assembly.v1", "name": "Board", "basis": "test", "root": "root",
@@ -1894,7 +1894,7 @@ pub(super) mod tests {
         }))?)?)
     }
 
-    pub(in super::super) fn grouped(assembly: &Assembly) -> Result<ViewFile> {
+    pub fn grouped(assembly: &Assembly) -> Result<ViewFile> {
         apply(
             &ViewFile::default(),
             assembly,
@@ -2445,10 +2445,12 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[cfg(test)]
     fn refused(refusal: Refusal) -> anyhow::Error {
         anyhow::anyhow!("{refusal}")
     }
 
+    #[cfg(test)]
     fn row_name(parent: &str, members: &[&str], name: &str) -> Op {
         Op::NameRow {
             parent: parent.into(),
@@ -2457,6 +2459,7 @@ pub(super) mod tests {
         }
     }
 
+    #[cfg(test)]
     fn shown_rows(view: &ViewFile, a: &Assembly) -> Vec<(String, Vec<String>)> {
         resolve(view, a)
             .row_names

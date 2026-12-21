@@ -57,6 +57,7 @@ def main() -> int:
         "bkpt_host", "bkpt_toolkit_client", "bkpt-client", "bkpt-protocol",
         "bkpt-debug-model", "bkpt-debug-runtime", "bkpt-debug-ui", "va-gpui-kit",
         "bkpt_build", "bkpt_process", "bkpt_agent", "bkpt_firmware_client",
+        "bkpt_system_graph",
         # ViewAlyzer's view layer. It depends only on gpui and serde. The
         # ViewAlyzer engine stays a separate, private program.
         "va-presentation", "va-view-session",

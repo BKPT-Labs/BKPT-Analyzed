@@ -27,9 +27,9 @@ use util::ResultExt as _;
 use va_gpui_kit::theme::{MONO_FONT, Palette, ThemeKind, current_palette, mix, sp};
 
 mod blocks;
-mod drill;
+use bkpt_system_graph::drill;
 mod flow_details;
-mod tiers;
+use bkpt_system_graph::tiers;
 
 /// Compare the admitted directed flows with the same ranker used by the diagram.
 pub(in crate::system_graph) fn review_flow_ranks(

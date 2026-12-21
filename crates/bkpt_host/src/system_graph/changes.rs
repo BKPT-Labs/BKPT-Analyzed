@@ -5,7 +5,8 @@ mod menu;
 mod notes;
 mod outlines;
 
-use super::{SystemGraphView, context_panel::Row, context_panel::Style, document, links_file};
+use super::{SystemGraphView, context_panel::Row, context_panel::Style, links_file};
+use bkpt_system_graph::sidecar;
 use anyhow::{Context as _, Result, ensure};
 use collect::collect;
 use git::repository::{GitRepository, WorktreeChangeBase, WorktreeLineChanges};

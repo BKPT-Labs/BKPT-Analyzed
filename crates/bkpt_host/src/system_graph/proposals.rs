@@ -343,8 +343,8 @@ pub(crate) fn review_all(file: &LinksFile, items: &[Item], review: &str) -> Resu
 /// from (`seen`).
 fn review_beside(design: &Path, design_digest: &str, root: &Path, items: &[Item], review: &str, seen: Option<&str>, flows: Option<&Approval>) -> anyhow::Result<()> {
     let path = links_file::links_path(design);
-    super::document::ensure_inside(root, design)?;
-    super::document::ensure_inside(root, &path)?;
+    bkpt_system_graph::sidecar::ensure_inside(root, design)?;
+    bkpt_system_graph::sidecar::ensure_inside(root, &path)?;
     let loaded = links_file::load(&path);
     if let Some(warning) = loaded.warning {
         anyhow::bail!(warning);
@@ -665,7 +665,7 @@ impl SystemGraphView {
                 match result {
                     Ok(()) => this.error = None,
                     Err(error) => {
-                        this.error = Some(if super::document::changed_on_disk(&error) {
+                        this.error = Some(if bkpt_system_graph::sidecar::changed_on_disk(&error) {
                             links_file::ENGINEER_CONFLICT.to_owned()
                         } else {
                             format!("{error:#}")

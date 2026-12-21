@@ -1361,7 +1361,7 @@ impl SystemGraphView {
             let result = write.await;
             this.update(cx, |this, cx| {
                 if let Err(error) = result {
-                    this.error = Some(if super::document::changed_on_disk(&error) {
+                    this.error = Some(if bkpt_system_graph::sidecar::changed_on_disk(&error) {
                         links_file::ENGINEER_CONFLICT.to_owned()
                     } else {
                         format!("{error:#}")
@@ -1409,7 +1409,7 @@ impl SystemGraphView {
                         this.context.last_edit = Some(applied.id);
                     }
                     Err(error) => {
-                        this.error = Some(if super::document::changed_on_disk(&error) {
+                        this.error = Some(if bkpt_system_graph::sidecar::changed_on_disk(&error) {
                             links_file::ENGINEER_CONFLICT.to_owned()
                         } else {
                             format!("{error:#}")

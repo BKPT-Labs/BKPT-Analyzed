@@ -18,7 +18,7 @@ pub(crate) use context_panel::query_anchor;
 mod context_map;
 pub(crate) mod changes;
 mod context_panel;
-pub(crate) mod declared;
+pub(crate) use bkpt_system_graph::declared;
 pub(super) mod bench;
 mod catalog;
 mod catalog_packs;
@@ -123,17 +123,17 @@ pub(crate) mod query;
 mod drawing;
 mod explorer;
 mod layers;
-pub(crate) mod links_file;
+pub(crate) use bkpt_system_graph::links_file;
 mod chips;
 mod look;
 pub(crate) use look::segmented;
-mod model;
+use bkpt_system_graph::model;
 mod node_chat;
 mod proposals;
 pub(crate) mod test_points;
-mod topology;
-pub(crate) mod view_file;
-mod icon;
+use bkpt_system_graph::topology;
+pub(crate) use bkpt_system_graph::view_file;
+use bkpt_system_graph::icon;
 use model::*;
 
 const REMOTE_PROJECT: &str = "This project is remote. Files are linked only in a local project.";
@@ -141,18 +141,7 @@ const NO_OPEN_DESIGN: &str = "Open a system design first.";
 const OUTSIDE_PROJECT: &str =
     "The design file is outside the open project folders, so no links file is written for it.";
 
-/// A path without the Windows verbatim prefix that canonical paths carry,
-/// so it compares with the paths the project and the editor use.
-pub(super) fn plain_path(path: &std::path::Path) -> std::path::PathBuf {
-    let text = path.to_string_lossy();
-    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
-        std::path::PathBuf::from(format!(r"\\{share}"))
-    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
-        std::path::PathBuf::from(rest)
-    } else {
-        path.to_path_buf()
-    }
-}
+pub(super) use bkpt_system_graph::sidecar::plain_path;
 
 /// What a typed name is for.
 pub(super) enum Purpose {

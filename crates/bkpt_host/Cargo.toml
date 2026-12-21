@@ -13,7 +13,7 @@ path = "src/bkpt_host.rs"
 doctest = false
 
 [features]
-automation = ["bkpt-debug-ui/automation", "gpui/test-support"]
+automation = ["bkpt-debug-ui/automation", "bkpt_system_graph/automation", "gpui/test-support"]
 
 [dependencies]
 async-io.workspace = true
@@ -28,6 +28,7 @@ agent_settings.workspace = true
 agent_ui.workspace = true
 markdown.workspace = true
 bkpt_build.workspace = true
+bkpt_system_graph.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "macros", "io-util"] }
 uuid = { workspace = true, features = ["v4"] }
 tempfile.workspace = true
@@ -74,5 +75,6 @@ terminal_view.workspace = true
 shlex.workspace = true
 
 [dev-dependencies]
+bkpt_system_graph = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 language = { workspace = true, features = ["test-support"] }

@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) const SCHEMA: &str = "bkpt.system-links.v1";
+pub const SCHEMA: &str = "bkpt.system-links.v1";
 const SCHEMA_FAMILY: &str = "bkpt.system-links.v";
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_LINKS: usize = 2048;
@@ -23,29 +23,29 @@ const MAX_LOCATOR_BYTES: usize = 512;
 /// model. The design engine reads it beside the design. Entries this
 /// version does not know are kept unchanged when it is written.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct LinksFile {
-    pub(super) schema: String,
+pub struct LinksFile {
+    pub schema: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) design: Option<String>,
+    pub design: Option<String>,
     /// Firmware bindings and functions are not edited by this version, so
     /// they are carried as written.
     #[serde(default)]
-    pub(super) firmware: Vec<Value>,
+    pub firmware: Vec<Value>,
     #[serde(default)]
-    pub(super) links: Vec<Entry<Link>>,
+    pub links: Vec<Entry<Link>>,
     #[serde(default)]
-    pub(super) functions: Vec<Value>,
+    pub functions: Vec<Value>,
     #[serde(default)]
-    pub(super) evidence: Map<String, Value>,
+    pub evidence: Map<String, Value>,
     /// Hand edits: modules, points and wires added, recorded wires disputed.
     #[serde(default, skip_serializing_if = "super::declared::Declared::is_empty")]
-    pub(super) declared: super::declared::Declared,
+    pub declared: super::declared::Declared,
     #[serde(flatten)]
-    pub(super) rest: Map<String, Value>,
+    pub rest: Map<String, Value>,
     /// The file name of a links file Studio could not read or that a newer
     /// Studio wrote. Edits are refused so that file is never overwritten.
     #[serde(skip)]
-    pub(super) locked: Option<String>,
+    pub locked: Option<String>,
 }
 
 impl Default for LinksFile {
@@ -65,62 +65,62 @@ impl Default for LinksFile {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct Link {
-    pub(super) id: String,
-    pub(super) subject: Subject,
-    pub(super) role: String,
-    pub(super) target: LinkTarget,
+pub struct Link {
+    pub id: String,
+    pub subject: Subject,
+    pub role: String,
+    pub target: LinkTarget,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) note: Option<String>,
-    pub(super) evidence: String,
+    pub note: Option<String>,
+    pub evidence: String,
     #[serde(flatten)]
-    pub(super) rest: Map<String, Value>,
+    pub rest: Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct Subject {
+pub struct Subject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) occurrence: Option<String>,
+    pub occurrence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) definition: Option<Value>,
+    pub definition: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) contact: Option<String>,
+    pub contact: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) relation: Option<String>,
+    pub relation: Option<String>,
     #[serde(flatten)]
-    pub(super) rest: Map<String, Value>,
+    pub rest: Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct LinkTarget {
-    pub(super) path: String,
+pub struct LinkTarget {
+    pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) symbol: Option<String>,
+    pub symbol: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) line: Option<u64>,
+    pub line: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) page: Option<Value>,
+    pub page: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) locator: Option<String>,
+    pub locator: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) sha256: Option<String>,
+    pub sha256: Option<String>,
     #[serde(flatten)]
-    pub(super) rest: Map<String, Value>,
+    pub rest: Map<String, Value>,
 }
 
 impl LinksFile {
-    pub(super) fn locked(file: String) -> Self {
+    pub fn locked(file: String) -> Self {
         Self {
             locked: Some(file),
             ..Self::default()
         }
     }
 
-    pub(super) fn link(&self, id: &str) -> Option<&Link> {
+    pub fn link(&self, id: &str) -> Option<&Link> {
         self.known_links().find(|link| link.id == id)
     }
 
-    pub(super) fn known_links(&self) -> impl Iterator<Item = &Link> {
+    pub fn known_links(&self) -> impl Iterator<Item = &Link> {
         self.links.iter().filter_map(|entry| match entry {
             Entry::Known(link) => Some(link),
             Entry::Opaque(_) => None,
@@ -128,12 +128,12 @@ impl LinksFile {
     }
 
     /// The review of a link's evidence, as written.
-    pub(super) fn review(&self, link: &Link) -> Option<&str> {
+    pub fn review(&self, link: &Link) -> Option<&str> {
         self.evidence.get(&link.evidence)?.get("review")?.as_str()
     }
 
     /// Every entry of the file that cites `evidence`, known or not.
-    pub(super) fn evidence_users(&self, evidence: &str) -> usize {
+    pub fn evidence_users(&self, evidence: &str) -> usize {
         let cites = |value: &Value| value.get("evidence").and_then(Value::as_str) == Some(evidence);
         self.links
             .iter()
@@ -156,13 +156,13 @@ impl LinksFile {
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Unreadable {
+pub enum Unreadable {
     Newer(String),
     Broken(String),
 }
 
 impl Unreadable {
-    pub(super) fn warning(&self, file: &str) -> String {
+    pub fn warning(&self, file: &str) -> String {
         match self {
             Self::Newer(schema) => format!(
                 "The links file {file} was written by a newer BKPT Studio ({schema}). It is left untouched and links cannot be added."
@@ -238,7 +238,7 @@ impl<'de> serde::de::Visitor<'de> for NoRepeatedKeysVisitor {
 const REPEATED_KEY: &str = "it repeats the key ";
 
 /// The key an object of `bytes` repeats, if any.
-pub(super) fn repeated_key(bytes: &[u8]) -> Option<String> {
+pub fn repeated_key(bytes: &[u8]) -> Option<String> {
     let error = serde_json::from_slice::<NoRepeatedKeys>(bytes).err()?;
     let text = error.to_string();
     let start = text.find(REPEATED_KEY)?;
@@ -246,7 +246,7 @@ pub(super) fn repeated_key(bytes: &[u8]) -> Option<String> {
     Some(rest.split(" at line").next().unwrap_or(rest).to_owned())
 }
 
-pub(super) fn parse(bytes: &[u8]) -> Result<LinksFile, Unreadable> {
+pub fn parse(bytes: &[u8]) -> Result<LinksFile, Unreadable> {
     let broken = |error: String| Unreadable::Broken(error);
     if bytes.len() > MAX_BYTES {
         return Err(broken("it exceeds 1 MiB".into()));
@@ -273,32 +273,32 @@ pub(super) fn parse(bytes: &[u8]) -> Result<LinksFile, Unreadable> {
     Ok(file)
 }
 
-pub(super) fn to_bytes(file: &LinksFile) -> serde_json::Result<Vec<u8>> {
+pub fn to_bytes(file: &LinksFile) -> serde_json::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(file)?;
     bytes.push(b'\n');
     Ok(bytes)
 }
 
 /// The links file of a design: `board.system.json` has `board.system.links.json`.
-pub(crate) fn links_path(design: &Path) -> PathBuf {
+pub fn links_path(design: &Path) -> PathBuf {
     design.with_extension("links.json")
 }
 
 /// What a new link says, checked by `apply`.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct LinkRequest {
-    pub(crate) occurrence: String,
-    pub(crate) contact: Option<String>,
+pub struct LinkRequest {
+    pub occurrence: String,
+    pub contact: Option<String>,
     /// Relative to the project folder, with forward slashes.
-    pub(crate) path: String,
-    pub(crate) symbol: Option<String>,
-    pub(crate) role: String,
+    pub path: String,
+    pub symbol: Option<String>,
+    pub role: String,
     /// The digest of the linked file when the link was made.
-    pub(crate) sha256: Option<String>,
+    pub sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum LinkOp {
+pub enum LinkOp {
     /// The engineer states a link: accepted at once.
     Declare { request: LinkRequest, note: Option<String> },
     /// The agent proposes a link from what it read: unreviewed until the
@@ -311,7 +311,7 @@ pub(super) enum LinkOp {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Refusal {
+pub enum Refusal {
     Locked { file: String },
     TooLarge,
     Gone { id: String },
@@ -363,7 +363,7 @@ impl fmt::Display for Refusal {
 /// The label rule of the design engine, which the engineer sees text by:
 /// one line of at most 512 bytes, not blank, with no control characters
 /// and no characters that change the direction text is shown in.
-pub(super) fn plain_label(text: &str) -> bool {
+pub fn plain_label(text: &str) -> bool {
     !text.trim().is_empty()
         && text.len() <= MAX_LOCATOR_BYTES
         && !text
@@ -371,7 +371,7 @@ pub(super) fn plain_label(text: &str) -> bool {
             .any(|character| character.is_control() || is_direction_control(character))
 }
 
-pub(super) fn is_direction_control(character: char) -> bool {
+pub fn is_direction_control(character: char) -> bool {
     matches!(
         character,
         '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
@@ -380,7 +380,7 @@ pub(super) fn is_direction_control(character: char) -> bool {
 
 /// A target path as the links file stores it: relative to the project
 /// folder, forward slashes, nothing that could leave the folder.
-pub(super) fn checked_path(path: &str) -> Result<(), Refusal> {
+pub fn checked_path(path: &str) -> Result<(), Refusal> {
     if path.is_empty() || path.len() > MAX_PATH_BYTES {
         return Err(Refusal::Path("must name a file, in at most 1024 bytes"));
     }
@@ -444,7 +444,7 @@ fn checked_basis(basis: &str) -> Result<&str, Refusal> {
 }
 
 /// Everything about a request that needs neither the graph nor the disk.
-pub(super) fn checked_request(request: &LinkRequest) -> Result<(), Refusal> {
+pub fn checked_request(request: &LinkRequest) -> Result<(), Refusal> {
     if !plain_label(&request.occurrence) || request.contact.as_deref().is_some_and(|contact| !plain_label(contact)) {
         return Err(Refusal::Subject);
     }
@@ -456,13 +456,13 @@ pub(super) fn checked_request(request: &LinkRequest) -> Result<(), Refusal> {
     Ok(())
 }
 
-pub(super) fn checked_proposal(request: &LinkRequest, basis: &str) -> Result<(), Refusal> {
+pub fn checked_proposal(request: &LinkRequest, basis: &str) -> Result<(), Refusal> {
     checked_request(request)?;
     checked_basis(basis)?;
     Ok(())
 }
 
-pub(super) fn fresh_id(prefix: &str, taken: impl Fn(&str) -> bool) -> String {
+pub fn fresh_id(prefix: &str, taken: impl Fn(&str) -> bool) -> String {
     loop {
         let id = format!("{prefix}-{:08x}", (uuid::Uuid::new_v4().as_u128() >> 96) as u32);
         if !taken(&id) {
@@ -483,11 +483,11 @@ fn same_link(link: &Link, request: &LinkRequest) -> bool {
 
 /// The result of one edit: the file to write and the link it concerns.
 #[derive(Debug, PartialEq)]
-pub(super) struct Applied {
-    pub(super) file: LinksFile,
-    pub(super) id: String,
+pub struct Applied {
+    pub file: LinksFile,
+    pub id: String,
     /// False when the same link was in the file already and nothing changed.
-    pub(super) created: bool,
+    pub created: bool,
 }
 
 fn add(next: &mut LinksFile, request: LinkRequest, note: Option<String>, evidence: Value) -> String {
@@ -554,13 +554,13 @@ fn set_review(next: &mut LinksFile, id: &str, review: &str) -> Result<(), Refusa
     Ok(())
 }
 
-pub(super) fn within_limits(file: &LinksFile) -> bool {
+pub fn within_limits(file: &LinksFile) -> bool {
     file.links.len() <= MAX_LINKS && to_bytes(file).is_ok_and(|bytes| bytes.len() <= MAX_BYTES)
 }
 
 /// One edit of the links file, refused when the file is locked or would
 /// grow past its limits. A link already in the file is not added again.
-pub(super) fn apply(file: &LinksFile, op: LinkOp) -> Result<Applied, Refusal> {
+pub fn apply(file: &LinksFile, op: LinkOp) -> Result<Applied, Refusal> {
     if let Some(locked) = &file.locked {
         return Err(Refusal::Locked { file: locked.clone() });
     }
@@ -638,11 +638,11 @@ pub(super) fn apply(file: &LinksFile, op: LinkOp) -> Result<Applied, Refusal> {
 /// A links file as read beside a design. A file that cannot be read is
 /// locked, never replaced.
 #[derive(Debug)]
-pub(super) struct Loaded {
-    pub(super) file: LinksFile,
+pub struct Loaded {
+    pub file: LinksFile,
     /// The digest of the bytes read; `None` when there is no file.
-    pub(super) hash: Option<String>,
-    pub(super) warning: Option<String>,
+    pub hash: Option<String>,
+    pub warning: Option<String>,
 }
 
 fn file_name(path: &Path) -> String {
@@ -662,7 +662,7 @@ fn read_capped(path: &Path) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn load(path: &Path) -> Loaded {
+pub fn load(path: &Path) -> Loaded {
     let name = file_name(path);
     let refused = |hash: Option<String>, reason: Unreadable| Loaded {
         file: LinksFile::locked(name.clone()),
@@ -694,23 +694,23 @@ pub(super) fn load(path: &Path) -> Loaded {
 /// Writes `file` only while the file on disk still has the digest it was
 /// read with (`None`: there was none). A change in between is a conflict
 /// and nothing is written. Returns the digest written.
-pub(super) fn save(path: &Path, file: &LinksFile, expected: Option<&str>) -> anyhow::Result<String> {
+pub fn save(path: &Path, file: &LinksFile, expected: Option<&str>) -> anyhow::Result<String> {
     save_with(path, file, expected, AGENT_CONFLICT)
 }
 
 /// What the agent is told when the links file changed while it wrote.
-pub(super) const AGENT_CONFLICT: &str =
+pub const AGENT_CONFLICT: &str =
     "The links file changed while the link was being recorded. Nothing was written. Propose the link again.";
 /// What the engineer is told when the links file changed under the pane.
-pub(super) const ENGINEER_CONFLICT: &str = "The links file changed. Review the link again.";
+pub const ENGINEER_CONFLICT: &str = "The links file changed. Review the link again.";
 
-pub(super) fn save_with(path: &Path, file: &LinksFile, expected: Option<&str>, conflict: &str) -> anyhow::Result<String> {
+pub fn save_with(path: &Path, file: &LinksFile, expected: Option<&str>, conflict: &str) -> anyhow::Result<String> {
     if let Some(locked) = &file.locked {
         anyhow::bail!(Refusal::Locked { file: locked.clone() }.to_string());
     }
     let bytes = to_bytes(file)?;
     anyhow::ensure!(bytes.len() <= MAX_BYTES, Refusal::TooLarge.to_string());
-    super::document::replace_sidecar(path, &bytes, expected, conflict)?;
+    super::sidecar::replace_sidecar(path, &bytes, expected, conflict)?;
     Ok(digest(&bytes))
 }
 
@@ -721,7 +721,7 @@ const MAX_HASHED_BYTES: u64 = 16 * 1024 * 1024;
 /// The digest of a project file a link names, refused unless it is a
 /// regular file inside the project folder. `None` for a file too large to
 /// hash.
-pub(super) fn target_file(root: &Path, relative: &str) -> anyhow::Result<Option<String>> {
+pub fn target_file(root: &Path, relative: &str) -> anyhow::Result<Option<String>> {
     use anyhow::Context as _;
     checked_path(relative).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
     let root = std::fs::canonicalize(root).context("Cannot read the project folder")?;
@@ -755,7 +755,7 @@ fn hash_reader(mut reader: impl std::io::Read) -> std::io::Result<String> {
 }
 
 /// The design file still has the digest a link was planned against.
-pub(super) fn design_unchanged(design: &Path, planned: &str) -> anyhow::Result<()> {
+pub fn design_unchanged(design: &Path, planned: &str) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let opened = std::fs::File::open(design).context("Cannot read the design file")?;
     let current = hash_reader(opened).context("Cannot read the design file")?;
@@ -769,7 +769,7 @@ pub(super) fn design_unchanged(design: &Path, planned: &str) -> anyhow::Result<(
 /// Checks the file a link names and records its digest in the request:
 /// it must be a regular file inside the project folder. Run it off the UI
 /// thread, before the engineer is asked.
-pub(crate) fn planned_target(root: &Path, mut request: LinkRequest) -> anyhow::Result<LinkRequest> {
+pub fn planned_target(root: &Path, mut request: LinkRequest) -> anyhow::Result<LinkRequest> {
     request.sha256 = target_file(root, &request.path)?;
     Ok(request)
 }
@@ -779,15 +779,15 @@ pub(crate) fn planned_target(root: &Path, mut request: LinkRequest) -> anyhow::R
 /// folder, and the links file is written only if it did not change since
 /// it was read. The agent path plans and writes in two steps, with the
 /// engineer asked in between; this is both at once.
-#[cfg(test)]
-pub(crate) fn propose_beside(design: &Path, root: &Path, request: LinkRequest, basis: String) -> anyhow::Result<Value> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn propose_beside(design: &Path, root: &Path, request: LinkRequest, basis: String) -> anyhow::Result<Value> {
     let request = planned_target(root, request)?;
     write_proposal(design, root, None, request, basis)
 }
 
 /// Writes a proposal whose target was checked by `planned_target`. With
 /// `design_sha256` the design file must still have that digest.
-pub(crate) fn write_proposal(
+pub fn write_proposal(
     design: &Path,
     root: &Path,
     design_sha256: Option<&str>,
@@ -798,8 +798,8 @@ pub(crate) fn write_proposal(
         design_unchanged(design, planned)?;
     }
     let path = links_path(design);
-    super::document::ensure_inside(root, design)?;
-    super::document::ensure_inside(root, &path)?;
+    super::sidecar::ensure_inside(root, design)?;
+    super::sidecar::ensure_inside(root, &path)?;
     let loaded = load(&path);
     if let Some(warning) = loaded.warning {
         anyhow::bail!(warning);
@@ -834,7 +834,7 @@ pub(crate) fn write_proposal(
 
 /// A file the engineer picked, as the links file names it: relative to the
 /// project folder with forward slashes. Refused outside the folder.
-pub(super) fn relative_inside(root: &Path, picked: &Path) -> anyhow::Result<String> {
+pub fn relative_inside(root: &Path, picked: &Path) -> anyhow::Result<String> {
     use anyhow::Context as _;
     let root = std::fs::canonicalize(root).context("Cannot read the project folder")?;
     let resolved = std::fs::canonicalize(picked)
@@ -860,7 +860,7 @@ pub(super) fn relative_inside(root: &Path, picked: &Path) -> anyhow::Result<Stri
 /// The role a link from the engineer gets from the kind of file: source
 /// code implements the module, a schematic or drawing is its schematic,
 /// anything else documents it.
-pub(super) fn role_for(path: &str) -> &'static str {
+pub fn role_for(path: &str) -> &'static str {
     let extension = path
         .rsplit_once('.')
         .map(|(_, extension)| extension.to_ascii_lowercase())
@@ -878,7 +878,7 @@ pub(super) fn role_for(path: &str) -> &'static str {
 /// links file the engineer looked at, and is refused when the file changed
 /// since. The file is written only if it did not change since it was read
 /// here.
-pub(super) fn edit_beside(design: &Path, root: &Path, op: LinkOp, seen: Option<&str>) -> anyhow::Result<String> {
+pub fn edit_beside(design: &Path, root: &Path, op: LinkOp, seen: Option<&str>) -> anyhow::Result<String> {
     let op = match op {
         LinkOp::Declare { request, note } => LinkOp::Declare {
             request: planned_target(root, request)?,
@@ -887,8 +887,8 @@ pub(super) fn edit_beside(design: &Path, root: &Path, op: LinkOp, seen: Option<&
         op => op,
     };
     let path = links_path(design);
-    super::document::ensure_inside(root, design)?;
-    super::document::ensure_inside(root, &path)?;
+    super::sidecar::ensure_inside(root, design)?;
+    super::sidecar::ensure_inside(root, &path)?;
     let loaded = load(&path);
     if let Some(warning) = loaded.warning {
         anyhow::bail!(warning);
@@ -909,7 +909,7 @@ pub(super) fn edit_beside(design: &Path, root: &Path, op: LinkOp, seen: Option<&
 
 /// A review acts on what the engineer saw: the links file must still be
 /// the one the pane was built from.
-pub(super) fn unchanged_since_seen(current: Option<&str>, seen: Option<&str>) -> Result<(), Refusal> {
+pub fn unchanged_since_seen(current: Option<&str>, seen: Option<&str>) -> Result<(), Refusal> {
     match (current, seen) {
         (Some(current), Some(seen)) if current == seen => Ok(()),
         _ => Err(Refusal::Changed),
@@ -917,23 +917,23 @@ pub(super) fn unchanged_since_seen(current: Option<&str>, seen: Option<&str>) ->
 }
 
 /// The most links one import carries.
-pub(crate) const MAX_IMPORT: usize = 512;
+pub const MAX_IMPORT: usize = 512;
 
 /// What the agent is told when the links file changed between the
 /// engineer's approval of an import and its write.
-pub(super) const IMPORT_CONFLICT: &str =
+pub const IMPORT_CONFLICT: &str =
     "The links file changed while the import was being confirmed. Nothing was written. Import the links again.";
 
 /// One link of an import and where its source states it.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ImportItem {
-    pub(crate) request: LinkRequest,
-    pub(crate) locator: String,
+pub struct ImportItem {
+    pub request: LinkRequest,
+    pub locator: String,
 }
 
 /// Why an entry of an import is left out.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum DropReason {
+pub enum DropReason {
     Form(Refusal),
     Locator,
     Instance,
@@ -967,18 +967,18 @@ impl fmt::Display for DropReason {
 /// An entry left out of an import, by its position in the agent's list
 /// counted from 1.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Dropped {
-    pub(crate) entry: usize,
-    pub(crate) reason: DropReason,
+pub struct Dropped {
+    pub entry: usize,
+    pub reason: DropReason,
 }
 
 /// Entries of an import with their positions in the agent's list.
-pub(crate) type Numbered = Vec<(usize, ImportItem)>;
+pub type Numbered = Vec<(usize, ImportItem)>;
 
 /// Checks every entry of an import by what needs neither the disk nor the
 /// links file: its form, its locator, and that its occurrence and contact
 /// are in the open design.
-pub(super) fn screen_import(items: Vec<ImportItem>, graph: &super::declared::Graph) -> (Numbered, Vec<Dropped>) {
+pub fn screen_import(items: Vec<ImportItem>, graph: &super::declared::Graph) -> (Numbered, Vec<Dropped>) {
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
     for (index, item) in items.into_iter().enumerate() {
@@ -1037,7 +1037,7 @@ fn same_request(first: &LinkRequest, second: &LinkRequest) -> bool {
 
 /// Leaves out the entries the links file has already and those that repeat
 /// an earlier entry of the import.
-pub(super) fn deduplicated(file: &LinksFile, items: Numbered, dropped: &mut Vec<Dropped>) -> Numbered {
+pub fn deduplicated(file: &LinksFile, items: Numbered, dropped: &mut Vec<Dropped>) -> Numbered {
     let mut kept: Numbered = Vec::new();
     for (entry, item) in items {
         if let Some(existing) = file.known_links().find(|link| same_link(link, &item.request)) {
@@ -1053,16 +1053,16 @@ pub(super) fn deduplicated(file: &LinksFile, items: Numbered, dropped: &mut Vec<
 
 /// An import checked against the disk, as the engineer is asked about it.
 #[derive(Clone, Debug)]
-pub(crate) struct ImportPlan {
-    pub(crate) source: String,
-    pub(crate) source_sha256: String,
-    pub(crate) items: Numbered,
-    pub(crate) dropped: Vec<Dropped>,
+pub struct ImportPlan {
+    pub source: String,
+    pub source_sha256: String,
+    pub items: Numbered,
+    pub dropped: Vec<Dropped>,
     /// The digest of the links file it was checked against; `None`: none.
-    pub(crate) links: Option<String>,
+    pub links: Option<String>,
     /// The source and every linked file as the disk resolves them, relative
     /// to the project folder: what a permission rule is matched against.
-    pub(crate) resolved: Vec<String>,
+    pub resolved: Vec<String>,
 }
 
 fn source_digest(root: &Path, source: &str) -> anyhow::Result<String> {
@@ -1076,7 +1076,7 @@ fn source_digest(root: &Path, source: &str) -> anyhow::Result<String> {
 /// Checks an import against the disk, off the UI thread: the source and
 /// every linked file must be regular files inside the project folder, the
 /// links file must be readable, and entries it has already are left out.
-pub(crate) fn plan_import(
+pub fn plan_import(
     design: &Path,
     root: &Path,
     source: String,
@@ -1085,7 +1085,7 @@ pub(crate) fn plan_import(
 ) -> anyhow::Result<ImportPlan> {
     let source_sha256 = source_digest(root, &source)?;
     let path = links_path(design);
-    super::document::ensure_inside(root, design)?;
+    super::sidecar::ensure_inside(root, design)?;
     let loaded = load(&path);
     if let Some(warning) = loaded.warning {
         anyhow::bail!(warning);
@@ -1102,16 +1102,16 @@ pub(crate) fn plan_import(
 
 /// The links file after an import, with the ids it added.
 #[derive(Debug, PartialEq)]
-pub(super) struct Imported {
-    pub(super) file: LinksFile,
-    pub(super) links: Vec<String>,
-    pub(super) evidence: Vec<String>,
+pub struct Imported {
+    pub file: LinksFile,
+    pub links: Vec<String>,
+    pub evidence: Vec<String>,
 }
 
 /// Adds every link of an import, unreviewed, in one edit of the links file.
 /// Links the source states at the same place cite one evidence record; a
 /// review of one of them gives it its own copy (`set_review`).
-pub(super) fn apply_import(file: &LinksFile, source: &str, source_sha256: &str, items: &Numbered) -> Result<Imported, Refusal> {
+pub fn apply_import(file: &LinksFile, source: &str, source_sha256: &str, items: &Numbered) -> Result<Imported, Refusal> {
     if let Some(locked) = &file.locked {
         return Err(Refusal::Locked { file: locked.clone() });
     }
@@ -1146,11 +1146,11 @@ pub(super) fn apply_import(file: &LinksFile, source: &str, source_sha256: &str, 
 /// Writes an approved import beside `design` in one write, off the UI
 /// thread. Refused when the design, the source or the links file changed
 /// since the import was planned.
-pub(crate) fn write_import(design: &Path, root: &Path, design_sha256: &str, plan: ImportPlan) -> anyhow::Result<Value> {
+pub fn write_import(design: &Path, root: &Path, design_sha256: &str, plan: ImportPlan) -> anyhow::Result<Value> {
     design_unchanged(design, design_sha256)?;
     let path = links_path(design);
-    super::document::ensure_inside(root, design)?;
-    super::document::ensure_inside(root, &path)?;
+    super::sidecar::ensure_inside(root, design)?;
+    super::sidecar::ensure_inside(root, &path)?;
     anyhow::ensure!(
         source_digest(root, &plan.source)? == plan.source_sha256,
         "The source {} changed while the import was being confirmed. Nothing was written. Read it again and import the links again.",
@@ -1419,13 +1419,13 @@ mod tests {
         std::fs::write(&path, to_bytes(&LinksFile::default())?)?;
         let second = applied(&loaded.file, LinkOp::Propose { request: request("b.c"), basis: "read".into() })?;
         let error = save(&path, &second.file, loaded.hash.as_deref()).err().ok_or_else(|| anyhow::anyhow!("conflict"))?;
-        assert!(super::super::document::changed_on_disk(&error));
+        assert!(super::super::sidecar::changed_on_disk(&error));
         assert_eq!(load(&path).file, LinksFile::default());
 
         let created_meanwhile = directory.path().join("other.system.links.json");
         std::fs::write(&created_meanwhile, b"{}")?;
         let error = save(&created_meanwhile, &second.file, None).err().ok_or_else(|| anyhow::anyhow!("conflict"))?;
-        assert!(super::super::document::changed_on_disk(&error));
+        assert!(super::super::sidecar::changed_on_disk(&error));
         assert_eq!(std::fs::read(&created_meanwhile)?, b"{}");
         Ok(())
     }
