@@ -224,7 +224,11 @@ fn edit_rows(reply: &Value, facts: &Facts, rows: &mut Vec<Row>) {
             continue;
         }
         let (note, badge, control) = match edit.review.as_str() {
-            "accepted" => (String::new(), Some(Badge::Declared), Control::RemoveEdit(edit.at.clone(), edit.label.clone())),
+            "accepted" => {
+                let planned = edit.at.content.get("planned").and_then(Value::as_bool) == Some(true);
+                let badge = if planned { Badge::Planned } else { Badge::Declared };
+                (String::new(), Some(badge), Control::RemoveEdit(edit.at.clone(), edit.label.clone()))
+            }
             "disputed" => ("dismissed".to_owned(), None, Control::RemoveEdit(edit.at.clone(), None)),
             _ => (
                 edit.basis.clone().map(|basis| format!("agent read: {basis}")).unwrap_or_default(),
@@ -1227,6 +1231,15 @@ impl SystemGraphView {
             crate::SystemQueryOptions::default(),
             cx,
         );
+        // A planned module is in no operational answer: the pane asks with
+        // planned elements included so it can show one at all, and in edit
+        // mode so it lists what was planned.
+        let planned = self.edit_mode() || self
+            .assembly
+            .as_ref()
+            .and_then(|assembly| assembly.instances.iter().find(|instance| instance.id == key.instance))
+            .is_some_and(|instance| instance.planned);
+        let query = if planned { query.including_planned() } else { query };
         let links_path = links_file::links_path(&key.design_path);
         let root = self.design_root(cx);
         let design_folder = key.design_path.parent().map(Path::to_path_buf);
@@ -1389,6 +1402,11 @@ impl SystemGraphView {
         else {
             return false;
         };
+        if let Some(blocker) = self.links_v2_blocker(&op) {
+            self.error = Some(blocker);
+            cx.notify();
+            return false;
+        }
         let graph = declared::Graph::of(&assembly);
         if op.proposable()
             && let Err(refusal) = declared::apply(&links_file::LinksFile::default(), op.clone(), &declared::Author::Engineer, &graph)
@@ -1397,16 +1415,40 @@ impl SystemGraphView {
             cx.notify();
             return false;
         }
-        let write = cx.background_spawn(async move {
-            declared::edit_beside(&design, &root, op, &declared::Author::Engineer, &graph, seen)
+        let done = op.clone();
+        let write = cx.background_spawn({
+            let design = design.clone();
+            async move { declared::edit_beside_written(&design, &root, op, &declared::Author::Engineer, &graph, seen) }
         });
+        self.edit.write_started();
         cx.spawn(async move |this, cx| {
             let result = write.await;
             this.update(cx, |this, cx| {
+                this.edit.write_finished();
                 match result {
-                    Ok(applied) => {
+                    Ok(written) => {
                         this.error = None;
-                        this.context.last_edit = Some(applied.id);
+                        // Only a write that changed the file is a step to undo.
+                        // Another design opened meanwhile has its own history
+                        // and journal; this edit belongs to neither.
+                        let still_open = this.document.source_path() == Some(design.as_path());
+                        if written.applied.created && still_open {
+                            let event = bkpt_system_graph::journal::hand_edit(&done, &written.before, &written.applied.file, &written.applied.id);
+                            match bkpt_system_graph::transaction::Transaction::between(&written.before, &written.applied.file) {
+                                Ok(transaction) if !transaction.is_empty() => {
+                                    let step = this.document.record_structure_step(super::document::StructureStep { design, transaction });
+                                    if let Some(event) = &event {
+                                        this.edit.describe_step(&step, format!("the hand edit that {}", event.phrase()));
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(reason) => log::warn!("A hand edit was written but cannot be undone: {reason}"),
+                            }
+                            if let Some(event) = event {
+                                this.journal_write(event);
+                            }
+                        }
+                        this.context.last_edit = Some(written.applied.id);
                     }
                     Err(error) => {
                         this.error = Some(if bkpt_system_graph::sidecar::changed_on_disk(&error) {
@@ -1718,6 +1760,7 @@ impl SystemGraphView {
                 "disputed": self.assembly.as_ref().map_or(0, |assembly| assembly.disputed.len()),
                 "connecting": self.connecting_report(),
             },
+            "edit": self.edit_report(),
             "diagram": self.layer_canvas.layout_report(),
             "map_pane": self.context.map_pane.as_ref().map(|(rows, range)| serde_json::json!({
                 "rows": rows.iter().map(Row::text).collect::<Vec<_>>(),

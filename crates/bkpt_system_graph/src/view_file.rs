@@ -728,6 +728,32 @@ pub enum Op {
     Forget(EntryRef),
 }
 
+impl Op {
+    /// The view node ids the edit names: occurrences, and group nodes where
+    /// it names a group.
+    pub fn names(&self) -> Vec<&str> {
+        match self {
+            Self::Alias { occurrence, .. } | Self::Unalias { occurrence } => vec![occurrence.as_str()],
+            Self::Group { members, .. } => members.iter().map(String::as_str).collect(),
+            Self::RenameGroup { group, .. } | Self::Ungroup { group } => vec![group.as_str()],
+            Self::RemoveMember { group, occurrences } => std::iter::once(group.as_str()).chain(occurrences.iter().map(String::as_str)).collect(),
+            Self::Hide(targets) => targets
+                .iter()
+                .filter_map(|target| match target {
+                    Target::Occurrence(id) | Target::Group(id) => Some(id.as_str()),
+                    Target::Definition(_) => None,
+                })
+                .collect(),
+            Self::Unhide(nodes) => nodes.iter().map(String::as_str).collect(),
+            Self::SetIcon { target, .. } => vec![target.as_str()],
+            Self::NameRow { parent, members, .. } | Self::UnnameRow { parent, members } => {
+                std::iter::once(parent.as_str()).chain(members.iter().map(String::as_str)).collect()
+            }
+            Self::ShowKind(_) | Self::ShowAll | Self::Forget(_) => Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Refusal {
     TooFewMembers,
@@ -1861,6 +1887,18 @@ pub mod tests {
     use super::*;
     use anyhow::Result;
     use serde_json::json;
+
+    #[test]
+    fn an_edit_names_every_view_node_it_would_write() {
+        assert_eq!(Op::Alias { occurrence: "root/a".into(), name: "A".into() }.names(), ["root/a"]);
+        assert_eq!(Op::Group { members: vec!["root/a".into(), "root/b".into()], name: "G".into() }.names(), ["root/a", "root/b"]);
+        assert_eq!(
+            Op::Hide(vec![Target::Occurrence("root/a".into()), Target::Definition("board@1".into()), Target::Group("~g-1".into())]).names(),
+            ["root/a", "~g-1"]
+        );
+        assert_eq!(Op::NameRow { parent: "root".into(), members: vec!["root/a".into()], name: "Row".into() }.names(), ["root", "root/a"]);
+        assert!(Op::ShowAll.names().is_empty());
+    }
 
     /// root holds three modules and a nested layer; `Service_IO` holds a
     /// switch, a connector and a fiducial whose part also sits on root.

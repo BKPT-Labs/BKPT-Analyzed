@@ -7,6 +7,7 @@ use crate::agent_bridge::{self, ChatHandle, RowBody, StartAgent, StartRequest, T
 use acp_thread::{AcpThreadEvent, ThreadStatus};
 use agent_settings::AgentProfileId;
 use bkpt_debug_ui::{AgentCard, AgentCardState, running_border};
+use bkpt_system_graph::journal;
 use gpui::{prelude::*, *};
 #[cfg(feature = "automation")]
 use serde_json::{Value, json};
@@ -259,7 +260,10 @@ pub(crate) fn front_trim(old: usize, new: usize, rows: usize) -> usize {
 /// The engineer's words of a user message and what Studio attached after
 /// them, if it carries a selection line or an earlier context block.
 pub(crate) fn split_attached(text: &str) -> (&str, Option<&str>) {
-    let start = [SELECTION_OPENING, EARLIER_OPENING].into_iter().filter_map(|opening| text.find(opening)).min();
+    let start = [SELECTION_OPENING, EARLIER_OPENING, journal::EDIT_MODE_OPENING, journal::EDITS_OPENING]
+        .into_iter()
+        .filter_map(|opening| text.find(opening))
+        .min();
     match start {
         Some(start) => {
             let (words, attached) = text.split_at(start);
@@ -447,6 +451,12 @@ struct Chat {
     /// The chip keys of the selection line the chat's thread last received.
     /// `None` when no line is known to be in the thread.
     named: Option<Vec<String>>,
+    /// The edit-mode line the chat's thread last received; `None` when
+    /// none is known to be in the thread.
+    edit_named: Option<String>,
+    /// The journal number of the engineer's edits the thread was last told;
+    /// `None` for a thread that was never told, or lost what it was told.
+    told: Option<u64>,
     /// Counts sends; a cancel moves it on, so a send still preparing is
     /// dropped when it finishes.
     ticket: u64,
@@ -490,6 +500,8 @@ impl Chat {
             first: 0,
             sent_chips: Rc::default(),
             named: None,
+            edit_named: None,
+            told: None,
             ticket: 0,
             pending_text: None,
             restore: None,
@@ -671,6 +683,30 @@ struct PendingContext {
     fingerprint: [u8; 32],
     design: Option<String>,
     chips: Rc<[ContextChip]>,
+    /// The draft carries a selection line.
+    selection: bool,
+    edit: EditLines,
+}
+
+/// The edit-mode and edits lines one message carries, and what its thread
+/// holds once it went.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct EditLines {
+    pub(crate) lines: Vec<String>,
+    /// The edit-mode line among `lines`, if it goes.
+    pub(crate) edit_mode: Option<String>,
+    /// The journal number the thread is told up to.
+    pub(crate) told: u64,
+}
+
+/// What a thread was told of the engineer's edits once a message reached
+/// it. Only an edit line starts the count: a thread never told edit mode
+/// was on gets no edits line, so a selection line alone tells it nothing.
+pub(crate) fn told_after(told: Option<u64>, edit: &EditLines) -> Option<u64> {
+    match told {
+        Some(told) => Some(told.max(edit.told)),
+        None => (!edit.lines.is_empty()).then_some(edit.told),
+    }
 }
 
 fn fingerprint(text: &str) -> [u8; 32] {
@@ -707,7 +743,8 @@ pub(crate) fn composer_selection(
 ) -> Option<agent_ui::graph_context::GraphSelection> {
     let graph = visible_graph(workspace, cx)?;
     let graph = graph.read(cx);
-    if graph.selection.is_empty() || graph.assembly.is_none() {
+    let editing = graph.edit_mode();
+    if (graph.selection.is_empty() && !editing) || graph.assembly.is_none() {
         return None;
     }
     let folder = graph.design_root(cx).or_else(|| graph.project_folder(cx))?;
@@ -728,6 +765,7 @@ pub(crate) fn composer_selection(
         folder,
         revision: graph.selection_revision,
         deferred: false,
+        editing,
         chips: graph
             .selection
             .iter()
@@ -771,13 +809,15 @@ pub(crate) fn composer_context(
             "Open the graph's project folder to share its selection."
         )));
     };
-    if !view.projection_settled() {
+    // Chips name occurrences of the picture; the edit lines do not.
+    if !chips.is_empty() && !view.projection_settled() {
         return Task::ready(Err(anyhow::anyhow!("Studio is refreshing the graph. Send again when it finishes.")));
     }
     let design = view.design_identity().map(|(_, digest)| digest);
     let keys: Vec<String> = chips.iter().map(|chip| chip.key.clone()).collect();
     // A draft that waits behind another turn can go out after a compaction took the line away.
     let deferred = selection.deferred;
+    let editing = selection.editing;
     if let Some(refusal) = agent_bridge::trust_refusal(&window_workspace, &folder, cx) {
         return Task::ready(Err(anyhow::anyhow!(refusal.message())));
     }
@@ -787,64 +827,82 @@ pub(crate) fn composer_context(
         cx.update(|cx| {
             let page = chat_page(graph.read(cx), cx);
             let named = !deferred && page.as_ref().is_some_and(|page| page.read(cx).names(&thread_id, &keys, cx));
-            let context = compose("", &chips, named).concat();
-            if let Some(page) = page {
-                page.update(cx, |page, cx| {
-                    if context.is_empty() {
-                        page.keep_anchor(&thread_id, &chips, cx);
-                    } else {
-                        page.track_draft(&window_workspace, thread_id, chips, &context, design, cx);
-                    }
-                });
-            }
-            Ok(context)
+            let selection_line = compose("", &chips, named).concat();
+            let Some(page) = page else {
+                return Ok(selection_line);
+            };
+            page.update(cx, |page, cx| {
+                // A thread becomes one of the page's chats only when this
+                // message carries something to track; one it does not know
+                // yet gets the lines of a new thread.
+                let known = page.chat_of(&thread_id);
+                let edit = match known {
+                    Some(position) => page.edit_lines(position, deferred, cx),
+                    None if editing => page
+                        .thread_handle(&window_workspace, thread_id, cx)
+                        .map(|handle| page.lines_for(&handle, None, None, handle.status(cx) != ThreadStatus::Idle, deferred, cx))
+                        .unwrap_or_default(),
+                    None => EditLines::default(),
+                };
+                let context = format!(
+                    "{selection_line}{}",
+                    edit.lines.iter().map(|line| format!("\n\n{line}")).collect::<String>()
+                );
+                if !context.is_empty()
+                    && let Some(position) = known.or_else(|| page.chat_for_thread(&window_workspace, thread_id, cx))
+                {
+                    page.track_draft(position, chips.clone(), !selection_line.is_empty(), edit, &context, design);
+                }
+                // A message with no chips leaves the selection its thread last named.
+                if selection_line.is_empty() && !chips.is_empty() {
+                    page.keep_anchor(&thread_id, &chips, cx);
+                }
+                Ok(context)
+            })
         })
     })
 }
 
 impl ChatPanel {
-    fn track_draft(
-        &mut self,
-        workspace: &Entity<Workspace>,
-        thread_id: agent_ui::ThreadId,
-        chips: Rc<[ContextChip]>,
-        text: &str,
-        design: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let index = match self
-            .chats
+    fn chat_of(&self, thread_id: &agent_ui::ThreadId) -> Option<usize> {
+        self.chats
             .iter()
-            .position(|chat| chat.handle.as_ref().is_some_and(|h| h.thread_id == thread_id))
-        {
-            Some(index) => index,
-            None => {
-                let Some(panel) = workspace.read(cx).panel::<agent_ui::AgentPanel>(cx) else {
-                    return;
-                };
-                let Some(view) = panel.read(cx).conversation_view_for_id(&thread_id, cx).cloned() else {
-                    return;
-                };
-                let Ok(handle) = agent_bridge::handle_for(view, thread_id, workspace.downgrade(), None, cx)
-                else {
-                    return;
-                };
-                let Some(index) = self.available_chat() else {
-                    return;
-                };
-                let chat = &mut self.chats[index];
-                let number = chat.number;
-                chat._events = Some(agent_bridge::subscribe(
-                    &handle,
-                    cx,
-                    move |this: &mut Self, event, cx| this.thread_event(number, event, cx),
-                ));
-                chat.handle = Some(handle);
-                chat.sync(0, cx);
-                index
-            }
+            .position(|chat| chat.handle.as_ref().is_some_and(|handle| &handle.thread_id == thread_id))
+    }
+
+    /// The page's chat for a thread of the agent panel, made for it when it
+    /// has none. Reads the thread's views, so not for the composer while it
+    /// updates them.
+    fn chat_for_thread(&mut self, workspace: &Entity<Workspace>, thread_id: agent_ui::ThreadId, cx: &mut Context<Self>) -> Option<usize> {
+        if let Some(index) = self.chat_of(&thread_id) {
+            return Some(index);
+        }
+        let handle = self.thread_handle(workspace, thread_id, cx)?;
+        let index = self.available_chat()?;
+        let chat = self.chats.get_mut(index)?;
+        let number = chat.number;
+        chat._events = Some(agent_bridge::subscribe(
+            &handle,
+            cx,
+            move |this: &mut Self, event, cx| this.thread_event(number, event, cx),
+        ));
+        chat.handle = Some(handle);
+        chat.sync(0, cx);
+        Some(index)
+    }
+
+    /// A handle on a thread of the agent panel, without making it a chat.
+    fn thread_handle(&self, workspace: &Entity<Workspace>, thread_id: agent_ui::ThreadId, cx: &mut Context<Self>) -> Option<ChatHandle> {
+        let panel = workspace.read(cx).panel::<agent_ui::AgentPanel>(cx)?;
+        let view = panel.read(cx).conversation_view_for_id(&thread_id, cx).cloned()?;
+        agent_bridge::handle_for(view, thread_id, workspace.downgrade(), None, cx).ok()
+    }
+
+    fn track_draft(&mut self, index: usize, chips: Rc<[ContextChip]>, selection: bool, edit: EditLines, text: &str, design: Option<String>) {
+        let Some(chat) = self.chats.get_mut(index) else {
+            return;
         };
-        let pending = self.chats[index].native_drafts.get_or_insert_with(VecDeque::new);
+        let pending = chat.native_drafts.get_or_insert_with(VecDeque::new);
         if pending.len() >= MAX_TOUCHES {
             pending.pop_front();
         }
@@ -852,7 +910,58 @@ impl ChatPanel {
             fingerprint: fingerprint(text),
             design,
             chips,
+            selection,
+            edit,
         });
+    }
+
+    /// The edit-mode line and the engineer's edits line the next message of
+    /// chat `position` carries. The edit-mode line goes when it changed for
+    /// the thread; the thread is not trusted to hold one while a turn runs,
+    /// for a message that waits behind another turn, or for an external
+    /// agent whose history Studio cannot follow. The edits line names what
+    /// happened since the thread was last told.
+    fn edit_lines(&self, position: usize, deferred: bool, cx: &App) -> EditLines {
+        let Some(chat) = self.chats.get(position) else {
+            return EditLines::default();
+        };
+        let Some(handle) = &chat.handle else {
+            return EditLines::default();
+        };
+        // A draft that already carries the edits up to some number, and has
+        // not reached the thread yet, is not told them again by the next one.
+        let pending = chat.native_drafts.iter().flatten().filter(|draft| !draft.edit.lines.is_empty()).map(|draft| draft.edit.told).max();
+        let told = match (chat.told, pending) {
+            (Some(told), Some(pending)) => Some(told.max(pending)),
+            (told, pending) => told.or(pending),
+        };
+        self.lines_for(handle, chat.edit_named.as_deref(), told, chat.generating(cx), deferred, cx)
+    }
+
+    /// The lines for a thread that is known to hold the edit-mode line
+    /// `held` and was told the edits up to `told`.
+    fn lines_for(&self, handle: &ChatHandle, held: Option<&str>, told: Option<u64>, generating: bool, deferred: bool, cx: &App) -> EditLines {
+        let graph = self.graph.read(cx);
+        let trusted = !deferred && !generating && handle.native(cx);
+        let held = held.filter(|_| trusted);
+        let facts = graph.edit_mode_facts(cx);
+        let edit_mode = journal::edit_mode_to_send(facts.as_ref(), &handle.conversation, held);
+        let edits = graph.edit.journal.line(told);
+        EditLines {
+            lines: edit_mode.iter().chain(edits.iter()).cloned().collect(),
+            edit_mode,
+            told: graph.edit.journal.last(),
+        }
+    }
+
+    /// What the thread of `conversation` is known to hold: its edit-mode
+    /// line and the journal number it was told up to.
+    #[cfg(feature = "automation")]
+    pub(crate) fn told_state(&self, conversation: &str) -> Option<(Option<String>, Option<u64>)> {
+        self.chats
+            .iter()
+            .find(|chat| chat.handle.as_ref().is_some_and(|handle| handle.conversation == conversation))
+            .map(|chat| (chat.edit_named.clone(), chat.told))
     }
 
     /// Whether the thread of `thread_id` already holds a selection line for
@@ -1200,6 +1309,8 @@ impl ChatPanel {
                     // The thread of another folder stays in Zed's list.
                     chat.handle = Some(handle);
                     chat.named = None;
+                    chat.edit_named = None;
+                    chat.told = None;
                     chat.folder = Some(folder.clone());
                     chat._events = Some(events);
                     chat.first = usize::MAX;
@@ -1221,7 +1332,10 @@ impl ChatPanel {
             return failed(self, refusal.message().to_owned(), window, cx);
         }
         let text = self.chats.get(position).and_then(|chat| chat.pending_text.clone()).unwrap_or_default();
-        let blocks = compose(&text, &chips, named);
+        let mut blocks = compose(&text, &chips, named);
+        let selection_sent = blocks.len() > 1;
+        let edit = self.edit_lines(position, false, cx);
+        blocks.extend(edit.lines.iter().map(|line| format!("\n\n{line}")));
         let Some(conversation) = self
             .chats
             .get(position)
@@ -1245,8 +1359,14 @@ impl ChatPanel {
         match agent_bridge::send(handle, &blocks, window, cx) {
             Ok(entry) => {
                 chat.sent_chips.borrow_mut().insert(entry, chips.clone());
-                if blocks.len() > 1 {
+                if selection_sent {
                     chat.named = Some(chips.iter().map(|chip| chip.key.clone()).collect());
+                }
+                if let Some(told) = told_after(chat.told, &edit) {
+                    chat.told = Some(told);
+                }
+                if let Some(line) = edit.edit_mode {
+                    chat.edit_named = Some(line);
                 }
                 chat.outline = chips;
                 chat.preparing = false;
@@ -1315,19 +1435,21 @@ impl ChatPanel {
                         Some(acp_thread::AgentThreadEntry::ContextCompaction(_))
                     )
                 {
-                    // The summary that replaces the history keeps no selection line.
+                    // The summary that replaces the history keeps no selection
+                    // or edit-mode line. What it was told of the engineer's
+                    // edits stays told; later edits still go.
                     chat.named = None;
+                    chat.edit_named = None;
                 }
                 if let Some(pending) = chat.native_drafts.as_mut()
                     && let Some(handle) = &chat.handle
                     && let Some(acp_thread::AgentThreadEntry::UserMessage(message)) = handle.thread.read(cx).entries().last()
                 {
-                    let lines: Vec<[u8; 32]> = message
-                        .content
-                        .blocks()
-                        .filter_map(|block| split_attached(block.to_markdown(cx)).1.map(fingerprint))
-                        .collect();
-                    let attached = lines.iter().find_map(|digest| {
+                    let attached: Vec<&str> =
+                        message.content.blocks().filter_map(|block| split_attached(block.to_markdown(cx)).1).collect();
+                    let names_selection = attached.iter().any(|text| text.contains(SELECTION_OPENING) || text.contains(EARLIER_OPENING));
+                    let lines: Vec<[u8; 32]> = attached.iter().map(|text| fingerprint(text)).collect();
+                    let matched = lines.iter().find_map(|digest| {
                         let index = pending.iter().position(|entry| entry.fingerprint == *digest)?;
                         pending.remove(index)
                     });
@@ -1337,18 +1459,31 @@ impl ChatPanel {
                     // and one sent from this page was recorded when it went.
                     let recorded = chat.sent_chips.borrow().contains_key(&entry);
                     if !lines.is_empty() && !recorded {
-                        if let Some(context) = attached.filter(|context| context.design == design) {
+                        if let Some(context) = matched.filter(|context| context.design == design) {
                             self.current = position;
                             chat.archived = false;
-                            chat.named = Some(context.chips.iter().map(|chip| chip.key.clone()).collect());
-                            chat.outline = context.chips;
-                            chat.sent_chips.borrow_mut().insert(entry, chat.outline.clone());
+                            if context.selection {
+                                chat.named = Some(context.chips.iter().map(|chip| chip.key.clone()).collect());
+                                chat.outline = context.chips;
+                                chat.sent_chips.borrow_mut().insert(entry, chat.outline.clone());
+                            }
+                            if let Some(told) = told_after(chat.told, &context.edit) {
+                                chat.told = Some(told);
+                            }
+                            if let Some(line) = context.edit.edit_mode {
+                                chat.edit_named = Some(line);
+                            }
                         } else {
-                            chat.named = None;
-                            chat.outline = Rc::from([]);
+                            if names_selection {
+                                chat.named = None;
+                                chat.outline = Rc::from([]);
+                            }
+                            chat.edit_named = None;
                         }
-                        let anchor = anchor_of(&chat.outline);
-                        self.graph.update(cx, |graph, _| graph.remember_chat_anchor(&handle.conversation, anchor));
+                        if names_selection {
+                            let anchor = anchor_of(&chat.outline);
+                            self.graph.update(cx, |graph, _| graph.remember_chat_anchor(&handle.conversation, anchor));
+                        }
                     }
                 }
                 let from = chat.first + chat.rows.borrow().len();
@@ -1360,6 +1495,7 @@ impl ChatPanel {
             AcpThreadEvent::EntryUpdated(index) => chat.update_row(*index, cx),
             AcpThreadEvent::EntriesRemoved(_) => {
                 chat.named = None;
+                chat.edit_named = None;
                 chat.first = usize::MAX;
                 chat.sync(0, cx);
             }
@@ -1969,6 +2105,30 @@ mod tests {
         let sensor = ContextChip::module("sensor".into(), "Level sensor".into());
         assert_eq!(chat_scope(&[layer, sensor], &began), [("sensor".to_owned(), None)], "a message about another module moves the mark there");
         assert!(chat_scope(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn only_an_edit_line_starts_what_a_thread_was_told_and_the_count_never_goes_back() {
+        use super::{EditLines, told_after};
+        let lines = |lines: &[&str], told: u64| EditLines { lines: lines.iter().map(|line| (*line).to_owned()).collect(), edit_mode: None, told };
+        assert_eq!(told_after(None, &lines(&[], 4)), None, "a selection line alone tells nothing of edits");
+        assert_eq!(told_after(None, &lines(&["System Graph edit mode: on for \"a\"."], 4)), Some(4));
+        assert_eq!(told_after(Some(6), &lines(&[], 6)), Some(6));
+        assert_eq!(told_after(Some(7), &lines(&["Engineer's System Graph edits: x."], 5)), Some(7), "a draft composed earlier lands later");
+    }
+
+    #[test]
+    fn the_edit_lines_stay_out_of_the_transcript_like_the_selection_line() {
+        let text = "Add a horn.\n\nSystem Graph edit mode: on for \"system-graph/pump.system.json\"; no suggestion batch is open.\n\nEngineer's System Graph edits: discarded batch \"b-3\".";
+        assert_eq!(
+            split_attached(text),
+            ("Add a horn.", Some("System Graph edit mode: on for \"system-graph/pump.system.json\"; no suggestion batch is open.\n\nEngineer's System Graph edits: discarded batch \"b-3\".")),
+        );
+        assert_eq!(
+            split_attached("Why?\n\nEngineer's System Graph edits: kept from batch \"b-1\" revision 2: driver as root/driver."),
+            ("Why?", Some("Engineer's System Graph edits: kept from batch \"b-1\" revision 2: driver as root/driver.")),
+            "an edits line alone"
+        );
     }
 
     #[test]

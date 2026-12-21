@@ -32,6 +32,12 @@ pub struct Declared {
     pub rest: Map<String, Value>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// `planned` and `intent` are links v2 fields: absent means built and no
+/// intent, so an entry without them is written exactly as links v1 has it.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Module {
     pub id: String,
@@ -40,6 +46,10 @@ pub struct Module {
     pub label: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contacts: Vec<ModulePoint>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub planned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
     pub evidence: String,
 }
 
@@ -49,6 +59,10 @@ pub struct ModulePoint {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub planned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -59,6 +73,10 @@ pub struct Point {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub planned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
     pub evidence: String,
 }
 
@@ -74,7 +92,123 @@ pub struct Relation {
     pub kind: String,
     pub from: End,
     pub to: End,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub planned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
     pub evidence: String,
+}
+
+impl Relation {
+    /// The occurrence that owns the relation: the lowest common ancestor of
+    /// its two ends, as the engine places a declared relation.
+    pub fn owner(&self) -> String {
+        relation_owner(&self.from.occurrence, &self.to.occurrence)
+    }
+}
+
+/// The lowest common ancestor of two occurrence paths.
+pub fn relation_owner(first: &str, second: &str) -> String {
+    first
+        .split('/')
+        .zip(second.split('/'))
+        .take_while(|(left, right)| left == right)
+        .map(|(segment, _)| segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// An element of the graph an intent is about, as the projection names it:
+/// an occurrence, one point on it, or one relation it owns.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Element {
+    pub occurrence: String,
+    pub contact: Option<String>,
+    pub relation: Option<String>,
+}
+
+impl Element {
+    pub fn describe(&self) -> String {
+        match (&self.contact, &self.relation) {
+            (Some(contact), _) => format!("the point {contact} on {}", self.occurrence),
+            (None, Some(relation)) => format!("the connection {relation} in {}", self.occurrence),
+            (None, None) => format!("the module {}", self.occurrence),
+        }
+    }
+}
+
+/// The declared entry an intent edit changes, and for a point a module
+/// lists itself, which of its points.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IntentTarget {
+    pub at: EntryRef,
+    pub module_point: Option<String>,
+}
+
+/// The hand edit an intent edit of `element` changes. A recorded element is
+/// refused: phase 1 edits intent only on what was added by hand, because a
+/// recorded element's intent belongs in the design file.
+pub fn intent_target(file: &LinksFile, graph: &Graph, element: &Element) -> Result<IntentTarget, String> {
+    let entries = |section: Section| {
+        file.declared
+            .list(section)
+            .iter()
+            .enumerate()
+            .map(move |(index, content)| EntryRef { section, index, content: content.clone() })
+    };
+    let mut found: Vec<IntentTarget> = Vec::new();
+    match (&element.contact, &element.relation) {
+        (Some(_), Some(_)) => return Err("An intent is about a module, one point or one connection, not a point and a connection at once.".to_owned()),
+        (None, Some(relation)) => {
+            found.extend(
+                entries(Section::Relations)
+                    .filter(|at| parsed::<Relation>(&at.content).is_some_and(|entry| entry.id == *relation && entry.owner() == element.occurrence))
+                    .map(|at| IntentTarget { at, module_point: None }),
+            );
+        }
+        (Some(contact), None) => {
+            found.extend(
+                entries(Section::Contacts)
+                    .filter(|at| parsed::<Point>(&at.content).is_some_and(|point| point.occurrence == element.occurrence && point.contact == *contact))
+                    .map(|at| IntentTarget { at, module_point: None }),
+            );
+            found.extend(
+                entries(Section::Modules)
+                    .filter(|at| {
+                        parsed::<Module>(&at.content).is_some_and(|module| {
+                            Declared::module_occurrence(&module) == element.occurrence && module.contacts.iter().any(|point| point.id == *contact)
+                        })
+                    })
+                    .map(|at| IntentTarget { at, module_point: Some(contact.clone()) }),
+            );
+        }
+        (None, None) => {
+            found.extend(
+                entries(Section::Modules)
+                    .filter(|at| parsed::<Module>(&at.content).is_some_and(|module| Declared::module_occurrence(&module) == element.occurrence))
+                    .map(|at| IntentTarget { at, module_point: None }),
+            );
+        }
+    }
+    let what = element.describe();
+    match found.len() {
+        1 => found.pop().ok_or_else(|| format!("There is no hand edit for {what}.")),
+        0 => {
+            let recorded = match (&element.contact, &element.relation) {
+                (None, Some(relation)) => graph.recorded.contains(&(element.occurrence.clone(), relation.clone())),
+                (Some(contact), None) => graph.has_point(&element.occurrence, contact),
+                _ => graph.has_occurrence(&element.occurrence),
+            };
+            if recorded {
+                Err(format!(
+                    "{what} is recorded in the design file, not added by hand. Studio cannot change the intent of a recorded element yet: it belongs in the design file."
+                ))
+            } else {
+                Err(format!("The open design has no {}.", what.trim_start_matches("the ")))
+            }
+        }
+        _ => Err(format!("Two hand edits in the links file describe {what}. Remove the one you do not mean in the detail pane.")),
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -117,7 +251,7 @@ impl EntryRef {
     }
 }
 
-fn parsed<T: serde::de::DeserializeOwned>(value: &Value) -> Option<T> {
+pub(crate) fn parsed<T: serde::de::DeserializeOwned>(value: &Value) -> Option<T> {
     serde_json::from_value(value.clone()).ok()
 }
 
@@ -149,7 +283,7 @@ impl Declared {
     }
 
     /// Every entry, readable or not, where it is.
-    fn all(&self) -> impl Iterator<Item = EntryRef> + '_ {
+    pub(crate) fn all(&self) -> impl Iterator<Item = EntryRef> + '_ {
         SECTIONS.into_iter().flat_map(move |section| {
             self.list(section).iter().enumerate().map(move |(index, content)| EntryRef {
                 section,
@@ -288,8 +422,13 @@ pub fn module_entry(definition: &str) -> Option<&str> {
 pub enum Badge {
     /// Added by a person; there is no source to check it against.
     Declared,
+    /// Design intent the engineer saved that does not exist yet.
+    Planned,
     /// Added by the agent and waiting for a person.
     Proposed,
+    /// A ghost of the agent's unsaved suggestion: nothing is written until
+    /// the engineer keeps it.
+    Suggested,
     /// A documented source flow shown under the exploratory projection policy.
     UnreviewedFlow,
     /// A hand edit that a source file contradicts, with the sources.
@@ -300,18 +439,23 @@ impl Badge {
     pub fn label(&self) -> String {
         match self {
             Self::Declared => "Declared".to_owned(),
+            Self::Planned => "Planned".to_owned(),
             Self::Proposed => "Proposed".to_owned(),
+            Self::Suggested => "Suggested".to_owned(),
             Self::UnreviewedFlow => "Unreviewed flow".to_owned(),
             Self::Differs(sources) if sources.is_empty() => "Differs from a source".to_owned(),
             Self::Differs(sources) => format!("Differs from {}", sources.split(", ").next().unwrap_or(sources)),
         }
     }
 
-    /// The badge as one letter, when the name beside it needs the room.
+    /// The badge as one or two letters, when the name beside it needs the
+    /// room.
     pub fn short(&self) -> &'static str {
         match self {
             Self::Declared => "D",
+            Self::Planned => "Pl",
             Self::Proposed => "P",
+            Self::Suggested => "S",
             Self::UnreviewedFlow => "U",
             Self::Differs(_) => "!",
         }
@@ -320,7 +464,9 @@ impl Badge {
     pub fn tip(&self) -> String {
         match self {
             Self::Declared => "Added by hand. No source file to check it against.".to_owned(),
+            Self::Planned => "Planned: it does not exist yet. It takes no part in nets, traces, routes or test points.".to_owned(),
             Self::Proposed => "Proposed by the agent. Accept or Dismiss it in the detail pane.".to_owned(),
+            Self::Suggested => "Suggested by the agent and not saved. Keep or Discard it in Graph proposals.".to_owned(),
             Self::UnreviewedFlow => "The design records this direction. Its supporting evidence or operating state still awaits review.".to_owned(),
             Self::Differs(sources) => format!(
                 "Added by hand, and a source file says otherwise: {}",
@@ -332,10 +478,12 @@ impl Badge {
     /// The badge that matters most when several claims share one mark.
     fn rank(&self) -> u8 {
         match self {
+            Self::Suggested => 0,
             Self::Declared => 1,
-            Self::UnreviewedFlow => 2,
-            Self::Proposed => 3,
-            Self::Differs(_) => 4,
+            Self::Planned => 2,
+            Self::UnreviewedFlow => 3,
+            Self::Proposed => 4,
+            Self::Differs(_) => 5,
         }
     }
 
@@ -381,7 +529,12 @@ pub fn badge(provenance: &Value) -> Option<Badge> {
     if provenance.get("declared").and_then(Value::as_bool) != Some(true) {
         return None;
     }
+    if provenance.get("draft").and_then(Value::as_bool) == Some(true) {
+        return Some(Badge::Suggested);
+    }
+    let planned = provenance.get("planned").and_then(Value::as_bool) == Some(true);
     Some(match provenance.get("review").and_then(Value::as_str) {
+        Some("accepted") | None if planned => Badge::Planned,
         Some("accepted") | None => Badge::Declared,
         Some(_) => Badge::Proposed,
     })
@@ -423,12 +576,16 @@ pub enum Which {
 /// One hand edit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EditOp {
-    /// A module in `parent`, with an optional first point.
-    AddModule { parent: String, label: String, point: Option<String> },
+    /// A module in `parent`, with an optional first point. `planned` when it
+    /// does not exist yet; `intent` says what it should do.
+    AddModule { parent: String, label: String, point: Option<String>, planned: bool, intent: Option<String> },
     /// A point on one occurrence; `probe` when a lead can sit on it.
-    AddPoint { occurrence: String, label: String, probe: bool },
+    AddPoint { occurrence: String, label: String, probe: bool, planned: bool, intent: Option<String> },
     /// A wire, or a signal that flows from `from` to `to`.
-    Connect { from: End, to: End, kind: Kind },
+    Connect { from: End, to: End, kind: Kind, planned: bool, intent: Option<String> },
+    /// Sets the intent of a module, point or connection added by hand, or
+    /// clears it with `None`.
+    SetIntent { element: Element, intent: Option<String> },
     /// A recorded wire, named by its owner and id, is not there.
     Dispute { owner: String, relation: String, reason: String },
     Accept(Which),
@@ -451,6 +608,16 @@ pub enum Author {
     Engineer,
     /// Unreviewed until the engineer accepts it; `basis` is what it read.
     Agent { basis: String },
+    /// The engineer keeps what the agent suggested: accepted at once, with
+    /// the agent and its reason (`basis`) kept in the evidence.
+    Kept { basis: String },
+}
+
+impl Author {
+    /// Whether the engineer stands behind the edit when it is written.
+    fn reviews(&self) -> bool {
+        !matches!(self, Self::Agent { .. })
+    }
 }
 
 /// What the edit must find on disk before it is written: anything, or the
@@ -474,11 +641,20 @@ pub struct Graph {
 impl Graph {
     pub fn of(assembly: &Assembly) -> Self {
         let mut graph = Self::default();
-        for instance in &assembly.instances {
+        // A ghost of an unsaved batch is not in the design, so no edit and
+        // no conversion of another batch may name it.
+        for instance in assembly.instances.iter().filter(|instance| !instance.draft) {
             graph.occurrences.insert(instance.id.clone());
             let contacts = assembly
                 .scene(&instance.id)
-                .map(|scene| scene.contacts.iter().map(|contact| contact.id.clone()).collect())
+                .map(|scene| {
+                    scene
+                        .contacts
+                        .iter()
+                        .filter(|contact| contact.provenance.as_ref().and_then(|provenance| provenance.get("draft")).and_then(Value::as_bool) != Some(true))
+                        .map(|contact| contact.id.clone())
+                        .collect()
+                })
                 .unwrap_or_default();
             graph.contacts.insert(instance.id.clone(), contacts);
         }
@@ -509,6 +685,22 @@ impl Graph {
 
     fn has_contact(&self, end: &End) -> bool {
         self.has_point(&end.occurrence, &end.contact)
+    }
+
+    /// What the graph has once an edit made in memory is drawn: a new
+    /// occurrence, or a new point on one, so later edits of the same batch
+    /// can name it.
+    pub(crate) fn add_drawn(&mut self, occurrence: &str, contact: Option<&str>) {
+        self.occurrences.insert(occurrence.to_owned());
+        let contacts = self.contacts.entry(occurrence.to_owned()).or_default();
+        if let Some(contact) = contact {
+            contacts.insert(contact.to_owned());
+        }
+    }
+
+    /// Whether the design records a relation `id` owned by `owner`.
+    pub fn has_recorded_relation(&self, owner: &str, id: &str) -> bool {
+        self.recorded.contains(&(owner.to_owned(), id.to_owned()))
     }
 
     pub fn has_occurrence(&self, occurrence: &str) -> bool {
@@ -578,7 +770,45 @@ fn evidence(author: &Author) -> Value {
     match author {
         Author::Engineer => json!({"origin": "declaration", "review": "accepted", "source": "engineer", "locator": "Studio, System Graph"}),
         Author::Agent { basis } => json!({"origin": "inference", "review": "unreviewed", "source": "agent", "locator": basis.trim()}),
+        Author::Kept { basis } => json!({"origin": "inference", "review": "accepted", "source": "agent", "locator": basis.trim()}),
     }
+}
+
+fn checked_intent(intent: Option<String>) -> Result<Option<String>, String> {
+    intent.map(|text| links_file::checked_intent(&text)).transpose()
+}
+
+/// A new entry stores links v2 fields only when it is planned or has an
+/// intent, so a built element without intent leaves a v1 file v1.
+fn upgrade_for(next: &mut LinksFile, planned: bool, intent: &Option<String>) {
+    if planned || intent.is_some() {
+        next.upgrade_to_v2();
+    }
+}
+
+fn set_intent(next: &mut LinksFile, target: &IntentTarget, intent: Option<String>) -> Result<bool, String> {
+    let entry = next
+        .declared
+        .list_mut(target.at.section)
+        .get_mut(target.at.index)
+        .ok_or_else(|| CHANGED.to_owned())?;
+    let holder = match &target.module_point {
+        None => entry,
+        Some(point) => entry
+            .get_mut("contacts")
+            .and_then(Value::as_array_mut)
+            .and_then(|contacts| contacts.iter_mut().find(|contact| contact.get("id").and_then(Value::as_str) == Some(point.as_str())))
+            .ok_or_else(|| CHANGED.to_owned())?,
+    };
+    let object = holder.as_object_mut().ok_or_else(|| CHANGED.to_owned())?;
+    let changed = match intent {
+        Some(intent) => object.insert("intent".to_owned(), json!(intent.clone())) != Some(json!(intent)),
+        None => object.shift_remove("intent").is_some(),
+    };
+    if changed {
+        next.upgrade_to_v2();
+    }
+    Ok(changed)
 }
 
 fn checked_label(label: &str, what: &str) -> Result<String, String> {
@@ -656,7 +886,7 @@ fn set_review(next: &mut LinksFile, at: &EntryRef, review: &str) -> Result<(), S
     Ok(())
 }
 
-fn inside(occurrence: &str, instance: &str) -> bool {
+pub(crate) fn inside(occurrence: &str, instance: &str) -> bool {
     occurrence == instance
         || occurrence
             .strip_prefix(instance)
@@ -769,7 +999,7 @@ fn same_entry(file: &LinksFile, op: &EditOp) -> Option<EntryRef> {
         EditOp::AddPoint { occurrence, label, .. } => same(Section::Contacts, &|entry| {
             parsed::<Point>(entry).is_some_and(|point| point.occurrence == *occurrence && point.label.trim().eq_ignore_ascii_case(label.trim()))
         }),
-        EditOp::Connect { from, to, kind } => same(Section::Relations, &|entry| {
+        EditOp::Connect { from, to, kind, .. } => same(Section::Relations, &|entry| {
             parsed::<Relation>(entry).is_some_and(|relation| {
                 relation.kind == kind.relation()
                     && ((relation.from == *from && relation.to == *to)
@@ -807,15 +1037,16 @@ pub fn apply(file: &LinksFile, op: EditOp, author: &Author, graph: &Graph) -> Re
         && let Some(existing) = same_entry(file, &op)
     {
         let id = existing.id().to_owned();
-        if *author == Author::Engineer && review_of(file, &existing.content) != "accepted" {
+        if author.reviews() && review_of(file, &existing.content) != "accepted" {
             set_review(&mut next, &existing, "accepted")?;
             return created(next, id);
         }
         return Ok(Applied { file: next, id, created: false });
     }
     match op {
-        EditOp::AddModule { parent, label, point } => {
+        EditOp::AddModule { parent, label, point, planned, intent } => {
             let label = checked_label(&label, "The module name")?;
+            let intent = checked_intent(intent)?;
             if !graph.occurrences.contains(&parent) {
                 return Err(format!("{parent} is not an occurrence of the open design."));
             }
@@ -829,6 +1060,8 @@ pub fn apply(file: &LinksFile, op: EditOp, author: &Author, graph: &Graph) -> Re
                         id: slug(&point, "point", &HashSet::new()),
                         label: point,
                         access: Some("exposed".to_owned()),
+                        planned: false,
+                        intent: None,
                     }]
                 }
                 None => Vec::new(),
@@ -836,12 +1069,14 @@ pub fn apply(file: &LinksFile, op: EditOp, author: &Author, graph: &Graph) -> Re
             let id = fresh("m", &next);
             let evidence_id = fresh("ev", &next);
             next.evidence.insert(evidence_id.clone(), evidence(author));
-            let module = Module { id: id.clone(), parent, slot, label, contacts, evidence: evidence_id };
+            upgrade_for(&mut next, planned, &intent);
+            let module = Module { id: id.clone(), parent, slot, label, contacts, planned, intent, evidence: evidence_id };
             next.declared.modules.push(serde_json::to_value(module).map_err(|error| error.to_string())?);
             created(next, id)
         }
-        EditOp::AddPoint { occurrence, label, probe } => {
+        EditOp::AddPoint { occurrence, label, probe, planned, intent } => {
             let label = checked_label(&label, "The point name")?;
+            let intent = checked_intent(intent)?;
             let mut taken = graph
                 .contacts
                 .get(&occurrence)
@@ -852,23 +1087,27 @@ pub fn apply(file: &LinksFile, op: EditOp, author: &Author, graph: &Graph) -> Re
             let id = fresh("c", &next);
             let evidence_id = fresh("ev", &next);
             next.evidence.insert(evidence_id.clone(), evidence(author));
+            upgrade_for(&mut next, planned, &intent);
             let point = Point {
                 id: id.clone(),
                 occurrence,
                 contact,
                 label,
                 access: Some(if probe { "exposed" } else { "logical" }.to_owned()),
+                planned,
+                intent,
                 evidence: evidence_id,
             };
             next.declared.contacts.push(serde_json::to_value(point).map_err(|error| error.to_string())?);
             created(next, id)
         }
-        EditOp::Connect { from, to, kind } => {
+        EditOp::Connect { from, to, kind, planned, intent } => {
+            let intent = checked_intent(intent)?;
             for end in [&from, &to] {
                 if !graph.has_contact(end) {
                     return Err(format!("{} has no point {} in the open design.", end.occurrence, end.contact));
                 }
-                if *author == Author::Engineer
+                if author.reviews()
                     && let Some(proposal) = proposed_under(file, end)
                 {
                     return Err(format!("Accept this proposal first: {proposal} is only proposed by the agent."));
@@ -880,7 +1119,8 @@ pub fn apply(file: &LinksFile, op: EditOp, author: &Author, graph: &Graph) -> Re
             let id = fresh("r", &next);
             let evidence_id = fresh("ev", &next);
             next.evidence.insert(evidence_id.clone(), evidence(author));
-            let relation = Relation { id: id.clone(), kind: kind.relation().to_owned(), from, to, evidence: evidence_id };
+            upgrade_for(&mut next, planned, &intent);
+            let relation = Relation { id: id.clone(), kind: kind.relation().to_owned(), from, to, planned, intent, evidence: evidence_id };
             next.declared.relations.push(serde_json::to_value(relation).map_err(|error| error.to_string())?);
             created(next, id)
         }
@@ -924,6 +1164,16 @@ pub fn apply(file: &LinksFile, op: EditOp, author: &Author, graph: &Graph) -> Re
             }
             created(next, at.id().to_owned())
         }
+        EditOp::SetIntent { element, intent } => {
+            let intent = checked_intent(intent)?;
+            let target = intent_target(file, graph, &element)?;
+            let id = target.at.id().to_owned();
+            if set_intent(&mut next, &target, intent)? {
+                created(next, id)
+            } else {
+                Ok(Applied { file: next, id, created: false })
+            }
+        }
     }
 }
 
@@ -965,6 +1215,12 @@ pub fn occurrences(at: &EntryRef) -> Vec<String> {
             .unwrap_or_default(),
         Section::Disputes => parsed::<Dispute>(&at.content).map(|dispute| vec![dispute.relation.owner]).unwrap_or_default(),
     }
+}
+
+/// A hand edit as a row says it, such as `module Pump in root`, or its id
+/// when it cannot be read.
+pub fn entry_text(file: &LinksFile, at: &EntryRef) -> String {
+    listing(file, at.clone(), None).map_or_else(|| at.id().to_owned(), |listed| listed.text)
 }
 
 /// Every hand edit of the links file that waits for the engineer's review.
@@ -1039,6 +1295,25 @@ pub fn edit_beside(
     graph: &Graph,
     seen: Seen,
 ) -> anyhow::Result<Applied> {
+    Ok(edit_beside_written(design, root, op, author, graph, seen)?.applied)
+}
+
+/// One hand edit as `edit_beside` wrote it, with the file as it was read
+/// before the edit, so the write can become one undoable transaction.
+pub struct Written {
+    pub applied: Applied,
+    pub before: LinksFile,
+}
+
+/// `edit_beside`, also answering with the links file it read.
+pub fn edit_beside_written(
+    design: &Path,
+    root: &Path,
+    op: EditOp,
+    author: &Author,
+    graph: &Graph,
+    seen: Seen,
+) -> anyhow::Result<Written> {
     let path = links_file::links_path(design);
     super::sidecar::ensure_inside(root, design)?;
     super::sidecar::ensure_inside(root, &path)?;
@@ -1055,12 +1330,12 @@ pub fn edit_beside(
             applied.file.design = Some(super::view_file::file_name(design));
         }
         let conflict = match author {
-            Author::Engineer => links_file::ENGINEER_CONFLICT,
+            Author::Engineer | Author::Kept { .. } => links_file::ENGINEER_CONFLICT,
             Author::Agent { .. } => links_file::AGENT_CONFLICT,
         };
         links_file::save_with(&path, &applied.file, loaded.hash.as_deref(), conflict)?;
     }
-    Ok(applied)
+    Ok(Written { applied, before: loaded.file })
 }
 
 /// Records a hand edit the agent proposes, unreviewed, when the design file
@@ -1147,7 +1422,7 @@ pub mod tests {
         let graph = Graph::of(&tankguard()?);
         let module = applied(
             &file(),
-            EditOp::AddModule { parent: "root/controller".into(), label: "Second buzzer".into(), point: Some("in".into()) },
+            EditOp::AddModule { parent: "root/controller".into(), label: "Second buzzer".into(), point: Some("in".into()), planned: false, intent: None },
             &Author::Engineer,
             &graph,
         )?;
@@ -1159,14 +1434,14 @@ pub mod tests {
         assert_eq!((record["origin"].as_str(), record["review"].as_str()), (Some("declaration"), Some("accepted")));
         let wire = applied(
             &module.file,
-            EditOp::Connect { from: end("root/controller/mcu", "PC13"), to: end("root/controller", "ground"), kind: Kind::Wire },
+            EditOp::Connect { from: end("root/controller/mcu", "PC13"), to: end("root/controller", "ground"), kind: Kind::Wire, planned: false, intent: None },
             &Author::Engineer,
             &graph,
         )?;
         assert!(wire.id.starts_with("r-"));
         let again = applied(
             &wire.file,
-            EditOp::Connect { from: end("root/controller", "ground"), to: end("root/controller/mcu", "PC13"), kind: Kind::Wire },
+            EditOp::Connect { from: end("root/controller", "ground"), to: end("root/controller/mcu", "PC13"), kind: Kind::Wire, planned: false, intent: None },
             &Author::Engineer,
             &graph,
         )?;
@@ -1178,16 +1453,16 @@ pub mod tests {
     fn edits_are_checked_by_the_engines_rules_before_they_are_written() -> Result<()> {
         let graph = Graph::of(&tankguard()?);
         let refused = |op: EditOp| apply(&file(), op, &Author::Engineer, &graph).err().unwrap_or_default();
-        assert!(refused(EditOp::AddModule { parent: "root/nowhere".into(), label: "X".into(), point: None }).contains("not an occurrence"));
-        assert!(refused(EditOp::AddModule { parent: "root".into(), label: " ".into(), point: None }).contains("plain text"));
-        assert!(refused(EditOp::AddPoint { occurrence: "root/panel".into(), label: "a\nb".into(), probe: false }).contains("plain text"));
-        assert!(refused(EditOp::Connect { from: end("root/panel", "zz"), to: end("root/panel", "a"), kind: Kind::Wire }).contains("no point zz"));
-        assert!(refused(EditOp::Connect { from: end("root/panel", "a"), to: end("root/panel", "a"), kind: Kind::Wire }).contains("two different"));
+        assert!(refused(EditOp::AddModule { parent: "root/nowhere".into(), label: "X".into(), point: None, planned: false, intent: None }).contains("not an occurrence"));
+        assert!(refused(EditOp::AddModule { parent: "root".into(), label: " ".into(), point: None, planned: false, intent: None }).contains("plain text"));
+        assert!(refused(EditOp::AddPoint { occurrence: "root/panel".into(), label: "a\nb".into(), probe: false, planned: false, intent: None }).contains("plain text"));
+        assert!(refused(EditOp::Connect { from: end("root/panel", "zz"), to: end("root/panel", "a"), kind: Kind::Wire, planned: false, intent: None }).contains("no point zz"));
+        assert!(refused(EditOp::Connect { from: end("root/panel", "a"), to: end("root/panel", "a"), kind: Kind::Wire, planned: false, intent: None }).contains("two different"));
         assert!(refused(EditOp::Dispute { owner: "root".into(), relation: "nope".into(), reason: "x".into() }).contains("no recorded wire"));
         assert!(refused(EditOp::Remove(Which::Id("m-000000".into()))).contains("no hand edit"));
         let named = applied(
             &file(),
-            EditOp::AddModule { parent: "root".into(), label: "Panel".into(), point: None },
+            EditOp::AddModule { parent: "root".into(), label: "Panel".into(), point: None, planned: false, intent: None },
             &Author::Engineer,
             &graph,
         )?;
@@ -1201,7 +1476,7 @@ pub mod tests {
         let agent = Author::Agent { basis: "demo.md line 40".into() };
         let proposed = applied(
             &file(),
-            EditOp::AddPoint { occurrence: "root/controller/mcu".into(), label: "PA5 spare".into(), probe: true },
+            EditOp::AddPoint { occurrence: "root/controller/mcu".into(), label: "PA5 spare".into(), probe: true, planned: false, intent: None },
             &agent,
             &graph,
         )?;
@@ -1213,7 +1488,7 @@ pub mod tests {
         for op in [EditOp::Accept(which.clone()), EditOp::Remove(which.clone()), EditOp::Relabel(which.clone(), "x".into())] {
             assert!(apply(&proposed.file, op, &agent, &graph).is_err(), "the agent cannot review or change entries");
         }
-        assert!(apply(&file(), EditOp::AddPoint { occurrence: "root/panel".into(), label: "x".into(), probe: false }, &Author::Agent { basis: " ".into() }, &graph).is_err());
+        assert!(apply(&file(), EditOp::AddPoint { occurrence: "root/panel".into(), label: "x".into(), probe: false, planned: false, intent: None }, &Author::Agent { basis: " ".into() }, &graph).is_err());
         let listed = listed(&proposed.file, "root/controller");
         assert_eq!((listed[0].review.as_str(), listed[0].basis.as_deref()), ("unreviewed", Some("demo.md line 40")));
         let accepted = applied(&proposed.file, EditOp::Accept(which.clone()), &Author::Engineer, &graph)?;
@@ -1247,21 +1522,21 @@ pub mod tests {
     #[test]
     fn removing_a_module_takes_everything_added_inside_it_however_deep() -> Result<()> {
         let mut graph = Graph::of(&tankguard()?);
-        let horn = applied(&file(), EditOp::AddModule { parent: "root".into(), label: "Horn".into(), point: Some("in".into()) }, &Author::Engineer, &graph)?;
+        let horn = applied(&file(), EditOp::AddModule { parent: "root".into(), label: "Horn".into(), point: Some("in".into()), planned: false, intent: None }, &Author::Engineer, &graph)?;
         drawn(&mut graph, "root/horn", &["in"]);
-        let inner = applied(&horn.file, EditOp::AddModule { parent: "root/horn".into(), label: "Coil".into(), point: None }, &Author::Engineer, &graph)?;
+        let inner = applied(&horn.file, EditOp::AddModule { parent: "root/horn".into(), label: "Coil".into(), point: None, planned: false, intent: None }, &Author::Engineer, &graph)?;
         drawn(&mut graph, "root/horn/coil", &[]);
-        let deeper = applied(&inner.file, EditOp::AddModule { parent: "root/horn/coil".into(), label: "Wire".into(), point: None }, &Author::Engineer, &graph)?;
+        let deeper = applied(&inner.file, EditOp::AddModule { parent: "root/horn/coil".into(), label: "Wire".into(), point: None, planned: false, intent: None }, &Author::Engineer, &graph)?;
         drawn(&mut graph, "root/horn/coil/wire", &[]);
-        let point = applied(&deeper.file, EditOp::AddPoint { occurrence: "root/horn/coil/wire".into(), label: "tap".into(), probe: false }, &Author::Engineer, &graph)?;
+        let point = applied(&deeper.file, EditOp::AddPoint { occurrence: "root/horn/coil/wire".into(), label: "tap".into(), probe: false, planned: false, intent: None }, &Author::Engineer, &graph)?;
         drawn(&mut graph, "root/horn/coil/wire", &["tap"]);
         let wired = applied(
             &point.file,
-            EditOp::Connect { from: end("root/horn/coil/wire", "tap"), to: end("root/panel", "a"), kind: Kind::Flow },
+            EditOp::Connect { from: end("root/horn/coil/wire", "tap"), to: end("root/panel", "a"), kind: Kind::Flow, planned: false, intent: None },
             &Author::Engineer,
             &graph,
         )?;
-        let other = applied(&wired.file, EditOp::AddPoint { occurrence: "root/panel".into(), label: "spare".into(), probe: false }, &Author::Engineer, &graph)?;
+        let other = applied(&wired.file, EditOp::AddPoint { occurrence: "root/panel".into(), label: "spare".into(), probe: false, planned: false, intent: None }, &Author::Engineer, &graph)?;
         let removed = applied(&other.file, EditOp::Remove(at(&other.file, &horn.id)?), &Author::Engineer, &graph)?;
         assert!(removed.file.declared.modules.is_empty(), "the nested modules went too");
         assert_eq!(removed.file.declared.contacts.len(), 1, "only the point on another module is left");
@@ -1299,7 +1574,7 @@ pub mod tests {
     #[test]
     fn remove_acts_on_the_exact_entry_shown_never_on_another_with_the_same_id() -> Result<()> {
         let graph = Graph::of(&tankguard()?);
-        let valid = applied(&file(), EditOp::AddPoint { occurrence: "root/panel".into(), label: "spare".into(), probe: false }, &Author::Engineer, &graph)?;
+        let valid = applied(&file(), EditOp::AddPoint { occurrence: "root/panel".into(), label: "spare".into(), probe: false, planned: false, intent: None }, &Author::Engineer, &graph)?;
         let mut twice = valid.file.clone();
         let mut invalid = twice.declared.contacts[0].clone();
         invalid["occurrence"] = json!("root/nowhere");
@@ -1328,7 +1603,7 @@ pub mod tests {
             "evidence": {"e1": {"origin": "declaration", "review": "accepted", "source": "engineer", "locator": "x"}}
         });
         let parsed = links_file::parse(&serde_json::to_vec(&written)?).map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        let added = applied(&parsed, EditOp::AddPoint { occurrence: "root/panel".into(), label: "spare".into(), probe: false }, &Author::Engineer, &graph)?;
+        let added = applied(&parsed, EditOp::AddPoint { occurrence: "root/panel".into(), label: "spare".into(), probe: false, planned: false, intent: None }, &Author::Engineer, &graph)?;
         let bytes = links_file::to_bytes(&added.file)?;
         let reread: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(reread["declared"]["relations"], written["declared"]["relations"]);
@@ -1342,9 +1617,9 @@ pub mod tests {
     #[test]
     fn a_wire_to_a_point_that_is_only_proposed_waits_for_its_acceptance() -> Result<()> {
         let mut graph = Graph::of(&tankguard()?);
-        let proposed = applied(&file(), EditOp::AddModule { parent: "root".into(), label: "Horn".into(), point: Some("in".into()) }, &Author::Agent { basis: "notes".into() }, &graph)?;
+        let proposed = applied(&file(), EditOp::AddModule { parent: "root".into(), label: "Horn".into(), point: Some("in".into()), planned: false, intent: None }, &Author::Agent { basis: "notes".into() }, &graph)?;
         drawn(&mut graph, "root/horn", &["in"]);
-        let wire = EditOp::Connect { from: end("root/horn", "in"), to: end("root/panel", "a"), kind: Kind::Wire };
+        let wire = EditOp::Connect { from: end("root/horn", "in"), to: end("root/panel", "a"), kind: Kind::Wire, planned: false, intent: None };
         let refused = apply(&proposed.file, wire.clone(), &Author::Engineer, &graph).err().unwrap_or_default();
         assert!(refused.contains("Accept this proposal first") && refused.contains("Horn"), "{refused}");
         let accepted = applied(&proposed.file, EditOp::Accept(at(&proposed.file, &proposed.id)?), &Author::Engineer, &graph)?;
@@ -1355,7 +1630,7 @@ pub mod tests {
     #[test]
     fn a_signal_flow_has_a_direction_and_declaring_a_proposal_accepts_it() -> Result<()> {
         let graph = Graph::of(&tankguard()?);
-        let flow = |from: End, to: End| EditOp::Connect { from, to, kind: Kind::Flow };
+        let flow = |from: End, to: End| EditOp::Connect { from, to, kind: Kind::Flow, planned: false, intent: None };
         let out = applied(&file(), flow(end("root/controller/mcu", "PC13"), end("root/panel", "a")), &Author::Engineer, &graph)?;
         let back = applied(&out.file, flow(end("root/panel", "a"), end("root/controller/mcu", "PC13")), &Author::Engineer, &graph)?;
         assert!(back.created && back.id != out.id, "B to A is another edit than A to B");
@@ -1372,7 +1647,7 @@ pub mod tests {
         let mut graph = Graph::of(&tankguard()?);
         let module = applied(
             &file(),
-            EditOp::AddModule { parent: "root/controller".into(), label: "Second buzzer".into(), point: None },
+            EditOp::AddModule { parent: "root/controller".into(), label: "Second buzzer".into(), point: None, planned: false, intent: None },
             &Author::Engineer,
             &graph,
         )?;
@@ -1380,14 +1655,14 @@ pub mod tests {
         drawn(&mut graph, occurrence, &[]);
         let point = applied(
             &module.file,
-            EditOp::AddPoint { occurrence: occurrence.into(), label: "in".into(), probe: true },
+            EditOp::AddPoint { occurrence: occurrence.into(), label: "in".into(), probe: true, planned: false, intent: None },
             &Author::Engineer,
             &graph,
         )?;
         drawn(&mut graph, occurrence, &["in"]);
         let wire = applied(
             &point.file,
-            EditOp::Connect { from: end("root/controller/mcu", "PC13"), to: end(occurrence, "in"), kind: Kind::Wire },
+            EditOp::Connect { from: end("root/controller/mcu", "PC13"), to: end(occurrence, "in"), kind: Kind::Wire, planned: false, intent: None },
             &Author::Engineer,
             &graph,
         )?;
@@ -1420,6 +1695,19 @@ pub mod tests {
         assert_eq!(differs.map(|badge| badge.label()).as_deref(), Some("Differs from board.kicad_sch"));
         assert_eq!(Badge::strongest(Some(Badge::Declared), Some(Badge::Proposed)), Some(Badge::Proposed));
         assert_eq!(Badge::strongest(Some(Badge::Differs(String::new())), Some(Badge::Proposed)).map(|b| b.label()).as_deref(), Some("Differs from a source"));
+    }
+
+    #[test]
+    fn a_ghost_is_suggested_and_not_part_of_the_graph_an_edit_is_checked_against() -> Result<()> {
+        let ghost = json!({"declared": true, "draft": true, "planned": true, "review": "unreviewed", "ref": "m"});
+        assert_eq!(badge(&ghost), Some(Badge::Suggested));
+        assert_eq!(badge(&json!({"declared": true, "planned": true, "review": "accepted"})), Some(Badge::Planned));
+        let assembly = crate::model::Assembly::parse(crate::model::tests::EDIT_MODE_PROJECTION.as_bytes())?;
+        let graph = Graph::of(&assembly);
+        assert!(graph.has_occurrence("root/a/b"), "a planned module is part of the design");
+        assert!(!graph.has_occurrence("root/a/c"), "a ghost is not");
+        assert!(graph.has_point("root/a", "y") && !graph.has_point("root/a/c", "z"));
+        Ok(())
     }
 
     #[test]
@@ -1470,5 +1758,107 @@ pub mod tests {
         assert_eq!(slug("  RS-485 (A)!", "point", &HashSet::new()), "rs-485-a");
         assert_eq!(slug("µ", "point", &HashSet::new()), "point");
         assert!(plain_id("m-1a2b3c") && !plain_id("a b") && !plain_id(""));
+    }
+
+    #[test]
+    fn a_links_file_stays_v1_until_an_edit_stores_planned_or_intent_and_then_stays_v2() -> Result<()> {
+        let graph = Graph::of(&tankguard()?);
+        let built = applied(
+            &file(),
+            EditOp::AddPoint { occurrence: "root/panel".into(), label: "spare".into(), probe: false, planned: false, intent: None },
+            &Author::Engineer,
+            &graph,
+        )?;
+        assert_eq!(built.file.schema, links_file::SCHEMA, "a built element without intent is links v1");
+        let planned = applied(
+            &built.file,
+            EditOp::AddModule {
+                parent: "root".into(),
+                label: "Horn".into(),
+                point: None,
+                planned: true,
+                intent: Some("Sounds the alarm.\nLoud enough for the pump room.".into()),
+            },
+            &Author::Engineer,
+            &graph,
+        )?;
+        assert_eq!(planned.file.schema, links_file::SCHEMA_V2);
+        let module = planned.file.declared.modules().next().ok_or_else(|| anyhow::anyhow!("no module"))?;
+        assert!(module.planned);
+        assert_eq!(module.intent.as_deref(), Some("Sounds the alarm.\nLoud enough for the pump room."));
+        let bytes = links_file::to_bytes(&planned.file)?;
+        let reread = links_file::parse(&bytes).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert_eq!(reread.schema, links_file::SCHEMA_V2, "a v2 file is read as v2");
+        let removed = applied(&reread, EditOp::Remove(Which::Id(planned.id.clone())), &Author::Engineer, &graph)?;
+        assert_eq!(removed.file.schema, links_file::SCHEMA_V2, "never downgraded");
+        let point: Value = serde_json::to_value(&built.file.declared.contacts[0])?;
+        assert!(point.get("planned").is_none() && point.get("intent").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn intent_follows_the_engines_limits() {
+        assert!(links_file::checked_intent("Drives the pump.\r\nTwice a second.").is_ok());
+        assert!(links_file::checked_intent(&"x".repeat(4096)).is_ok());
+        for refused in ["", "  \n ", "tab\there", "bell\u{7}", "\u{202E}reversed"] {
+            assert!(links_file::checked_intent(refused).is_err_and(|refusal| refusal.contains("1 to 4096 bytes")), "{refused:?}");
+        }
+        assert!(links_file::checked_intent(&"x".repeat(4097)).is_err());
+        let graph = Graph::default();
+        let refused = apply(
+            &file(),
+            EditOp::AddModule { parent: "root".into(), label: "Horn".into(), point: None, planned: true, intent: Some(" ".into()) },
+            &Author::Engineer,
+            &graph,
+        );
+        assert!(refused.is_err_and(|refusal| refusal.contains("intent must be")));
+    }
+
+    #[test]
+    fn intent_line_breaks_are_stored_as_line_feeds() {
+        assert_eq!(links_file::checked_intent("One.\r\nTwo.\rThree.\nFour.").ok().as_deref(), Some("One.\nTwo.\nThree.\nFour."));
+        assert!(links_file::checked_intent("\r\n\r").is_err(), "line breaks alone are blank");
+    }
+
+    #[test]
+    fn intent_is_set_and_cleared_on_hand_edits_and_refused_on_recorded_elements() -> Result<()> {
+        let mut graph = Graph::of(&tankguard()?);
+        let module = applied(
+            &file(),
+            EditOp::AddModule { parent: "root".into(), label: "Horn".into(), point: Some("in".into()), planned: false, intent: None },
+            &Author::Engineer,
+            &graph,
+        )?;
+        graph.add_drawn("root/horn", Some("in"));
+        let wire = applied(
+            &module.file,
+            EditOp::Connect { from: end("root/horn", "in"), to: end("root/panel", "a"), kind: Kind::Wire, planned: true, intent: None },
+            &Author::Engineer,
+            &graph,
+        )?;
+        let element = |occurrence: &str, contact: Option<&str>, relation: Option<&str>| Element {
+            occurrence: occurrence.into(),
+            contact: contact.map(str::to_owned),
+            relation: relation.map(str::to_owned),
+        };
+        let set = |file: &LinksFile, element: Element, intent: Option<&str>| {
+            apply(file, EditOp::SetIntent { element, intent: intent.map(str::to_owned) }, &Author::Engineer, &graph)
+        };
+        let on_module = set(&wire.file, element("root/horn", None, None), Some("Sounds.")).map_err(anyhow::Error::msg)?;
+        assert_eq!(on_module.file.declared.modules[0]["intent"], "Sounds.");
+        assert_eq!(on_module.file.evidence, wire.file.evidence, "the review stays as it was");
+        let on_point = set(&on_module.file, element("root/horn", Some("in"), None), Some("Logic level.")).map_err(anyhow::Error::msg)?;
+        assert_eq!(on_point.file.declared.modules[0]["contacts"][0]["intent"], "Logic level.");
+        let on_wire = set(&on_point.file, element("root", None, Some(&wire.id)), Some("Drives the horn.")).map_err(anyhow::Error::msg)?;
+        assert_eq!(on_wire.file.declared.relations[0]["intent"], "Drives the horn.");
+        assert!(!set(&on_wire.file, element("root", None, Some(&wire.id)), Some("Drives the horn.")).map_err(anyhow::Error::msg)?.created);
+        let cleared = set(&on_wire.file, element("root/horn", None, None), None).map_err(anyhow::Error::msg)?;
+        assert!(cleared.file.declared.modules[0].get("intent").is_none());
+        for recorded in [element("root/panel", None, None), element("root/panel", Some("a"), None), element("root", None, Some("panel_b"))] {
+            let refusal = set(&on_wire.file, recorded, Some("x")).err().unwrap_or_default();
+            assert!(refusal.contains("recorded in the design file"), "{refusal}");
+        }
+        assert!(set(&on_wire.file, element("root/nowhere", None, None), Some("x")).is_err_and(|refusal| refusal.contains("has no module")));
+        Ok(())
     }
 }

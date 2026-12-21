@@ -354,7 +354,7 @@ fn drag_split(
 fn hand_edit(assembly: &Assembly, card: &Card, overview: &blocks::Overview, picks: &[blocks::Pick]) -> Option<blocks::HandEdit> {
     match picks {
         [] if !card.group => Some(blocks::HandEdit::Layer(card.instance.clone())),
-        [blocks::Pick::Module(slot)] => card.children.get(*slot).filter(|child| !child.group).map(|child| {
+        [blocks::Pick::Module(slot)] => card.children.get(*slot).filter(|child| !child.group && !child.ghost).map(|child| {
             blocks::HandEdit::Module {
                 id: child.id.clone(),
                 entry: assembly
@@ -365,10 +365,15 @@ fn hand_edit(assembly: &Assembly, card: &Card, overview: &blocks::Overview, pick
                     .map(str::to_owned),
             }
         }),
+        [blocks::Pick::Link(index)] if overview.link_is_ghost(*index) => None,
         [blocks::Pick::Link(index)] => {
             let [first, second] = overview.link_modules(*index)?;
             let (first, second) = (card.children.get(first)?, card.children.get(second)?);
-            let wires = blocks::wire_records(assembly, &first.id, &second.id, overview.link_is_flow(*index));
+            let wires = if overview.link_is_planned(*index) {
+                blocks::planned_records(assembly, &first.id, &second.id)
+            } else {
+                blocks::wire_records(assembly, &first.id, &second.id, overview.link_is_flow(*index))
+            };
             (!wires.is_empty()).then_some(blocks::HandEdit::Wires(wires))
         }
         _ => None,
@@ -467,6 +472,10 @@ struct Child {
     recorded: Option<String>,
     /// Added by hand, or carrying a point added by hand.
     badge: Option<super::super::declared::Badge>,
+    /// Planned or a ghost: it does not exist yet and is drawn dashed.
+    planned: bool,
+    /// A ghost of the agent's unsaved suggestion.
+    ghost: bool,
     /// The stage of the open layer it sits in, by position.
     stage: Option<usize>,
     /// The short tag its own definition gives it, such as "thread".
@@ -479,10 +488,13 @@ fn module_badge(assembly: &Assembly, id: &str) -> Option<super::super::declared:
     use super::super::declared::{Badge, badge};
     let scene = assembly.scene(id)?;
     scene.provenance.as_ref().and_then(badge).or_else(|| {
+        // A planned point does not make the module planned: it reads as
+        // carrying a hand edit.
         scene
             .contacts
             .iter()
             .filter_map(|contact| contact.provenance.as_ref().and_then(badge))
+            .map(|badge| if badge == Badge::Planned { Badge::Declared } else { badge })
             .fold(None, |strongest, next| Badge::strongest(strongest, Some(next)))
     })
 }
@@ -564,6 +576,12 @@ fn child_entry(
         hidden: topology.is_hidden(id),
         recorded: recorded_note(topology, id),
         badge: module_badge(assembly, id),
+        planned: assembly
+            .instances
+            .iter()
+            .find(|instance| instance.id == id)
+            .is_some_and(|instance| !instance.operational()),
+        ghost: assembly.instances.iter().find(|instance| instance.id == id).is_some_and(|instance| instance.draft),
         stage,
         kind: own.and_then(|scene| scene.display.as_ref()?.kind.clone()).filter(|kind| !kind.is_empty()),
     })
@@ -589,6 +607,7 @@ fn crossing_entries(assembly: &Assembly, topology: &Topology, instance: &str) ->
             signal: signal.clone(),
             id: NodeId::Contact(ep.clone()),
             title: format!("{} · {}", signal, topology.layer_label(&ep.instance)),
+            planned: false,
         });
     }
     entries
@@ -599,6 +618,8 @@ struct Entry {
     signal: String,
     id: NodeId,
     title: String,
+    /// A planned point: it does not exist yet.
+    planned: bool,
 }
 
 #[derive(Clone)]
@@ -656,6 +677,7 @@ impl Card {
                 };
                 Entry {
                     signal: contact.signal.clone(),
+                    planned: !assembly.operational_contact(&endpoint),
                     id: NodeId::Contact(endpoint),
                     title,
                 }
@@ -1942,7 +1964,8 @@ pub(super) fn render(
     // layer when nothing is picked. Several picks show none.
     let subject = match (&route, &diagram) {
         (None, Some(overview)) => blocks::context_subject(&plain, overview, &picks)
-            .filter(|id| assembly.scene(id).is_some()),
+            .filter(|id| assembly.scene(id).is_some())
+            .filter(|id| !assembly.instances.iter().any(|instance| instance.id == *id && instance.draft)),
         // The map is about the module a double click centred it on, else
         // the module picked in the picture, else the open layer.
         (None, None) if mapping => {
@@ -2161,6 +2184,37 @@ pub(super) fn render(
         let hand = hand_edit(assembly, &plain, overview, &picks);
         let hand_blocker = view.links_blocker(cx);
         let connect = view.connect_shown(assembly, cx);
+        let intent_element = match (&hand, &context) {
+            (Some(blocks::HandEdit::Wires(wires)), _) => match wires.as_slice() {
+                [wire] => Some(super::super::declared::Element {
+                    occurrence: wire.owner.clone(),
+                    contact: None,
+                    relation: Some(wire.relation.clone()),
+                }),
+                _ => None,
+            },
+            (_, Some(panel)) => Some(super::super::declared::Element {
+                occurrence: panel.instance.clone(),
+                contact: panel.contact.clone(),
+                relation: None,
+            }),
+            // A ghost has no hand edit and no context: the pane shows what
+            // the agent suggests about it instead.
+            _ => match &*picks {
+                [blocks::Pick::Module(slot)] => plain.children.get(*slot).filter(|child| child.ghost).map(|child| super::super::declared::Element {
+                    occurrence: child.id.clone(),
+                    contact: None,
+                    relation: None,
+                }),
+                [blocks::Pick::Link(index)] if overview.link_is_ghost(*index) => overview.link_modules(*index).and_then(|[first, second]| {
+                    let (first, second) = (plain.children.get(first)?, plain.children.get(second)?);
+                    let ghost = blocks::ghost_records(assembly, &first.id, &second.id).into_iter().next()?;
+                    Some(super::super::declared::Element { occurrence: ghost.owner, contact: None, relation: Some(ghost.relation) })
+                }),
+                _ => None,
+            },
+        };
+        let intent = intent_element.and_then(|element| view.intent_shown(element, cx));
         blocks::render(
             &plain,
             overview,
@@ -2187,6 +2241,7 @@ pub(super) fn render(
                 hand,
                 hand_blocker,
                 connect,
+                intent,
                 pending: pending.clone(),
                 changed: view.changes.marks.clone(),
                 found,
@@ -2211,6 +2266,24 @@ pub(super) fn render(
         map::render(view, context, caption, why_empty, compact || narrow, side, detail_hidden, pending.clone(), cx)
     } else {
         // A layer with nothing inside and no layer above it to draw it from.
+        // In edit mode it offers its first module.
+        let first_module = (view.edit_mode() && !plain.group).then(|| {
+            let layer = plain.instance.clone();
+            let blocker = view.links_blocker(cx);
+            div().pt(sp(8.)).child(super::super::look::amber(
+                Button::new("system-edit-add-first-module")
+                    .small()
+                    .label("Add the first module")
+                    .debug_selector(|| "system-edit-add-first-module".into())
+                    .tooltip(blocker.unwrap_or("Add a planned module to this layer, with what it should do"))
+                    .disabled(blocker.is_some())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.start_naming(super::super::Purpose::AddModule(layer.clone()), window, cx)
+                    })),
+                view.view_radius,
+                cx,
+            ))
+        });
         div()
             .id("system-layer-empty")
             .debug_selector(|| "system-layer-empty".into())
@@ -2227,7 +2300,13 @@ pub(super) fn render(
             .child(caption)
             .map(|field| match flow_panel {
                 Some((heading, evidence)) => field.child(div().p(sp(12.)).min_h_0().flex().flex_col().text_color(p.text_dim).child(heading).child(evidence)),
-                None => field.child(div().p(sp(12.)).text_color(p.text_dim).child("Nothing is inside this layer yet.")),
+                None => field.child(
+                    div()
+                        .p(sp(12.))
+                        .text_color(p.text_dim)
+                        .child("Nothing is inside this layer yet.")
+                        .children(first_module),
+                ),
             })
             .into_any_element()
     };
@@ -2270,6 +2349,12 @@ pub(super) fn render(
             legend("system-block-legend")
                 .child(if leaf { "dashed: what its points reach" } else if labels_hidden { "line: recorded connection" } else { "line: recorded wires, with the count" })
                 .when(diagram.as_ref().is_some_and(|overview| overview.has_flows()), |row| row.child("→ one-way flow"))
+                .when(diagram.as_ref().is_some_and(|overview| overview.has_planned()), |row| row.child("dashed: planned, not built"))
+                .when(diagram.as_ref().is_some_and(|overview| overview.has_ghosts()), |row| row.child(
+                    div().flex().items_center().gap(sp(6.))
+                        .child(div().w(sp(12.)).h(sp(8.)).rounded(sp(2.)).border_1().border_dashed().border_color(p.accent))
+                        .child("suggested, not saved")
+                ))
                 .when(!view.changes.marks.is_empty(), |row| row.child(
                     div().flex().items_center().gap(sp(6.))
                         .child(div().w(sp(12.)).h(sp(8.)).rounded(sp(2.)).border_1().border_color(p.warn).bg(changed_fill(p, false)))

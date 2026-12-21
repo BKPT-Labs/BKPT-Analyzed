@@ -1572,11 +1572,11 @@ impl ThreadView {
                 .chips
                 .retain(|(id, _)| !self.dismissed_graph_chips.1.contains(id));
         }
-        (!selection.chips.is_empty()).then_some(selection)
+        (!selection.chips.is_empty() || selection.editing).then_some(selection)
     }
 
     fn graph_chips(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let selection = self.graph_selection(cx)?;
+        let selection = self.graph_selection(cx).filter(|selection| !selection.chips.is_empty())?;
         let revision = selection.revision;
         let mut row = h_flex().flex_wrap().gap_1();
         for (id, label) in selection.chips {

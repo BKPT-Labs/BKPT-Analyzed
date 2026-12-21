@@ -1795,6 +1795,15 @@ fn restops(view: &mut SystemGraphView, stops: Vec<Stop>, cx: &mut Context<System
 }
 
 pub(super) fn toggle(view: &mut SystemGraphView, stop: Stop, cx: &mut Context<SystemGraphView>) {
+    let suggestion = match &stop {
+        Stop::Layer(id) => view.is_suggestion(id, None),
+        Stop::Contact(endpoint) => view.is_suggestion(&endpoint.instance, Some(&endpoint.contact)),
+    };
+    if suggestion && !state(view).stops.contains(&stop) {
+        view.error = Some(super::super::super::edit_mode::SUGGESTION_MENU.to_owned());
+        cx.notify();
+        return;
+    }
     let stops = &state(view).stops;
     let next = if stops.contains(&stop) {
         removed(stops, &stop)
@@ -1880,9 +1889,19 @@ struct MenuFacts {
     hide: Vec<Target>,
     /// The entry id of a single target a person or the agent added by hand.
     entry: Option<String>,
+    /// The stop or the target is a suggestion of an open batch: no route
+    /// and no view edits, since nothing of it is saved.
+    suggestion: bool,
 }
 
 fn menu_facts(view: &mut SystemGraphView, stop: &Stop, target: Option<&ViewTarget>) -> MenuFacts {
+    let suggestion = match stop {
+        Stop::Layer(id) => view.is_suggestion(id, None),
+        Stop::Contact(endpoint) => view.is_suggestion(&endpoint.instance, Some(&endpoint.contact)),
+    } || target.is_some_and(|target| view.is_suggestion(&target.node, None));
+    if suggestion {
+        return MenuFacts { suggestion, ..MenuFacts::default() };
+    }
     let on_route = view.layer_canvas.matrix.stops.contains(stop);
     let (Some(target), Some(assembly)) = (target, view.assembly.clone()) else {
         return MenuFacts {
@@ -1956,6 +1975,7 @@ fn menu_facts(view: &mut SystemGraphView, stop: &Stop, target: Option<&ViewTarge
         },
         kind,
         targets,
+        suggestion: false,
     }
 }
 
@@ -1983,6 +2003,16 @@ pub(super) fn with_menu(
                 .unwrap_or_default();
             let mut items: Vec<(&'static str, String, MenuAction)> = Vec::new();
             let route_stop = stop.clone();
+            if facts.suggestion {
+                items.push((
+                    "system-menu-suggestion",
+                    "A suggestion: keep or discard it first".to_owned(),
+                    Rc::new(|view, _, cx| {
+                        view.error = Some(super::super::super::edit_mode::SUGGESTION_MENU.to_owned());
+                        cx.notify();
+                    }),
+                ));
+            } else {
             items.push((
                 "system-menu-route",
                 if facts.on_route {
@@ -2141,6 +2171,7 @@ pub(super) fn with_menu(
                         ));
                     }
                 }
+            }
             }
             let handle = handle.clone();
             ContextMenu::build(window, cx, move |mut menu, _, _| {
@@ -2467,6 +2498,7 @@ pub(super) fn render(
                 more: item.more,
                 tone: route.tone(&picks, Pick::Card(card)),
                 dashed: item.stop.is_none(),
+                ghost: false,
                 italic: false,
                 dim: false,
                 linked: None,

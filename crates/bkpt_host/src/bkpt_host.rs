@@ -898,6 +898,8 @@ pub struct SystemQueryOptions {
     pub section: Option<String>,
     /// context only: a function of the links file, instead of an instance.
     pub function: Option<String>,
+    /// Include planned elements, flagged. Suggestions are never included.
+    pub planned: bool,
 }
 pub use system_graph::changes::Write as PlannedChangeNote;
 
@@ -1046,8 +1048,9 @@ pub fn agent_system_query(
             options.name.is_none()
                 && options.meaning.is_none()
                 && options.cursor.is_none()
-                && !options.exploratory,
-            "name, meaning, cursor and exploratory are for design queries"
+                && !options.exploratory
+                && !options.planned,
+            "name, meaning, cursor, exploratory and planned are for design queries"
         );
         return Ok(Task::ready(view.query(operation, offset, limit, cx)));
     }
@@ -1074,13 +1077,28 @@ pub fn agent_system_query(
         offset == 0,
         "Use the engine's next_cursor to continue this query"
     );
+    let planned = options.planned;
+    // What the picture knows of the occurrences asked about, to explain an
+    // engine that does not know them.
+    let not_built: Vec<(String, system_graph::query::NotBuilt)> = [instance, options.peer.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|id| Some((id.to_owned(), view.not_built(id)?)))
+        .collect();
     let mut query = view.engine_query(source, operation, instance, contact, limit, options, cx);
     for (field, named) in [("instance", &named_instance), ("peer", &named_peer)] {
         if let Some((given, found)) = named {
             query.resolved_by_name(field, given, found);
         }
     }
-    Ok(cx.background_spawn(query.run()))
+    Ok(cx.background_spawn(async move {
+        query.run().await.map_err(|error| {
+            match system_graph::query::unknown_explained(&format!("{error:#}"), &not_built, planned) {
+                Some(explained) => anyhow::anyhow!(explained),
+                None => error,
+            }
+        })
+    }))
 }
 
 /// Tells the System Graph chat what an agent conversation touched, for
@@ -1459,6 +1477,149 @@ pub fn agent_add_system_edit(
     }))
 }
 
+/// A suggestion write of the agent: `draft_put` with the batch, or
+/// `draft_clear` with a batch id and optionally some of its item refs.
+pub struct SystemDraftRequest {
+    pub operation: String,
+    pub draft: Option<serde_json::Value>,
+    pub batch: Option<String>,
+    pub items: Option<Vec<String>>,
+}
+
+/// A suggestion write checked against the open graph, and what the
+/// engineer is asked before it is shown.
+pub struct PlannedSystemDraft(system_graph::edit_mode::AgentDraft);
+
+impl PlannedSystemDraft {
+    /// The approval title. It holds no text the agent wrote.
+    pub fn question(&self) -> &str {
+        &self.0.question
+    }
+
+    /// The batch as literal lines, for the approval body.
+    pub fn details(&self) -> &str {
+        &self.0.details
+    }
+
+    /// The design, relative to the project folder, that a permission rule
+    /// matches besides the operation.
+    pub fn document(&self) -> &str {
+        &self.0.document
+    }
+}
+
+/// Checks an agent's suggestion write against the open graph, so one that
+/// cannot be taken is refused before the engineer is asked.
+pub fn agent_plan_system_draft(
+    project: EntityId,
+    conversation: &str,
+    request: SystemDraftRequest,
+    cx: &mut App,
+) -> anyhow::Result<Task<anyhow::Result<PlannedSystemDraft>>> {
+    let document = system_graph_for_project(project, cx)?;
+    if graph_opening(&document, cx) {
+        let conversation = conversation.to_owned();
+        return Ok(cx.spawn(async move |cx| {
+            wait_for_graph(project, cx).await?;
+            cx.update(|cx| agent_plan_system_draft(project, &conversation, request, cx))?.await
+        }));
+    }
+    use system_graph::edit_mode::DraftWrite;
+    let write = match request.operation.as_str() {
+        "draft_put" => DraftWrite::Put(
+            request
+                .draft
+                .ok_or_else(|| anyhow::anyhow!("draft_put needs draft: the batch object, with id, revision, summary and items"))?,
+        ),
+        "draft_clear" => DraftWrite::Clear {
+            id: request.batch.ok_or_else(|| anyhow::anyhow!("draft_clear needs batch: the id of your batch"))?,
+            items: request.items,
+        },
+        other => anyhow::bail!("{other} is not a suggestion write"),
+    };
+    record_agent_touch(
+        project,
+        system_graph::chat_panel::AgentTouch {
+            conversation: conversation.to_owned(),
+            instance: None,
+            peer: None,
+            contact: None,
+            operation: request.operation.clone(),
+            at: std::time::Instant::now(),
+        },
+        cx,
+    );
+    let planned = document.read(cx).plan_agent_draft(conversation, write, cx).map_err(anyhow::Error::msg)?;
+    Ok(Task::ready(Ok(PlannedSystemDraft(planned))))
+}
+
+/// Shows or clears the agent's suggestions the engineer allowed. Nothing is
+/// written in the project. A batch that was put is answered with its item
+/// states once the picture has drawn it, or with a note that it is still
+/// being drawn.
+pub fn agent_apply_system_draft(
+    project: EntityId,
+    planned: PlannedSystemDraft,
+    cx: &mut App,
+) -> anyhow::Result<Task<anyhow::Result<serde_json::Value>>> {
+    let document = system_graph_for_project(project, cx)?;
+    let mut reply = document
+        .update(cx, |view, cx| view.apply_agent_draft(planned.0, cx))
+        .map_err(anyhow::Error::msg)?;
+    let put = reply.get("stored").map(|_| {
+        (
+            reply["batch"].as_str().unwrap_or_default().to_owned(),
+            reply["revision"].as_u64().and_then(|revision| u32::try_from(revision).ok()).unwrap_or_default(),
+        )
+    });
+    let Some((id, revision)) = put else {
+        return Ok(Task::ready(Ok(reply)));
+    };
+    Ok(cx.spawn(async move |cx| {
+        let started = std::time::Instant::now();
+        loop {
+            let states = document.read_with(cx, |view, _| view.drawn_states(&id, revision));
+            if let Some(states) = states {
+                reply["states"] = states;
+                return Ok(reply);
+            }
+            if started.elapsed() >= system_graph::edit_mode::PREVIEW_WAIT {
+                reply["preview"] = serde_json::json!("Studio is still drawing this batch. Read it with draft_read to see each item's state.");
+                return Ok(reply);
+            }
+            cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
+        }
+    }))
+}
+
+/// The agent's view of the open suggestions: one batch with its item
+/// states (`draft_read`), or every open batch (`draft_list`).
+pub fn agent_system_draft_read(
+    project: EntityId,
+    conversation: &str,
+    batch: Option<&str>,
+    cx: &mut App,
+) -> anyhow::Result<Task<anyhow::Result<serde_json::Value>>> {
+    let document = system_graph_for_project(project, cx)?;
+    if graph_opening(&document, cx) {
+        let conversation = conversation.to_owned();
+        let batch = batch.map(str::to_owned);
+        return Ok(cx.spawn(async move |cx| {
+            wait_for_graph(project, cx).await?;
+            cx.update(|cx| agent_system_draft_read(project, &conversation, batch.as_deref(), cx))?.await
+        }));
+    }
+    let answer = document.read(cx).agent_draft_read(conversation, batch, cx).map_err(anyhow::Error::msg);
+    Ok(Task::ready(answer))
+}
+
+/// Why the agent may not open another design now, if it may not: test
+/// point edits not yet saved, or suggestions only Studio's memory holds.
+pub fn agent_open_refusal(project: EntityId, cx: &mut App) -> anyhow::Result<()> {
+    let graph = system_graph_for_project(project, cx)?;
+    open_refusal(graph.read(cx))
+}
+
 /// The design engine's schema, or its verdict on a design file inside the
 /// project, so an agent writing a design needs neither a terminal nor the
 /// engine's path.
@@ -1687,7 +1848,7 @@ pub fn agent_open_system_design(
 /// Why another graph may not replace the open one: test point and
 /// assignment edits whose only copy is held in memory.
 fn open_refusal(graph: &system_graph::SystemGraphView) -> anyhow::Result<()> {
-    match graph.unsaved_view_edits() {
+    match graph.unsaved_view_edits().or_else(|| graph.open_suggestions()) {
         Some(why) => Err(anyhow::anyhow!(why)),
         None => Ok(()),
     }

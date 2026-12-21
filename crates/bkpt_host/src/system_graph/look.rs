@@ -37,6 +37,15 @@ pub(super) fn tinted(button: Button, radius: f32, cx: &App) -> Button {
         .rounded(control_radius(radius))
 }
 
+/// A mode toggle of the top bar that is on: the accent's tint and ink, so
+/// it reads as on beside the quiet buttons around it.
+pub(super) fn engaged(button: Button, radius: f32, cx: &App) -> Button {
+    let p = current_palette(cx);
+    button
+        .custom(variant(cx, p.accent_soft, p.accent, p.accent_line, p.accent_soft))
+        .rounded(control_radius(radius))
+}
+
 /// The relative luminance of a colour, as contrast ratios are measured.
 fn luminance(color: Rgba) -> f32 {
     let channel = |value: f32| {

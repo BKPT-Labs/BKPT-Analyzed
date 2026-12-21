@@ -71,6 +71,84 @@ pub async fn schema(executable: &Path) -> Result<Vec<u8>> {
     exchange(executable, &["schema".to_owned()], "").await
 }
 
+/// What an engine says it can do: the feature names of its `capabilities`
+/// command (such as `planned`, `intent`, `draft`, `new`) and the schema
+/// versions it reads. An engine without the command has none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub features: Vec<String>,
+    pub design: Vec<String>,
+    pub links: Vec<String>,
+    pub draft: Vec<String>,
+}
+
+impl Capabilities {
+    pub fn has(&self, feature: &str) -> bool {
+        self.features.iter().any(|known| known == feature)
+    }
+
+    /// The first of `wanted` the engine does not publish, if any.
+    pub fn missing<'a>(&self, wanted: &[&'a str]) -> Option<&'a str> {
+        wanted.iter().copied().find(|feature| !self.has(feature))
+    }
+
+    /// Reads the one line `capabilities` prints.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let value: serde_json::Value = serde_json::from_slice(bytes).context("The engine's capabilities are not JSON")?;
+        ensure!(value.is_object(), "The engine's capabilities are not a JSON object");
+        let names = |key: &str| -> Vec<String> {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        Ok(Self { features: names("features"), design: names("design"), links: names("links"), draft: names("draft") })
+    }
+}
+
+/// The engine's `capabilities`, cached by executable identity like
+/// `supports_studio_graph`: replacing the binary at the same path asks again.
+pub async fn capabilities(executable: &Path) -> Result<Capabilities> {
+    use std::{collections::VecDeque, path::PathBuf, sync::LazyLock, time::SystemTime};
+    type Entry = (PathBuf, u64, SystemTime, Capabilities);
+    static CHECKED: LazyLock<futures::lock::Mutex<VecDeque<Entry>>> = LazyLock::new(Default::default);
+
+    let metadata = std::fs::metadata(executable)?;
+    let stamp = metadata.modified()?;
+    let mut cache = CHECKED.lock().await;
+    if let Some((_, _, _, known)) = cache
+        .iter()
+        .find(|(path, len, modified, _)| path == executable && *len == metadata.len() && *modified == stamp)
+    {
+        return Ok(known.clone());
+    }
+    let commands = exchange(executable, &["--help".to_owned()], "").await?;
+    let listed = String::from_utf8_lossy(&commands)
+        .lines()
+        .any(|line| line.split_whitespace().next() == Some("capabilities"));
+    let known = if listed {
+        Capabilities::parse(&exchange(executable, &["capabilities".to_owned()], "").await?)?
+    } else {
+        Capabilities::default()
+    };
+    cache.retain(|(path, _, _, _)| path != executable);
+    if cache.len() == 4 {
+        cache.pop_front();
+    }
+    cache.push_back((executable.to_owned(), metadata.len(), stamp, known.clone()));
+    Ok(known)
+}
+
+/// A new design named `name` as the engine's `new` prints it. The engine
+/// writes nothing; the caller decides where the bytes go.
+pub async fn new_design(executable: &Path, name: &str) -> Result<Vec<u8>> {
+    exchange(executable, &["new".to_owned(), "--name".to_owned(), name.to_owned()], "").await
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "Bound the lifetime of a real Toolkit subprocess"
@@ -153,5 +231,24 @@ async fn exchange(executable: &Path, args: &[String], design: &str) -> Result<Ve
     {
         Either::Left((result, _)) => result,
         Either::Right(_) => anyhow::bail!("System design engine timed out"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Capabilities;
+
+    #[test]
+    fn capabilities_name_the_features_an_engine_publishes() -> anyhow::Result<()> {
+        let line = br#"{"design":["bkpt.system-design.v1","bkpt.system-design.v2"],"draft":["bkpt.system-draft.v1"],"features":["planned","intent","draft","new"],"limits":{"draft_bytes":262144},"links":["bkpt.system-links.v1","bkpt.system-links.v2"]}"#;
+        let known = Capabilities::parse(line)?;
+        assert!(known.has("planned") && known.has("new"));
+        assert_eq!(known.missing(&["planned", "intent", "draft", "new"]), None);
+        assert_eq!(known.design.len(), 2);
+        let older = Capabilities::parse(br#"{"features":["planned"]}"#)?;
+        assert_eq!(older.missing(&["planned", "intent", "draft", "new"]), Some("intent"));
+        assert_eq!(Capabilities::default().missing(&["planned"]), Some("planned"));
+        assert!(Capabilities::parse(b"[]").is_err() && Capabilities::parse(b"not json").is_err());
+        Ok(())
     }
 }

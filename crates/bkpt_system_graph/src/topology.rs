@@ -256,6 +256,23 @@ pub struct Topology {
     /// The picture chosen for a view node, with its entry in the view file.
     icons: HashMap<String, (IconRef, usize)>,
     row_names: Vec<ResolvedRowName>,
+    sketched: Vec<Sketched>,
+}
+
+/// A connection that is drawn but takes no part in nets, flows, trace,
+/// route, net highlight or test points: planned, or a ghost of a batch.
+#[derive(Clone, PartialEq)]
+#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
+pub struct Sketched {
+    /// Its index in the assembly's `connections`.
+    pub connection: usize,
+    pub ends: [Endpoint; 2],
+    /// A one-way flow from the first end to the second.
+    pub directed: bool,
+    pub planned: bool,
+    pub draft: bool,
+    /// The batch-local reference of a ghost.
+    pub reference: Option<String>,
 }
 
 impl Topology {
@@ -493,8 +510,27 @@ impl Topology {
                 }
             }
         }
-        let wires = || assembly.connections.iter().filter(|edge| edge.admitted() && !edge.directed());
+        let wires = || {
+            assembly
+                .connections
+                .iter()
+                .filter(|edge| edge.admitted() && edge.operational() && !edge.directed())
+        };
         index.flows = flows(assembly);
+        index.sketched = assembly
+            .connections
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| edge.admitted() && !edge.operational())
+            .map(|(connection, edge)| Sketched {
+                connection,
+                ends: edge.ends().clone(),
+                directed: edge.directed(),
+                planned: edge.planned(),
+                draft: edge.draft(),
+                reference: edge.reference().map(str::to_owned),
+            })
+            .collect();
         let mut adjacent: HashMap<&Endpoint, Vec<&Endpoint>> = HashMap::new();
         for edge in wires() {
             let [a, b] = edge.ends();
@@ -665,6 +701,12 @@ impl Topology {
             }
         }
         found
+    }
+
+    /// The planned and ghost connections, apart from every operational
+    /// answer, for the drawing alone.
+    pub fn sketched(&self) -> &[Sketched] {
+        &self.sketched
     }
 
     pub fn conductor_count(&self) -> usize {
@@ -954,6 +996,18 @@ impl Topology {
             .collect()
     }
 
+    /// The listed child of `layer` that holds `occurrence`, as an index into
+    /// `children(layer)`. `None` for the layer itself, an occurrence outside
+    /// it, or one inside a child the layer does not list.
+    pub fn child_holding(&self, layer: &str, occurrence: &str) -> Option<usize> {
+        let position = self.intervals.get(occurrence)?.start;
+        let range = self.intervals.get(layer)?;
+        if position == range.start || !range.contains(&position) {
+            return None;
+        }
+        self.branch_at(self.children(layer), position)
+    }
+
     /// Which of `children`, ordered by their place in the visit, holds the
     /// occurrence at `position`.
     fn branch_at(&self, children: &[String], position: usize) -> Option<usize> {
@@ -1077,7 +1131,7 @@ fn flows(assembly: &Assembly) -> Vec<Flow> {
     let directed: Vec<(&Endpoint, &Endpoint, &serde_json::Value)> = assembly
         .connections
         .iter()
-        .filter(|edge| edge.admitted() && edge.directed())
+        .filter(|edge| edge.admitted() && edge.operational() && edge.directed())
         .filter_map(|edge| match edge {
             super::model::Connection::Documented(record) => {
                 let [from, to] = &record.endpoints;
@@ -1685,6 +1739,29 @@ mod tests {
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         let topology = Topology::viewed(&assembly, &view, false);
         assert_eq!(pairs(&topology), [(Some("a".into()), Some("b".into()))]);
+        Ok(())
+    }
+
+    #[test]
+    fn planned_and_ghost_connections_are_drawn_but_join_no_net_or_flow() -> Result<()> {
+        let mut assembly = Assembly::parse(crate::model::tests::EDIT_MODE_PROJECTION.as_bytes())?;
+        assembly.connections.push(serde_json::from_value(json!({
+            "endpoints": [ep("root/a", "x"), ep("root/a/c", "z")],
+            "provenance": {"declared": true, "review": "accepted", "kind": "continuity", "planned": true, "relation": "r-3", "occurrence": "root/a"}
+        }))?);
+        let topology = Topology::new(&assembly);
+        assert_eq!(topology.net(&ep("root/a", "x")), topology.net(&ep("root/a", "y")), "the built wire is a net");
+        assert!(topology.net(&ep("root/a/c", "z")).is_none(), "a planned wire joins no net");
+        assert_eq!(topology.component(&ep("root/a", "x")).len(), 2);
+        assert!(topology.flows_in("root/a").is_empty() && !topology.carries_flow(&ep("root/a/c", "z")), "a ghost flow is no flow");
+        let sketched: Vec<(bool, bool, bool, Option<&str>)> = topology
+            .sketched()
+            .iter()
+            .map(|connection| (connection.directed, connection.planned, connection.draft, connection.reference.as_deref()))
+            .collect();
+        assert_eq!(sketched, [(true, true, true, Some("w")), (false, true, false, None)]);
+        assert_eq!(topology.sketched()[1].ends, [ep("root/a", "x"), ep("root/a/c", "z")]);
+        assert!(topology.search("C", 10).iter().any(|hit| hit.instance == "root/a/c"), "a ghost module is listed and found");
         Ok(())
     }
 }

@@ -341,6 +341,36 @@ pub(crate) fn engine_without_context(message: &str) -> bool {
                 .any(|flag| message.contains(flag))
 }
 
+/// Why an occurrence the picture draws is not in the engine's answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotBuilt {
+    /// Kept or added as planned: answered only when asked with `planned`.
+    Planned,
+    /// A suggestion of an open batch, held only in Studio's memory.
+    Suggested,
+}
+
+/// The engine's "unknown occurrence" for an occurrence the picture draws
+/// as planned or suggested, said as what it is and how to ask about it.
+pub(crate) fn unknown_explained(message: &str, asked: &[(String, NotBuilt)], planned: bool) -> Option<String> {
+    let named: Vec<&str> = message
+        .split("unknown occurrence ")
+        .skip(1)
+        .filter_map(|rest| rest.split(|character: char| character.is_whitespace() || character == ',' || character == ';').next())
+        .map(|word| word.trim_end_matches(['.', '"', '\'']).trim_start_matches(['"', '\'']))
+        .collect();
+    let (id, why) = asked.iter().find(|(id, _)| named.contains(&id.as_str()))?;
+    Some(match why {
+        NotBuilt::Suggested => format!(
+            "{id} is a suggestion of an open batch, not saved in the design, so the engine never answers about it. Read its batch with draft_read; it becomes a planned element only when the engineer keeps it."
+        ),
+        NotBuilt::Planned if planned => return None,
+        NotBuilt::Planned => format!(
+            "{id} is planned: it does not exist yet, so answers about what exists leave it out. Ask again with planned: true to include planned elements, flagged."
+        ),
+    })
+}
+
 pub(crate) const STILL_OPENING: &str = "The workspace graph is still opening. Try again.";
 /// How long an agent query waits for the workspace graph to open.
 pub(crate) const OPENING_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -496,6 +526,13 @@ impl EngineQuery {
         );
     }
 
+    /// Asks with planned hand edits included, flagged. Only for what Studio
+    /// shows; operational answers never include them.
+    pub(crate) fn including_planned(mut self) -> Self {
+        self.args.push("--planned".into());
+        self
+    }
+
     /// Runs the engine and adds the engineer's view. Reads the disk, so
     /// run it on a background thread.
     pub(crate) async fn run(self) -> Result<Value> {
@@ -559,6 +596,9 @@ impl SystemGraphView {
         if options.exploratory {
             args.push("--exploratory".into());
         }
+        if options.planned {
+            args.push("--planned".into());
+        }
         // The engine reads the design from stdin, so it cannot find the
         // links file beside it on its own. Every query reads it, so the
         // agent sees the hand edits the picture draws. A remote project has
@@ -581,6 +621,19 @@ impl SystemGraphView {
             name: options.name,
             first_page: options.cursor.is_none(),
             resolved: serde_json::Map::new(),
+        }
+    }
+
+    /// Whether the picture draws occurrence `id` as planned or as a
+    /// suggestion; `None` when it is built or not drawn.
+    pub(crate) fn not_built(&self, id: &str) -> Option<NotBuilt> {
+        let instance = self.assembly.as_ref()?.instances.iter().find(|instance| instance.id == id)?;
+        if instance.draft {
+            Some(NotBuilt::Suggested)
+        } else if !instance.operational() {
+            Some(NotBuilt::Planned)
+        } else {
+            None
         }
     }
 
@@ -652,11 +705,15 @@ impl SystemGraphView {
                 parent: occurrence(request.instance.as_ref(), "instance: the module it goes in")?,
                 label: text(request.label.as_ref(), "label: the module's name")?,
                 point: request.point.clone(),
+                planned: false,
+                intent: None,
             },
             "point" => EditOp::AddPoint {
                 occurrence: occurrence(request.instance.as_ref(), "instance: the module the point is on")?,
                 label: text(request.label.as_ref(), "label: the point's name")?,
                 probe: request.probe.unwrap_or(false),
+                planned: false,
+                intent: None,
             },
             "connect" => EditOp::Connect {
                 from: End {
@@ -672,6 +729,8 @@ impl SystemGraphView {
                     .as_deref()
                     .map_or(Some(Kind::Wire), Kind::parse)
                     .ok_or_else(|| anyhow::anyhow!("meaning is continuity or functional_transfer"))?,
+                planned: false,
+                intent: None,
             },
             "dispute" => EditOp::Dispute {
                 owner: occurrence(request.instance.as_ref(), "instance: the module that owns the recorded wire")?,
@@ -687,17 +746,17 @@ impl SystemGraphView {
         let links = view_file::file_name(&links_file::links_path(&design));
         let mut lines: Vec<(&str, String)> = vec![("kind", request.kind.clone())];
         match &op {
-            EditOp::AddModule { parent, label, point } => {
+            EditOp::AddModule { parent, label, point, .. } => {
                 lines.push(("in", parent.clone()));
                 lines.push(("name", label.clone()));
                 lines.push(("first point", point.clone().unwrap_or_else(|| "none".into())));
             }
-            EditOp::AddPoint { occurrence, label, probe } => {
+            EditOp::AddPoint { occurrence, label, probe, .. } => {
                 lines.push(("on", occurrence.clone()));
                 lines.push(("name", label.clone()));
                 lines.push(("probe access", if *probe { "yes" } else { "no" }.into()));
             }
-            EditOp::Connect { from, to, kind } => {
+            EditOp::Connect { from, to, kind, .. } => {
                 lines.push(("from", format!("{} {}", from.occurrence, from.contact)));
                 lines.push(("to", format!("{} {}", to.occurrence, to.contact)));
                 lines.push(("as", if *kind == Kind::Flow { "signal flow, one way" } else { "wire" }.into()));
@@ -763,6 +822,20 @@ impl SystemGraphView {
             ensure!(
                 scene.contacts.iter().any(|candidate| candidate.id == *contact),
                 "{occurrence} has no contact {contact} in the open design. Use the contact ids bkpt_system reports for it."
+            );
+        }
+        // The engine holds a link to a planned element back without a word,
+        // so the link is refused here with the reason instead.
+        let instance = assembly.instances.iter().find(|candidate| candidate.id == occurrence);
+        ensure!(
+            instance.is_none_or(|instance| instance.operational()),
+            "{occurrence} is planned or only suggested: it does not exist yet, so no file can be linked to it. The engineer marks it built first."
+        );
+        if let Some(contact) = &contact {
+            let endpoint = Endpoint { instance: occurrence.clone(), contact: contact.clone() };
+            ensure!(
+                assembly.operational_contact(&endpoint),
+                "{occurrence} {contact} is planned or only suggested: it does not exist yet, so no file can be linked to it. The engineer marks it built first."
             );
         }
         let request = links_file::LinkRequest {
@@ -1172,6 +1245,19 @@ mod tests {
     use anyhow::Result;
     use serde_json::{Value, json};
     use std::sync::Arc;
+
+    #[test]
+    fn an_unknown_planned_or_suggested_occurrence_is_said_as_what_it_is() {
+        use super::{NotBuilt, unknown_explained};
+        let asked = [("root/pump".to_owned(), NotBuilt::Planned), ("root/horn".to_owned(), NotBuilt::Suggested)];
+        let planned = unknown_explained("System design engine: unknown occurrence root/pump", &asked, false).unwrap_or_default();
+        assert!(planned.contains("root/pump is planned") && planned.contains("planned: true"), "{planned}");
+        assert_eq!(unknown_explained("System design engine: unknown occurrence root/pump", &asked, true), None, "asked with planned: the engine's own words");
+        let ghost = unknown_explained("unknown occurrence root/horn.", &asked, true).unwrap_or_default();
+        assert!(ghost.contains("root/horn is a suggestion") && ghost.contains("draft_read"), "a suggestion is never answered: {ghost}");
+        assert_eq!(unknown_explained("unknown occurrence root/pump-2", &asked, false), None, "another occurrence");
+        assert_eq!(unknown_explained("unknown contact root/pump x", &asked, false), None);
+    }
 
     /// The TankGuard shape of the plan's context example.
     fn assembly() -> Result<Assembly> {

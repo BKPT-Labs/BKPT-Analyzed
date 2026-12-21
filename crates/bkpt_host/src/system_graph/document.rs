@@ -21,7 +21,8 @@ pub(super) struct State {
     source: Option<Source>,
     busy: bool,
     last: Option<Revision>,
-    history: VecDeque<Revision>,
+    /// View edits and structure edits, in the order they were made.
+    history: VecDeque<Step>,
     /// The engineer's view overlay for this graph. Replaced, never mutated,
     /// so a new pointer is exactly a view edit.
     pub(super) view: Arc<ViewFile>,
@@ -171,10 +172,26 @@ struct Revision {
 
 const UNDO_LIMIT: usize = 12;
 
+/// One step of the one ordered history the Undo button walks back: a view
+/// edit, or one structure edit of the links file that was written.
+enum Step {
+    View(Revision),
+    Structure(Arc<StructureStep>),
+}
+
+/// A structure edit that reached the links file of `design`, as the entries
+/// it changed before and after.
+pub(super) struct StructureStep {
+    pub(super) design: PathBuf,
+    pub(super) transaction: bkpt_system_graph::transaction::Transaction,
+}
+
 /// What an undo put back: the view file only. The drawing stays the one
-/// shown, so an undo never brings back the picture of older hand edits.
+/// shown, so an undo never brings back the picture of older hand edits. A
+/// structure step is handed back to be undone in the links file.
 struct Undone {
     view_changed: bool,
+    structure: Option<Arc<StructureStep>>,
 }
 
 #[derive(Default)]
@@ -298,10 +315,7 @@ impl State {
         }
         if view_changed && !assembly_changed {
             if let Some(previous) = self.last.take() {
-                if self.history.len() >= UNDO_LIMIT {
-                    self.history.pop_front();
-                }
-                self.history.push_back(previous);
+                self.push_step(Step::View(previous));
             }
         }
         self.settle_last(assembly.cloned());
@@ -311,7 +325,10 @@ impl State {
     /// Puts the previous revision's overlay back. The drawing it was made
     /// on is not: the view resolves against the drawing shown now.
     fn undo(&mut self) -> Option<Undone> {
-        let revision = self.history.pop_back()?;
+        let revision = match self.history.pop_back()? {
+            Step::View(revision) => revision,
+            Step::Structure(step) => return Some(Undone { view_changed: false, structure: Some(step) }),
+        };
         let view_changed = !Arc::ptr_eq(&self.view, &revision.view);
         self.view = revision.view.clone();
         let current = self.last.take().and_then(|last| last.assembly);
@@ -319,7 +336,29 @@ impl State {
             assembly: current,
             view: revision.view,
         });
-        Some(Undone { view_changed })
+        Some(Undone { view_changed, structure: None })
+    }
+
+    fn push_step(&mut self, step: Step) {
+        if self.history.len() >= UNDO_LIMIT {
+            self.history.pop_front();
+        }
+        self.history.push_back(step);
+    }
+
+    /// A structure edit that was written joins the history after the view
+    /// edits made before it.
+    #[cfg(test)]
+    pub(super) fn record_structure(&mut self, step: StructureStep) {
+        self.record_structure_step(step);
+    }
+
+    /// `record_structure`, answering with the step as the history holds it,
+    /// so what belongs to it can be found again when it is undone.
+    pub(super) fn record_structure_step(&mut self, step: StructureStep) -> Arc<StructureStep> {
+        let step = Arc::new(step);
+        self.push_step(Step::Structure(step.clone()));
+        step
     }
 
     /// The overlay of a document that just started. Returns its warning.
@@ -431,6 +470,12 @@ impl State {
         self.session_id.to_string()
     }
 
+    /// What the picture shown was drawn from: another document, another
+    /// design text or another links file changes it.
+    pub(super) fn drawing_marker(&self) -> (uuid::Uuid, Option<String>, Option<String>) {
+        (self.session_id, self.source.as_ref().map(|source| source.hash.clone()), self.projected_links.clone())
+    }
+
     /// Where the sidecar of the open graph is, once the graph has a file
     /// on this machine.
     pub(super) fn view_path(&self) -> Option<PathBuf> {
@@ -445,6 +490,17 @@ impl State {
 
     pub(super) fn can_undo(&self) -> bool {
         !self.history.is_empty()
+    }
+
+    /// The next Undo would undo a structure edit in the links file.
+    pub(super) fn next_undo_is_structure(&self) -> bool {
+        matches!(self.history.back(), Some(Step::Structure(_)))
+    }
+
+    /// Puts back a structure step whose undo was refused before anything
+    /// was written, so it can be tried again.
+    pub(super) fn put_back(&mut self, step: Arc<StructureStep>) {
+        self.history.push_back(Step::Structure(step));
     }
 
     pub(super) fn source_path(&self) -> Option<&std::path::Path> {
@@ -511,12 +567,13 @@ async fn write_jobs(jobs: Vec<ViewJob>) -> Result<()> {
 const NOT_A_DESIGN: &str = "This file is not a system design (bkpt.system-design.v1). Create one with Map this workspace with agent, or ask in the chat.";
 
 /// Whether `bytes` say they are a portable system design.
-fn is_design(bytes: &[u8]) -> bool {
+pub(super) fn is_design(bytes: &[u8]) -> bool {
     #[derive(Deserialize)]
     struct Header {
         schema: String,
     }
-    serde_json::from_slice::<Header>(bytes).is_ok_and(|header| header.schema == "bkpt.system-design.v1")
+    serde_json::from_slice::<Header>(bytes)
+        .is_ok_and(|header| matches!(header.schema.as_str(), "bkpt.system-design.v1" | "bkpt.system-design.v2"))
 }
 
 /// A portable design and the picture the engine projects from it with the
@@ -553,6 +610,25 @@ async fn projected_with_digest(
 /// The links file beside a design that is read on this machine.
 fn links_beside(path: &Path, local: bool) -> Option<PathBuf> {
     local.then(|| super::links_file::links_path(path))
+}
+
+/// What the picture holds that exists: planned elements and ghosts are
+/// drawn but counted by neither the occurrences nor the connections.
+pub(super) fn projected_counts(assembly: &Assembly) -> serde_json::Value {
+    let mut flows = 0;
+    let mut wires = 0;
+    for edge in assembly.connections.iter().filter(|edge| edge.admitted() && edge.operational()) {
+        if edge.directed() {
+            flows += 1;
+        } else {
+            wires += 1;
+        }
+    }
+    let occurrences = assembly.instances.iter().filter(|instance| instance.operational()).count();
+    serde_json::json!({
+        "occurrences": occurrences, "connections": flows + wires,
+        "directed_flows": flows, "continuity": wires
+    })
 }
 
 pub(super) fn topology_sha256(assembly: &Assembly) -> Result<String> {
@@ -733,6 +809,7 @@ impl SystemGraphView {
                         let view_warning = this.adopt_view(view, cx);
                         this.error = joined(warning, view_warning);
                         this.document.settle_last(this.assembly.clone());
+                        this.ghosts_after_open(cx);
                     } else if warning.is_some() {
                         this.error = warning;
                     }
@@ -752,17 +829,39 @@ impl SystemGraphView {
         }).detach();
     }
 
-    pub(super) fn undo_edit(&mut self, cx: &mut Context<Self>) {
-        if let Some(undone) = self.document.undo() {
-            self.selected = None;
-            self.naming = None;
-            self.settle_route();
-            self.explorer.reveal(&self.route);
-            if undone.view_changed {
-                self.schedule_view_write(cx);
-            }
-            cx.notify()
+    /// Undoes the most recent edit of either kind. Returns whether there was
+    /// one; a structure edit is undone in the links file off the UI thread.
+    pub(super) fn undo_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        // A structure write still running joins the history only once it is
+        // written, so Undo now would undo the edit before it out of order.
+        // An undo of a structure edit still running is already off the
+        // history: a view edit before it can be undone meanwhile.
+        if self.edit.writing() || (self.edit.structure_busy() && self.document.next_undo_is_structure()) {
+            return false;
         }
+        let Some(undone) = self.document.undo() else {
+            return false;
+        };
+        if let Some(step) = undone.structure {
+            if let Err(step) = self.undo_structure(step, cx) {
+                self.document.put_back(step);
+                return false;
+            }
+            return true;
+        }
+        self.selected = None;
+        self.naming = None;
+        self.settle_route();
+        self.explorer.reveal(&self.route);
+        if undone.view_changed {
+            self.schedule_view_write(cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn can_undo(&self) -> bool {
+        self.document.can_undo() && !self.edit.writing() && !(self.edit.structure_busy() && self.document.next_undo_is_structure())
     }
 
     /// The one way the view overlay changes: a pure edit of the file model,
@@ -772,6 +871,12 @@ impl SystemGraphView {
         let Some(assembly) = self.assembly.clone() else {
             return false;
         };
+        // A suggestion is not saved, so the view file never names it.
+        if op.names().into_iter().any(|node| self.is_suggestion(node, None)) {
+            self.error = Some(super::edit_mode::SUGGESTION_MENU.to_owned());
+            cx.notify();
+            return false;
+        }
         let topology = self.topology(&assembly);
         match view_file::apply_in(&self.document.view, &assembly, &topology, &self.route, op) {
             Err(refusal) => {
@@ -954,6 +1059,9 @@ impl SystemGraphView {
     }
 
     fn watch_open_document(&mut self, cx: &mut Context<Self>) {
+        // A graph opens: ask again what the engine can do, since the
+        // Toolkit may have been chosen anew under Setup since the last ask.
+        self.check_engine(cx);
         let Some(path) = self.document.source_path().filter(|_| self.document.local) else { return };
         let Some(folder) = path.parent().map(Path::to_owned) else { return };
         let design = super::context_panel::watch_key(path);
@@ -997,10 +1105,32 @@ impl SystemGraphView {
         let session = self.document.session_id;
         let original = source.clone();
         let view_disk = self.document.view_disk.clone();
+        // The open suggestions are drawn again with the new document, so the
+        // picture never shows the new design without its ghosts.
+        let ghosts = self.ghost_batches();
+        let versions = ghosts.as_ref().map(|ghosts| ghosts.versions()).unwrap_or_default();
         self.document.projection_stale = true;
         self.document.reprojection = Some(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(refresh_from_disk(original, links, engine_projector))
+            let (result, drawing) = cx
+                .background_spawn(async move {
+                    let result = refresh_from_disk(original, links.clone(), engine_projector).await;
+                    let drawing = match (&result, ghosts) {
+                        (Ok(DiskUpdate::Updated(assembly, updated)), Some(ghosts)) => Some(
+                            super::edit_mode::draw_drafts(super::edit_mode::DraftInputs {
+                                design: updated.design.clone(),
+                                design_sha256: updated.hash.clone(),
+                                design_name: view_file::file_name(&updated.path),
+                                links,
+                                links_sha256: updated.links.clone(),
+                                graph: super::declared::Graph::of(assembly),
+                                batches: ghosts.batches,
+                            })
+                            .await,
+                        ),
+                        _ => None,
+                    };
+                    (result, drawing)
+                })
                 .await;
             // Finish an in-flight sidecar write before detaching and retiring its pending jobs.
             let retired = if matches!(&result, Ok(DiskUpdate::Missing)) {
@@ -1035,7 +1165,16 @@ impl SystemGraphView {
                         this.document.projected_links = updated.links.clone();
                         this.document.source = Some(updated);
                         this.document.projection_stale = false;
-                        this.install_reprojected(assembly);
+                        match drawing {
+                            Some(drawing) => this.install_with_ghosts(assembly, drawing, &versions, cx),
+                            None => {
+                                this.install_reprojected(assembly);
+                                // A batch put while the document was drawn.
+                                if this.ghost_batches().is_some() {
+                                    this.request_ghosts(cx);
+                                }
+                            }
+                        }
                         this.refresh_changes(cx);
                     }
                     Err(error) => {
@@ -1064,6 +1203,7 @@ impl SystemGraphView {
         self.document.settle_last(None);
         self.document.icons = Default::default();
         self.assembly = None;
+        self.settle_bench_picture();
         self.route.clear();
         self.selected = None;
         self.naming = None;
@@ -1083,6 +1223,7 @@ impl SystemGraphView {
         self.shapes = Default::default();
         self.wiring_names = Default::default();
         self.context = Default::default();
+        self.edit.forget_ghosts();
         self.refresh_changes(cx);
         self.error = warning;
     }
@@ -1116,20 +1257,7 @@ impl SystemGraphView {
 
     /// Counts from the installed projection, using the same admission rule as the drawing.
     pub(crate) fn projected_counts(&self) -> Option<serde_json::Value> {
-        let assembly = self.assembly.as_ref()?;
-        let mut flows = 0;
-        let mut wires = 0;
-        for edge in assembly.connections.iter().filter(|edge| edge.admitted()) {
-            if edge.directed() {
-                flows += 1;
-            } else {
-                wires += 1;
-            }
-        }
-        Some(serde_json::json!({
-            "occurrences": assembly.instances.len(), "connections": flows + wires,
-            "directed_flows": flows, "continuity": wires
-        }))
+        self.assembly.as_deref().map(projected_counts)
     }
 
     /// The file the open graph was read from.
@@ -1170,6 +1298,32 @@ impl SystemGraphView {
         };
         if self.document.busy || self.document.opening_workspace {
             report(done, Err("System Graph is opening or saving a graph. Try again when it is idle.".into()));
+            return;
+        }
+        // Suggestions are held in memory only: opening another design
+        // would lose them, so the engineer chooses first.
+        if let Some(detail) = self.ghosts_lost_by_opening(chosen.as_deref()) {
+            let answer = w.prompt(
+                PromptLevel::Warning,
+                "Discard the open suggestions?",
+                Some(&detail),
+                &["Cancel", "Discard and open"],
+                cx,
+            );
+            cx.spawn_in(w, async move |this, cx| {
+                if answer.await == Ok(1) {
+                    this.update_in(cx, |this, w, cx| {
+                        this.discard_all_ghosts(cx);
+                        this.open_from(chosen, preloaded, done, w, cx);
+                    })
+                    .log_err();
+                } else if let Some(done) = done
+                    && done.send(Err("The engineer kept the open suggestions, so another graph was not opened.".into())).is_err()
+                {
+                    log::debug!("Nobody waits for this graph to open");
+                }
+            })
+            .detach();
             return;
         }
         let queued = match chosen {
@@ -1233,6 +1387,7 @@ impl SystemGraphView {
                         this.refresh_changes(cx);
                         this.document.history.clear();
                         this.error = this.adopt_view(view, cx);
+                        this.ghosts_after_open(cx);
                     }
                     Ok(Some(_)) => {
                         let message = "The graph changed while opening. Retry on the current document.";
@@ -1333,6 +1488,37 @@ async fn open_startup(root: Option<PathBuf>, local: bool, project: Projector) ->
 mod tests {
     use super::{Source, digest, open_startup};
     use anyhow::Result;
+
+    #[test]
+    fn counts_leave_out_planned_and_suggested_occurrences_like_connections() -> Result<()> {
+        use serde_json::json;
+        let scene = |id: &str| json!({"id": id, "name": id, "links": [], "parts": [], "contacts": [
+            {"id": "a", "label": "a", "signal": "", "at": [0.0, 0.0, 0.0]}]});
+        let end = |instance: &str| json!({"instance": instance, "contact": "a"});
+        let parts: Vec<serde_json::Value> = ["a", "b", "c"]
+            .iter()
+            .map(|id| json!({"id": id, "label": id, "shape": "enclosure", "at": [0.0, 0.0, 0.0], "size": [1.0, 1.0, 1.0]}))
+            .collect();
+        let projection = json!({"schema": "bkpt.system-assembly.v1", "name": "Pump", "basis": "test", "root": "root",
+            "instances": [
+                {"id": "root", "definition": "root@1"},
+                {"id": "root/a", "definition": "a@1", "parent": "root", "mount": "a"},
+                {"id": "root/b", "definition": "b@1", "parent": "root", "mount": "b", "planned": true},
+                {"id": "root/c", "definition": "c@1", "parent": "root", "mount": "c", "draft": true, "ref": "c"}
+            ],
+            "scenes": [
+                {"id": "root@1", "name": "root", "links": [], "contacts": [{"id": "a", "label": "a", "signal": "", "at": [0.0, 0.0, 0.0]}],
+                 "parts": parts},
+                scene("a@1"), scene("b@1"), scene("c@1")
+            ],
+            "connections": [
+                {"endpoints": [end("root"), end("root/a")], "provenance": {"review": "accepted", "kind": "continuity", "occurrence": "root", "relation": "w"}},
+                {"endpoints": [end("root/a"), end("root/b")], "provenance": {"declared": true, "planned": true, "review": "accepted", "kind": "continuity", "occurrence": "root", "relation": "r"}}
+            ]});
+        let assembly = super::super::model::Assembly::parse(&serde_json::to_vec(&projection)?)?;
+        assert_eq!(super::projected_counts(&assembly), json!({"occurrences": 2, "connections": 1, "directed_flows": 0, "continuity": 1}));
+        Ok(())
+    }
 
     fn job(
         path: std::path::PathBuf,
@@ -2075,6 +2261,37 @@ mod tests {
         let after = serde_json::to_vec(&*a)?;
         assert_eq!(after, before);
         assert!(!String::from_utf8(after)?.contains("controls"));
+        Ok(())
+    }
+
+    #[test]
+    fn view_edits_and_structure_edits_undo_from_one_history_newest_first() -> Result<()> {
+        use super::super::view_file::{self, Op, tests::assembly};
+        use super::{State, StructureStep};
+        use std::sync::Arc;
+        let a = Arc::new(assembly()?);
+        let mut state = State::default();
+        state.settle_last(Some(a.clone()));
+        let named = view_file::apply(
+            &state.view,
+            &a,
+            &["root".into()],
+            Op::Alias { occurrence: "root/FID1".into(), name: "Mark".into() },
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        state.view = Arc::new(named);
+        state.note_revision(Some(&a));
+        state.record_structure(StructureStep { design: "board.system.json".into(), transaction: Default::default() });
+        assert!(state.can_undo());
+        let first = state.undo().ok_or_else(|| anyhow::anyhow!("no undo"))?;
+        assert!(first.structure.is_some() && !first.view_changed, "the newest step, the structure edit, goes first");
+        assert!(!state.view.aliases.is_empty(), "the view edit is still there");
+        let second = state.undo().ok_or_else(|| anyhow::anyhow!("no second undo"))?;
+        assert!(second.structure.is_none() && second.view_changed);
+        assert!(!state.can_undo());
+        state.record_structure(StructureStep { design: "board.system.json".into(), transaction: Default::default() });
+        state.forget_history();
+        assert!(!state.can_undo(), "an open drops structure steps with the view steps");
         Ok(())
     }
 }

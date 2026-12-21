@@ -31,6 +31,18 @@ const ROW_HEIGHT: f32 = 26.;
 const LIST_WIDTH: f32 = 460.;
 /// Rows the review list shows at once; the rest scroll.
 const LIST_ROWS: usize = 14;
+/// A row of the suggestion list: an item's line and its reason or why.
+const GHOST_ROW_HEIGHT: f32 = 40.;
+
+/// One row of the suggestion batches at the top of the list.
+#[derive(Clone)]
+enum GhostRow {
+    /// A Keep or Discard that takes more items than were chosen.
+    Confirm { text: SharedString, keep: bool },
+    Batch { id: String, summary: SharedString, counts: SharedString },
+    Actions { id: String, keepable: usize, total: usize },
+    Item { id: String, item: super::edit_mode::GhostItem },
+}
 
 /// An entry of the links file that waits for the engineer's review.
 #[derive(Clone, Debug, PartialEq)]
@@ -765,12 +777,54 @@ impl SystemGraphView {
         })
     }
 
+    /// The open suggestion batches as the list shows them: each batch's
+    /// summary and counts, its actions, then every item. Nothing is cut:
+    /// "Keep all" acts only on what the list shows.
+    fn ghost_rows(&self) -> Vec<GhostRow> {
+        let Some(drafts) = self.edit.drafts.as_ref() else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        if let Some(confirm) = &self.edit.confirm {
+            let name = |references: &[String]| references.join(", ");
+            let text = if confirm.keep {
+                format!("Keeping {} also keeps {}, which it needs.", name(&confirm.chosen), name(&confirm.also))
+            } else {
+                format!("Discarding {} also discards {}, which need it.", name(&confirm.chosen), name(&confirm.also))
+            };
+            rows.push(GhostRow::Confirm { text: text.into(), keep: confirm.keep });
+        }
+        for batch in drafts.store.batches() {
+            let items = self.ghost_items_of(batch);
+            let count = |state: &str| items.iter().filter(|item| item.state.name() == state).count();
+            let mut counts = vec![format!("{} items", items.len())];
+            for (state, word) in [("drawn", "drawn"), ("invalid", "invalid"), ("needs_refresh", "need refresh"), ("preview_only", "preview only"), ("not_drawn", "not drawn")] {
+                let number = count(state);
+                if number > 0 && !(state == "drawn" && number == items.len()) {
+                    counts.push(format!("{number} {word}"));
+                }
+            }
+            rows.push(GhostRow::Batch { id: batch.id.clone(), summary: batch.summary.clone().into(), counts: counts.join(", ").into() });
+            rows.push(GhostRow::Actions {
+                id: batch.id.clone(),
+                keepable: items.iter().filter(|item| item.keepable).count(),
+                total: items.len(),
+            });
+            rows.extend(items.into_iter().map(|item| GhostRow::Item { id: batch.id.clone(), item }));
+        }
+        rows
+    }
+
+    fn ghost_item_count(&self) -> usize {
+        self.edit.drafts.as_ref().map_or(0, |drafts| drafts.store.batches().iter().map(|batch| batch.items.len()).sum())
+    }
+
     /// "N to review" in the header while anything waits for review: an
     /// amber drop-down that lists every proposal by source.
     pub(super) fn proposals_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         use gpui_component::Disableable as _;
 
-        let total = self.proposal_total();
+        let total = self.proposal_total() + self.ghost_item_count();
         if total == 0 && !self.proposals.menu_open {
             return None;
         }
@@ -805,6 +859,8 @@ impl SystemGraphView {
                             || view.proposals.pending.is_some()
                             || view.proposals.shown.as_ref().is_some_and(|shown| shown.key.projected != shown.links),
                     )).unwrap_or_default();
+                    let ghosts: Rc<[GhostRow]> = owner.read_with(cx, |view, _| view.ghost_rows()).unwrap_or_default().into();
+                    let ghost_count = ghosts.len();
                     let count = lines.len();
                     let has_flows = shown.as_ref().is_some_and(|(_, _, flows)| flows.is_some());
                     let viewport = window.viewport_size();
@@ -820,6 +876,18 @@ impl SystemGraphView {
                                     let (line, text, detail) = lines.get(index)?.clone();
                                     Some(review_line(line, text, detail, &owner, radius, p, cx))
                                 })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .size_full();
+                    let ghost_owner = accept_owner.clone();
+                    let ghost_list = uniform_list(
+                        "system-draft-list",
+                        ghost_count,
+                        cx.processor(move |_: &mut PopoverState, range: std::ops::Range<usize>, _, cx| {
+                            let p = current_palette(cx);
+                            range
+                                .filter_map(|index| Some(ghost_line(index, ghosts.get(index)?.clone(), &ghost_owner, radius, p, cx)))
                                 .collect::<Vec<_>>()
                         }),
                     )
@@ -840,6 +908,15 @@ impl SystemGraphView {
                                 .text_color(p.warn)
                                 .child("Graph proposals"),
                         )
+                        .when(ghost_count > 0, |menu| menu
+                            .child(div().text_size(sp(10.)).text_color(p.text_dim)
+                                .child("Suggestions from the agent, held only in memory. Keep saves them as planned; Discard changes nothing."))
+                            .child(div()
+                                .id("system-draft-area")
+                                .debug_selector(|| "system-draft-list".into())
+                                .flex_none()
+                                .h(sp(GHOST_ROW_HEIGHT * ghost_count.min(8) as f32).min(viewport.height * 0.4))
+                                .child(ghost_list)))
                         .when_some(shown, |menu, (key, digest, flows)| {
                             let mut actions = div().flex().flex_wrap().gap(sp(4.));
                             for (id, label, include_files) in [
@@ -870,7 +947,7 @@ impl SystemGraphView {
                         })
                         .when(refreshing, |menu| menu.child(div().text_size(sp(11.)).text_color(p.text_dim)
                             .child("Updating proposals…")))
-                        .when(!refreshing && !has_flows && count == 0, |menu| menu.child("No pending proposals"))
+                        .when(!refreshing && !has_flows && count == 0 && ghost_count == 0, |menu| menu.child("No pending proposals"))
                         .when(count > 0, |menu| menu
                             .child(div().flex_none().h(sp(ROW_HEIGHT * count.min(LIST_ROWS) as f32)
                                 .min(viewport.height * if has_flows { 0.24 } else { 0.50 })).child(list))
@@ -881,6 +958,169 @@ impl SystemGraphView {
         )
     }
 
+}
+
+/// One row of the suggestion batches. Keep and Discard never close the
+/// list, so a confirmation or the next item is right there.
+fn ghost_line(
+    index: usize,
+    row: GhostRow,
+    owner: &WeakEntity<SystemGraphView>,
+    radius: f32,
+    p: Palette,
+    cx: &mut Context<PopoverState>,
+) -> AnyElement {
+    use gpui_component::Disableable as _;
+    let line = |id: SharedString| div().id(id).h(sp(GHOST_ROW_HEIGHT)).w_full().px(sp(6.)).flex().items_center().gap(sp(6.));
+    let act = |owner: &WeakEntity<SystemGraphView>, action: Rc<dyn Fn(&mut SystemGraphView, &mut Context<SystemGraphView>)>| {
+        let owner = owner.clone();
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            cx.stop_propagation();
+            owner.update(cx, |view, cx| action(view, cx)).log_err();
+        }
+    };
+    match row {
+        GhostRow::Confirm { text, keep } => {
+            let yes = Button::new("system-draft-confirm-yes")
+                .xsmall()
+                .label(if keep { "Keep these" } else { "Discard these" })
+                .debug_selector(|| "system-draft-confirm-yes".into())
+                .on_click(act(owner, Rc::new(|view, cx| view.confirm_ghosts(cx))));
+            line(format!("system-draft-confirm-{index}").into())
+                .debug_selector(|| "system-draft-confirm".into())
+                .child(div().flex_1().min_w_0().whitespace_normal().text_size(sp(11.)).child(text))
+                .child(if keep { super::look::amber(yes, radius, cx) } else { super::look::quiet(yes, radius, cx) })
+                .child(super::look::quiet(
+                    Button::new("system-draft-confirm-cancel")
+                        .xsmall()
+                        .label("Cancel")
+                        .debug_selector(|| "system-draft-confirm-cancel".into())
+                        .on_click(act(owner, Rc::new(|view, cx| {
+                            view.edit.confirm = None;
+                            cx.notify();
+                        }))),
+                    radius,
+                    cx,
+                ))
+                .into_any_element()
+        }
+        GhostRow::Batch { id, summary, counts } => line(format!("system-draft-batch-{index}").into())
+            .debug_selector(move || format!("system-draft-batch-{id}"))
+            .items_end()
+            .tooltip(ui::Tooltip::text(summary.clone()))
+            .child(super::look::section_label(summary, p).flex_1().min_w_0().truncate())
+            .child(div().flex_none().text_size(sp(10.)).text_color(p.text_dim).child(counts))
+            .into_any_element(),
+        GhostRow::Actions { id, keepable, total } => {
+            let keep_id = id.clone();
+            let discard_id = id.clone();
+            let keep = Button::new(SharedString::from(format!("system-draft-keep-all-{index}")))
+                .xsmall()
+                .label(format!("Keep all ({keepable})"))
+                .debug_selector({
+                    let id = id.clone();
+                    move || format!("system-draft-keep-all-{id}")
+                })
+                .disabled(keepable == 0)
+                .tooltip(if keepable == total {
+                    format!("Keep all {total} items as planned, in one step you can undo")
+                } else {
+                    format!("Keep the {keepable} of {total} items that can be kept, as planned, in one step you can undo")
+                })
+                .on_click(act(owner, Rc::new(move |view, cx| {
+                    let result = view.draft_keep(&keep_id, bkpt_system_graph::draft::Selection::All, false, cx).map(|_| ());
+                    view.report_refusal(result, cx);
+                })));
+            line(format!("system-draft-actions-{index}").into())
+                .child(super::look::amber(keep, radius, cx))
+                .child(super::look::quiet(
+                    Button::new(SharedString::from(format!("system-draft-discard-all-{index}")))
+                        .xsmall()
+                        .label("Discard")
+                        .debug_selector(move || format!("system-draft-discard-{id}"))
+                        .tooltip("Discard this batch. Nothing in the project changes.")
+                        .on_click(act(owner, Rc::new(move |view, cx| {
+                            let result = view.engineer_discard(&discard_id, None, cx).map(|_| ());
+                            view.report_refusal(result, cx);
+                        }))),
+                    radius,
+                    cx,
+                ))
+                .into_any_element()
+        }
+        GhostRow::Item { id, item } => {
+            let tone = match &item.state {
+                super::edit_mode::GhostState::Invalid(_) => p.err,
+                super::edit_mode::GhostState::NeedsRefresh(_) => p.warn,
+                super::edit_mode::GhostState::Drawn => p.accent,
+                _ => p.text_dim,
+            };
+            let below = match item.state.reason() {
+                Some(reason) => format!("{reason} · why: {}", item.why),
+                None => format!("Why: {}", item.why),
+            };
+            let selector = format!("system-draft-item-{id}-{}", item.reference);
+            let (reveal_id, reveal_reference) = (id.clone(), item.reference.clone());
+            let (keep_id, keep_reference) = (id.clone(), item.reference.clone());
+            let (discard_id, discard_reference) = (id.clone(), item.reference.clone());
+            let keep_selector = format!("system-draft-keep-{id}-{}", item.reference);
+            let discard_selector = format!("system-draft-discard-{id}-{}", item.reference);
+            let reveal_owner = owner.clone();
+            line(format!("system-draft-row-{index}").into())
+                .debug_selector(move || selector.clone())
+                .cursor_pointer()
+                .hover(|el| el.bg(p.surface_hover))
+                .rounded(sp(radius))
+                .child(div().flex_none().size(sp(6.)).rounded_full().border_1().border_color(p.accent))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(sp(6.))
+                                .child(div().min_w_0().truncate().text_size(sp(12.)).child(item.label.clone()))
+                                .child(div().flex_none().text_size(sp(10.)).text_color(p.text_dim).child(item.kind))
+                                .child(div().flex_none().text_size(sp(10.)).text_color(tone).child(item.state.text())),
+                        )
+                        .child(div().min_w_0().truncate().text_size(sp(10.)).text_color(p.text_dim).child(below.clone())),
+                )
+                .tooltip(ui::Tooltip::text(format!("{}\n{below}", item.label)))
+                .child(super::look::quiet(
+                    Button::new(SharedString::from(format!("system-draft-keep-{index}")))
+                        .xsmall()
+                        .label("Keep")
+                        .debug_selector(move || keep_selector.clone())
+                        .disabled(!item.keepable)
+                        .on_click(act(owner, Rc::new(move |view, cx| {
+                            let result = view
+                                .draft_keep(&keep_id, bkpt_system_graph::draft::Selection::Items(vec![keep_reference.clone()]), false, cx)
+                                .map(|_| ());
+                            view.report_refusal(result, cx);
+                        }))),
+                    radius,
+                    cx,
+                ))
+                .child(super::look::quiet(
+                    Button::new(SharedString::from(format!("system-draft-discard-{index}")))
+                        .xsmall()
+                        .label("Discard")
+                        .debug_selector(move || discard_selector.clone())
+                        .on_click(act(owner, Rc::new(move |view, cx| view.discard_ghost_item(&discard_id, &discard_reference, cx)))),
+                    radius,
+                    cx,
+                ))
+                .on_click(cx.listener(move |state: &mut PopoverState, _, window, cx| {
+                    reveal_owner.update(cx, |view, cx| view.reveal_ghost(&reveal_id, &reveal_reference, cx)).log_err();
+                    state.dismiss(window, cx);
+                }))
+                .into_any_element()
+        }
+    }
 }
 
 fn review_line(
@@ -1035,7 +1275,7 @@ mod tests {
         let graph = Graph::of(&declared::tests::tankguard()?);
         let agent = Author::Agent { basis: "panel notes".into() };
         for op in [
-            EditOp::AddPoint { occurrence: "root/panel".into(), label: "Spare".into(), probe: true },
+            EditOp::AddPoint { occurrence: "root/panel".into(), label: "Spare".into(), probe: true, planned: false, intent: None },
             EditOp::Dispute { owner: "root".into(), relation: "panel_b".into(), reason: "Not fitted".into() },
         ] {
             file = declared::apply(&file, op, &agent, &graph).map_err(anyhow::Error::msg)?.file;

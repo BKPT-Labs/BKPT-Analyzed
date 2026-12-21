@@ -318,6 +318,11 @@ fn project_wiring(
                 if link.provenance["review"] == "unreviewed" {
                     text = format!("Unreviewed inference | {text}");
                 }
+                if connection.draft() {
+                    text = format!("Suggested by the agent, not saved | {text}");
+                } else if !connection.operational() {
+                    text = format!("Planned, not built | {text}");
+                }
                 if let Some(evidence) = link.provenance.get("evidence").and_then(|v| v.as_array()) {
                     for entry in evidence.iter().filter_map(|e| e.as_str()) {
                         text.push('\n');
@@ -331,7 +336,8 @@ fn project_wiring(
         graph.edges.push(Edge {
             from,
             to,
-            kind: if connection.admitted() {
+            // A planned wire is drawn, never as a confirmed conductor.
+            kind: if connection.admitted() && connection.operational() {
                 EdgeKind::Electrical
             } else {
                 EdgeKind::Unconfirmed

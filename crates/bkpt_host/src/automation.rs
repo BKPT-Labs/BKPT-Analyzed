@@ -208,6 +208,7 @@ impl BkptHost {
                                         peer: request["peer"].as_str().map(str::to_owned),
                                         section: request["section"].as_str().map(str::to_owned),
                                         function: request["function"].as_str().map(str::to_owned),
+                                        planned: request["planned"].as_bool().unwrap_or(false),
                                     },
                                     cx,
                                 )
@@ -420,7 +421,7 @@ impl BkptHost {
             }
             "system-graph-edit" => {
                 let graph = self.owners.system_graph.get().ok_or("Open System Graph first")?;
-                graph.update(cx, |graph, cx| graph.automate_edit(&request, cx))
+                graph.update(cx, |graph, cx| graph.automate_edit(&request, window, cx))
             }
             "graph-chat" => {
                 let page = self.owners.system_graph_page(cx).ok_or("Open System Graph first")?;

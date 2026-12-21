@@ -230,13 +230,14 @@ impl Confirmed {
 
 /// Whether a saved place still is in the graph as it was saved: its
 /// occurrence has the contact, and the contact is still a net or a pin as
-/// it was. A place that is not is kept as an unresolved point and never
-/// published as a physical binding.
+/// it was, and it exists (it is not planned). A place that is not is kept as
+/// an unresolved point and never published as a physical binding.
 pub(super) fn resolves(place: &Place, assembly: &Assembly) -> bool {
     assembly
         .scene(&place.occurrence)
         .and_then(|scene| scene.contacts.iter().find(|contact| contact.id == place.contact))
         .is_some_and(|contact| (contact.kind == ContactKind::Net) == place.net)
+        && assembly.operational_contact(&place_endpoint(place))
 }
 
 /// The one lookup of where each channel's leads are, for queries, readings
@@ -503,6 +504,12 @@ fn plan_stated_test_point(
         ));
     }
     let endpoint = Endpoint { instance, contact };
+    if !assembly.operational_contact(&endpoint) {
+        return Err(format!(
+            "{} · {} is planned and does not exist yet, so no test point can sit on it.",
+            endpoint.instance, endpoint.contact
+        ));
+    }
     let at = place_of(assembly, &endpoint);
     let where_it_is = location(Some(&at), Some(assembly), topology);
     if let Some(existing) = view.test_point_at(&at) {
@@ -748,6 +755,11 @@ impl SystemGraphView {
         let Some(assembly) = self.assembly.clone() else {
             return;
         };
+        if !assembly.operational_contact(endpoint) {
+            self.error = Some(format!("{} is planned and does not exist yet, so no test point can sit on it.", contact_label(&assembly, endpoint)));
+            cx.notify();
+            return;
+        }
         let label = contact_label(&assembly, endpoint);
         let at = Some(place_of(&assembly, endpoint));
         self.edit_test_points(TestPointOp::Add { label, at }, cx).ok();
@@ -1027,6 +1039,8 @@ pub(super) fn with_test_point_menu_or(
                                     Some(id),
                                 ));
                             }
+                            // A planned point does not exist yet: no lead can sit on it.
+                            None if assembly.as_deref().is_some_and(|assembly| !assembly.operational_contact(&endpoint)) => {}
                             None => items.push((
                                 format!("system-menu-add-test-point-{index}"),
                                 if single { "Add test point".to_owned() } else { format!("Add test point at {name}") },

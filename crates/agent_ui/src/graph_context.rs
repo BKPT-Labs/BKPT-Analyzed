@@ -29,6 +29,9 @@ pub struct GraphSelection {
     /// The draft goes out after another turn, so it must not rely on what
     /// the thread holds now.
     pub deferred: bool,
+    /// The graph is in edit mode: the host may attach its edit lines to a
+    /// message that names no selected item.
+    pub editing: bool,
 }
 
 const SELECTION_META: &str = "bkpt.studio/graph-selection";
@@ -36,12 +39,15 @@ const LABEL_META: &str = "bkpt.studio/graph-selection-label";
 
 impl GraphSelection {
     pub(crate) fn attachment(&self, text: String) -> acp::ContentBlock {
-        let label = self
-            .chips
-            .iter()
-            .map(|(_, label)| label.as_ref())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let label = if self.chips.is_empty() {
+            "edit mode".to_owned()
+        } else {
+            self.chips
+                .iter()
+                .map(|(_, label)| label.as_ref())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let meta = serde_json::Map::from_iter([
             (SELECTION_META.to_owned(), serde_json::json!(self.folder)),
             (LABEL_META.to_owned(), label.into()),

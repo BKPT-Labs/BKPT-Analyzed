@@ -11,6 +11,7 @@ only a map. The detailed rules live in the skill of each step.
 | --- | --- | --- |
 | Describe a product as a layered system graph, or query one | file tools, `bkpt_system` | `bkpt-system-graph` |
 | Answer a question about a named module (what it is, its wiring, its code, its test points) | `bkpt_system` operation `context`, then file tools | `bkpt-system-graph` |
+| Design a system with the engineer: they describe a system to design, or a message carries "System Graph edit mode:" | `bkpt_system` operations `draft_put`, `draft_read`, `draft_list` and `draft_clear` | `bkpt-system-design` |
 | Design, implement, review or refactor software | file tools | `software-architecture` |
 | Design, implement, review or refactor embedded firmware, drivers or RTOS tasks | file tools | `software-architecture` and `firmware-architecture` |
 | Create and build firmware from the installed knowledge packs | `bkpt_firmware` | `bkpt-firmware` |

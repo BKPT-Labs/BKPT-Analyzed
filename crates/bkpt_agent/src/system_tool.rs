@@ -56,7 +56,27 @@ use std::sync::Arc;
 /// with the reason, and asks the engineer once for the rest; they stay unreviewed until the
 /// engineer accepts them. Badges in replies and in the picture:
 /// declared is a person's edit, proposed an agent's edit waiting for review, and a conflict means
-/// an imported source says otherwise.
+/// an imported source says otherwise. A line that begins "System Graph edit mode:" says the
+/// engineer is designing in edit mode: the design, the open layer and the open suggestion batches,
+/// marking yours. A line that begins "Engineer's System Graph edits:" lists, in order, what the
+/// engineer did since you were last told: hand edits, Keep (each kept ref with the occurrence path
+/// it became), Discard, Undo, and batches that now need refresh. Each is sent when it changed. To
+/// suggest what should exist, use draft_put with draft: one ghost batch {id, revision, summary,
+/// items}; Studio fills conversation and, when you leave it out, base. Every item has a kind:
+/// module, point, connection or intent. Items: module (ref, why,
+/// parent, label, optional intent, points [{ref, label, optional intent and probe}]), point (ref,
+/// why, on, label, optional intent and probe), connection (ref, why, from, to, meaning wire or flow,
+/// optional intent) and intent (ref, why, subject {occurrence, optional contact or relation},
+/// intent). A place is {"occurrence": path} or {"ref": r}, a point end {"occurrence", "contact"} or
+/// {"ref": r}; a ref is unique in its batch and names only items of that batch. At most 64 items
+/// (each module point counts), 256 KiB and 4 open batches per graph; why is one line. Nothing is
+/// saved: the engineer keeps or discards items, kept items become planned hand edits, and only the
+/// engineer marks anything built. Revise with the same id and a higher revision. draft_read with
+/// batch returns it with each item's state, draft_list the open batches, and draft_clear with batch
+/// and optional items removes suggestions. You may change or clear only your own conversation's
+/// batches. An intent item for an element recorded in the design file is previewed but cannot be
+/// kept. You cannot keep, undo or mark built. Queries leave planned elements out unless planned is
+/// true; suggestions are never in their answers.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 /// Use changes to list changed modules, then changes with instance for file facts and change_id.
@@ -109,7 +129,38 @@ pub struct SystemInput {
     pub cursor: Option<String>,
     /// Include unreviewed inferences. Disputed claims are always withheld.
     pub exploratory: Option<bool>,
+    /// Design queries only: include planned elements, flagged.
+    pub planned: Option<bool>,
+    /// Only for draft_put: the ghost batch {id, revision, summary, items, optional base}. An item:
+    /// {"kind":"module","ref":"m1","why":"one line","parent":{"occurrence":"root"},"label":"Driver",
+    /// "points":[{"ref":"p1","label":"In"}]} or {"kind":"connection","ref":"c1","why":"one line",
+    /// "from":{"ref":"p1"},"to":{"occurrence":"root/a","contact":"out"},"meaning":"wire"}.
+    pub draft: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Only for draft_read and draft_clear: the batch id.
+    pub batch: Option<String>,
+    /// Only for draft_clear: refs of the items to remove; all of the batch when left out.
+    pub items: Option<Vec<String>>,
     pub limit: Option<usize>,
+}
+
+/// The suggestion operations. Keep, Undo and marking built are the
+/// engineer's and have no operation here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftOperation {
+    Put,
+    Read,
+    List,
+    Clear,
+}
+
+fn draft_operation(operation: &str) -> Option<DraftOperation> {
+    match operation {
+        "draft_put" => Some(DraftOperation::Put),
+        "draft_read" => Some(DraftOperation::Read),
+        "draft_list" => Some(DraftOperation::List),
+        "draft_clear" => Some(DraftOperation::Clear),
+        _ => None,
+    }
 }
 
 /// One link of links_import.
@@ -210,11 +261,19 @@ impl AgentTool for SystemTool {
                 );
             }
 
+            if let Some(operation) = draft_operation(&i.operation) {
+                return self.run_draft(operation, i, event_stream, cx).await;
+            }
+            if i.draft.is_some() || i.batch.is_some() || i.items.is_some() {
+                return Err("Only draft_put takes draft, only draft_read and draft_clear take batch, and only draft_clear takes items".into());
+            }
             if i.operation == "open" {
                 let path = i
                     .path
                     .clone()
                     .ok_or("open needs path: the design file, relative to the project folder")?;
+                // Refused before the engineer is asked, so an answer is not wasted.
+                cx.update(|cx| bkpt_host::agent_open_refusal(self.project, cx)).map_err(|e| format!("{e:#}"))?;
                 if cx.update(|cx| crate::asks_first(&context, cx)) {
                     let decision = cx.update(|cx| {
                         event_stream.prompt_for_decision(
@@ -440,6 +499,7 @@ impl AgentTool for SystemTool {
                         peer: i.peer,
                         section: i.section,
                         function: i.function,
+                        planned: i.planned.unwrap_or(false),
                     },
                     cx,
                 )
@@ -448,6 +508,91 @@ impl AgentTool for SystemTool {
             let v = query.await.map_err(|e| format!("{e:#}"))?;
             serde_json::to_string(&v).map_err(|e| e.to_string())
         })
+    }
+}
+
+impl SystemTool {
+    /// The suggestion operations. A write is checked against the open graph
+    /// first, then matched by the operation and the design path, and asks
+    /// the engineer like edit_propose. None of them writes the project.
+    async fn run_draft(
+        &self,
+        operation: DraftOperation,
+        i: SystemInput,
+        event_stream: ToolCallEventStream,
+        cx: &mut gpui::AsyncApp,
+    ) -> Result<String, String> {
+        if i.path.is_some() || i.source.is_some() || i.links.is_some() || i.basis.is_some() || i.planned.is_some() {
+            return Err("The draft operations take only draft, batch and items".into());
+        }
+        let reply = match operation {
+            DraftOperation::Read | DraftOperation::List => {
+                if i.draft.is_some() || i.items.is_some() {
+                    return Err("draft_read takes batch, and draft_list takes nothing".into());
+                }
+                let batch = match operation {
+                    DraftOperation::Read => Some(i.batch.clone().ok_or("draft_read needs batch: the batch id")?),
+                    _ => None,
+                };
+                cx.update(|cx| bkpt_host::agent_system_draft_read(self.project, &self.conversation, batch.as_deref(), cx))
+                    .map_err(|e| format!("{e:#}"))?
+                    .await
+                    .map_err(|e| format!("{e:#}"))?
+            }
+            DraftOperation::Put | DraftOperation::Clear => {
+                if operation == DraftOperation::Put && (i.batch.is_some() || i.items.is_some()) {
+                    return Err("draft_put takes the batch as draft, with its id inside".into());
+                }
+                if operation == DraftOperation::Clear && i.draft.is_some() {
+                    return Err("draft_clear takes batch and optional items".into());
+                }
+                let request = bkpt_host::SystemDraftRequest {
+                    operation: i.operation.clone(),
+                    draft: i.draft.clone().map(serde_json::Value::Object),
+                    batch: i.batch.clone(),
+                    items: i.items.clone(),
+                };
+                // A write that cannot be taken is refused before the engineer is asked.
+                let planned = cx
+                    .update(|cx| bkpt_host::agent_plan_system_draft(self.project, &self.conversation, request, cx))
+                    .map_err(|e| format!("{e:#}"))?
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                let context = ToolPermissionContext::new(
+                    Self::NAME,
+                    resolved_permission_values(&i.operation, &[planned.document().to_owned()]),
+                );
+                cx.update(|cx| crate::reject_writer_denial(&context, cx))?;
+                if cx.update(|cx| crate::asks_first(&context, cx)) {
+                    let decision = cx.update(|cx| {
+                        event_stream.prompt_for_decision(
+                            Some(planned.question().to_owned()),
+                            Some(planned.details().to_owned()),
+                            crate::writer_choices(),
+                            cx,
+                        )
+                    });
+                    let decision = futures::select! {
+                        decision = decision.fuse() => decision.map_err(|error| error.to_string())?,
+                        _ = event_stream.cancelled_by_user().fuse() => {
+                            return Err("The turn was stopped before the engineer answered".into());
+                        }
+                    };
+                    if decision.0.as_ref() != "allow" {
+                        return Err(match operation {
+                            DraftOperation::Put => "The engineer declined showing the suggestions".into(),
+                            _ => "The engineer declined clearing the suggestions".into(),
+                        });
+                    }
+                    cx.update(|cx| crate::reject_writer_denial(&context, cx))?;
+                }
+                cx.update(|cx| bkpt_host::agent_apply_system_draft(self.project, planned, cx))
+                    .map_err(|e| format!("{e:#}"))?
+                    .await
+                    .map_err(|e| format!("{e:#}"))?
+            }
+        };
+        serde_json::to_string(&reply).map_err(|e| e.to_string())
     }
 }
 
@@ -508,7 +653,88 @@ mod tests {
             peer_contact: None,
             relation: None,
             reason: None,
+            planned: None,
+            draft: None,
+            batch: None,
+            items: None,
         }
+    }
+
+    #[test]
+    fn a_rule_matches_a_suggestion_write_by_its_operation_and_its_design_path() {
+        let mut put = input("draft_put", None);
+        put.draft = serde_json::json!({"id": "b-1", "revision": 1, "summary": "A pump", "items": []}).as_object().cloned();
+        assert_eq!(permission_values(&put), ["draft_put"], "before the design is known");
+        assert_eq!(
+            resolved_permission_values("draft_put", &["system-graph/pump.system.json".to_owned()]),
+            ["draft_put", "system-graph/pump.system.json"],
+            "once planned, the design it is shown on"
+        );
+    }
+
+    #[test]
+    fn no_operation_name_reaches_keep_undo_or_built() {
+        use super::{DraftOperation, draft_operation};
+        assert_eq!(draft_operation("draft_put"), Some(DraftOperation::Put));
+        assert_eq!(draft_operation("draft_read"), Some(DraftOperation::Read));
+        assert_eq!(draft_operation("draft_list"), Some(DraftOperation::List));
+        assert_eq!(draft_operation("draft_clear"), Some(DraftOperation::Clear));
+        for name in ["draft_keep", "keep", "draft_accept", "accept", "draft_undo", "undo", "draft_discard", "mark_built", "draft_built", "built", "validated"] {
+            assert_eq!(draft_operation(name), None, "{name}");
+        }
+    }
+
+    #[gpui::test]
+    async fn a_deny_rule_refuses_a_suggestion_write_before_anything_runs(cx: &mut gpui::TestAppContext) {
+        use agent::{AgentTool as _, ToolCallEventStream, ToolInput};
+        use agent_settings::AgentSettings;
+        use settings::Settings as _;
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.tool_permissions.default = settings::ToolPermissionMode::Allow;
+            let rules = agent_settings::ToolRules {
+                always_deny: agent_settings::CompiledRegex::new("^draft_(put|clear)$", false).into_iter().collect(),
+                ..Default::default()
+            };
+            settings.tool_permissions.tools.insert(super::SystemTool::NAME.into(), rules);
+            AgentSettings::override_global(settings, cx);
+        });
+        for operation in ["draft_put", "draft_clear"] {
+            let tool = std::sync::Arc::new(super::SystemTool {
+                project: gpui::EntityId::from(1u64),
+                conversation: "conversation-1".into(),
+            });
+            let mut write = input(operation, None);
+            if operation == "draft_put" {
+                write.draft = serde_json::json!({"id": "b-1", "revision": 1, "summary": "A pump", "items": []}).as_object().cloned();
+            } else {
+                write.batch = Some("b-1".into());
+            }
+            let (stream, _events) = ToolCallEventStream::test();
+            let refused = cx
+                .update(|cx| tool.run(ToolInput::resolved(write), stream, cx))
+                .await
+                .expect_err("denied by the operation rule");
+            assert!(!refused.contains("BKPT views"), "{operation}: {refused}");
+            assert!(!refused.contains("needs"), "{operation}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_suggestion_operation_reads_its_own_fields_and_nothing_else() {
+        let put: SystemInput = serde_json::from_value(serde_json::json!({
+            "operation": "draft_put",
+            "draft": {"id": "b-1", "revision": 2, "summary": "A pump", "items": [{"kind": "module", "ref": "pump", "why": "Moves water", "parent": {"occurrence": "root"}, "label": "Pump"}]}
+        }))
+        .expect("a put");
+        assert_eq!(put.draft.as_ref().and_then(|draft| draft.get("revision")), Some(&serde_json::json!(2)));
+        let clear: SystemInput = serde_json::from_value(serde_json::json!({"operation": "draft_clear", "batch": "b-1", "items": ["pump"]})).expect("a clear");
+        assert_eq!(clear.items.as_deref(), Some(&["pump".to_owned()][..]));
+        let query: SystemInput = serde_json::from_value(serde_json::json!({"operation": "context", "instance": "root/pump", "planned": true})).expect("a query");
+        assert_eq!(query.planned, Some(true));
+        assert!(serde_json::from_value::<SystemInput>(serde_json::json!({"operation": "draft_put", "draft": "b-1"})).is_err(), "a batch is an object");
     }
 
     #[test]

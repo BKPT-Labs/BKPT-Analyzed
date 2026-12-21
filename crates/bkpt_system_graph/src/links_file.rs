@@ -10,7 +10,11 @@ use std::{
 };
 
 pub const SCHEMA: &str = "bkpt.system-links.v1";
+/// The version a links file takes when a hand edit first stores `planned`
+/// or `intent`. A file never goes back to v1 once written as v2.
+pub const SCHEMA_V2: &str = "bkpt.system-links.v2";
 const SCHEMA_FAMILY: &str = "bkpt.system-links.v";
+pub const MAX_INTENT_BYTES: usize = 4096;
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_LINKS: usize = 2048;
 const MAX_PATH_BYTES: usize = 1024;
@@ -246,7 +250,21 @@ pub fn repeated_key(bytes: &[u8]) -> Option<String> {
     Some(rest.split(" at line").next().unwrap_or(rest).to_owned())
 }
 
+/// Whether the graph engine Studio uses reads links v2 files. Set once the
+/// engine says what it can do; an older engine cannot read a v2 file, so
+/// Studio then leaves one untouched as it did before v2 existed.
+static ENGINE_READS_V2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_engine_reads_v2(reads: bool) {
+    ENGINE_READS_V2.store(reads, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn parse(bytes: &[u8]) -> Result<LinksFile, Unreadable> {
+    parse_for(bytes, ENGINE_READS_V2.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `parse` for an engine that reads links v2 files or not.
+pub fn parse_for(bytes: &[u8], engine_reads_v2: bool) -> Result<LinksFile, Unreadable> {
     let broken = |error: String| Unreadable::Broken(error);
     if bytes.len() > MAX_BYTES {
         return Err(broken("it exceeds 1 MiB".into()));
@@ -259,7 +277,10 @@ pub fn parse(bytes: &[u8]) -> Result<LinksFile, Unreadable> {
         .get("schema")
         .and_then(Value::as_str)
         .ok_or_else(|| broken("it has no schema".into()))?;
-    if schema != SCHEMA {
+    if schema == SCHEMA_V2 && !engine_reads_v2 {
+        return Err(Unreadable::Newer(schema.to_owned()));
+    }
+    if schema != SCHEMA && schema != SCHEMA_V2 {
         return Err(if schema.starts_with(SCHEMA_FAMILY) {
             Unreadable::Newer(schema.to_owned())
         } else {
@@ -376,6 +397,51 @@ pub fn is_direction_control(character: char) -> bool {
         character,
         '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     )
+}
+
+/// The intent rule of the design engine: 1 to 4096 bytes, not blank, line
+/// breaks allowed, no other control characters and no characters that
+/// change the direction text is shown in. Line breaks are stored as LF
+/// (the engine refuses CR); the text is otherwise kept as written.
+pub fn checked_intent(text: &str) -> Result<String, String> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.as_str();
+    let line_break = |character: char| character == '\n';
+    if text.trim().is_empty()
+        || text.len() > MAX_INTENT_BYTES
+        || text
+            .chars()
+            .any(|character| (character.is_control() && !line_break(character)) || is_direction_control(character))
+    {
+        return Err(format!(
+            "The intent must be text of 1 to {MAX_INTENT_BYTES} bytes, not blank. Line breaks are allowed; other control characters and text direction characters are not."
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+impl LinksFile {
+    /// Marks the file as links v2 because an entry now stores `planned` or
+    /// `intent`. A v2 file stays v2.
+    pub fn upgrade_to_v2(&mut self) {
+        if self.schema == SCHEMA {
+            self.schema = SCHEMA_V2.to_owned();
+        }
+    }
+
+    /// Whether any hand edit stores a field only links v2 has.
+    pub fn has_v2_fields(&self) -> bool {
+        let v2 = |entry: &Value| entry.get("planned").is_some() || entry.get("intent").is_some();
+        let declared = &self.declared;
+        declared.modules.iter().any(|module| {
+            v2(module)
+                || module
+                    .get("contacts")
+                    .and_then(Value::as_array)
+                    .is_some_and(|contacts| contacts.iter().any(v2))
+        }) || declared.contacts.iter().any(v2)
+            || declared.relations.iter().any(v2)
+    }
 }
 
 /// A target path as the links file stores it: relative to the project
@@ -1381,13 +1447,21 @@ mod tests {
     }
 
     #[test]
+    fn a_v2_file_is_left_untouched_for_an_engine_that_cannot_read_it() {
+        let v2 = br#"{"schema": "bkpt.system-links.v2", "links": []}"#;
+        assert!(matches!(parse_for(v2, false), Err(Unreadable::Newer(schema)) if schema == SCHEMA_V2));
+        assert!(parse_for(v2, true).is_ok(), "an engine with links v2 reads it");
+        assert!(parse_for(br#"{"schema": "bkpt.system-links.v1", "links": []}"#, false).is_ok(), "v1 stays editable");
+    }
+
+    #[test]
     fn a_newer_or_broken_file_is_locked_and_never_written() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let design = directory.path().join("board.system.json");
         let path = links_path(&design);
         assert_eq!(path, directory.path().join("board.system.links.json"));
 
-        std::fs::write(&path, br#"{"schema": "bkpt.system-links.v2", "links": []}"#)?;
+        std::fs::write(&path, br#"{"schema": "bkpt.system-links.v3", "links": []}"#)?;
         let loaded = load(&path);
         assert!(loaded.file.locked.is_some());
         assert!(loaded.warning.as_deref().is_some_and(|warning| warning.contains("newer")));

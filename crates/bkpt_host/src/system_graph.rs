@@ -23,6 +23,7 @@ pub(super) mod bench;
 mod catalog;
 mod catalog_packs;
 mod document;
+pub(crate) mod edit_mode;
 
 pub(super) async fn system_engine(args: &[String], design: &str) -> Result<Vec<u8>> {
     let engine = system_engine_path().await?;
@@ -32,6 +33,15 @@ pub(super) async fn system_engine(args: &[String], design: &str) -> Result<Vec<u
 pub(super) async fn system_engine_schema() -> Result<Vec<u8>> {
     let engine = system_engine_path().await?;
     bkpt_toolkit_client::system::schema(&engine).await
+}
+
+/// The engine Studio runs and what it says it can do, resolved as every
+/// other engine call resolves it. Reads the settings, so call it off the
+/// UI thread.
+pub(super) async fn system_engine_capabilities() -> Result<(std::path::PathBuf, bkpt_toolkit_client::system::Capabilities)> {
+    let engine = system_engine_path().await?;
+    let known = bkpt_toolkit_client::system::capabilities(&engine).await?;
+    Ok((engine, known))
 }
 
 /// Reads the application settings, so call it off the UI thread.
@@ -173,6 +183,11 @@ struct Naming {
     second: Option<Entity<InputState>>,
     /// A probe lead can sit on the point being added.
     probe: bool,
+    /// The module or point being added does not exist yet. Edit mode
+    /// starts it planned; outside edit mode it exists.
+    planned: bool,
+    /// What the module or point being added should do, in edit mode.
+    intent: Option<Entity<InputState>>,
     _events: Subscription,
 }
 
@@ -188,6 +203,10 @@ struct Connecting {
     kind: declared::Kind,
     /// Narrows the points offered in the detail pane.
     filter: Entity<InputState>,
+    /// The connection does not exist yet: the default in edit mode.
+    planned: bool,
+    /// What the connection should carry or do, in edit mode.
+    intent: Option<Entity<InputState>>,
     _filtering: Subscription,
 }
 
@@ -201,6 +220,9 @@ pub(super) struct ConnectShown {
     pub(super) flow: bool,
     /// No module to choose points from yet: pick one in the Diagram.
     pub(super) waiting: bool,
+    /// In edit mode: whether it is planned, and its intent field.
+    pub(super) planned: Option<bool>,
+    pub(super) intent: Option<Entity<InputState>>,
 }
 
 pub struct SystemGraphView {
@@ -254,6 +276,8 @@ pub struct SystemGraphView {
     pub(crate) view_radius: f32,
     error: Option<String>,
     open_task: Option<Task<anyhow::Result<()>>>,
+    /// Edit mode, the engine's capabilities and the intent being edited.
+    edit: edit_mode::State,
 }
 impl SystemGraphView {
     /// The nearest recorded occurrence on the route. A group the engineer
@@ -481,7 +505,9 @@ impl SystemGraphView {
             view_radius: va_gpui_kit::theme::PANE_RADIUS,
             error: None,
             open_task: None,
+            edit: Default::default(),
         };
+        view.check_engine(cx);
         view.initialize_document(cx);
         view.watch_graph_files(cx);
         view
@@ -492,8 +518,10 @@ impl SystemGraphView {
                 self.document.epoch += 1;
                 self.route = vec![a.root.clone()];
                 self.assembly = Some(Arc::new(a));
+                self.settle_bench_picture();
                 self.error = None;
                 self.naming = None;
+                self.edit.forget_document();
                 self.selected = None;
                 self.show_chip = false;
                 self.wiring_detail = false;
@@ -509,6 +537,7 @@ impl SystemGraphView {
     fn install_reprojected(&mut self, assembly: Assembly) {
         self.layer_canvas.carry_across_revision();
         self.assembly = Some(Arc::new(assembly));
+        self.settle_bench_picture();
         self.topology = Default::default();
         self.wiring = Default::default();
         self.settle_route();
@@ -594,6 +623,9 @@ impl SystemGraphView {
         let second = matches!(purpose, Purpose::AddModule(_)).then(|| {
             cx.new(|cx| InputState::new(window, cx).placeholder("First point (optional)"))
         });
+        let adding = matches!(purpose, Purpose::AddModule(_) | Purpose::AddPoint(_));
+        let editing = adding && self.edit_mode();
+        let intent = editing.then(|| cx.new(|cx| InputState::new(window, cx).placeholder("Intent (optional)")));
         let input = cx.new(|cx| {
             let state = InputState::new(window, cx).placeholder(placeholder);
             if value.is_empty() {
@@ -615,6 +647,8 @@ impl SystemGraphView {
             input,
             second,
             probe: true,
+            planned: editing,
+            intent,
             _events: events,
         });
         cx.notify();
@@ -630,6 +664,8 @@ impl SystemGraphView {
             }
         });
         self.naming = None;
+        let editing = self.edit_mode();
+        let intent = editing.then(|| cx.new(|cx| InputState::new(window, cx).placeholder("Intent (optional)")));
         self.connecting = Some(Connecting {
             design: self.design_identity(),
             from: from.map(|contact| declared::End { occurrence: module.clone(), contact }),
@@ -637,6 +673,8 @@ impl SystemGraphView {
             to: None,
             kind: declared::Kind::Wire,
             filter,
+            planned: editing,
+            intent,
             _filtering: filtering,
         });
         cx.notify();
@@ -687,7 +725,20 @@ impl SystemGraphView {
             filter: connecting.filter.clone(),
             flow: connecting.kind == declared::Kind::Flow,
             waiting: offered.is_none(),
+            planned: connecting.intent.is_some().then_some(connecting.planned),
+            intent: connecting.intent.clone(),
         })
+    }
+
+    /// Switches what is being added or connected between planned and
+    /// "already exists".
+    pub(super) fn toggle_planned(&mut self, cx: &mut Context<Self>) {
+        if let Some(naming) = &mut self.naming {
+            naming.planned = !naming.planned;
+        } else if let Some(connecting) = &mut self.connecting {
+            connecting.planned = !connecting.planned;
+        }
+        cx.notify();
     }
 
     pub(super) fn toggle_connect_kind(&mut self, cx: &mut Context<Self>) {
@@ -715,6 +766,7 @@ impl SystemGraphView {
                 "from": connecting.from.as_ref().map(|end| [&end.occurrence, &end.contact]),
                 "to": connecting.to,
                 "kind": if connecting.kind == declared::Kind::Flow { "flow" } else { "wire" },
+                "planned": connecting.planned,
             }),
         }
     }
@@ -722,7 +774,7 @@ impl SystemGraphView {
     /// The `system-graph-edit` automation hook: the same hand edits as the
     /// Diagram's menus and the detail pane, by the engineer.
     #[cfg(feature = "automation")]
-    pub(crate) fn automate_edit(&mut self, request: &serde_json::Value, cx: &mut Context<Self>) -> std::result::Result<serde_json::Value, String> {
+    pub(crate) fn automate_edit(&mut self, request: &serde_json::Value, window: &mut Window, cx: &mut Context<Self>) -> std::result::Result<serde_json::Value, String> {
         let field = |key: &str| request[key].as_str().map(str::to_owned).ok_or(format!("system-graph-edit needs {key}"));
         let end = |key: &str| -> std::result::Result<declared::End, String> {
             Ok(declared::End {
@@ -730,7 +782,41 @@ impl SystemGraphView {
                 contact: request[key]["contact"].as_str().ok_or(format!("{key} needs contact"))?.to_owned(),
             })
         };
+        // In edit mode what is added is planned unless the request says.
+        let planned = request["planned"].as_bool().unwrap_or_else(|| self.edit_mode());
+        let intent = request["intent"].as_str().map(str::to_owned);
         let op = match request["op"].as_str().unwrap_or_default() {
+            "edit_mode" => {
+                let on = request["on"].as_bool().ok_or("edit_mode needs on: true or false")?;
+                let refused = self.set_edit_mode(on, cx).err();
+                return Ok(serde_json::json!({"on": self.edit_mode(), "error": refused}));
+            }
+            "edit_report" => {
+                let mut report = self.edit_report();
+                report["lines"] = self.edit_lines_report(request["conversation"].as_str(), cx);
+                return Ok(report);
+            }
+            "draft_put" | "draft_read" | "draft_list" | "draft_keep" | "draft_discard" => return Ok(self.automate_draft(request, cx)),
+            "start_design" => {
+                let refused = self.start_design(field("name")?, window, cx).err();
+                return Ok(serde_json::json!({"queued": refused.is_none(), "error": refused}));
+            }
+            "undo" => {
+                let undone = self.undo_edit(cx);
+                return Ok(serde_json::json!({"undone": undone, "error": (!undone).then(|| self.error.clone()).flatten()}));
+            }
+            "set_intent" => declared::EditOp::SetIntent {
+                element: declared::Element {
+                    occurrence: field("occurrence")?,
+                    contact: request["contact"].as_str().map(str::to_owned),
+                    relation: request["relation"].as_str().map(str::to_owned),
+                },
+                intent: match &request["intent"] {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::String(text) => Some(text.clone()),
+                    _ => return Err("set_intent needs intent: a string, or null to clear it".to_owned()),
+                },
+            },
             "accept_source" | "dismiss_source" => {
                 let review = if request["op"] == "accept_source" { "accepted" } else { "disputed" };
                 self.automate_review_source(&field("source")?, review, cx)?;
@@ -744,11 +830,15 @@ impl SystemGraphView {
                 parent: field("parent")?,
                 label: field("label")?,
                 point: request["point"].as_str().map(str::to_owned),
+                planned,
+                intent,
             },
             "add_point" => declared::EditOp::AddPoint {
                 occurrence: field("occurrence")?,
                 label: field("label")?,
                 probe: request["probe"].as_bool().unwrap_or(true),
+                planned,
+                intent,
             },
             "connect" => declared::EditOp::Connect {
                 from: end("from")?,
@@ -757,6 +847,8 @@ impl SystemGraphView {
                     .as_str()
                     .map_or(Some(declared::Kind::Wire), declared::Kind::parse)
                     .ok_or("kind is wire or flow")?,
+                planned,
+                intent,
             },
             "dispute" => declared::EditOp::Dispute {
                 owner: field("owner")?,
@@ -816,7 +908,9 @@ impl SystemGraphView {
             return;
         };
         let kind = connecting.kind;
-        let op = declared::EditOp::Connect { from, to: declared::End { occurrence: to, contact }, kind };
+        let planned = connecting.planned;
+        let intent = typed_intent(connecting.intent.as_ref(), cx);
+        let op = declared::EditOp::Connect { from, to: declared::End { occurrence: to, contact }, kind, planned, intent };
         if self.write_declared(op, declared::Seen::Any, cx) {
             self.connecting = None;
         }
@@ -834,13 +928,14 @@ impl SystemGraphView {
             .as_ref()
             .map(|input| input.read(cx).value().trim().to_owned())
             .filter(|point| !point.is_empty());
+        let (planned, intent) = (naming.planned, typed_intent(naming.intent.as_ref(), cx));
         let hand = |purpose: &Purpose| match purpose {
             Purpose::AddModule(parent) => Some((
-                declared::EditOp::AddModule { parent: parent.clone(), label: name.clone(), point: second.clone() },
+                declared::EditOp::AddModule { parent: parent.clone(), label: name.clone(), point: second.clone(), planned, intent: intent.clone() },
                 declared::Seen::Any,
             )),
             Purpose::AddPoint(occurrence) => Some((
-                declared::EditOp::AddPoint { occurrence: occurrence.clone(), label: name.clone(), probe: naming.probe },
+                declared::EditOp::AddPoint { occurrence: occurrence.clone(), label: name.clone(), probe: naming.probe, planned, intent: intent.clone() },
                 declared::Seen::Any,
             )),
             Purpose::Dispute { owner, relation, seen } => Some((
@@ -925,6 +1020,13 @@ impl SystemGraphView {
             self.selected = Some(contact);
         }
     }
+}
+
+/// The intent typed into an optional field: `None` when it is empty.
+fn typed_intent(input: Option<&Entity<InputState>>, cx: &App) -> Option<String> {
+    input
+        .map(|input| input.read(cx).value().to_string())
+        .filter(|text| !text.trim().is_empty())
 }
 
 impl SystemGraphView {
@@ -1039,9 +1141,11 @@ impl SystemGraphView {
                 .small()
                 .label("Undo")
                 .debug_selector(|| "system-undo".into())
-                .tooltip("Undo the last change to names, groups, hidden items, icons or test points")
-                .disabled(!self.document.can_undo())
-                .on_click(cx.listener(|view, _, _, cx| view.undo_edit(cx))),
+                .tooltip("Undo the last change to names, groups, hidden items, icons, test points or hand edits")
+                .disabled(!self.can_undo())
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.undo_edit(cx);
+                })),
             self.view_radius,
             cx,
         )
@@ -1229,6 +1333,7 @@ impl SystemGraphView {
                 cx,
             ))
             .child(self.graphs_menu(cx))
+            .child(self.edit_toggle(cx))
             .child(self.undo_button(cx));
         view = view.child(heading);
         let error = self.error.as_ref().map(|message| {
@@ -1297,7 +1402,7 @@ impl SystemGraphView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Start a system graph"),
                     )
-                    .child("Ask the agent to map this workspace from its schematics and sources into a system design, or use Open design to choose one.")
+                    .child("Ask the agent to map this workspace from its schematics and sources into a system design, use Open design to choose one, or start a design and draw it by hand.")
                     // A graph the agent has just written is offered right
                     // here. Finding it in the Graphs menu is not obvious.
                     .children((!found.is_empty()).then(|| {
@@ -1330,7 +1435,15 @@ impl SystemGraphView {
                         }
                         list
                     }))
-                    .child(self.map_workspace_button(found.is_empty(), cx)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(sp(6.))
+                            .child(self.map_workspace_button(found.is_empty(), cx))
+                            .child(self.start_design_controls(cx)),
+                    ),
             );
             let content = if self.show_chip
                 && let Some(silicon) = &self.silicon
@@ -1378,6 +1491,24 @@ impl SystemGraphView {
                             .debug_selector(|| "system-view-name-second".into())
                             .w(sp(160.))
                             .child(Input::new(second).small()),
+                    )
+                })
+                .when_some(naming.intent.as_ref(), |row, intent| {
+                    row.child(
+                        div()
+                            .id("system-view-name-intent")
+                            .debug_selector(|| "system-view-name-intent".into())
+                            .w(sp(220.))
+                            .child(Input::new(intent).small()),
+                    )
+                    .child(
+                        Button::new("system-view-name-planned")
+                            .small()
+                            .ghost()
+                            .debug_selector(|| "system-view-name-planned".into())
+                            .label(if naming.planned { "Planned" } else { "Already exists" })
+                            .tooltip("Planned: it does not exist yet and takes no part in nets, traces or test points. Click if it already exists.")
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_planned(cx))),
                     )
                 })
                 .when(matches!(naming.purpose, Purpose::AddPoint(_)), |row| {
@@ -1484,6 +1615,7 @@ mod tests {
                 at: [0.; 3],
                 label: label.into(),
                 signal: String::new(),
+                intent: None,
             });
         }
         id
@@ -1558,12 +1690,20 @@ mod tests {
                 definition: "processor".into(),
                 parent: Some("spare-board".into()),
                 mount: Some("U1".into()),
+                planned: false,
+                draft: false,
+                reference: None,
+                draft_intents: Vec::new(),
             },
             Instance {
                 id: "spare-board".into(),
                 definition: "controller".into(),
                 parent: Some("airframe".into()),
                 mount: None,
+                planned: false,
+                draft: false,
+                reference: None,
+                draft_intents: Vec::new(),
             },
         ]);
         Ok(std::sync::Arc::new(Assembly::parse(&serde_json::to_vec(

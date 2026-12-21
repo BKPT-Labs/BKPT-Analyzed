@@ -115,6 +115,8 @@ pub(super) struct Shown {
     pub(super) hand_blocker: Option<&'static str>,
     /// A connection by hand in progress, offered in the detail pane.
     pub(super) connect: Option<super::super::super::ConnectShown>,
+    /// The realization and intent of the picked module, point or connection.
+    pub(super) intent: Option<super::super::super::edit_mode::IntentShown>,
     /// The modules with a proposal waiting for review on them or inside them.
     pub(super) pending: Rc<HashSet<String>>,
     pub(super) changed: Rc<HashSet<String>>,
@@ -197,10 +199,29 @@ fn connect_panel(connect: &super::super::super::ConnectShown, p: Palette, cx: &m
                 ),
             );
     }
+    if let Some(intent) = &connect.intent {
+        panel = panel.child(
+            div()
+                .id("system-edit-connect-intent")
+                .debug_selector(|| "system-edit-connect-intent".into())
+                .child(Input::new(intent).small()),
+        );
+    }
     panel.child(
         div()
             .flex()
             .gap(sp(4.))
+            .when_some(connect.planned, |row, planned| {
+                row.child(
+                    Button::new("system-edit-connect-planned")
+                        .xsmall()
+                        .ghost()
+                        .debug_selector(|| "system-edit-connect-planned".into())
+                        .label(if planned { "Planned" } else { "Already exists" })
+                        .tooltip("Planned: it does not exist yet and takes no part in nets, traces or test points. Click if it already exists.")
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_planned(cx))),
+                )
+            })
             .child(
                 Button::new("system-edit-connect-kind")
                     .xsmall()
@@ -246,15 +267,54 @@ pub(super) struct WireRecord {
 /// The wires between `first` and `second`, or anything inside them, as the
 /// projection records them; with `flows`, the one-way flows instead.
 pub(super) fn wire_records(assembly: &Assembly, first: &str, second: &str, flows: bool) -> Vec<WireRecord> {
+    records_between(assembly, first, second, flows, false)
+}
+
+/// The planned connections of either kind between `first` and `second`,
+/// which a planned link draws apart from the operational ones.
+pub(super) fn planned_records(assembly: &Assembly, first: &str, second: &str) -> Vec<WireRecord> {
+    records_between(assembly, first, second, false, true)
+}
+
+/// The ghost connections of a suggestion batch between `first` and
+/// `second`, by their owner and relation, which a ghost link draws.
+pub(super) fn ghost_records(assembly: &Assembly, first: &str, second: &str) -> Vec<WireRecord> {
     let inside = |occurrence: &str, module: &str| {
         occurrence == module || occurrence.strip_prefix(module).is_some_and(|rest| rest.starts_with('/'))
     };
     let mut found: Vec<WireRecord> = Vec::new();
-    for connection in assembly.connections.iter().filter(|connection| connection.admitted()) {
+    for connection in assembly.connections.iter().filter(|connection| connection.admitted() && connection.draft()) {
         let super::super::super::model::Connection::Documented(record) = connection else {
             continue;
         };
-        if connection.directed() != flows {
+        let [a, b] = &record.endpoints;
+        let joins = (inside(&a.instance, first) && inside(&b.instance, second))
+            || (inside(&a.instance, second) && inside(&b.instance, first));
+        let provenance = &record.provenance;
+        let (Some(owner), Some(relation)) = (
+            provenance.get("occurrence").and_then(serde_json::Value::as_str),
+            provenance.get("relation").and_then(serde_json::Value::as_str),
+        ) else {
+            continue;
+        };
+        let wire = WireRecord { owner: owner.to_owned(), relation: relation.to_owned(), declared: true, flow: connection.directed() };
+        if joins && !found.contains(&wire) {
+            found.push(wire);
+        }
+    }
+    found
+}
+
+fn records_between(assembly: &Assembly, first: &str, second: &str, flows: bool, planned: bool) -> Vec<WireRecord> {
+    let inside = |occurrence: &str, module: &str| {
+        occurrence == module || occurrence.strip_prefix(module).is_some_and(|rest| rest.starts_with('/'))
+    };
+    let mut found: Vec<WireRecord> = Vec::new();
+    for connection in assembly.connections.iter().filter(|connection| connection.admitted() && !connection.draft()) {
+        let super::super::super::model::Connection::Documented(record) = connection else {
+            continue;
+        };
+        if connection.operational() == planned || (!planned && connection.directed() != flows) {
             continue;
         }
         let [a, b] = &record.endpoints;
@@ -271,7 +331,7 @@ pub(super) fn wire_records(assembly: &Assembly, first: &str, second: &str, flows
             owner: owner.to_owned(),
             relation: relation.to_owned(),
             declared: provenance.get("declared").and_then(serde_json::Value::as_bool) == Some(true),
-            flow: flows,
+            flow: connection.directed(),
         };
         if joins && !found.contains(&wire) {
             found.push(wire);
@@ -677,6 +737,17 @@ struct Bundle {
     name: Option<String>,
     wires: Vec<usize>,
     flows: Option<Flows>,
+    /// Planned connections, apart from every conductor and flow.
+    sketch: Option<Sketch>,
+}
+
+/// The planned connections between two modules, as the detail pane lists
+/// them: each one's ends and whether it is a one-way flow.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Sketch {
+    pub(super) connections: Vec<(String, bool)>,
+    /// Ghosts of a suggestion batch, drawn apart from planned connections.
+    pub(super) ghost: bool,
 }
 
 /// One-way flows drawn as one line: how many go each way and what flows.
@@ -750,6 +821,7 @@ impl Bundle {
             name: bundle_name(&names),
             wires,
             flows: None,
+            sketch: None,
         }
     }
 
@@ -758,12 +830,26 @@ impl Bundle {
             name: None,
             wires: Vec::new(),
             flows: Some(flows),
+            sketch: None,
+        }
+    }
+
+    fn sketched(sketch: Sketch) -> Self {
+        Self {
+            name: None,
+            wires: Vec::new(),
+            flows: None,
+            sketch: Some(sketch),
         }
     }
 
     fn title(&self) -> String {
         if let Some(flows) = &self.flows {
             return format!("{} ({} one-way)", flows.labels.join(", "), flows.count());
+        }
+        if let Some(sketch) = &self.sketch {
+            let what = if sketch.ghost { "Suggested" } else { "Planned" };
+            return format!("{what} ({})", sketch.connections.len());
         }
         self.name
             .clone()
@@ -772,9 +858,10 @@ impl Bundle {
 
     /// How many it carries: "1 flow", "3 flows", "2 wires".
     fn amount(&self) -> String {
-        let (total, one) = match &self.flows {
-            Some(flows) => (flows.count(), "flow"),
-            None => (self.wires.len(), "wire"),
+        let (total, one) = match (&self.flows, &self.sketch) {
+            (Some(flows), _) => (flows.count(), "flow"),
+            (None, Some(sketch)) => (sketch.connections.len(), "connection"),
+            (None, None) => (self.wires.len(), "wire"),
         };
         if total == 1 { format!("1 {one}") } else { format!("{total} {one}s") }
     }
@@ -782,6 +869,10 @@ impl Bundle {
     fn label(&self) -> String {
         if let Some(flows) = &self.flows {
             return format!("{} · {}", flows.what(), flows.count());
+        }
+        if let Some(sketch) = &self.sketch {
+            let what = if sketch.ghost { "Suggested" } else { "Planned" };
+            return format!("{what} · {}", sketch.connections.len());
         }
         match &self.name {
             Some(name) => format!("{name} · {}", self.wires.len()),
@@ -839,6 +930,10 @@ struct Block {
     renamed: bool,
     hidden: bool,
     badge: Option<Badge>,
+    /// It does not exist yet: drawn with a dashed outline.
+    planned: bool,
+    /// A ghost of the agent's unsaved suggestion.
+    ghost: bool,
 }
 
 /// A stripe across the frame for one tier of the picture.
@@ -965,6 +1060,8 @@ fn band_menu(card: &Card, overview: &Overview, at: (f32, f32)) -> Vec<MenuChoice
 struct Trace {
     pick: Pick,
     dashed: bool,
+    /// A ghost of a suggestion batch: drawn in the accent tone.
+    ghost: bool,
     points: Vec<(f32, f32)>,
     /// Arrowheads of a one-way flow at the first and the last point.
     arrows: [bool; 2],
@@ -1315,6 +1412,8 @@ fn module_block(overview: &Overview, module: usize, child: &Child, rect: Rect) -
         renamed: child.recorded.is_some(),
         hidden: child.hidden,
         badge: child.badge.clone(),
+        planned: child.planned,
+        ghost: child.ghost,
     }
 }
 
@@ -1328,7 +1427,11 @@ fn link_chip(overview: &Overview, index: usize, label: SharedString, rect: Rect)
         .iter()
         .filter(|wire| overview.outside.binary_search(wire).is_ok())
         .count();
-    let tip = if outside > 0 {
+    let tip = if overview.link_is_ghost(index) {
+        format!("{label} · suggested by the agent, not saved · select it, then keep or discard it in Graph proposals")
+    } else if overview.link_is_planned(index) {
+        format!("{label} · planned, not built · select to list them")
+    } else if outside > 0 {
         format!(
             "{label} · {outside} of {} also continue outside this layer",
             wires.len()
@@ -1474,6 +1577,7 @@ impl Plan {
             plan.traces.push(Trace {
                 pick: Pick::Module(index),
                 dashed: reach.beyond,
+                ghost: false,
                 arrows: [false; 2],
                 points: if right {
                     vec![(rect.right(), rect.middle()), (ghost.x, rect.middle())]
@@ -1504,6 +1608,8 @@ impl Plan {
                 renamed: false,
                 hidden: false,
                 badge: None,
+                planned: false,
+                ghost: false,
             });
         }
         plan
@@ -1655,7 +1761,8 @@ impl Plan {
             };
             plan.traces.push(Trace {
                 pick: Pick::Link(index),
-                dashed: false,
+                dashed: link.bundle.sketch.is_some(),
+                ghost: link.bundle.sketch.as_ref().is_some_and(|sketch| sketch.ghost),
                 arrows: arrows_toward(link.bundle.flows.as_ref(), link.ends, link.ends),
                 points: route.points.iter().map(|(x, y)| (x + inset, y + top)).collect(),
             });
@@ -1735,7 +1842,8 @@ impl Plan {
             };
             plan.traces.push(Trace {
                 pick: Pick::Link(index),
-                dashed: false,
+                dashed: link.bundle.sketch.is_some(),
+                ghost: link.bundle.sketch.as_ref().is_some_and(|sketch| sketch.ghost),
                 arrows: arrows_toward(link.bundle.flows.as_ref(), link.ends, link.ends),
                 points: vec![first, second],
             });
@@ -2082,6 +2190,7 @@ impl Overview {
             })
             .collect();
         overview.add_flows(card, topology);
+        overview.add_sketched(card, topology);
         let (tiered, tangle) = Plan::tiered(&overview, card, aspect);
         overview.tangle = tangle;
         match tiered {
@@ -2148,6 +2257,70 @@ impl Overview {
         for ((module, _), flows) in exits {
             self.exits.push(Exit { module, bundle: Bundle::flow(flows) });
         }
+    }
+
+    /// The planned connections between two modules of the layer, a dashed
+    /// link for each pair, apart from every conductor and flow: they join no
+    /// net and carry no flow. Ghosts of an unsaved batch get links of their
+    /// own, never shared with a planned connection.
+    fn add_sketched(&mut self, card: &Card, topology: &Topology) {
+        let siblings = topology.children(&card.instance);
+        let modules: HashMap<&str, usize> = card
+            .children
+            .iter()
+            .enumerate()
+            .map(|(module, child)| (child.id.as_str(), module))
+            .collect();
+        let slot = |occurrence: &str| {
+            topology
+                .child_holding(&card.instance, occurrence)
+                .and_then(|child| siblings.get(child))
+                .and_then(|id| modules.get(id.as_str()).copied())
+        };
+        let mut links: BTreeMap<([usize; 2], bool), Sketch> = BTreeMap::new();
+        for sketched in topology.sketched() {
+            let [first, second] = &sketched.ends;
+            let (Some(from), Some(to)) = (slot(&first.instance), slot(&second.instance)) else {
+                continue;
+            };
+            if from == to {
+                continue;
+            }
+            let end = |endpoint: &Endpoint| format!("{} {}", topology.layer_label(&endpoint.instance), endpoint.contact);
+            let text = if sketched.directed {
+                format!("{} \u{2192} {}", end(first), end(second))
+            } else {
+                format!("{} \u{2194} {}", end(first), end(second))
+            };
+            let sketch = links.entry(([from.min(to), from.max(to)], sketched.draft)).or_default();
+            sketch.ghost = sketched.draft;
+            sketch.connections.push((text, sketched.directed));
+        }
+        for ((ends, ghost), sketch) in links {
+            self.link_badges.push(Some(if ghost { Badge::Suggested } else { Badge::Planned }));
+            self.links.push(Link { ends, bundle: Bundle::sketched(sketch) });
+        }
+    }
+
+    /// Whether the link draws ghosts of a suggestion batch.
+    pub(super) fn link_is_ghost(&self, index: usize) -> bool {
+        self.links.get(index).and_then(|link| link.bundle.sketch.as_ref()).is_some_and(|sketch| sketch.ghost)
+    }
+
+    /// Whether the picture draws any ghost of a suggestion batch.
+    pub(super) fn has_ghosts(&self) -> bool {
+        self.plan.blocks.iter().any(|block| block.ghost) || (0..self.links.len()).any(|index| self.link_is_ghost(index))
+    }
+
+    /// Whether the picture draws anything planned.
+    pub(super) fn has_planned(&self) -> bool {
+        self.plan.blocks.iter().any(|block| block.planned && !block.ghost)
+            || self.links.iter().any(|link| link.bundle.sketch.as_ref().is_some_and(|sketch| !sketch.ghost))
+    }
+
+    /// Whether the link draws planned connections only.
+    pub(super) fn link_is_planned(&self, index: usize) -> bool {
+        self.links.get(index).is_some_and(|link| link.bundle.sketch.is_some())
     }
 
     /// Whether the layer draws any one-way flow.
@@ -2222,10 +2395,10 @@ impl Overview {
             .chain(disputes.iter())
         {
             counts[match badge {
-                Badge::Declared => 0,
+                Badge::Declared | Badge::Planned => 0,
                 Badge::Proposed => 1,
                 Badge::Differs(_) => 2,
-                Badge::UnreviewedFlow => continue,
+                Badge::UnreviewedFlow | Badge::Suggested => continue,
             }] += 1;
         }
         counts
@@ -3135,13 +3308,15 @@ impl Detail {
                     continue;
                 };
                 let note = match (
+                    entry.planned,
                     overview.through.binary_search(wire).is_ok(),
                     overview.outside.binary_search(wire).is_ok(),
                 ) {
-                    (true, true) => "runs on through other modules and outside",
-                    (true, false) => "runs on through other modules",
-                    (false, true) => "continues outside",
-                    (false, false) => "",
+                    (true, _, _) => "planned, not built",
+                    (false, true, true) => "runs on through other modules and outside",
+                    (false, true, false) => "runs on through other modules",
+                    (false, false, true) => "continues outside",
+                    (false, false, false) => "",
                 };
                 item(rows, entry.title.clone(), note, Some(Go::Wire(*wire)));
                 for (other, _) in overview.same.iter().filter(|(_, first)| first == wire) {
@@ -3227,6 +3402,23 @@ impl Detail {
                         format!("Leaf · {}", count(child.nodes, "point"))
                     },
                     Some(slot),
+                )
+            }
+            Some(Pick::Link(index)) if overview.link_is_planned(index) => {
+                let link = &overview.links[index];
+                head(&mut rows, format!("Planned connections ({})", link.bundle.amount()));
+                for (text, directed) in link.bundle.sketch.iter().flat_map(|sketch| &sketch.connections) {
+                    item(&mut rows, text.clone(), if *directed { "one-way flow" } else { "wire" }, None);
+                }
+                head(&mut rows, "Ends".into());
+                for end in link.ends {
+                    item(&mut rows, module(end), "", Some(Go::Pick(Pick::Module(end))));
+                }
+                (
+                    "Planned link · not built yet",
+                    link.bundle.title(),
+                    format!("{} \u{2194} {}", module(link.ends[0]), module(link.ends[1])),
+                    None,
                 )
             }
             Some(Pick::Link(index))
@@ -3891,6 +4083,8 @@ pub(super) struct Face<'a> {
     pub(super) more: usize,
     pub(super) tone: Tone,
     pub(super) dashed: bool,
+    /// A ghost of the agent's unsaved suggestion: an accent outline, lighter.
+    pub(super) ghost: bool,
     /// The engineer renamed it: the name is drawn in italics.
     pub(super) italic: bool,
     /// Hidden, drawn because "show hidden" is on.
@@ -3946,6 +4140,8 @@ pub(super) fn badge_mark(
 ) -> Stateful<Div> {
     let (ink, fill) = match badge {
         Badge::Declared => (p.text_dim, p.surface_2),
+        Badge::Planned => (p.accent, p.accent_soft),
+        Badge::Suggested => (p.accent, p.bg),
         Badge::Proposed | Badge::UnreviewedFlow => (p.warn, p.warn_soft),
         Badge::Differs(_) => (p.err, p.err_soft),
     };
@@ -4027,6 +4223,7 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
     let edge = match tone {
         Tone::Selected | Tone::Related | Tone::Between | Tone::Chain => p.accent,
         _ if changed => p.warn,
+        Tone::Idle if face.ghost => p.accent,
         Tone::Idle if quiet => super::mix(p.border_strong, p.surface, 0.76),
         Tone::Idle | Tone::Dim => p.border_strong,
     };
@@ -4054,6 +4251,7 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
             p.bg
         })
         .when(tone == Tone::Dim || face.dim, |el| el.opacity(0.45))
+        .when(face.ghost && tone != Tone::Dim && !face.dim, |el| el.opacity(0.72))
         .cursor_pointer()
         .hover(|el| el.border_color(p.accent))
         .child(
@@ -4166,6 +4364,7 @@ pub(super) fn render(
         hand,
         hand_blocker,
         connect,
+        intent,
         pending, changed, found, changes, change_controls, affected, flow_panel,
         ask,
         chat,
@@ -4356,6 +4555,7 @@ pub(super) fn render(
                             Tone::Idle if direct == Some(true) => (1.25, p.accent),
                             Tone::Idle if direct == Some(false) => (1.25, p.ok),
                             Tone::Idle if both => (1., va_gpui_kit::theme::mix(p.text_dim, p.ok, 0.5)),
+                            Tone::Idle if trace.ghost => (1., p.accent),
                             Tone::Between => (2., p.accent),
                             Tone::Selected | Tone::Related | Tone::Chain => (1.5, p.accent),
                             Tone::Idle => (1., super::idle_wire(p)),
@@ -4461,7 +4661,8 @@ pub(super) fn render(
                     searching,
                     found_here,
                 ),
-                dashed: block.group,
+                dashed: block.group || block.planned || block.ghost,
+                ghost: block.ghost,
                 italic: block.renamed,
                 dim: block.hidden,
                 linked: link_counts
@@ -4949,6 +5150,9 @@ pub(super) fn render(
     }
     if let Some(hand) = &hand {
         heading = heading.child(edit_controls(hand, hand_blocker, radius, cx));
+    }
+    if let Some(intent) = &intent {
+        heading = heading.child(super::super::super::edit_mode::intent_section(intent, p, radius, cx));
     }
     if let Some(connect) = &connect {
         heading = heading.child(connect_panel(connect, p, cx));

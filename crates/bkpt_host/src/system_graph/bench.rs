@@ -146,11 +146,13 @@ impl BenchGraph for WeakEntity<SystemGraphView> {
         let view = self.upgrade()?;
         let view = view.read(cx);
         let overlay = view.document.view.clone();
-        if view.assembly.is_none() && overlay.assignment(instrument, channel).is_none() {
+        // Evidence is made against what the saved files draw: never a ghost.
+        let assembly = view.bench_assembly();
+        if assembly.is_none() && overlay.assignment(instrument, channel).is_none() {
             return None;
         }
         let placement = PlacementAtRequest {
-            assembly: view.assembly.clone(),
+            assembly,
             view: overlay,
             confirmed: view.confirmed.clone(),
             document: view.document.observation_origin(),
@@ -167,7 +169,7 @@ impl BenchGraph for WeakEntity<SystemGraphView> {
         let view = view.read(cx);
         PlacementRevision {
             view: Arc::as_ptr(&view.document.view) as usize,
-            assembly: view.assembly.as_ref().map(|assembly| Arc::as_ptr(assembly) as usize),
+            assembly: view.bench_assembly().map(|assembly| Arc::as_ptr(&assembly) as usize),
             session: view.document.session(),
             source: view.document.source_identity(),
             confirmed: view.confirmed.fingerprint(),

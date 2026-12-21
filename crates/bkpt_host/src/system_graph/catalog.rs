@@ -71,6 +71,11 @@ impl State {
     pub(super) fn found(&self) -> Arc<[Graph]> {
         self.graphs.clone()
     }
+
+    /// A workspace graph link is being written.
+    pub(super) fn link_busy(&self) -> bool {
+        self.link_task.is_some()
+    }
 }
 
 pub(super) const MAP_WORKSPACE_TOOLTIP: &str = "Open the agent with a request to map this workspace as a layered system graph. You can edit the request before sending it.";
@@ -106,7 +111,7 @@ pub(super) fn classify(head: &[u8]) -> Option<GraphKind> {
         if key == b"schema" {
             let (value, _) = json_string(text, index)?;
             return match value {
-                b"bkpt.system-design.v1" => Some(GraphKind::Design),
+                b"bkpt.system-design.v1" | b"bkpt.system-design.v2" => Some(GraphKind::Design),
                 _ => None,
             };
         }

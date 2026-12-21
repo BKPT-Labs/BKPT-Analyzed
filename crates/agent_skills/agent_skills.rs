@@ -788,6 +788,7 @@ const BKPT_DEBUG_CONTENT: &str = include_str!("builtin/bkpt-debug/SKILL.md");
 const BKPT_IMPORT_CONTENT: &str = include_str!("builtin/bkpt-import/SKILL.md");
 const BKPT_SYSTEM_GRAPH_CONTENT: &str = include_str!("builtin/bkpt-system-graph/SKILL.md");
 const BKPT_SYSTEM_ICON_CONTENT: &str = include_str!("builtin/bkpt-system-icon/SKILL.md");
+const BKPT_SYSTEM_DESIGN_CONTENT: &str = include_str!("builtin/bkpt-system-design/SKILL.md");
 const BKPT_SETUP_CONTENT: &str = include_str!("builtin/bkpt-setup/SKILL.md");
 const BKPT_FIRMWARE_CONTENT: &str = include_str!("builtin/bkpt-firmware/SKILL.md");
 const BKPT_WORKFLOW_CONTENT: &str = include_str!("builtin/bkpt-workflow/SKILL.md");
@@ -831,6 +832,7 @@ const BUILTIN_SKILL_ENTRIES: &[(&str, &str)] = &[
     ("bkpt-setup", BKPT_SETUP_CONTENT),
     ("bkpt-system-graph", BKPT_SYSTEM_GRAPH_CONTENT),
     ("bkpt-system-icon", BKPT_SYSTEM_ICON_CONTENT),
+    ("bkpt-system-design", BKPT_SYSTEM_DESIGN_CONTENT),
     ("bkpt-firmware", BKPT_FIRMWARE_CONTENT),
     ("bkpt-workflow", BKPT_WORKFLOW_CONTENT),
     ("bkpt-viewalyzer", BKPT_VIEWALYZER_CONTENT),
@@ -1209,6 +1211,38 @@ mod tests {
         )
         .expect("embedded instructions");
         assert!(workflow.contains("`bkpt_system` operation `context`"));
+    }
+
+    #[test]
+    fn system_design_skill_suggests_in_ghosts_and_leaves_saving_to_the_engineer() {
+        let skills = super::builtin_skills();
+        let skill = skills.iter().find(|skill| skill.name == "bkpt-system-design").expect("system design skill");
+        assert!(!skill.disable_model_invocation);
+        let content = super::builtin_skill_content(&skill.skill_file_path).expect("embedded instructions");
+        assert!(content.contains(skill.embedded_body.expect("instructions for chat")));
+        assert!(content.contains("a line that begins \"System Graph edit mode:\""));
+        assert!(content.contains("the line that begins \"Engineer's System Graph edits:\""));
+        assert!(content.contains("Brainstorm into one ghost batch with `draft_put`"));
+        assert!(content.contains("the same `id`, a higher `revision`"));
+        assert!(content.contains("Never say an element is saved, kept or planned until the edits line says the engineer kept it."));
+        assert!(content.contains("Refer to it by that path from then on"));
+        assert!(content.contains("Keep, Discard, Undo, Mark built and Validated are the engineer's."));
+        assert!(content.contains("When a batch needs refresh"));
+        assert!(content.contains("Build only when the engineer explicitly asks"));
+        assert!(content.contains("propose `implements` links with `link_add`"));
+        assert!(content.contains("cannot be kept"));
+        assert!(content.contains("`planned: true`"));
+        assert!(!content.contains('\u{2014}'));
+        let workflow = skills.iter().find(|skill| skill.name == "bkpt-workflow")
+            .and_then(|skill| super::builtin_skill_content(&skill.skill_file_path))
+            .expect("workflow skill");
+        assert!(workflow.contains("| `bkpt-system-design` |"), "the workflow routes forward design to it");
+        assert!(workflow.contains("\"System Graph edit mode:\""));
+        assert!(!workflow.contains('\u{2014}'));
+        let mapping = skills.iter().find(|skill| skill.name == "bkpt-system-graph")
+            .and_then(|skill| super::builtin_skill_content(&skill.skill_file_path))
+            .expect("mapping skill");
+        assert!(mapping.contains("Mapping records what exists as evidence proposals; designing with the engineer suggests what should exist as ghosts they keep or discard, with `bkpt-system-design`."));
     }
 
     #[test]
