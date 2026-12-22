@@ -1,18 +1,69 @@
-# BKPT Analyzed Studio
+# Breakpoint Analyzed Studio
 
-Debug embedded firmware in the same workspace where you write it. Stop at a
-breakpoint, compare C source with disassembly and follow the task switches
-that led to a fault. With a recording, you can revisit the session after
-disconnecting the board.
+Breakpoint Analyzed Studio is a modern alternative to VS Code for embedded
+engineers. **Your AI agent debugs firmware in the same IDE views you use.**
+Watch it set a breakpoint, inspect registers and follow a task through the
+RTOS timeline.
+
+**Pass control back and forth** without disconnecting from the target.
+Record the session and replay it later, even after the board is powered off.
+
+**Bring your bench into the IDE.** Take measurements from a connected
+oscilloscope and extend Analyzed with providers for logic analyzers and
+other instruments.
+
+We believe embedded developers should have free access to a fast, responsive
+IDE with professional debugging and tracing tools.
+
+Built on [Zed](https://github.com/zed-industries/zed), Analyzed brings firmware
+development, hardware debugging, runtime analysis and AI-assisted engineering
+together in a native, GPU-accelerated IDE written in Rust. Bring your existing
+projects, build scripts and toolchains.
 
 **[Download Community Edition](https://bkptlabs.com/analyzed#download)** ·
 [Watch the demo](https://bkptlabs.com/analyzed#demo) ·
 [Roadmap](../ROADMAP.md) ·
 [Report an issue](https://github.com/BKPT-Labs/BKPT-Analyzed/issues/new/choose)
 
-Community Edition is available for Windows, macOS and Linux.
+Community Edition is free for Windows, macOS and Linux. BKPT Toolkit and
+ViewAlyzer are [separately licensed tools](#what-you-need).
+
+[![Analyzed debugging FreeRTOS on an STM32G474 with source, disassembly, live traces and the task timeline side by side](analyzed.png)](analyzed.png)
+
+## What you can do today
+
+- **Debug across multiple cores.** Inspect registers and call stacks, analyze
+  faults and step through source code alongside disassembly.
+- **Trace RTOS activity.** Follow task switches, interrupts and timing to see
+  when a task blocked and which other tasks ran while it waited.
+- **Decode instruction traces.** Reconstruct execution paths with Arm ETM
+  or RISC-V N-Trace on supported targets.
+- **Work with a simulator.** Connect a supported simulation provider to
+  debug firmware without a physical board.
+- **Explore system graphs.** See how firmware, processors, peripherals and
+  board connections fit together.
+- **Keep the evidence.** Record a debug session and revisit stops, commands
+  and trace data after you disconnect the board.
+
+## Beyond the chatbot
+
+An AI agent working on embedded firmware should be able to do more than
+read your source code. It should be able to set a breakpoint, inspect a
+peripheral, capture a trace, measure a signal and show you the evidence
+behind its conclusions.
+
+In Analyzed, you and the agent work in the same live debug session.
+You can follow each step in the debugger and inspect the results yourself.
+**You can take control at any time without disconnecting the probe.**
+
+## Hardware support and roadmap
+
 **STM32 microcontrollers** have the most extensive support today.
 Generic Arm support is in development.
+
+The [roadmap](../ROADMAP.md) includes vendor-specific tracing for USB, BLE
+and Ethernet stacks, along with AI security and governance controls for
+source access, model routing, approvals and audit trails.
 
 ## Open a firmware project
 
