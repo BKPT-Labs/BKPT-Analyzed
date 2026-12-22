@@ -2,14 +2,30 @@
 
 These instructions build the Studio editor and CLI from this source tree.
 Run the commands from the repository root. The build downloads dependencies
-on first use. Editor-only builds need no sibling BKPT checkout.
+on first use. You can build the editor, CLI and shared views from this
+checkout without installing BKPT Toolkit or the ViewAlyzer recording engine.
+
+## Choose your source
+
+- **Contributing a change?** Fork and clone
+  [BKPT Analyzed](https://github.com/BKPT-Labs/BKPT-Analyzed) and create a
+  branch from `main`. You can build directly from the checkout.
+- **Rebuilding a release?** Open [Community Edition downloads](https://bkptlabs.com/analyzed#download)
+  and expand **Source files**. Choose the **source** archive for your platform
+  and verify it against **SHA-256**. Extract it and keep the original archive
+  for packaging. The **extras** ZIP contains third-party sources for the
+  distribution. You don't need it for an editor build.
 
 ## Prerequisites
 
-Install Git, Python 3.11 or newer, rustup and the platform dependencies for
+Install Git, Python 3.11 or newer and rustup. Follow the prerequisite sections
+in the upstream guides for
 [Windows](docs/src/development/windows.md), [macOS](docs/src/development/macos.md)
-or [Linux](docs/src/development/linux.md). Use a checkout that preserves
-symbolic links. On Windows, enable symbolic link support before checkout.
+or [Linux](docs/src/development/linux.md). Return here for the Analyzed build
+commands.
+
+Use a checkout that preserves symbolic links. On Windows, enable symbolic
+link support before checkout.
 Use short paths for the source, build directory and Cargo home. A Git
 dependency includes deep test fixtures that can exceed Windows path limits.
 If necessary, set `$env:CARGO_HOME = 'C:\cargo'` before fetching dependencies.
@@ -20,18 +36,6 @@ On Windows the tested configuration uses Visual Studio 2022 with MSVC 14.44,
 Windows SDK 10.0.26100.0 and clang-cl 23.1.4. The build script uses
 `vswhere` to find Visual Studio. You can also set `BKPT_VCVARS` to the path
 of the Visual Studio environment batch file.
-
-## Local macOS hardware tests
-
-Run `python3 build_app.py hil` with the usual macOS build prerequisites. It
-builds from sibling BKPT-Toolkit and ViewAlyzer-RS checkouts or uses your configured Toolkit package
-(`--toolkit-package DIR` overrides it), verifies the inventory, and prints
-the HIL runner's `--zed-app` argument. Provide GDB separately on PATH.
-The ad hoc signed `debug/BKPT Analyzed HIL.app` in the existing target
-directory includes automation and debug assertions for GUI controls.
-This also rebuilds the regular debug binaries with automation enabled.
-Run `python3 build_app.py build` to return to a standard debug build.
-Keep the HIL app local. The command never installs it or starts hardware tests.
 
 ## Compile and run
 
@@ -89,7 +93,7 @@ Capability catalog tab appears when a project processor matches a target.
 The first pack format supports capability discovery and resource allocation.
 It contains no firmware tool, SDK or project foundation. Full firmware bundles
 and explicit developer configurations retain precedence. To use individual
-packs, start without a bundle or tool override. Website downloads are pending.
+packs, start without a bundle or tool override. Standalone catalog downloads are pending.
 
 A `.bkptcatalog` file is a ZIP archive with two regular files at its root.
 Use stored or deflated entries.
@@ -137,13 +141,9 @@ The output defaults to `dist/linux/current`. Check it with
 with FUSE, graphics drivers and the system libraries of the build distribution.
 Set the executable bit with `chmod +x` after downloading.
 
-The full `python3 build_app.py dist` command additionally requires four
-clean main checkouts. First run `python3 build_app.py dist --appimage` in the
-matching ViewAlyzer-RS checkout. Studio packages its `dist/linux/stage` files.
-Use `--viewalyzer-package DIR` or `BKPT_VIEWALYZER_PACKAGE` to select another
-trusted build of that revision, or `--without-viewalyzer` to offer Toolkit alone.
-Set `BKPT_FIRMWARE_BUNDLE` to the directory with the firmware manifest to add
-matching firmware catalogs. GDB, toolchains and vendor SDKs stay external.
+Use `--editor-only` when building from this repository alone. The full
+AppImage also packages separately built tools from the BKPT release
+workspace. GDB, toolchains and vendor SDKs stay external.
 
 The full AppImage uses Zenity to offer the ViewAlyzer application and recording
 engine separately from Toolkit. Skip either or both. Close all Studio windows
@@ -156,13 +156,6 @@ keeps the installed version. Previous copies remain available to running
 processes. With all apps closed, remove only unused `install.*` directories
 created by this setup. The `inspection-4` link selects the active copy.
 Studio detects that registration on startup. An explicit Tools path wins.
-On Apple silicon, run `python3 build_app.py dist --stable` with the matching
-ViewAlyzer macOS distribution, Xcode Metal tools and cargo-about 0.8.2.
-The disk image in `dist/mac/current` offers a standalone editor or Studio
-with optional Toolkit. The separate ViewAlyzer package installs the app
-under `~/Applications` and registers it at
-`~/Library/Application Support/bkpt/viewalyzer/inspection-4`.
-The apps are ad hoc signed and have no Apple notarization.
 
 Optional USB setup can also be opened with `--bkpt-setup-usb`. It previews
 the USB and hidraw access rules for the entered vendor and product IDs.
@@ -170,6 +163,37 @@ After confirmation, polkit authorizes creation of a new file under
 `/etc/udev/rules.d`. Existing files are preserved. Reconnect the probe.
 To undo this change, remove only the named BKPT rule you created, reload
 udev rules and reconnect the probe.
+
+### Apple silicon disk image
+
+Install the Xcode Metal tools and cargo-about 0.8.2. From a clean Git
+checkout on Apple silicon, run the editor-only packaging command. The
+macOS packager requires the stable identity even for local builds. Installing
+this app can replace an existing stable installation.
+
+```sh
+python3 build_app.py dist --stable --editor-only
+```
+
+For extracted release sources, append `--source-archive` and the path to
+the original source archive. Open the disk image in `dist/mac/current`
+and drag the app into Applications. The app is ad hoc signed and has no
+Apple notarization.
+
+The full distribution also offers optional Toolkit and ViewAlyzer packages.
+The ViewAlyzer package installs the app under `~/Applications` and registers
+it at `~/Library/Application Support/bkpt/viewalyzer/inspection-4`.
+
+#### Local macOS hardware tests
+
+For hardware-in-the-loop testing with a matching Toolkit package, run
+`python3 build_app.py hil --toolkit-package DIR`. Replace `DIR` with the
+package directory and provide GDB on PATH. This optional command verifies
+the package, builds `debug/BKPT Analyzed HIL.app` with automation and debug
+assertions, and prints the runner's `--zed-app` argument. It also rebuilds
+the debug binaries. Run `python3 build_app.py build` to restore a standard
+debug build. Keep the HIL app local. The command does not install it or
+start a hardware test.
 
 ### Unsigned Windows x64 installer and portable ZIP
 
