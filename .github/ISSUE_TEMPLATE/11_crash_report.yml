@@ -1,45 +1,87 @@
-name: Report a crash
-description: Zed is crashing or freezing or hanging.
-type: Crash
-labels: "state:needs triage"
+name: Report a crash or freeze
+description: Tell us when Analyzed stopped responding or exited unexpectedly.
+labels: [bug]
 body:
-  - type: textarea
+  - type: markdown
     attributes:
-      label: Reproduction steps
-      description: A step-by-step description of how to reproduce the crash from a **clean Zed install**. The more context you provide, the easier it is to find and fix the problem fast.
-      placeholder: |
-        1. Start Zed
-        2. Perform an action
-        3. Zed crashes
-    validations:
-      required: true
-  - type: textarea
-    attributes:
-      label: Zed version and system specs
-      description: |
-        Open the command palette in Zed, then type “zed: copy system specs into clipboard”.
-      placeholder: |
-        Zed: v0.215.0 (Zed Nightly bfe141ea79aa4984028934067ba75c48d99136ae)
-        OS: macOS 15.1
-        Memory: 36 GiB
-        Architecture: aarch64
-    validations:
-      required: true
-  - type: textarea
-    attributes:
-      label: Attach Zed log file
-      description: |
-        Open the command palette in Zed, then type `zed: open log` to see the last 1000 lines. Or type `zed: reveal log in file manager` in the command palette to reveal the log file itself.
-
-        ⚠️ **Please review your log file for secrets (API keys, tokens, etc.) and partially or fully redact them before posting.**
       value: |
-        <details><summary>Zed.log</summary>
-
-        <!-- Paste your log inside the code block. -->
-        ```log
-
-        ```
-
-        </details>
+        [Check existing reports](https://github.com/BKPT-Labs/BKPT-Analyzed/issues) before filing.
+        **This report is public.** Remove credentials, license keys, probe serial numbers, personal paths and private code from text and attachments. Skip hardware fields when they do not apply.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What stopped working?
+      description: Did the IDE exit, freeze or lose a tool connection? Include any message and whether the target kept running.
     validations:
-      required: false
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the last action before the crash, how often it happens and whether the same project or recording worked before. If you cannot reproduce it, describe the last session.
+      placeholder: |
+        1. Open a saved trace.
+        2. Zoom into the last second of the recording.
+        3. Select a task switch. The window stops responding.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Analyzed version and host system
+      description: |
+        Include the release or commit, OS version and CPU architecture. If the editor opens, search the command palette for `copy system specs` and review the output before sharing it. Add Toolkit, ViewAlyzer and GDB versions if relevant.
+      placeholder: "Analyzed 0.1.1, Windows 11 x64, Community Edition"
+    validations:
+      required: true
+  - type: dropdown
+    id: session
+    attributes:
+      label: What were you doing?
+      options:
+        - Installing or starting Analyzed
+        - Editing or building
+        - Debugging live hardware
+        - Recording a trace
+        - Replaying a saved session
+        - Using a simulated target
+        - Other or unsure
+    validations:
+      required: true
+  - type: dropdown
+    id: probe
+    attributes:
+      label: Debug probe
+      description: Choose the probe used when the problem occurred. Onboard means built into the development kit.
+      options:
+        - J-Link (onboard)
+        - J-Link (standalone)
+        - J-Link (unsure which)
+        - ST-LINK (onboard)
+        - ST-LINK (standalone)
+        - CMSIS-DAP
+        - Other probe
+        - No probe involved
+        - Unknown
+  - type: input
+    id: target
+    attributes:
+      label: MCU, board or development kit
+      description: Include the exact chip, board model and revision, and selected core if known.
+      placeholder: "STM32G474RE, NUCLEO-G474RE, Cortex-M4"
+  - type: textarea
+    id: connection
+    attributes:
+      label: Probe and connection details
+      description: Include the probe model, firmware, driver or J-Link software version, interface, clock speed and reset mode if known. Omit serial numbers.
+      placeholder: "J-Link Plus, USB, SWD at 4 MHz, attach to running target, external power"
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Crash or freeze diagnostics
+      description: Include the approximate time, any faulting process or module, and a short stack trace if available. For a freeze, describe how long you waited and whether the window recovered. Avoid uploading memory dumps.
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Screenshots, logs or a small example
+      description: Drag in a screenshot or paste a short log excerpt. Crop or redact private details first. Only attach files you can share publicly.

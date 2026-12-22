@@ -1,83 +1,75 @@
-# Contributing to Zed
+# Contributing to BKPT Analyzed Studio
 
-Thank you for helping us make Zed better!
+You can help by sharing a reproducible bug, improving a build instruction,
+testing a board or sending a change to the editor. This is the BKPT fork of
+Zed. Use this repository for Analyzed issues and pull requests.
 
-## Before you start
+## Report a problem
 
-- **Keep no more than three PRs open at a time.**
-  This limit helps us keep up with reviews and ensures all contributors get a fair share of our reviewing capacity.
-  Start with one and see it through; we're lucky to get a lot of contributions, and the pattern we've seen is that landing your first PR dramatically improves the odds for every PR after it.
-  A stack of open PRs on the other hand tends to go stale as `main` changes.
-- **Discuss features with us before you start writing code for them**.
-  If there isn't a GitHub issue with staff confirmation that we want it, start a [GitHub discussion](https://github.com/zed-industries/zed/discussions), not a PR or a new issue.
-  This especially applies to changes to the Zed Extension API.
-  - Before proposing a larger feature, read the [Zed Feature Process](./docs/src/development/feature-process.md) for the context, integration points, and design decisions to cover.
+[Search existing issues](https://github.com/BKPT-Labs/BKPT-Analyzed/issues)
+first. If you find the same problem, add the steps or setup that reproduce
+it for you. Otherwise, choose a form.
 
-All activity in Zed forums is subject to our [Code of Conduct](https://zed.dev/code-of-conduct).
+- [Report a bug](https://github.com/BKPT-Labs/BKPT-Analyzed/issues/new?template=10_bug_report.yml)
+  for unexpected behavior in the editor, builds, debugger or trace views.
+- [Report a crash or freeze](https://github.com/BKPT-Labs/BKPT-Analyzed/issues/new?template=11_crash_report.yml)
+  with the last action you took and whether the target kept running.
+- [Request a feature](https://github.com/BKPT-Labs/BKPT-Analyzed/issues/new?template=20_feature_request.yml)
+  for a workflow or hardware configuration you'd like to see on the [roadmap](ROADMAP.md).
 
-### Things we will (probably) not merge
+Give the Analyzed version or commit, operating system, expected result,
+actual result and shortest sequence that reproduces the issue. Mention
+the last working version if you know it. You can skip hardware details
+for an editor-only problem.
 
-There are few hard-and-fast rules, but we typically don't merge:
+### What helps us reproduce a hardware issue
 
-- **Changes that can be provided by an extension**, such as new languages or themes. See the [extension development docs](https://zed.dev/docs/extensions/developing-extensions).
-- **Extension API changes without prior discussion** involving Zed staff.
-- **New file icons.** Our default icons are hand-designed to fit together; please don't submit off-the-shelf SVGs.
-- **Features whose complexity outweighs their benefit**, in our judgement, for the number of people who would use them.
-- **Giant refactorings.**
-- **Non-trivial changes without tests.**
-- **Style-only code changes that don't alter app logic.** Reducing allocations, removing `.unwrap()`s, and fixing typos are welcome; making code "more readable" alone may not be.
-- **LLM-generated work the author doesn't understand.**
+| If the problem involves | Include what you know |
+| --- | --- |
+| Connecting to a target | Board and revision, exact MCU, probe model, onboard or standalone probe, firmware and driver versions, SWD or JTAG speed, reset mode and power source. |
+| Multiple cores | Selected core, firmware image for each core and the order in which you attached, halted or resumed them. |
+| A build or breakpoint | Build command, toolchain, optimization level, debug symbols, selected ELF and the source line or instruction involved. |
+| Trace or replay | RTOS, capture method, recording duration, whether it happens live or during replay and the first affected timestamp or event. |
 
-### We love PRs that...
+Public issues and attachments are visible to everyone. Crop screenshots and
+review logs before posting. Remove credentials, license details, probe serial
+numbers, local paths and confidential data. Recordings, ELF files and memory
+dumps can contain firmware or device data. Share a minimal example you have
+permission to publish. For private questions, [contact BKPT](https://bkptlabs.com/about#contact).
 
-- **Fix or extend the docs**: browse [docs issues](https://github.com/zed-industries/zed/issues?q=is%3Aissue%20state%3Aopen%20type%3ADocs).
-- **Close issues curated for the community:** [good first issues](https://github.com/zed-industries/zed/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22.contrib%2Fgood%20first%20issue%22), [good non-first issues](https://github.com/zed-industries/zed/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22.contrib%2Fgood%20non-first%20issue%22).
-- **Fix bugs**: start with [triaged bugs with confirmed reproduction steps](https://github.com/zed-industries/zed/issues?q=is%3Aissue%20state%3Aopen%20type%3ABug%20label%3Astate%3Areproducible), or browse [area labels](https://github.com/zed-industries/zed/labels?q=area%3A*) for parts of Zed you care about.
-  Select a label, then add `type:Bug` to the search.
-- **Make existing features work for more people** through small enhancements, such as support for more platforms or modes.
-- **Add small features**, like keybindings or actions you miss from other editors.
-- **Join a Community Program** like [Let's Git Together](https://github.com/zed-industries/zed/issues/41541) or [The Guild](https://zed.dev/community/guild).
-- **Build features we've explicitly invited contributions for**, listed on the [community feature board](https://github.com/orgs/zed-industries/projects/78/views/4).
+## Work on the editor
 
-## AI Policy
+1. Fork this repository and create a branch from `main`. For a larger change,
+   describe the proposed behavior in an issue first so we can discuss the scope.
+2. Follow the [build guide](DEVELOPMENT.md#compile-and-run). The editor, CLI,
+   BKPT clients and [shared ViewAlyzer views](vendor/viewalyzer/README.md)
+   build from this checkout. You can work on them without a probe, Toolkit
+   binaries or a separate ViewAlyzer checkout.
+3. Reproduce the issue and add a focused test where possible. Exercise the
+   affected workflow and check the result a user would see. For UI changes,
+   check keyboard use and include before and after screenshots when useful.
+4. Run the [source checks](DEVELOPMENT.md#verify-the-source-tree) relevant to
+   your change. If you changed hardware behavior, distinguish simulated tests,
+   recording replay and tests on a physical board.
 
-We welcome the use of LLMs for coding, but we hold a high bar for all contributions, and **we expect a human in the loop who genuinely understands the work an LLM produces** on their behalf.
+### Changes to hardware support
 
-For that reason, we **don't accept contributions from autonomous agents**. Pull requests that appear to violate this may be closed without notice.
+Use discovered hardware identifiers and capabilities to select behavior.
+Keep device-specific facts in the relevant catalog. A project label, CPU
+type or display order alone cannot identify a physical core. For routing
+changes, test two cores of the same type, rename their roles and reverse
+their display order. Verify that each operation still reaches the right core.
 
-**Don't rely on LLMs to write the whole thing for you when communicating with the maintainers** (meaning replies to comments, PR descriptions, and alike). The readers are humans, and we'd like to hear from you, not from a model (we have models at home).
+## Send a pull request
 
-If you're a non-native English speaker using an LLM to thoroughly edit or translate your messages to the maintainers, we'd encourage you to **put the machine translation in a quote block and include the original text in your native language after it**.
+Keep the change focused. Link the issue, explain why the fix works and tell
+reviewers how to test it. List the checks you ran and any hardware or
+platforms you couldn't test. Review the entire diff, including generated or
+AI-assisted changes. Avoid committing local settings, recordings or logs.
 
-If you think it's helpful/necessary to **share context from a chat with an LLM**, please put the **relevant part of it** in a quote block (e.g., using `>`), **disclose it as AI-generated**, and add your own commentary explaining **why it's relevant and what you take from it**.
+Use the [pull request template](.github/pull_request_template.md) and include
+a release note for user-visible changes. A documentation-only change can use
+`- N/A`. Include your test results even when no automatic checks run.
 
-This policy was adapted from [ripgrep's AI policy](https://github.com/BurntSushi/ripgrep/blob/f0cec341ab95c25c691ad3d5754d4bd9eedde21f/AI_POLICY.md).
-
-## Sending changes
-
-**Build and run Zed locally, then manually test your changes before opening a PR.** Follow the guide for [macOS](./docs/src/development/macos.md), [Linux](./docs/src/development/linux.md), [Windows](./docs/src/development/windows.md), or [FreeBSD](./docs/src/development/freebsd.md).
-
-When preparing your PR:
-
-- **Review your own work**, including any AI-assisted code. Follow the [pull request template](./.github/pull_request_template.md?plain=1) for testing details and the self-review checklist.
-- **For visual changes, attach screenshots or a video** and work through the [UI/UX checklist](./docs/src/development/ui-checklist.md). For non-visual improvements and changes, include benchmarks or other artifacts produced when testing.
-- **Keep each PR about one thing**, leaving unrelated features and refactoring for another PR.
-- **Sign the [Contributor License Agreement](https://zed.dev/cla)** so that your contribution can be merged.
-
-**Opening a PR does not guarantee a merge.** We may decline a change that doesn't fit Zed's direction or quality standards, even after you've put work into it. Confirming interest early and following this guide give your PR the best chance.
-
-**Pinging maintainers by username or emailing them does not raise your PR's priority**; it takes time away from review.
-
-## Resources
-
-### UI/UX checklist
-
-For UI changes, use the [UI/UX checklist](./docs/src/development/ui-checklist.md) in the development docs.
-
-### Bird's-eye view of Zed
-
-For a tour of the main crates, see the [codebase overview](https://zed.dev/docs/development#birds-eye-view-of-zed) in the development docs.
-
-### Packaging Zed
-
-Check our [notes for packaging Zed](https://zed.dev/docs/development/linux#notes-for-packaging-zed).
+If you intend to contribute to Zed itself, follow the
+[upstream contribution guide](https://github.com/zed-industries/zed/blob/main/CONTRIBUTING.md).

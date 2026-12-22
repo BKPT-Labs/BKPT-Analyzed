@@ -1,119 +1,94 @@
 name: Report a bug
-description: Report a problem with Zed.
-type: Bug
-labels: "state:needs triage"
+description: Report a problem with the Analyzed editor, builds, debugging, trace or replay.
+labels: [bug]
 body:
   - type: markdown
     attributes:
       value: |
-        Is this bug already reported? Upvote to get it noticed faster. [Here’s the search](https://github.com/zed-industries/zed/issues). Upvote means giving it a :+1: reaction.
-
-        Feature request? Please open in [discussions](https://github.com/zed-industries/zed/discussions/new/choose) instead.
-
-        Just have a question or need support? Welcome to [Discord Support Forums](https://discord.com/invite/zedindustries).
+        [Check existing reports](https://github.com/BKPT-Labs/BKPT-Analyzed/issues) before filing.
+        **This report is public.** Remove credentials, license keys, probe serial numbers, personal paths and private code from text and attachments. Skip hardware fields when they do not apply.
   - type: textarea
+    id: behavior
     attributes:
-      label: Reproduction steps
-      description: A step-by-step description of how to reproduce the bug from a **clean Zed install**. The more context you provide, the easier it is to find and fix the problem fast.
-      placeholder: |
-        1. Start Zed
-        2. Click X
+      label: What happened and what did you expect?
+      description: Describe the issue in your own words. Include the exact error if there was one.
+      placeholder: After attaching to the second core, the call stack still shows frames from the first core.
     validations:
       required: true
   - type: textarea
+    id: steps
     attributes:
-      label: Current vs. Expected behavior
-      description: |
-        Current behavior (screenshots, videos, etc. are appreciated), vs. what you expected the behavior to be.
-
+      label: Steps to reproduce
+      description: Start with the project or recording you opened. Include the last action before the problem and how often it happens.
       placeholder: |
-        Current behavior: <screenshot with an arrow> The icon is blue. Expected behavior: The icon should be red because this is what the setting is documented to do.
+        1. Open a project with two firmware images.
+        2. Attach to the first core and halt it.
+        3. Select the second core and inspect the call stack.
+        This happens on every attach.
     validations:
       required: true
   - type: textarea
     id: environment
     attributes:
-      label: Zed version and system specs
+      label: Analyzed version and host system
       description: |
-        Open the command palette in Zed, then type “zed: copy system specs into clipboard”.
-      placeholder: |
-        Zed: v0.215.0 (Zed Nightly bfe141ea79aa4984028934067ba75c48d99136ae)
-        OS: macOS 15.1
-        Memory: 36 GiB
-        Architecture: aarch64
+        Include the release or commit, OS version and CPU architecture. If the editor opens, search the command palette for `copy system specs` and review the output before sharing it. Add Toolkit, ViewAlyzer and GDB versions if relevant.
+      placeholder: "Analyzed 0.1.1, Windows 11 x64, Community Edition"
     validations:
       required: true
-  - type: textarea
-    attributes:
-      label: Attach Zed log file
-      description: |
-        Open the command palette in Zed, then type `zed: open log` to see the last 1000 lines. Or type `zed: reveal log in file manager` in the command palette to reveal the log file itself.
-
-        ⚠️ **Please review your log file for secrets (API keys, tokens, etc.) and partially or fully redact them before posting.**
-      value: |
-        <details><summary>Zed.log</summary>
-
-        <!-- Paste your log inside the code block. -->
-        ```log
-
-        ```
-
-        </details>
-    validations:
-      required: false
-  - type: textarea
-    attributes:
-      label: Relevant Zed settings
-      description: |
-        Open the command palette in Zed, then type “zed: open settings file” and copy/paste any relevant (e.g., LSP-specific) settings.
-
-        ⚠️ **Please review your settings file for secrets (API keys, tokens, etc.) and partially or fully redact them before posting.**
-      value: |
-        <details><summary>settings.json</summary>
-
-        <!-- Paste your settings inside the code block. -->
-        ```json
-
-        ```
-
-        </details>
-    validations:
-      required: false
-  - type: textarea
-    attributes:
-      label: Relevant Keymap
-      description: |
-        Open the command palette in Zed, then type “zed: open keymap file” and copy/paste the file’s contents.
-      value: |
-        <details><summary>keymap.json</summary>
-
-        <!-- Paste your keymap file inside the code block. -->
-        ```json
-
-        ```
-
-        </details>
-    validations:
-      required: false
-  - type: textarea
-    attributes:
-      label: (for AI issues) Model provider details
-      placeholder: |
-        - Provider: (Anthropic via ZedPro, Anthropic via API key, Copilot Chat, Mistral, OpenAI, etc.)
-        - Model Name: (Claude Sonnet 4.5, Gemini 3.1 Pro, GPT-5)
-        - Mode: (Agent Panel, Inline Assistant, or Terminal Assistant)
-        - Other details (ACPs, MCPs, other settings, etc.):
-    validations:
-      required: false
   - type: dropdown
+    id: session
     attributes:
-      label: If you are using WSL on Windows, what flavor of Linux are you using?
-      multiple: false
+      label: What were you doing?
       options:
-        - Arch Linux
-        - Ubuntu
-        - Fedora
-        - Mint
-        - Pop!_OS
-        - NixOS
-        - Other
+        - Installing or starting Analyzed
+        - Editing or building
+        - Debugging live hardware
+        - Recording a trace
+        - Replaying a saved session
+        - Using a simulated target
+        - Other or unsure
+    validations:
+      required: true
+  - type: dropdown
+    id: probe
+    attributes:
+      label: Debug probe
+      description: Choose the probe used when the problem occurred. Onboard means built into the development kit.
+      options:
+        - J-Link (onboard)
+        - J-Link (standalone)
+        - J-Link (unsure which)
+        - ST-LINK (onboard)
+        - ST-LINK (standalone)
+        - CMSIS-DAP
+        - Other probe
+        - No probe involved
+        - Unknown
+  - type: input
+    id: target
+    attributes:
+      label: MCU, board or development kit
+      description: Include the exact chip, board model and revision, and selected core if known.
+      placeholder: "STM32G474RE, NUCLEO-G474RE, Cortex-M4"
+  - type: textarea
+    id: connection
+    attributes:
+      label: Probe and connection details
+      description: Include the probe model, firmware, driver or J-Link software version, interface, clock speed and reset mode if known. Omit serial numbers.
+      placeholder: "J-Link Plus, USB, SWD at 4 MHz, attach to running target, external power"
+  - type: textarea
+    id: context
+    attributes:
+      label: Project, firmware or recording details
+      description: Include only what matters for this issue.
+      placeholder: |
+        Build system, toolchain, optimization and debug symbols
+        RTOS and version, image assigned to each core
+        Live capture or replay, trace source, time or event where it goes wrong
+        Relevant settings, extensions or agent model
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Screenshots, logs or a small example
+      description: Drag in a screenshot or paste a short log excerpt. Crop or redact private details first. Only attach files you can share publicly.

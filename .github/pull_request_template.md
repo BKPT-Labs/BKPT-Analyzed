@@ -1,19 +1,24 @@
 ## Summary
 
-What problem does this solve, how, and why does this change matter?
-Use "Closes #123" for each issue resolved.
-Include artifacts produced when testing: before/after screenshots, GIFs, videos, benchmarks.
+What problem does this solve for Analyzed users? Link the issue and describe
+the change. Use "Closes #123" for each issue resolved.
 
 ## Testing
 
-Manually test your changes; report results, mention platforms if relevant.
-How can reviewers test this easily? Include setup and steps.
+How can a reviewer reproduce the original problem and verify the change?
+List the commands, platforms and results. Note anything you could not test.
+
+<!-- For hardware, include the MCU or dev kit, core, probe model, onboard or
+standalone, interface and relevant tool versions. Distinguish tests on real
+hardware from replay or simulation. For UI changes, attach redacted screenshots
+or a short recording. For performance changes, describe the workload and results. -->
 
 ## Self-review
 
-- [ ] I've reviewed my diff for quality, security, reliability, and performance.
-- [ ] UI changes follow the [checklist](https://zed.dev/docs/development/ui-checklist).
-- [ ] Tests cover the new or changed behavior.
+- [ ] I reviewed the diff for correctness, security, licensing and performance.
+- [ ] I tested the affected behavior and added regression coverage where applicable.
+- [ ] I checked the [UI checklist](https://github.com/BKPT-Labs/BKPT-Analyzed/blob/main/docs/src/development/ui-checklist.md) for visual changes.
+- [ ] I removed any credentials, serial numbers and private data from attachments.
 
 Release Notes:
 

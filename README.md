@@ -1,7 +1,20 @@
 > [!IMPORTANT]
 > Remove this line to confirm you've reviewed this PR before submitting.
 
-# Zed
+# BKPT Analyzed Studio
+
+This is the BKPT fork of Zed for embedded development. Start with the
+**[Analyzed project guide](.github/README.md)** for downloads, hardware
+support and your first firmware project. GitHub displays that file on
+the repository home page.
+
+[Build the editor and CLI](DEVELOPMENT.md) · [Roadmap](ROADMAP.md) ·
+[Report an issue or contribute](CONTRIBUTING.md)
+
+<details>
+<summary>Original Zed README, including upstream downloads and sponsorship</summary>
+
+## Zed
 
 [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
 [![CI](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml/badge.svg)](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml)
@@ -26,7 +39,7 @@ Other platforms are not yet available:
 
 ### Contributing
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for ways you can contribute to Zed.
+See [Zed's contribution guide](https://github.com/zed-industries/zed/blob/main/CONTRIBUTING.md) for ways you can contribute to Zed.
 
 Also... we're hiring! Check out our [jobs](https://zed.dev/jobs) page for open roles.
 
@@ -49,3 +62,5 @@ Zed is developed by **Zed Industries, Inc.**, a for-profit company.
 If you’d like to financially support the project, you can do so via GitHub Sponsors.
 Sponsorships go directly to Zed Industries and are used as general company revenue.
 There are no perks or entitlements associated with sponsorship.
+
+</details>

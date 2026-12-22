@@ -1,0 +1,33 @@
+name: Request a feature
+description: Suggest an improvement to Analyzed or request support for a board, probe or workflow.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the [roadmap](https://bkptlabs.com/analyzed#roadmap) and [existing requests](https://github.com/BKPT-Labs/BKPT-Analyzed/issues?q=is%3Aissue+label%3Aenhancement) first.
+        Reports are public. Leave out confidential code, credentials and hardware identifiers such as serial numbers.
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to do?
+      description: Walk us through a real task and where you get stuck today.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would a good result look like?
+      description: Describe the change you want, how you would verify it and any workaround you use now.
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Hardware and tools
+      description: For hardware requests, include the MCU, board, probe model, onboard or standalone connection, debug interface and relevant tool versions.
+  - type: textarea
+    id: example
+    attributes:
+      label: Example or screenshot
+      description: Attach a redacted example, sketch or screenshot if it helps explain the workflow.
