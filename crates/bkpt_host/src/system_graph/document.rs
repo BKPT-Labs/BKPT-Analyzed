@@ -1205,6 +1205,7 @@ impl SystemGraphView {
         self.assembly = None;
         self.settle_bench_picture();
         self.route.clear();
+        self.inside = Default::default();
         self.selected = None;
         self.naming = None;
         self.connecting = None;

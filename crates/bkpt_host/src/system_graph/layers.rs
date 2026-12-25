@@ -854,6 +854,11 @@ impl State {
         self.matrix.carry();
     }
 
+    /// Only the Diagram shows a layer below a module.
+    pub(super) fn show_diagram(&mut self) {
+        self.matrix.show_diagram();
+    }
+
     /// The badge counts of the layer the Diagram drew last.
     #[cfg(feature = "automation")]
     pub(super) fn badge_counts(&self) -> Option<[usize; 3]> {

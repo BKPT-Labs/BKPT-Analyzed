@@ -7,7 +7,7 @@ use super::super::super::{
     chat_panel::{Level, ShapeKey, ShapeKind, Shapes},
     declared::Badge,
     explorer::Found,
-    model::Assembly,
+    inside::{self, Atlas, Source},
     topology::Topology,
 };
 use super::super::SystemGraphView;
@@ -39,26 +39,30 @@ pub(super) struct Laid {
     pub(super) card: Rc<Card>,
     pub(super) overview: Rc<Overview>,
     revision: Weak<Topology>,
+    /// What the atlas said of the layer.
+    stamp: u64,
 }
 
 impl Laid {
-    pub(super) fn new(card: Rc<Card>, overview: Rc<Overview>, revision: Weak<Topology>) -> Self {
-        Self { card, overview, revision }
+    pub(super) fn new(card: Rc<Card>, overview: Rc<Overview>, revision: Weak<Topology>, stamp: u64) -> Self {
+        Self { card, overview, revision, stamp }
     }
 
-    /// Whether it is this layer as the graph is now, laid out for an area of
-    /// this shape: only then may it take the place of the open layer.
-    fn current(&self, topology: &Arc<Topology>, aspect: f32) -> bool {
-        self.revision.as_ptr() == Arc::as_ptr(topology) && self.overview.suits(aspect)
+    /// Whether it is layer `id` as the graph and the atlas are now.
+    fn states(&self, source: &Source, id: &str) -> bool {
+        self.revision.as_ptr() == Arc::as_ptr(&source.topology) && self.stamp == source.atlas.stamp(id)
     }
 
-    /// How a layer drawn `size` large lies in the card of module `id` here.
+    /// The same, laid out for an area of this shape: only then may it take
+    /// the place of the open layer.
+    fn current(&self, source: &Source, id: &str, aspect: f32) -> bool {
+        self.states(source, id) && self.overview.suits(aspect)
+    }
+
+    /// How a layer drawn `size` large lies in the card `id` here.
     pub(super) fn nest(&self, id: &str, size: (f32, f32)) -> Option<Nest> {
-        if self.overview.is_leaf() {
-            return None;
-        }
         let slot = self.card.children.iter().position(|child| child.id == id)?;
-        Nest::new(self.overview.module_rect(slot)?, size)
+        Nest::new(self.overview.card_rect(slot)?, size)
     }
 }
 
@@ -68,8 +72,10 @@ pub(super) type Layers = Rc<HashMap<String, Rc<Laid>>>;
 #[derive(Default)]
 pub(super) struct Cache {
     layers: Layers,
-    /// Layers of the graph as it is now that have no picture to lay out.
-    empty: (Weak<Topology>, HashSet<String>),
+    /// The graph and the atlas asked for last, and their layers that have no
+    /// picture to lay out.
+    asked: (Weak<Topology>, Weak<Atlas>),
+    empty: HashSet<String>,
     batch: Option<Task<()>>,
 }
 
@@ -78,8 +84,8 @@ impl Cache {
         &self.layers
     }
 
-    pub(super) fn current(&self, id: &str, topology: &Arc<Topology>, aspect: f32) -> Option<&Rc<Laid>> {
-        self.layers.get(id).filter(|laid| laid.current(topology, aspect))
+    pub(super) fn current(&self, id: &str, source: &Source, aspect: f32) -> Option<&Rc<Laid>> {
+        self.layers.get(id).filter(|laid| laid.current(source, id, aspect))
     }
 
     pub(super) fn keep(&mut self, id: &str, laid: Laid) {
@@ -92,18 +98,18 @@ impl Cache {
     pub(super) fn request(
         &mut self,
         wanted: &[String],
-        assembly: &Arc<Assembly>,
-        topology: &Arc<Topology>,
+        source: &Source,
         reviewed: bool,
         aspect: f32,
         cx: &mut Context<SystemGraphView>,
     ) {
-        if self.empty.0.as_ptr() != Arc::as_ptr(topology) {
-            self.empty = (Arc::downgrade(topology), HashSet::new());
+        let asked = (Arc::downgrade(&source.topology), Arc::downgrade(&source.atlas));
+        if !(self.asked.0.ptr_eq(&asked.0) && self.asked.1.ptr_eq(&asked.1)) {
+            self.asked = asked.clone();
+            self.empty.clear();
             // What the picture asks for shows as it was until it is laid out
-            // again; nothing else of the graph before may show any more.
-            Rc::make_mut(&mut self.layers)
-                .retain(|id, laid| laid.revision.as_ptr() == Arc::as_ptr(topology) || wanted.contains(id));
+            // again; nothing else of what was before may show any more.
+            Rc::make_mut(&mut self.layers).retain(|id, laid| laid.states(source, id) || wanted.contains(id));
         }
         if self.layers.len() > KEPT + wanted.len() {
             Rc::make_mut(&mut self.layers).retain(|id, _| wanted.contains(id));
@@ -113,41 +119,43 @@ impl Cache {
         }
         let missing: Vec<String> = wanted
             .iter()
-            .filter(|id| self.current(id, topology, aspect).is_none() && !self.empty.1.contains(*id))
+            .filter(|id| self.current(id, source, aspect).is_none() && !self.empty.contains(*id))
             .cloned()
             .collect();
         if missing.is_empty() {
             return;
         }
         let laying = cx.background_spawn({
-            let (assembly, topology) = (assembly.clone(), topology.clone());
+            let source = source.clone();
             async move {
                 missing
                     .into_iter()
                     .map(|id| {
-                        let laid = lay_out(&assembly, &topology, &id, reviewed, aspect);
-                        (id, laid)
+                        let laid = lay_out(&source, &id, reviewed, aspect);
+                        let stamp = source.atlas.stamp(&id);
+                        (id, stamp, laid)
                     })
                     .collect::<Vec<_>>()
             }
         });
-        let revision = Arc::downgrade(topology);
         self.batch = Some(cx.spawn(async move |this, cx| {
             let laid = laying.await;
             this.update(cx, |view, cx| {
                 let cache = &mut view.layer_canvas.matrix.nested;
                 cache.batch = None;
-                if cache.empty.0.ptr_eq(&revision) {
+                let (revision, atlas) = asked;
+                if cache.asked.0.ptr_eq(&revision) {
                     let layers = Rc::make_mut(&mut cache.layers);
-                    for (id, laid) in laid {
+                    for (id, stamp, laid) in laid {
                         match laid {
                             Some((card, overview)) => {
-                                let laid = Laid::new(Rc::new(card), Rc::new(overview), revision.clone());
+                                let laid = Laid::new(Rc::new(card), Rc::new(overview), revision.clone(), stamp);
                                 layers.insert(id, Rc::new(laid));
                             }
-                            None => {
-                                cache.empty.1.insert(id);
+                            None if cache.asked.1.ptr_eq(&atlas) => {
+                                cache.empty.insert(id);
                             }
+                            None => {}
                         }
                     }
                 }
@@ -160,21 +168,24 @@ impl Cache {
 
 /// The picture the Diagram draws of layer `id`, or None when it has none.
 /// `reviewed` designs leave out connections nobody reviewed and say so.
-pub(super) fn lay_out(
-    assembly: &Assembly,
-    topology: &Topology,
-    id: &str,
-    reviewed: bool,
-    aspect: f32,
-) -> Option<(Card, Overview)> {
-    let card = Card::from_assembly(assembly, id, topology)?;
-    let excluded = reviewed.then(|| blocks::excluded(assembly, topology, id));
-    let overview = if card.children.is_empty() {
-        Overview::leaf(&card, assembly, topology, topology.parent(id)?, excluded)
-    } else {
-        Overview::new(&card, topology, excluded, aspect)
-    };
+pub(super) fn lay_out(source: &Source, id: &str, reviewed: bool, aspect: f32) -> Option<(Card, Overview)> {
+    let card = Card::of(source, id)?;
+    let overview = overview(source, &card, reviewed, aspect)?;
     Some((card, overview))
+}
+
+/// The same for the layer `card` holds.
+pub(super) fn overview(source: &Source, card: &Card, reviewed: bool, aspect: f32) -> Option<Overview> {
+    if let Some(sheet) = &card.sheet {
+        return Some(Overview::sheet(card, sheet, aspect));
+    }
+    let (assembly, topology) = (&source.assembly, &source.topology);
+    let excluded = reviewed.then(|| blocks::excluded(assembly, topology, &card.instance));
+    match topology.parent(&card.instance).filter(|_| card.modules == 0) {
+        Some(parent) => Some(Overview::leaf(card, assembly, topology, parent, excluded)),
+        None if card.children.is_empty() => None,
+        None => Some(Overview::new(card, topology, excluded, aspect)),
+    }
 }
 
 /// Where a layer was left lying, and how large it was laid out. A place says
@@ -201,14 +212,14 @@ pub(super) struct Outside {
 /// `bases` tells where the layers around it were left lying.
 pub(super) fn outside(
     layers: &Layers,
-    topology: &Topology,
+    source: &Source,
     instance: &str,
     size: (f32, f32),
     rest: Place,
     bases: &HashMap<String, Left>,
     viewport: Size<Pixels>,
 ) -> Option<Outside> {
-    let parent = topology.parent(instance)?;
+    let parent = source.parent(instance)?;
     let laid = layers.get(parent)?.clone();
     let (nest, unit, area) = (laid.nest(instance, size)?, f32::from(sp(1.)), super::area_of(viewport));
     let slot = laid.card.children.iter().position(|child| child.id == instance)?;
@@ -217,7 +228,7 @@ pub(super) fn outside(
         Some(left) => super::within(viewport, outer, left.place),
         None => Place::centred(area, outer, unit, super::fitted(viewport, outer)),
     };
-    let course = Course::new(&nest, laid.overview.module_rect(slot)?, place, rest, area, unit);
+    let course = Course::new(&nest, laid.overview.card_rect(slot)?, place, rest, area, unit);
     Some(Outside { parent: parent.to_owned(), course, laid, nest, place, inner: instance.to_owned() })
 }
 
@@ -250,7 +261,7 @@ impl Around {
     /// what is inside them soon, beside the open one.
     pub(super) fn beside(&self, area: (f32, f32), unit: f32) -> impl Iterator<Item = &str> {
         let Outside { laid, place, inner, .. } = &self.outside;
-        let near = place.zoom >= nest::PREPARE && !laid.overview.is_leaf();
+        let near = place.zoom >= nest::PREPARE;
         let seen = near.then(|| seen(*place, area, unit));
         seen.into_iter().flat_map(|seen| laid.overview.modules_in(seen)).filter(move |id| id != inner)
     }
@@ -276,11 +287,11 @@ pub(super) struct Painter {
 }
 
 impl Painter {
-    /// The layer to show inside the card of module `id` of `outer`. The boxes
-    /// of a leaf are where its points go, not modules: they hold no layer,
-    /// and in a card they would read as what is inside it.
-    pub(super) fn inner(&self, outer: &Overview, id: &str) -> Option<&Rc<Laid>> {
-        self.layers.get(id).filter(|laid| !outer.is_leaf() && !laid.overview.is_leaf())
+    /// The layer to show inside the card `id`, a child of its layer in card
+    /// slot `slot`. The other boxes of a leaf are where its points go: they
+    /// hold no layer, and in a card they would read as what is inside it.
+    pub(super) fn inner(&self, slot: Option<usize>, id: &str) -> Option<&Rc<Laid>> {
+        self.layers.get(id).filter(|laid| slot.is_some() && !laid.overview.is_leaf())
     }
 
     /// The outline of a module a Find or a review of changes marks.
@@ -341,7 +352,7 @@ impl Painter {
                         window.paint_quad(fill(bounds, alpha(painter.palette.well, 1. - behind)));
                     }
                     let seen = brush.seen(window);
-                    if let Some((_, block)) = outside.laid.overview.painted_modules(&seen).find(|(at, _)| Some(*at) == slot) {
+                    if let Some((_, block)) = outside.laid.overview.painted_modules(&seen).find(|(at, _)| at.is_some() && *at == slot) {
                         let open = nest::disclosure(card.zoom, true);
                         block.paint(&brush, nest::Disclosure { summary: 1. - shows, ..open }, painter.mark(block.id), window, cx);
                         let card = brush.bounds(block.rect);
@@ -382,7 +393,7 @@ impl Painter {
         }
         let brush = self.brush(place, fade);
         let seen = brush.seen(window);
-        if laid.overview.module_rect(0).is_some_and(|rect| brush.length(rect.w) < SPECK) {
+        if laid.overview.box_width().is_some_and(|width| brush.length(width) < SPECK) {
             laid.overview.paint_ground(&brush, window);
             return;
         }
@@ -391,7 +402,7 @@ impl Painter {
             if open == Some(block.id) {
                 continue;
             }
-            let inside = self.inner(&laid.overview, block.id);
+            let inside = self.inner(slot, block.id);
             let shown = nest::disclosure(place.zoom, inside.is_some());
             block.paint(&brush, shown, self.mark(block.id), window, cx);
             let bounds = brush.bounds(block.rect);
@@ -402,10 +413,7 @@ impl Painter {
                 window.content_mask().bounds,
             );
             if let Some(inside) = inside.filter(|_| depth < DEPTH && shown.inside > 0.)
-                && let Some(nest) = laid
-                    .overview
-                    .module_rect(slot)
-                    .and_then(|rect| Nest::new(rect, inside.overview.size()))
+                && let Some(nest) = Nest::new(block.rect, inside.overview.size())
             {
                 let inner = nest.inward(place, f32::from(sp(1.)));
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -486,6 +494,11 @@ impl Brush {
     pub(super) fn text_height(&self, size: f32, window: &Window) -> Pixels {
         let size = sp(nest::text_size(size, self.place.zoom));
         window.text_style().line_height.to_pixels(size.into(), window.rem_size())
+    }
+
+    /// How wide `line` is as it is painted, cut nowhere.
+    fn width(&self, line: &Line, window: &Window) -> Pixels {
+        self.shape(line, SharedString::from(line.text.to_owned()), window).width()
     }
 
     fn shape(&self, line: &Line, text: SharedString, window: &Window) -> ShapedLine {
@@ -594,6 +607,8 @@ pub(super) struct PaintedModule<'a> {
     pub(super) italic: bool,
     pub(super) dim: bool,
     pub(super) badge: Option<&'a Badge>,
+    /// What a card inside a module says about its state.
+    pub(super) state: inside::State,
 }
 
 impl PaintedModule<'_> {
@@ -632,8 +647,16 @@ impl PaintedModule<'_> {
             return;
         }
         let summary = brush.faded(under);
+        let mut room = width;
+        if let Some(label) = self.state.label() {
+            let color = blocks::state_ink(self.state, p);
+            let label = Line { text: label, size: 10., color, strong: false, mono: false, italic: false };
+            let took = summary.width(&label, window).min(width);
+            room = width - took - brush.control(4.);
+            summary.text(label, point(left + width - took, top), took, window, cx);
+        }
         let meta = Line { text: self.meta, size: 10., color: p.text_dim, strong: false, mono: false, italic: false };
-        summary.text(meta, point(left, top), width, window, cx);
+        summary.text(meta, point(left, top), room, window, cx);
         if shown.summary <= 0. {
             return;
         }
@@ -658,7 +681,7 @@ impl PaintedModule<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::super::{topology::Topology, view_file::tests::assembly};
+    use super::super::super::super::{inside::Source, topology::Topology, view_file::tests::assembly};
     use super::{Laid, Layers, Left, Nest, Place, lay_out, outside};
     use anyhow::{Context as _, Result};
     use std::{collections::HashMap, rc::Rc, sync::Arc};
@@ -666,30 +689,36 @@ mod tests {
     const UNIT: f32 = 1.25;
 
     /// Every layer of the fixture, and one that lies two layers down.
-    fn layers() -> Result<(Arc<Topology>, Layers, String, String)> {
-        let assembly = assembly()?;
-        let topology = Arc::new(Topology::new(&assembly));
-        let root = assembly.root.clone();
+    fn layers() -> Result<(Source, Layers, String, String)> {
+        let source = source()?;
+        let topology = source.topology.clone();
+        let root = source.assembly.root.clone();
         let child = topology.children(&root).iter().find(|id| !topology.children(id).is_empty());
         let child = child.context("the fixture has layers inside layers")?.clone();
         let inner = topology.children(&child).first().context("an inner module")?.clone();
         let mut layers = HashMap::new();
         for id in [&root, &child, &inner] {
-            let (card, overview) = lay_out(&assembly, &topology, id, true, 1.6).with_context(|| format!("no picture of {id}"))?;
-            layers.insert(id.clone(), Rc::new(Laid::new(Rc::new(card), Rc::new(overview), Arc::downgrade(&topology))));
+            let (card, overview) = lay_out(&source, id, true, 1.6).with_context(|| format!("no picture of {id}"))?;
+            layers.insert(id.clone(), Rc::new(Laid::new(Rc::new(card), Rc::new(overview), Arc::downgrade(&topology), 0)));
         }
-        Ok((topology, Rc::new(layers), child, inner))
+        Ok((source, Rc::new(layers), child, inner))
+    }
+
+    fn source() -> Result<Source> {
+        let assembly = Arc::new(assembly()?);
+        let topology = Arc::new(Topology::new(&assembly));
+        Ok(Source { assembly, topology, atlas: Default::default() })
     }
 
     #[test]
     fn a_layer_lies_inside_its_own_card_of_the_layer_around_it() -> Result<()> {
-        let (topology, layers, child, inner) = layers()?;
-        let root = topology.parent(&child).context("a parent")?;
+        let (source, layers, child, inner) = layers()?;
+        let root = source.parent(&child).context("a parent")?;
         for (outer, id) in [(root, &child), (child.as_str(), &inner)] {
             let (outer, laid) = (layers.get(outer).context("laid out")?, layers.get(id).context("laid out")?);
             let nest: Nest = outer.nest(id, laid.overview.size()).context("nested")?;
             let slot = outer.card.children.iter().position(|child| child.id == *id).context("a card")?;
-            let card = outer.overview.module_rect(slot).context("a place")?;
+            let card = outer.overview.card_rect(slot).context("a place")?;
             let place = Place { zoom: 2., at: (30., -40.) };
             let inside = nest.inward(place, UNIT);
             let (width, height) = laid.overview.size();
@@ -706,12 +735,12 @@ mod tests {
 
     #[test]
     fn the_layer_around_the_open_one_shows_where_it_was_left_as_the_open_one_gets_smaller() -> Result<()> {
-        let (topology, layers, _, inner) = layers()?;
+        let (source, layers, _, inner) = layers()?;
         let size = layers.get(&inner).context("laid out")?.overview.size();
         let (viewport, rest) = (gpui::size(gpui::px(900.), gpui::px(600.)), Place { zoom: 1., at: (0., 0.) });
-        let parent = topology.parent(&inner).context("a parent")?.to_owned();
+        let parent = source.parent(&inner).context("a parent")?.to_owned();
         let shown = |zoom: f32, bases: &HashMap<String, Left>| {
-            outside(&layers, &topology, &inner, size, rest, bases, viewport)?.around(Place { zoom, ..rest }, false, UNIT)
+            outside(&layers, &source, &inner, size, rest, bases, viewport)?.around(Place { zoom, ..rest }, false, UNIT)
         };
         let fitted = HashMap::new();
         assert!(shown(1., &fitted).is_none(), "nothing shows around a layer that fills its area");
@@ -728,17 +757,16 @@ mod tests {
         let again = shown(0.66, &HashMap::from([(parent, other)])).context("the layer around it")?;
         assert_eq!(again.outside.place, near.outside.place);
         // One that is not laid out yet is left out, not guessed.
-        assert!(outside(&Layers::default(), &topology, &inner, size, rest, &fitted, viewport).is_none());
+        assert!(outside(&Layers::default(), &source, &inner, size, rest, &fitted, viewport).is_none());
         Ok(())
     }
 
     #[test]
     fn a_layer_laid_out_for_another_graph_never_opens() -> Result<()> {
-        let (topology, layers, child, _) = layers()?;
+        let (now, layers, child, _) = layers()?;
         let laid = layers.get(&child).context("laid out")?;
-        assert!(laid.current(&topology, 1.6));
-        let edited = Arc::new(Topology::new(&assembly()?));
-        assert!(!laid.current(&edited, 1.6));
+        assert!(laid.current(&now, &child, 1.6));
+        assert!(!laid.current(&source()?, &child, 1.6));
         Ok(())
     }
 }

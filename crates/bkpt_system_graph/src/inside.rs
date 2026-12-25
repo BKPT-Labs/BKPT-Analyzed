@@ -4,6 +4,12 @@
 //! them, so they never enter the topology. Each is described as a plain
 //! `Sheet`, and the way down to it from its module as a list of `Stop`s.
 
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
+};
+
 /// Between the module and each stop below it, in a key. No occurrence or
 /// group id holds a control character.
 const STEP: char = '\u{1f}';
@@ -171,6 +177,22 @@ pub fn shown(id: &str) -> String {
     }
 }
 
+/// What `stops` lead to, as a message names it beside its module.
+pub fn words(stops: &[Stop]) -> String {
+    match stops {
+        [] => String::new(),
+        [.., Stop::Files] => "linked files".to_owned(),
+        [.., Stop::Folder { path, .. }] => format!("linked files in {path}"),
+        [.., Stop::File { path }] => path.clone(),
+        [.., Stop::Symbol { path, id }] => format!("{path} {id}"),
+        [.., Stop::Chip { target, .. }] => format!("capabilities of {target}"),
+        [.., Stop::Kind { group, .. }] => group.clone(),
+        [.., Stop::Record { id, .. }] => id.clone(),
+        [.., Stop::Diagram { id }] => format!("diagram {id}"),
+        [.., Stop::Node { id }] => id.clone(),
+    }
+}
+
 /// Text a layer shows: source lines, or what a record says.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Text {
@@ -268,6 +290,61 @@ pub struct Sheet {
     pub left_out: Vec<String>,
 }
 
+/// Everything below the modules of a design that is known now. It is made
+/// off the UI thread, as a whole and new for each change.
+#[derive(Clone, Debug, Default)]
+pub struct Atlas {
+    /// What a module's own layer shows besides the modules in it.
+    cards: HashMap<String, Vec<Arc<SheetCard>>>,
+    /// The layers that can be opened, by key.
+    sheets: HashMap<String, Arc<Sheet>>,
+    /// What tells one content of a layer from another, by the layer's id.
+    stamps: HashMap<String, u64>,
+}
+
+impl Atlas {
+    pub fn new(cards: HashMap<String, Vec<SheetCard>>, sheets: HashMap<String, Sheet>) -> Self {
+        fn stamp(content: &impl Hash) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            content.hash(&mut hasher);
+            // 0 is for a layer nothing is known of.
+            hasher.finish().max(1)
+        }
+        let of_modules = cards.iter().map(|(id, cards)| (id.clone(), stamp(cards)));
+        let of_sheets = sheets.iter().map(|(id, sheet)| (id.clone(), stamp(sheet)));
+        Self {
+            stamps: of_modules.chain(of_sheets).collect(),
+            cards: cards.into_iter().map(|(id, cards)| (id, cards.into_iter().map(Arc::new).collect())).collect(),
+            sheets: sheets.into_iter().map(|(id, sheet)| (id, Arc::new(sheet))).collect(),
+        }
+    }
+
+    /// The cards the layer of `module` shows after the modules in it.
+    pub fn cards(&self, module: &str) -> &[Arc<SheetCard>] {
+        self.cards.get(module).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn sheet(&self, key: &str) -> Option<&Arc<Sheet>> {
+        self.sheets.get(key)
+    }
+
+    /// Changes when what `layer` shows does. 0 where nothing is known.
+    pub fn stamp(&self, layer: &str) -> u64 {
+        self.stamps.get(layer).copied().unwrap_or_default()
+    }
+
+    /// Drops the end of `stops` that leads to no layer below `module`.
+    pub fn trim(&self, module: &str, stops: &mut Vec<Stop>) {
+        let mut layer = module.to_owned();
+        let known = stops.iter().take(DEEPEST).take_while(|stop| {
+            layer = below(&layer, stop);
+            self.sheets.contains_key(&layer)
+        });
+        let known = known.count();
+        stops.truncate(known);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,5 +427,28 @@ mod tests {
             assert!(is_inside(key));
             assert_eq!(parse(key), None, "{key:?}");
         }
+    }
+
+    #[test]
+    fn a_way_down_ends_where_the_layers_known_now_end() {
+        let file = |path: &str| Stop::File { path: path.to_owned() };
+        let files = below("root", &Stop::Files);
+        let sheets = HashMap::from([
+            (files.clone(), Sheet::default()),
+            (below(&files, &file("a.c")), Sheet { title: "a.c".to_owned(), ..Sheet::default() }),
+        ]);
+        let atlas = Atlas::new(HashMap::new(), sheets);
+        let trimmed = |module: &str, stops: &[Stop]| {
+            let mut stops = stops.to_vec();
+            atlas.trim(module, &mut stops);
+            stops
+        };
+        assert_eq!(trimmed("root", &[Stop::Files, file("a.c")]), [Stop::Files, file("a.c")]);
+        assert_eq!(trimmed("root", &[Stop::Files, file("b.c")]), [Stop::Files]);
+        assert_eq!(trimmed("root", &[file("a.c")]), []);
+        assert_eq!(trimmed("root/other", &[Stop::Files]), [], "another module has files of its own");
+        assert_ne!(atlas.stamp(&files), atlas.stamp(&below(&files, &file("a.c"))));
+        assert_eq!((atlas.stamp("root"), Atlas::default().stamp(&files)), (0, 0));
+        assert!(atlas.cards("root").is_empty());
     }
 }

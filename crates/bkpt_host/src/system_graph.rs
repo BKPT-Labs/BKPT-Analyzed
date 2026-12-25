@@ -132,6 +132,7 @@ pub(crate) mod query;
 
 mod drawing;
 mod explorer;
+mod inside;
 mod layers;
 pub(crate) use bkpt_system_graph::links_file;
 mod chips;
@@ -238,6 +239,8 @@ pub struct SystemGraphView {
     project: Entity<project::Project>,
     assembly: Option<Arc<Assembly>>,
     route: Vec<String>,
+    /// The layer open below the last module of the route.
+    inside: inside::Opened,
     selected: Option<String>,
     silicon: Option<Entity<CapabilityGraphView>>,
     show_chip: bool,
@@ -480,6 +483,7 @@ impl SystemGraphView {
             project,
             assembly: None,
             route: Vec::new(),
+            inside: Default::default(),
             selected: None,
             silicon: None,
             show_chip: false,
@@ -517,6 +521,7 @@ impl SystemGraphView {
             Ok(a) => {
                 self.document.epoch += 1;
                 self.route = vec![a.root.clone()];
+                self.inside = Default::default();
                 self.assembly = Some(Arc::new(a));
                 self.settle_bench_picture();
                 self.error = None;
@@ -552,22 +557,24 @@ impl SystemGraphView {
         }
     }
 
+    /// Opens a module, a group, or a layer below one by its key.
     fn navigate(&mut self, id: &str) {
         let Some(assembly) = self.assembly.clone() else {
             return;
         };
-        let topology = self.topology(&assembly);
-        if let Some(route) = topology.path(id) {
+        let source = self.source(&assembly);
+        if let Some((route, stops)) = source.way(id) {
             self.clear_flow_selection();
             // A group is a view of its modules: it has no wiring of its own
             // to show.
-            if topology.group(id).is_some() {
+            if source.topology.group(id).is_some() {
                 self.wiring_detail = false;
             }
             self.show_chip = false;
             self.explorer.selected_part = None;
             self.explorer.reveal(&route);
             self.route = route;
+            self.open_below(stops);
             self.selected = None;
             self.naming = None;
         }
@@ -1000,6 +1007,7 @@ impl SystemGraphView {
                 kept
             }
         };
+        self.inside.settle(route.last().map(String::as_str), route.last() == self.route.last());
         if route != self.route {
             self.explorer.selected_part = None;
             self.selected = None;
@@ -1257,6 +1265,9 @@ impl SystemGraphView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.show_chip = false;
                         this.wiring_detail = tree;
+                        if tree {
+                            this.inside.leave();
+                        }
                         cx.notify();
                     })),
                 active,

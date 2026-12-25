@@ -4,7 +4,11 @@
 //! while the pointer is on it, and the wheel draws it out from there until
 //! its own layer opens.
 
-use super::super::super::{model::Assembly, topology::Topology};
+use super::super::super::{
+    inside::{self, Source},
+    model::Assembly,
+    topology::Topology,
+};
 use super::super::SystemGraphView;
 use super::{
     Motion, Moving, State, area_of, blocks, fitted, motion,
@@ -99,7 +103,7 @@ impl State {
     pub(super) fn course(&self, module: &str) -> Option<(Nest, Course)> {
         let overview = self.overview.as_ref()?;
         let inner = self.nested.layers().get(module)?.overview.size();
-        let card = overview.module_rect(self.slot(module)?)?;
+        let card = overview.card_rect(self.slot(module)?)?;
         let nest = Nest::new(card, inner)?;
         let unit = f32::from(sp(1.));
         let area = area_of(self.viewport);
@@ -114,7 +118,7 @@ impl State {
 
     /// The module whose card in the picture is at `pointer`.
     fn seated_at(&self, pointer: Point<Pixels>) -> Option<String> {
-        let overview = self.overview.as_ref().filter(|overview| !overview.is_leaf())?;
+        let overview = self.overview.as_ref()?;
         let point = self.drawn?.point((f32::from(pointer.x), f32::from(pointer.y)), f32::from(sp(1.)));
         Some(self.card.as_ref()?.children.get(overview.module_at(point)?)?.id.clone())
     }
@@ -162,7 +166,7 @@ impl State {
             }
             Reach::Pointer => {}
         }
-        let rect = self.overview.as_ref()?.module_rect(self.slot(module)?)?;
+        let rect = self.overview.as_ref()?.card_rect(self.slot(module)?)?;
         let scale = base.zoom * unit;
         let middle = (base.at.0 + (rect.x + rect.w / 2.) * scale, base.at.1 + (rect.y + rect.h / 2.) * scale);
         Some(base.zoomed(middle, nest::raised(base.zoom)))
@@ -218,7 +222,7 @@ impl State {
             .iter()
             .map(|raised| {
                 serde_json::json!({
-                    "module": raised.module,
+                    "module": inside::shown(&raised.module),
                     "reach": match raised.reach {
                         Reach::Seat => "seat",
                         Reach::Pointer => "pointer",
@@ -239,9 +243,9 @@ impl State {
 /// The pointer moved over the picture, `pointer` from the corner of its area,
 /// or left it. The card it rests on rises, and one it left goes back.
 pub(super) fn point_at(view: &mut SystemGraphView, pointer: Option<Point<Pixels>>, cx: &mut Context<SystemGraphView>) {
-    let chatting = view.has_node_chat();
+    let (chatting, open) = (view.has_node_chat(), view.open_layer());
     let state = &mut view.layer_canvas.matrix;
-    if chatting || view.route.last() != Some(&state.instance) {
+    if chatting || open.as_ref() != Some(&state.instance) {
         return;
     }
     let over = pointer.and_then(|pointer| state.module_under(pointer));
@@ -313,8 +317,7 @@ fn about(assembly: &Assembly, topology: &Topology, module: &str, recorded: Optio
 /// gives them with how much of the picture shows behind them.
 pub(super) fn settle(
     view: &mut SystemGraphView,
-    assembly: &Assembly,
-    topology: &Topology,
+    source: &Source,
     now: Instant,
     window: &mut Window,
     cx: &mut Context<SystemGraphView>,
@@ -340,7 +343,7 @@ pub(super) fn settle(
         let Some((slot, to)) = state.slot(&raised.module).zip(state.reached(&raised.module, raised.reach)) else {
             return false;
         };
-        let Some(rect) = overview.module_rect(slot) else {
+        let Some(rect) = overview.card_rect(slot) else {
             return false;
         };
         let mut place = to;
@@ -367,11 +370,17 @@ pub(super) fn settle(
         if let Some((course, zoom)) = layer {
             behind = behind.min(course.behind(zoom));
         }
-        let recorded = state.card.as_ref().and_then(|card| card.children.get(slot)?.recorded.as_deref());
-        let about = raised.about.get_or_init(|| about(assembly, topology, &raised.module, recorded));
+        let child = state.card.as_ref().and_then(|card| card.children.get(slot));
+        let about = raised.about.get_or_init(|| match child.and_then(|child| child.inside.as_ref()) {
+            Some(card) => Some(card.about.clone()).filter(|text| !text.is_empty()),
+            None => {
+                let recorded = child.and_then(|child| child.recorded.as_deref());
+                about(&source.assembly, &source.topology, &raised.module, recorded)
+            }
+        });
         let words = about.as_ref().filter(|_| speaks > 0.).map(|text| {
             let title = overview.title_lines(slot, place.zoom, window);
-            let named = state.card.as_ref().and_then(|card| card.children.get(slot)).filter(|_| below && title > 1);
+            let named = child.filter(|_| below && title > 1);
             // Its name has one line above a layer.
             let text = named.map_or_else(|| text.clone(), |child| format!("{}. {text}", child.title));
             let zoom = place.zoom.max(nest::raised(base.zoom));

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::super::super::{
     Purpose,
+    chat_panel::ContextChip,
+    inside::SheetCard,
     model::{Assembly, Contact, Endpoint, Scene},
     topology::{Topology, Wiring},
     view_file::{Op, Target},
@@ -1918,10 +1920,8 @@ fn menu_facts(view: &mut SystemGraphView, stop: &Stop, target: Option<&ViewTarge
             state
                 .picks
                 .iter()
-                .filter_map(|pick| match pick {
-                    super::blocks::Pick::Module(slot) => card.children.get(*slot),
-                    _ => None,
-                })
+                .filter(|pick| matches!(pick, super::blocks::Pick::Module(_)))
+                .filter_map(|pick| card.picked(*pick))
                 .map(|child| child.id.clone())
                 .collect()
         })
@@ -2173,29 +2173,78 @@ pub(super) fn with_menu(
                 }
             }
             }
-            let handle = handle.clone();
-            ContextMenu::build(window, cx, move |mut menu, _, _| {
-                for (selector, label, action) in items {
-                    let handle = handle.clone();
-                    menu = menu.custom_entry(
-                        move |_, _| {
-                            div()
-                                .id(selector)
-                                .debug_selector(move || selector.to_owned())
-                                .child(label.clone())
-                                .into_any_element()
-                        },
-                        move |window, cx| {
-                            let action = action.clone();
-                            handle
-                                .update(cx, |view, cx| action(view, window, cx))
-                                .log_err();
-                        },
-                    );
-                }
-                menu
-            })
+            menu_of(items, handle.clone(), window, cx)
         })
+}
+
+/// The context menu of a card that shows something inside a module, `id` with
+/// what it shows. Nothing that takes a module of the design is offered for it.
+pub(super) fn with_card_menu(
+    menu: impl Into<ElementId>,
+    trigger: Stateful<Div>,
+    tip: SharedString,
+    (id, card): (&str, &SheetCard),
+    chat: Option<(ContextChip, usize)>,
+    cx: &mut Context<SystemGraphView>,
+) -> impl IntoElement {
+    let handle = cx.weak_entity();
+    let mut items: Vec<(&'static str, String, MenuAction)> = Vec::new();
+    if card.has_inside {
+        let id = id.to_owned();
+        items.push(("system-menu-open", "Open".to_owned(), Rc::new(move |view, _, cx| super::enter(view, &id, cx))));
+    }
+    if let Some(place) = card.place.clone() {
+        let open = place.clone();
+        items.push((
+            "system-menu-open-editor",
+            "Open in editor".to_owned(),
+            Rc::new(move |view, window, cx| super::open_place(view, &open, window, cx)),
+        ));
+        items.push((
+            "system-menu-copy-path",
+            "Copy path".to_owned(),
+            Rc::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(place.path.clone()))),
+        ));
+    }
+    if let Some((chip, place)) = chat {
+        items.push((
+            "system-menu-ask",
+            "Ask about this".to_owned(),
+            Rc::new(move |view, window, cx| view.open_node_chat(chip.clone(), place, window, cx)),
+        ));
+    }
+    right_click_menu::<ContextMenu>(menu)
+        .trigger(move |open, _, _| trigger.when(!open && !tip.is_empty(), |el| el.tooltip(ui::Tooltip::text(tip))))
+        .menu(move |window, cx| menu_of(items.clone(), handle.clone(), window, cx))
+}
+
+fn menu_of(
+    items: Vec<(&'static str, String, MenuAction)>,
+    handle: WeakEntity<SystemGraphView>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ContextMenu> {
+    ContextMenu::build(window, cx, move |mut menu, _, _| {
+        for (selector, label, action) in items {
+            let handle = handle.clone();
+            menu = menu.custom_entry(
+                move |_, _| {
+                    div()
+                        .id(selector)
+                        .debug_selector(move || selector.to_owned())
+                        .child(label.clone())
+                        .into_any_element()
+                },
+                move |window, cx| {
+                    let action = action.clone();
+                    handle
+                        .update(cx, |view, cx| action(view, window, cx))
+                        .log_err();
+                },
+            );
+        }
+        menu
+    })
 }
 
 fn select(view: &mut SystemGraphView, picks: Vec<Pick>, cx: &mut Context<SystemGraphView>) {
@@ -2478,7 +2527,7 @@ pub(super) fn render(
         let opener: Opener = {
             let target = open_target.clone();
             Rc::new(
-                move |view: &mut SystemGraphView, cx: &mut Context<SystemGraphView>| {
+                move |view: &mut SystemGraphView, _: &mut Window, cx: &mut Context<SystemGraphView>| {
                     open(view, target.clone(), cx)
                 },
             )
@@ -2501,16 +2550,16 @@ pub(super) fn render(
                 ghost: false,
                 italic: false,
                 dim: false,
-                linked: None,
+                mark: None,
                 badge: None,
                 radius,
                 pending: false,
                 change: changed.contains(item.instance.as_str()).then_some("Δ"),
-                open: (
+                open: Some((
                     ("system-route-card-open", card).into(),
                     format!("system-route-open-{}", escaped(&item.instance)).into(),
                     opener,
-                ),
+                )),
                 chat: None,
                 shown: nest::disclosure(zoom, false),
                 words: None,

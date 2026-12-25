@@ -4,6 +4,7 @@ use super::super::{
     drawing,
     explorer::{self, Found},
     icon::{self, Icon},
+    inside::{self, Atlas, Sheet, SheetCard, Source},
     model::{Assembly, Display, Endpoint},
     topology::Topology,
     view_file,
@@ -104,7 +105,10 @@ pub(super) struct State {
     detail_hidden: bool,
     connection_labels_hidden: bool,
     revision: Weak<Topology>,
+    /// The layer drawn last: a module, a group or a layer below a module.
     instance: String,
+    /// What the atlas said of it then.
+    stamp: u64,
     card: Option<Rc<Card>>,
     stack_scroll: UniformListScrollHandle,
     explorer_size: Size<Pixels>,
@@ -301,12 +305,12 @@ impl State {
                 .as_ref()
                 .map_or(serde_json::Value::Null, |motion| motion.report(Instant::now()));
             report["raised"] = self.raised_report();
-            report["layer"] = self.instance.as_str().into();
+            report["layer"] = inside::shown(&self.instance).into();
             report["fitted"] = self.zoom.is_none().into();
             report["place"] = self.drawn.map_or(serde_json::Value::Null, |place| {
                 serde_json::json!({"zoom": place.zoom, "left": place.at.0, "top": place.at.1})
             });
-            let mut laid: Vec<&str> = self.nested.layers().keys().map(String::as_str).collect();
+            let mut laid: Vec<String> = self.nested.layers().keys().map(|id| inside::shown(id)).collect();
             laid.sort_unstable();
             report["laid_out"] = laid.into();
             report
@@ -317,15 +321,14 @@ impl State {
         let Some(card) = &self.card else {
             return;
         };
-        self.carried = Some(
-            self.picks
-                .iter()
-                .filter_map(|pick| match pick {
-                    blocks::Pick::Module(slot) => card.children.get(*slot).map(|child| child.id.clone()),
-                    _ => None,
-                })
-                .collect(),
-        );
+        self.carried = Some(self.picks.iter().filter_map(|pick| Some(card.picked(*pick)?.id.clone())).collect());
+    }
+
+    /// Only the Diagram shows a layer below a module.
+    pub(super) fn show_diagram(&mut self) {
+        if self.mode.is_some_and(|mode| mode != Mode::Diagram) {
+            (self.mode, self.before_route) = (Some(Mode::Diagram), None);
+        }
     }
 }
 
@@ -413,9 +416,12 @@ fn drag_split(
 /// rebuilds the layer without changing what it shows.
 /// What the detail pane offers to edit by hand for what is picked.
 fn hand_edit(assembly: &Assembly, card: &Card, overview: &blocks::Overview, picks: &[blocks::Pick]) -> Option<blocks::HandEdit> {
+    if card.sheet.is_some() {
+        return None;
+    }
     match picks {
         [] if !card.group => Some(blocks::HandEdit::Layer(card.instance.clone())),
-        [blocks::Pick::Module(slot)] => card.children.get(*slot).filter(|child| !child.group && !child.ghost).map(|child| {
+        [pick @ blocks::Pick::Module(_)] => card.picked(*pick).filter(|child| !child.group && !child.ghost).map(|child| {
             blocks::HandEdit::Module {
                 id: child.id.clone(),
                 entry: assembly
@@ -541,6 +547,36 @@ struct Child {
     stage: Option<usize>,
     /// The short tag its own definition gives it, such as "thread".
     kind: Option<String>,
+    /// It is not a module but something inside one: its `id` is a key, and
+    /// nothing that takes a module of the design may be asked about it.
+    inside: Option<Arc<SheetCard>>,
+}
+
+impl Child {
+    /// The card of `layer` that shows something inside a module.
+    fn of(layer: &str, card: Arc<SheetCard>) -> Self {
+        use inside::State;
+        Self {
+            id: inside::below(layer, &card.stop),
+            title: card.title.clone(),
+            nodes: 0,
+            children: 0,
+            group: false,
+            hidden: false,
+            recorded: None,
+            badge: None,
+            planned: card.ghost || matches!(card.state, State::Proposed | State::Planned),
+            ghost: card.ghost,
+            stage: card.band,
+            kind: (!card.tag.is_empty()).then(|| card.tag.clone()),
+            inside: Some(card),
+        }
+    }
+
+    /// Whether a layer opens from its card.
+    fn opens(&self) -> bool {
+        self.inside.as_ref().is_none_or(|card| card.has_inside)
+    }
 }
 
 /// The badge of a module: its own when it was added by hand, otherwise the
@@ -645,6 +681,7 @@ fn child_entry(
         ghost: assembly.instances.iter().find(|instance| instance.id == id).is_some_and(|instance| instance.draft),
         stage,
         kind: own.and_then(|scene| scene.display.as_ref()?.kind.clone()).filter(|kind| !kind.is_empty()),
+        inside: None,
     })
 }
 
@@ -693,7 +730,12 @@ struct Card {
     copies: usize,
     nodes: usize,
     contacts: Vec<Entry>,
+    /// The modules and groups in it, then what else its layer shows.
     children: Vec<Child>,
+    /// How many of the children are modules and groups.
+    modules: usize,
+    /// A layer below a module: `instance` is its key.
+    sheet: Option<Arc<Sheet>>,
     group: bool,
     hidden: bool,
     recorded: Option<String>,
@@ -704,6 +746,68 @@ struct Card {
 }
 
 impl Card {
+    /// The layer `id` with everything it shows.
+    fn of(source: &Source, id: &str) -> Option<Self> {
+        if inside::is_inside(id) {
+            return Some(Self::from_sheet(id, source.atlas.sheet(id)?));
+        }
+        Some(Self::from_assembly(&source.assembly, id, &source.topology)?.with_cards(&source.atlas))
+    }
+
+    /// The layer below a module that `key` names.
+    fn from_sheet(key: &str, sheet: &Arc<Sheet>) -> Self {
+        Self {
+            title: sheet.title.clone(),
+            instance: key.to_owned(),
+            definition: String::new(),
+            description: String::new(),
+            position: 1,
+            copies: 1,
+            nodes: 0,
+            contacts: Vec::new(),
+            children: sheet.cards.iter().map(|card| Child::of(key, Arc::new(card.clone()))).collect(),
+            modules: 0,
+            sheet: Some(sheet.clone()),
+            group: false,
+            hidden: false,
+            recorded: None,
+            stages: sheet.bands.clone(),
+            row_names: Vec::new(),
+        }
+    }
+
+    /// Adds what the layer shows besides its modules.
+    fn with_cards(mut self, atlas: &Atlas) -> Self {
+        self.children.truncate(self.modules);
+        let cards = atlas.cards(&self.instance).iter().map(|card| Child::of(&self.instance, card.clone()));
+        self.children.extend(cards.collect::<Vec<_>>());
+        self
+    }
+
+    /// What picks the child `id`.
+    fn pick(&self, id: &str) -> Option<blocks::Pick> {
+        let slot = self.children.iter().position(|child| child.id == id)?;
+        let inside = self.children.get(slot)?.inside.is_some();
+        Some(if inside { blocks::Pick::Card(slot) } else { blocks::Pick::Module(slot) })
+    }
+
+    /// The child `pick` stands for; None for a place the points of a leaf
+    /// reach, which is none of its children.
+    fn picked(&self, pick: blocks::Pick) -> Option<&Child> {
+        match pick {
+            blocks::Pick::Module(slot) => self.children.get(slot).filter(|child| child.inside.is_none()),
+            blocks::Pick::Card(slot) => self.children.get(slot),
+            _ => None,
+        }
+    }
+
+    /// The children its picture is laid out by. What else a module's layer
+    /// shows lies below them.
+    fn arranged(&self) -> &[Child] {
+        let count = if self.sheet.is_some() { self.children.len() } else { self.modules };
+        self.children.get(..count).unwrap_or_default()
+    }
+
     fn from_assembly(assembly: &Assembly, instance_id: &str, topology: &Topology) -> Option<Self> {
         if topology.group(instance_id).is_some() {
             return Self::for_group(assembly, instance_id, topology);
@@ -760,7 +864,9 @@ impl Card {
             copies,
             nodes: scene.parts.len() + scene.contacts.len(),
             contacts,
+            modules: children.len(),
             children,
+            sheet: None,
             group: false,
             hidden: topology.is_hidden(instance_id),
             recorded: recorded_note(topology, instance_id),
@@ -795,7 +901,9 @@ impl Card {
             copies: 1,
             nodes: 0,
             contacts: crossing_entries(assembly, topology, node),
+            modules: children.len(),
             children,
+            sheet: None,
             group: true,
             hidden: topology.is_hidden(node),
             recorded: None,
@@ -804,6 +912,57 @@ impl Card {
         })
     }
 
+}
+
+/// A layer below `module`, which is shown as `name`, or a card of that layer,
+/// as the chat names it.
+fn inside_chip(module: &str, name: String, stops: &[inside::Stop]) -> ContextChip {
+    ContextChip::item(module.to_owned(), name, inside::words(stops))
+}
+
+/// The way from the module down to the open layer below it, each layer of
+/// it a button.
+fn trail(source: &Source, layer: &str, p: Palette, cx: &mut Context<SystemGraphView>) -> Div {
+    let mut layers: Vec<&str> = std::iter::successors(Some(layer), |layer| inside::parent(layer)).collect();
+    layers.reverse();
+    let last = layers.len().saturating_sub(1);
+    let mut row = div().min_w_0().flex().items_baseline().gap(sp(6.)).text_size(sp(14.));
+    for (index, layer) in layers.into_iter().enumerate() {
+        let title = match source.atlas.sheet(layer) {
+            Some(sheet) => sheet.title.clone(),
+            None => source.topology.layer_label(layer).to_owned(),
+        };
+        if index == last {
+            return row.child(
+                div()
+                    .id("system-layer-title")
+                    .debug_selector(|| "system-layer-title".into())
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .tooltip(ui::Tooltip::text(title.clone()))
+                    .child(title),
+            );
+        }
+        let layer = layer.to_owned();
+        row = row
+            .child(
+                div()
+                    .id(("system-layer-trail", index))
+                    .debug_selector(move || format!("system-layer-trail-{index}"))
+                    .flex_none()
+                    .max_w(sp(220.))
+                    .truncate()
+                    .cursor_pointer()
+                    .text_color(p.text_dim)
+                    .hover(|el| el.text_color(p.accent))
+                    .tooltip(ui::Tooltip::text(format!("Open {title}")))
+                    .child(title)
+                    .on_click(cx.listener(move |view, _, _, cx| enter(view, &layer, cx))),
+            )
+            .child(div().flex_none().text_color(p.text_faint).child("\u{203a}"));
+    }
+    row
 }
 
 fn focused_node(view: &SystemGraphView, instance: &str) -> Option<NodeId> {
@@ -1072,6 +1231,23 @@ fn enter(view: &mut SystemGraphView, id: &str, cx: &mut Context<SystemGraphView>
     cx.notify();
 }
 
+/// Opens the card `id` of the open layer: the layer inside it, or where there
+/// is none its place in the editor.
+fn open_card(view: &mut SystemGraphView, id: &str, window: &mut Window, cx: &mut Context<SystemGraphView>) {
+    let card = view.layer_canvas.matrix.card.as_ref();
+    let closed = card.and_then(|card| card.children.iter().find(|child| child.id == id && !child.opens()));
+    match closed.map(|child| child.inside.as_ref().and_then(|card| card.place.clone())) {
+        None => enter(view, id, cx),
+        Some(Some(place)) => open_place(view, &place, window, cx),
+        Some(None) => {}
+    }
+}
+
+fn open_place(view: &mut SystemGraphView, place: &inside::Place, window: &mut Window, cx: &mut Context<SystemGraphView>) {
+    let line = place.line.and_then(|line| u32::try_from(line).ok());
+    view.open_context_file(context_panel::FileTarget { path: place.path.clone(), line }, window, cx);
+}
+
 fn measured(viewport: Size<Pixels>) -> bool {
     viewport.width > px(0.) && viewport.height > px(0.)
 }
@@ -1161,6 +1337,17 @@ impl State {
         place
     }
 
+    /// Whether what it drew last is not what `source` says now.
+    fn outdated(&self, source: &Source) -> bool {
+        self.revision.as_ptr() != Arc::as_ptr(&source.topology) || self.stamp != source.atlas.stamp(&self.instance)
+    }
+
+    /// Whether a layer opens from the card of `module`.
+    fn opens(&self, module: &str) -> bool {
+        let card = self.card.as_ref().and_then(|card| card.children.iter().find(|child| child.id == module));
+        card.is_some_and(Child::opens)
+    }
+
     /// Sends the picture to `place`, or to where it rests fitted.
     fn send(&mut self, kind: Moving, to: Option<nest::Place>, cx: &mut Context<SystemGraphView>) {
         let to = to.map(|to| match &self.overview {
@@ -1186,7 +1373,7 @@ impl State {
 /// layer is laid out.
 fn settle(
     view: &mut SystemGraphView,
-    topology: &Topology,
+    source: &Source,
     now: Instant,
     window: &mut Window,
     cx: &mut Context<SystemGraphView>,
@@ -1224,7 +1411,7 @@ fn settle(
                 let base = state.put(base.unwrap_or(rest));
                 let slot = state.card.as_ref().and_then(|card| card.children.iter().position(|child| child.id == arrival.from));
                 let nest = slot
-                    .and_then(|slot| overview.module_rect(slot))
+                    .and_then(|slot| overview.card_rect(slot))
                     .zip(before)
                     .and_then(|(card, before)| nest::Nest::new(card, before.overview.size()));
                 if let Some((place, nest)) = arrival.place.zip(nest) {
@@ -1240,7 +1427,7 @@ fn settle(
                 }
             }
             drill::Change::Elsewhere | drill::Change::Same => {
-                if !still && topology.path(&arrival.from).is_some() {
+                if !still && source.holds(&arrival.from) {
                     state.motion = Some(motion(Moving::Fade, rest, None, drill::FADE, cx));
                 }
             }
@@ -1350,11 +1537,11 @@ pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: 
     let Some(assembly) = view.assembly.clone().filter(|_| turned != 0.) else {
         return;
     };
-    let topology = view.topology(&assembly);
+    let (source, open) = (view.source(&assembly), view.open_layer());
     let state = &mut view.layer_canvas.matrix;
     // Between a change of layer or graph and the frame that draws it, what
     // the pointer is over is not known.
-    if view.route.last() != Some(&state.instance) || state.revision.as_ptr() != Arc::as_ptr(&topology) {
+    if open.as_ref() != Some(&state.instance) || state.outdated(&source) {
         return;
     }
     let (Some(overview), Some(drawn), Some(rest)) = (state.overview.clone(), state.drawn, state.at_rest()) else {
@@ -1370,7 +1557,7 @@ pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: 
     if whole {
         state.put_back(cx);
     }
-    let under = state.module_under(pointer).filter(|_| !whole);
+    let under = state.module_under(pointer).filter(|module| !whole && state.opens(module));
     let at = (f32::from(pointer.x), f32::from(pointer.y));
     let out = state.drawn_out().map(|raised| raised.module.clone());
     if let Some(module) = out.or_else(|| under.clone().filter(|_| closer)) {
@@ -1395,7 +1582,7 @@ pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: 
                 state.spent = Some((closer, now));
             }
             nest::Turned::Opens => {
-                if state.nested.current(&module, &topology, aspect).is_some() {
+                if state.nested.current(&module, &source, aspect).is_some() {
                     let larger = inner.zoom >= course.rest.zoom;
                     state.landing = Some(Landing::Inside(larger.then(|| inner.zoomed(at, inner.zoom * factor))));
                     state.spent = Some((closer, now));
@@ -1418,8 +1605,8 @@ pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: 
         .and_then(|motion| motion.to)
         .unwrap_or(drawn);
     let (wanted, paced) = (from.zoom * factor, nest::paced(from.zoom, factor));
-    let around = nested::outside(state.nested.layers(), &topology, &state.instance, overview.size(), rest, &state.bases, state.viewport);
-    let around = around.filter(|around| state.nested.current(&around.parent, &topology, aspect).is_some());
+    let around = nested::outside(state.nested.layers(), &source, &state.instance, overview.size(), rest, &state.bases, state.viewport);
+    let around = around.filter(|around| state.nested.current(&around.parent, &source, aspect).is_some());
     let to = match around {
         Some(around) if !closer && wanted < rest.zoom => {
             if around.course.closes(paced) {
@@ -1710,7 +1897,15 @@ pub(super) fn render(
 ) -> AnyElement {
     let p = current_palette(cx);
     let now = Instant::now();
-    let topology = view.topology(assembly);
+    let source = view.source(assembly);
+    let topology = source.topology.clone();
+    if matches!(view.layer_canvas.matrix.mode, Some(Mode::Route | Mode::Map)) {
+        view.inside.leave();
+    }
+    // `instance` is the module the open layer belongs to.
+    let layers = view.open_layers();
+    let layer = view.open_layer().unwrap_or_else(|| instance.to_owned());
+    let layer = layer.as_str();
     let pending = view.pending_marks();
     let found = explorer::found(view, &topology, cx);
     let hidden_inside = topology.hidden_children(instance).len();
@@ -1729,10 +1924,10 @@ pub(super) fn render(
     let flow_action = view.selected_flow_action(cx);
     let flow_id = flow_action.as_ref().map(|action| action.row.id);
     let state = &mut view.layer_canvas.matrix;
-    let arrival = (state.instance != instance && !state.instance.is_empty()).then(|| Arrival {
-        change: drill::change(&state.instance, instance, topology.parent(&state.instance), topology.parent(instance)),
+    let arrival = (state.instance != layer && !state.instance.is_empty()).then(|| Arrival {
+        change: drill::change(&state.instance, layer, source.parent(&state.instance), source.parent(layer)),
         from: state.instance.clone(),
-        place: state.raised.iter().find(|raised| raised.module == instance).map(|raised| raised.place).or(state.drawn),
+        place: state.raised.iter().find(|raised| raised.module == layer).map(|raised| raised.place).or(state.drawn),
     });
     match &arrival {
         // Zooming out again finds this layer as it lies now.
@@ -1748,19 +1943,26 @@ pub(super) fn render(
     if arrival.is_some()
         && let (Some(card), Some(overview)) = (&state.card, &state.overview)
     {
-        let left = nested::Laid::new(card.clone(), overview.clone(), state.revision.clone());
+        let left = nested::Laid::new(card.clone(), overview.clone(), state.revision.clone(), state.stamp);
         state.nested.keep(&state.instance.clone(), left);
     }
     let revised = state.revision.as_ptr() != Arc::as_ptr(&topology);
     let keep = state.keep_pick;
+    // What is known below a module changes without the graph. The modules
+    // of the layer keep their places then, and stay picked.
+    let restated = state.instance == layer && !revised && state.outdated(&source);
+    let modules_stay = restated && state.card.as_ref().is_some_and(|card| card.sheet.is_none());
+    if restated {
+        state.carry();
+    }
     let kept_picks = kept_picks(
-        keep,
-        state.instance == instance,
-        revised,
+        keep || modules_stay,
+        state.instance == layer,
+        revised || restated,
         std::mem::take(&mut state.picks),
     );
-    if state.instance != instance || revised {
-        if state.instance != instance {
+    if state.instance != layer || revised || restated {
+        if state.instance != layer {
             *state = State {
                 explorer_size: state.explorer_size,
                 stack_width: state.stack_width,
@@ -1803,40 +2005,43 @@ pub(super) fn render(
                 route::leave(state);
             }
         }
-        let laid = state.nested.current(instance, &topology, aspect(state.viewport)).cloned();
+        let laid = state.nested.current(layer, &source, aspect(state.viewport)).cloned();
         state.card = match &laid {
             Some(laid) => Some(laid.card.clone()),
-            None => Card::from_assembly(assembly, instance, &topology).map(Rc::new),
+            None => Card::of(&source, layer).map(Rc::new),
         };
         if let (Some(ids), Some(card)) = (state.carried.take(), state.card.as_ref()) {
-            state.picks = ids
-                .iter()
-                .filter_map(|id| card.children.iter().position(|child| &child.id == id))
-                .map(blocks::Pick::Module)
-                .collect();
+            state.picks = ids.iter().filter_map(|id| card.pick(id)).collect();
         }
         state.overview = laid.map(|laid| laid.overview.clone());
-        // The open layer shows where it is in the list, with its inner
-        // layers under it, however it was opened. A changed graph can put a
-        // group back above it, and leaves the open layer folded as it was.
-        if state.instance != instance {
-            state.expanded.extend(view.route.iter().cloned());
-        } else {
-            state.expanded.extend(view.route.iter().rev().skip(1).cloned());
-            state.visited.clear();
+        if !restated {
+            // The open layer shows where it is in the list, with its inner
+            // layers under it, however it was opened. A changed graph can put a
+            // group back above it, and leaves the open layer folded as it was.
+            if state.instance != layer {
+                state.expanded.extend(view.route.iter().cloned());
+            } else {
+                state.expanded.extend(view.route.iter().rev().skip(1).cloned());
+                state.visited.clear();
+            }
+            state.visited.extend(view.route.iter().cloned());
+            state.expanded.retain(|id| topology.path(id).is_some());
+            state.rows = None;
+            state.pick_follows_focus = false;
+            state.keep_pick = false;
+            state.shown_focus = None;
+            state.focus_wire = None;
         }
-        state.visited.extend(view.route.iter().cloned());
-        state.expanded.retain(|id| topology.path(id).is_some());
-        state.rows = None;
-        state.pick_follows_focus = false;
-        state.keep_pick = false;
-        state.shown_focus = None;
-        state.focus_wire = None;
         state.detail = None;
-        state.instance = instance.into();
+        state.instance = layer.into();
+        state.stamp = source.atlas.stamp(layer);
         state.revision = Arc::downgrade(&topology);
     }
-    if let Some(picks) = kept_picks {
+    if let Some(mut picks) = kept_picks {
+        if modules_stay {
+            picks.retain(|pick| !matches!(pick, blocks::Pick::Card(_)));
+            picks.extend(state.picks.iter().filter(|pick| matches!(pick, blocks::Pick::Card(_))));
+        }
         // A lead placed from the picture changes the assembly, so the layer
         // was just rebuilt; what the picture showed selected stays.
         state.keep_pick = keep;
@@ -1858,9 +2063,8 @@ pub(super) fn render(
     let stack_scroll = state.stack_scroll.clone();
     // A leaf is drawn from its place in the layer above, so the root alone
     // has no picture when nothing is inside it.
-    let above = view.route.iter().rev().nth(1).cloned();
-    let leaf = plain.children.is_empty();
-    let available = !leaf || above.is_some();
+    let leaf = plain.sheet.is_none() && plain.modules == 0 && layers.len() > 1;
+    let available = leaf || plain.sheet.is_some() || !plain.children.is_empty();
     let standard = Mode::Diagram;
     let mut mode = state.mode.unwrap_or(standard);
     let unroutable = if state.stops.len() < 2 {
@@ -1914,21 +2118,14 @@ pub(super) fn render(
         state.detail = None;
     }
     // The picture is only worked out for a layer that shows it.
-    let diagram = (available && mode == Mode::Diagram).then(|| {
-        state
-            .overview
-            .get_or_insert_with(|| {
-                let excluded =
-                    (!generated).then(|| blocks::excluded(assembly, &topology, instance));
-                Rc::new(match &above {
-                    Some(above) if leaf => {
-                        blocks::Overview::leaf(&plain, assembly, &topology, above, excluded)
-                    }
-                    _ => blocks::Overview::new(&plain, &topology, excluded, aspect),
-                })
-            })
-            .clone()
-    });
+    let diagram = if available && mode == Mode::Diagram {
+        if state.overview.is_none() {
+            state.overview = nested::overview(&source, &plain, !generated, aspect).map(Rc::new);
+        }
+        state.overview.clone()
+    } else {
+        None
+    };
     let keep_pick = std::mem::take(&mut state.keep_pick);
     let mut reveal = None;
     if let Some(overview) = &diagram
@@ -1955,7 +2152,7 @@ pub(super) fn render(
         }
     }
     let flow = state.proposed_flow.as_mut().filter(|target| {
-        Some(target.id) == flow_id && target.layer == instance && target.assembly.as_ptr() == Arc::as_ptr(assembly)
+        Some(target.id) == flow_id && target.layer == layer && target.assembly.as_ptr() == Arc::as_ptr(assembly)
     });
     let flow_shown = flow.map(|target| target.shown(diagram.as_ref(), &plain));
     let picks: Rc<[blocks::Pick]> = match flow_shown {
@@ -1991,7 +2188,7 @@ pub(super) fn render(
             state.shown_zoom = zoom;
             (nest::Place { zoom, at: (0., 0.) }, 1.)
         }
-        (None, Some(_)) => settle(view, &topology, now, window, cx),
+        (None, Some(_)) => settle(view, &source, now, window, cx),
         (None, None) => (nest::Place { zoom: 1., at: (0., 0.) }, 1.),
     };
     let zoom = place.zoom;
@@ -2001,7 +2198,7 @@ pub(super) fn render(
     if let Some(overview) = diagram.as_ref().filter(|_| measured(viewport)) {
         let (unit, area) = (f32::from(sp(1.)), area_of(viewport));
         if let Some(rest) = state.at_rest() {
-            around = nested::outside(state.nested.layers(), &topology, instance, overview.size(), rest, &state.bases, viewport)
+            around = nested::outside(state.nested.layers(), &source, layer, overview.size(), rest, &state.bases, viewport)
                 .and_then(|outside| outside.around(place, overview.is_leaf(), unit));
         }
         if let Some(around) = &around {
@@ -2009,7 +2206,7 @@ pub(super) fn render(
         }
         // The layers around this one are laid out before a zoom out reaches
         // them, and the ones inside its cards before a card can show one.
-        let mut wanted: Vec<String> = view.route.iter().rev().skip(1).cloned().collect();
+        let mut wanted: Vec<String> = layers.iter().rev().skip(1).cloned().collect();
         let nearing = state.motion.as_ref().and_then(|motion| motion.to).map_or(zoom, |to| to.zoom.max(zoom));
         if nearing >= nest::PREPARE && !overview.is_leaf() {
             wanted.extend(overview.modules_in(nested::seen(place, area, unit)).map(str::to_owned));
@@ -2018,8 +2215,8 @@ pub(super) fn render(
             wanted.extend(around.beside(area, unit).map(str::to_owned));
         }
         wanted.extend(state.pointed.iter().chain(state.raised.iter().map(|raised| &raised.module)).cloned());
-        state.nested.request(&wanted, assembly, &topology, !generated, aspect, cx);
-        (raised, behind) = raised::settle(view, assembly, &topology, now, window, cx);
+        state.nested.request(&wanted, &source, !generated, aspect, cx);
+        (raised, behind) = raised::settle(view, &source, now, window, cx);
     }
     let state = &mut view.layer_canvas.matrix;
     let mut side = state.side.unwrap_or(sp(250.)).clamp(sp(180.), sp(640.));
@@ -2040,7 +2237,9 @@ pub(super) fn render(
     let rows = match &state.rows {
         Some(rows) => rows.clone(),
         None => {
-            let rows = layer_rows(&topology, assembly, &state.expanded, &state.visited, instance, &plain.children);
+            // Of a layer below a module, that module is the open row.
+            let modules = if plain.sheet.is_none() { plain.arranged() } else { &[] };
+            let rows = layer_rows(&topology, assembly, &state.expanded, &state.visited, instance, modules);
             state.rows = Some(rows.clone());
             // A row in view stays where it is; one out of view is brought in.
             if let Some(open) = rows.iter().position(|row| row.id == instance) {
@@ -2061,14 +2260,17 @@ pub(super) fn render(
         .flex_wrap()
         .gap(sp(8.));
     let mut header_shown = false;
-    let mut stats = format!("{} nodes · {} layers · level {}", card.nodes, card.children.len(), view.route.len());
+    let mut stats = match &card.sheet {
+        Some(sheet) => sheet.note.clone(),
+        None => format!("{} nodes · {} layers · level {}", card.nodes, card.modules, view.route.len()),
+    };
     if card.copies > 1 {
         stats.push_str(&format!(" · instance {} of {}", card.position, card.copies));
     }
     // The counts follow the drawing: worked out again only when the picture
     // was laid out again.
     let state = &mut view.layer_canvas.matrix;
-    let counts = diagram.as_ref().map(|overview| match &state.counted {
+    let counts = diagram.as_ref().filter(|_| plain.sheet.is_none()).map(|overview| match &state.counted {
         Some((drawn, counts)) if std::rc::Weak::ptr_eq(drawn, &Rc::downgrade(overview)) => *counts,
         _ => {
             let counts = overview.badge_counts(assembly, instance);
@@ -2263,9 +2465,8 @@ pub(super) fn render(
         (None, None) if mapping => {
             let picked = match &*picks {
                 [] => map::Picked::Nothing,
-                [blocks::Pick::Module(slot)] => plain
-                    .children
-                    .get(*slot)
+                [pick @ blocks::Pick::Module(_)] => plain
+                    .picked(*pick)
                     .map_or(map::Picked::Nothing, |child| map::Picked::Module { id: &child.id, group: child.group }),
                 _ => map::Picked::Other,
             };
@@ -2319,10 +2520,16 @@ pub(super) fn render(
         }
     }
     if chips.is_empty() && !plain.group {
-        chips.push(ContextChip::layer(plain.instance.clone(), plain.title.clone()));
+        chips.push(match inside::parse(&plain.instance) {
+            Some((module, stops)) => inside_chip(module, topology.layer_label(module).to_owned(), &stops),
+            None => ContextChip::layer(plain.instance.clone(), plain.title.clone()),
+        });
     }
     view.set_selection_draft(chips);
-    let link_counts = diagram.as_ref().and_then(|_| view.context_link_counts(&plain.instance));
+    let link_counts = diagram
+        .as_ref()
+        .filter(|_| plain.sheet.is_none())
+        .and_then(|_| view.context_link_counts(&plain.instance));
     if let Some(row) = reveal_row {
         let above = context.as_ref().map_or(0, |context| context.rows.len());
         detail_scroll.scroll_to_item(row + above, ScrollStrategy::Nearest);
@@ -2347,7 +2554,9 @@ pub(super) fn render(
     let flow_panel = flow_shown.and_then(|(_, status)| {
         flow_action.map(|action| flow_details::panel(action, status, p, &detail_scroll, cx))
     });
-    let metadata = if card.group {
+    let metadata = if card.sheet.is_some() {
+        format!("Inside {}", topology.layer_label(instance))
+    } else if card.group {
         format!(
             "View file  {}   ·   Your group",
             view.document
@@ -2384,17 +2593,7 @@ pub(super) fn render(
         .px(sp(10.))
         .py(sp(5.))
         .tooltip(ui::Tooltip::text(metadata))
-        .child(
-            div()
-                .id("system-layer-title")
-                .debug_selector(|| "system-layer-title".into())
-                .min_w_0()
-                .truncate()
-                .text_size(sp(14.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .tooltip(ui::Tooltip::text(card.title.clone()))
-                .child(card.title.clone()),
-        )
+        .child(trail(&source, layer, p, cx))
         .child(
             div()
                 .id("system-layer-stats")
@@ -2405,6 +2604,20 @@ pub(super) fn render(
                 .text_size(sp(12.))
                 .child(stats),
         )
+        .when_some(card.sheet.as_ref().filter(|sheet| !sheet.left_out.is_empty()), |row, sheet| {
+            let text = SharedString::from(sheet.left_out.join(" \u{b7} "));
+            row.child(
+                div()
+                    .id("system-layer-left-out")
+                    .debug_selector(|| "system-layer-left-out".into())
+                    .min_w_0()
+                    .truncate()
+                    .text_size(sp(11.))
+                    .text_color(p.text_dim)
+                    .tooltip(ui::Tooltip::text(text.clone()))
+                    .child(text),
+            )
+        })
         .when_some(card.recorded.clone(), |row, recorded| {
             row.child(
                 div()
@@ -2473,8 +2686,12 @@ pub(super) fn render(
             view.layer_canvas.matrix.found_bundles = None;
         }
 
-        let hand = hand_edit(assembly, &plain, overview, &picks);
-        let hand_blocker = view.links_blocker(cx);
+        let (hand, hand_blocker) = if plain.sheet.is_some() {
+            let edits = view.edit_mode() && picks.is_empty();
+            (edits.then(|| blocks::HandEdit::Layer(instance.to_owned())), Some("Structure is edited on the module's layer."))
+        } else {
+            (hand_edit(assembly, &plain, overview, &picks), view.links_blocker(cx))
+        };
         let connect = view.connect_shown(assembly, cx);
         let intent_element = match (&hand, &context) {
             (Some(blocks::HandEdit::Wires(wires)), _) => match wires.as_slice() {
@@ -2493,7 +2710,7 @@ pub(super) fn render(
             // A ghost has no hand edit and no context: the pane shows what
             // the agent suggests about it instead.
             _ => match &*picks {
-                [blocks::Pick::Module(slot)] => plain.children.get(*slot).filter(|child| child.ghost).map(|child| super::super::declared::Element {
+                [pick @ blocks::Pick::Module(_)] => plain.picked(*pick).filter(|child| child.ghost).map(|child| super::super::declared::Element {
                     occurrence: child.id.clone(),
                     contact: None,
                     relation: None,
@@ -2546,7 +2763,10 @@ pub(super) fn render(
                     && super::super::chat_panel::chat_page(view, cx).is_some())
                 .then(|| {
                     let topology = topology.clone();
-                    Rc::new(move |id: &str| topology.layer_label(id).to_owned()) as Rc<dyn Fn(&str) -> String>
+                    Rc::new(move |id: &str| match inside::parse(id) {
+                        Some((module, stops)) => inside_chip(module, topology.layer_label(module).to_owned(), &stops),
+                        None => ContextChip::module(id.to_owned(), topology.layer_label(id).to_owned()),
+                    }) as Rc<dyn Fn(&str) -> ContextChip>
                 }),
                 chat: view.node_chat_shown(window, cx),
                 layers: view.layer_canvas.matrix.nested.layers().clone(),
@@ -2644,9 +2864,11 @@ pub(super) fn render(
     } else if diagram.is_some() {
         main = main.child(
             legend("system-block-legend")
-                .child(if leaf { "dashed: what its points reach" } else if labels_hidden { "line: recorded connection" } else { "line: recorded wires, with the count" })
+                .child(if plain.sheet.is_some() { "point at a card for more, zoom into one that opens" } else if leaf { "dashed: what its points reach" } else if labels_hidden { "line: recorded connection" } else { "line: recorded wires, with the count" })
                 .when(diagram.as_ref().is_some_and(|overview| overview.has_flows()), |row| row.child("→ one-way flow"))
-                .when(diagram.as_ref().is_some_and(|overview| overview.has_planned()), |row| row.child("dashed: planned, not built"))
+                .when(diagram.as_ref().is_some_and(|overview| overview.has_planned()), |row| row.child(
+                    if plain.sheet.is_some() { "dashed: proposed or planned" } else { "dashed: planned, not built" }
+                ))
                 .when(diagram.as_ref().is_some_and(|overview| overview.has_ghosts()), |row| row.child(
                     div().flex().items_center().gap(sp(6.))
                         .child(div().w(sp(12.)).h(sp(8.)).rounded(sp(2.)).border_1().border_dashed().border_color(p.accent))
@@ -2665,7 +2887,7 @@ pub(super) fn render(
                         .child(div().size(sp(7.)).rounded_full().bg(p.warn))
                         .child("waits for review"),
                 )
-                .when(!leaf, |row| row.child("dashed box: outside this layer or your group")),
+                .when(!leaf && plain.sheet.is_none(), |row| row.child("dashed box: outside this layer or your group")),
         );
     }
     if !card.description.is_empty() {
@@ -2805,8 +3027,9 @@ pub(super) fn render(
                             .on_click(cx.listener({
                                 let id = id.clone();
                                 move |this, event: &ClickEvent, _, cx| {
+                                    let below = this.inside.is_open();
                                     let state = &mut this.layer_canvas.matrix;
-                                    if is_open {
+                                    if is_open && !below {
                                         // The open layer folds and unfolds its inner layers.
                                         if !state.expanded.remove(&id) {
                                             state.expanded.insert(id.clone());
