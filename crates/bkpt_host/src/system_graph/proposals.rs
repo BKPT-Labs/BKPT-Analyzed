@@ -361,7 +361,12 @@ fn review_beside(design: &Path, design_digest: &str, root: &Path, items: &[Item]
     if let Some(warning) = loaded.warning {
         anyhow::bail!(warning);
     }
-    links_file::unchanged_since_seen(loaded.hash.as_deref(), seen).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+    // Flows come from the design, so their first approval can create the links file.
+    // File-backed proposals always require the digest of an existing file.
+    let first_flow_review = flows.is_some() && items.is_empty() && seen.is_none() && loaded.hash.is_none();
+    if !first_flow_review {
+        links_file::unchanged_since_seen(loaded.hash.as_deref(), seen).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+    }
     let mut next = review_all(&loaded.file, items, review).map_err(anyhow::Error::msg)?;
     if let Some(flows) = flows {
         anyhow::ensure!(review == "accepted", "Flow evidence requires an explicit acceptance.");
@@ -1225,7 +1230,7 @@ fn review_line(
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, groups, pending_marks, review_all, review_beside};
+    use super::{Approval, Item, groups, pending_marks, review_all, review_beside};
     use crate::system_graph::{
         declared::{self, Author, EditOp, Graph},
         links_file::{self, LinkOp, LinkRequest, LinksFile},
@@ -1481,6 +1486,53 @@ mod tests {
         assert!(review_all(&file, &[Item::Edit(at)], "accepted").is_err());
         let locked = LinksFile::locked("board.system.links.json".into());
         assert!(review_all(&locked, &[], "accepted").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn first_flow_review_creates_the_links_file_for_one_or_all_flows() -> Result<()> {
+        let digest = bkpt_system_graph::sidecar::digest(b"{}");
+        let fingerprint = "a".repeat(64);
+        for approval in [
+            Approval::One { fingerprint: fingerprint.clone(), id: 7 },
+            Approval::All(fingerprint.clone()),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path();
+            let design = root.join("board.system.json");
+            std::fs::write(&design, b"{}")?;
+            let path = links_file::links_path(&design);
+            review_beside(&design, &digest, root, &[], "accepted", None, Some(&approval))?;
+            let saved = links_file::load(&path);
+            let review = &saved.file.rest["flow_review"];
+            assert_eq!(review["design_sha256"], digest);
+            assert_eq!(review["fingerprint"], fingerprint);
+            match approval {
+                Approval::One { .. } => assert_eq!(review["accepted"], json!([7])),
+                Approval::All(_) => assert!(review.get("accepted").is_none()),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn first_flow_review_refuses_when_the_design_changes_or_a_links_file_appears() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let design = root.join("board.system.json");
+        let digest = bkpt_system_graph::sidecar::digest(b"{}");
+        let path = links_file::links_path(&design);
+        let approval = Approval::All("a".repeat(64));
+        let accept = || review_beside(&design, &digest, root, &[], "accepted", None, Some(&approval));
+        std::fs::write(&design, b"{ }")?;
+        let error = accept().expect_err("the design changed before approval");
+        assert!(error.to_string().starts_with("The design file changed"), "{error}");
+        assert!(!path.try_exists()?);
+
+        std::fs::write(&design, b"{}")?;
+        let other = links_file::save(&path, &mixed()?, None)?;
+        assert_eq!(accept().expect_err("another writer created the file").to_string(), links_file::ENGINEER_CONFLICT);
+        assert_eq!(links_file::load(&path).hash, Some(other));
         Ok(())
     }
 
