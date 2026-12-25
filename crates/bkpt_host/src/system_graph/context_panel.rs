@@ -28,7 +28,7 @@ const MAX_COUNTED_LAYERS: usize = 16;
 /// at the row's text size; a narrower pane truncates with the full text in
 /// the tooltip.
 const DESCRIPTION_COLUMNS: usize = 44;
-pub(super) const DOCUMENT_ROLES: [&str; 4] = ["schematic", "datasheet", "documents", "notes"];
+pub(super) use links_file::DOCUMENT_ROLES;
 /// The roles the engineer picks from, in the order the links file
 /// recommends them.
 pub(crate) const ROLES: [&str; 9] = [

@@ -6,6 +6,7 @@ use super::SystemGraphView;
 pub(super) use flow_review::FlowRow;
 use flow_review::{Approval, FlowPage, FLOW_PAGE_SIZE};
 use super::declared::{self, EntryRef, Section};
+use super::inside;
 use super::links_file::{self, LinksFile};
 use super::model::FlowReview;
 use super::topology::Topology;
@@ -147,7 +148,7 @@ pub(crate) fn groups(file: &LinksFile) -> Vec<Group> {
                 text,
                 locator: locator_of(record),
                 on: link.subject.occurrence.iter().cloned().collect(),
-                definition: definition_of(&link.subject).map(str::to_owned),
+                definition: link.subject.definition().map(|(id, _)| id.to_owned()),
             },
         );
     }
@@ -192,6 +193,7 @@ fn copies_of(assembly: &super::model::Assembly, definition: &str) -> Vec<String>
 pub(crate) struct LinkedFile {
     /// The path, the file name and the symbol, lowercased.
     terms: Vec<String>,
+    pub(crate) path: String,
     /// The file name, and the symbol when the link names one.
     pub(crate) label: String,
     /// The occurrences it is linked to, every copy of a linked definition
@@ -210,30 +212,15 @@ impl LinkedFile {
 /// `assembly` it is linked to. Links to the same file and symbol are one
 /// entry; a dismissed link, or one to nothing `assembly` has, is left out.
 pub(crate) fn linked_files(file: &LinksFile, assembly: &super::model::Assembly) -> Vec<LinkedFile> {
-    let known: HashSet<&str> = assembly.instances.iter().map(|instance| instance.id.as_str()).collect();
+    let links = inside::files(file, assembly);
     let mut linked: Vec<LinkedFile> = Vec::new();
     let mut places: HashMap<(&str, Option<&str>), usize> = HashMap::new();
-    // A link the engineer dismissed is never offered as context, so Find
-    // leaves it out too.
-    for link in file.known_links().filter(|link| file.review(link) != Some("disputed")) {
-        let occurrences: Vec<String> = match (&link.subject.occurrence, definition_of(&link.subject)) {
-            (Some(occurrence), _) => known
-                .contains(occurrence.as_str())
-                .then(|| occurrence.clone())
-                .into_iter()
-                .collect(),
-            (None, Some(definition)) => copies_of(assembly, definition),
-            (None, None) => Vec::new(),
-        };
-        if occurrences.is_empty() {
-            continue;
-        }
-        let path = link.target.path.as_str();
-        let symbol = link.target.symbol.as_deref().filter(|symbol| !symbol.is_empty());
+    for link in &links {
+        let (path, symbol) = (link.path.as_str(), link.symbol.as_deref());
         if let Some(entry) = places.get(&(path, symbol)).and_then(|place| linked.get_mut(*place)) {
-            for occurrence in occurrences {
-                if !entry.occurrences.contains(&occurrence) {
-                    entry.occurrences.push(occurrence);
+            for occurrence in &link.modules {
+                if !entry.occurrences.contains(occurrence) {
+                    entry.occurrences.push(occurrence.clone());
                 }
             }
             continue;
@@ -247,17 +234,9 @@ pub(crate) fn linked_files(file: &LinksFile, assembly: &super::model::Assembly) 
             None => name.to_owned(),
         };
         places.insert((path, symbol), linked.len());
-        linked.push(LinkedFile { terms, label, occurrences });
+        linked.push(LinkedFile { terms, path: path.to_owned(), label, occurrences: link.modules.clone() });
     }
     linked
-}
-
-fn definition_of(subject: &links_file::Subject) -> Option<&str> {
-    subject
-        .definition
-        .as_ref()
-        .and_then(|definition| definition.get("id").or(Some(definition)))
-        .and_then(Value::as_str)
 }
 
 /// Every module with a proposal on it, and every layer above one (`parent`
@@ -411,6 +390,7 @@ struct Shown {
     /// The digest of the links file the list was built from; every review
     /// from the list carries it.
     links: Option<String>,
+    file: Arc<LinksFile>,
     groups: Rc<[Group]>,
     /// What Find matches among the linked files, read with the list.
     linked: Rc<[LinkedFile]>,
@@ -485,11 +465,11 @@ impl SystemGraphView {
         let task = cx.spawn({
             let key = key.clone();
             async move |this, cx| {
-                let (groups, linked, links) = cx
+                let (groups, linked, links, file) = cx
                     .background_spawn(async move {
                         let loaded = links_file::load(&path);
                         let linked = assembly.map_or_else(Vec::new, |assembly| linked_files(&loaded.file, &assembly));
-                        (groups(&loaded.file), linked, loaded.hash)
+                        (groups(&loaded.file), linked, loaded.hash, Arc::new(loaded.file))
                     })
                     .await;
                 this.update(cx, |this, cx| {
@@ -498,7 +478,7 @@ impl SystemGraphView {
                     }
                     this.proposals.pending = None;
                     this.proposals.marks = None;
-                    this.proposals.shown = Some(Shown { key, links, groups: groups.into(), linked: linked.into() });
+                    this.proposals.shown = Some(Shown { key, links, file, groups: groups.into(), linked: linked.into() });
                     cx.notify();
                 })
                 .log_err();
@@ -509,10 +489,19 @@ impl SystemGraphView {
 
     /// The linked files Find matches, as last read from the links file.
     pub(super) fn linked_files(&self) -> Option<Rc<[LinkedFile]>> {
+        self.links_read().map(|shown| shown.linked.clone())
+    }
+
+    /// The links file as last read, with its digest.
+    pub(super) fn links_file(&self) -> Option<(&Arc<LinksFile>, Option<&str>)> {
+        self.links_read().map(|shown| (&shown.file, shown.links.as_deref()))
+    }
+
+    fn links_read(&self) -> Option<&Shown> {
         let shown = self.proposals.shown.as_ref()?;
         // The read of the graph shown before stays until this one's arrives.
         let (design_path, _) = self.document.source_identity()?;
-        (shown.key.design_path.as_path() == design_path).then(|| shown.linked.clone())
+        (shown.key.design_path.as_path() == design_path).then_some(shown)
     }
 
     /// The modules and layers with a proposal on them or inside them, worked

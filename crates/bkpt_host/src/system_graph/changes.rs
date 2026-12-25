@@ -5,7 +5,7 @@ mod menu;
 mod notes;
 mod outlines;
 
-use super::{SystemGraphView, context_panel::Row, context_panel::Style, links_file};
+use super::{SystemGraphView, context_panel::Row, context_panel::Style, inside, links_file};
 use bkpt_system_graph::sidecar;
 use anyhow::{Context as _, Result, ensure};
 use collect::collect;
@@ -271,6 +271,7 @@ pub(super) struct State {
     pub(super) report: Arc<Report>,
     pub(super) marks: Rc<HashSet<String>>,
     topology: std::sync::Weak<super::topology::Topology>,
+    atlas: std::sync::Weak<inside::Atlas>,
     rows: Option<(
         String,
         std::rc::Weak<[Row]>,
@@ -412,12 +413,17 @@ impl SystemGraphView {
 
     pub(super) fn update_change_marks(&mut self) {
         let topology = self.topology.latest();
-        if self.changes.topology.as_ptr() != Arc::as_ptr(topology) {
-            self.changes.marks = Rc::new(super::proposals::pending_marks(
+        let atlas = self.atlas().clone();
+        if self.changes.topology.as_ptr() != Arc::as_ptr(topology) || self.changes.atlas.as_ptr() != Arc::as_ptr(&atlas) {
+            let mut marks = super::proposals::pending_marks(
                 self.changes.report.modules.keys().map(String::as_str),
                 |id| topology.parent(id).map(str::to_owned),
-            ));
+            );
+            let cards = self.changes.report.files.keys().flat_map(|path| atlas.file(path));
+            marks.extend(cards.flat_map(|card| inside::chain(card)).map(str::to_owned));
+            self.changes.marks = Rc::new(marks);
             self.changes.topology = Arc::downgrade(topology);
+            self.changes.atlas = Arc::downgrade(&atlas);
         }
     }
 

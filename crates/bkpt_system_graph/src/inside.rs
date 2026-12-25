@@ -4,6 +4,10 @@
 //! them, so they never enter the topology. Each is described as a plain
 //! `Sheet`, and the way down to it from its module as a list of `Stop`s.
 
+mod files;
+
+pub use files::{Digests, FileLink, Found, Layers, files, layers};
+
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
@@ -164,6 +168,12 @@ pub fn parent(key: &str) -> Option<&str> {
     key.rsplit_once(STEP).map(|(parent, _)| parent)
 }
 
+/// A key and every layer of its module that holds it, innermost first.
+/// Nothing for the id of a module.
+pub fn chain(id: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(is_inside(id).then_some(id), |id| parent(id)).filter(|id| is_inside(id))
+}
+
 /// The module an id lies in: itself for a module.
 pub fn owner(id: &str) -> &str {
     id.split_once(STEP).map_or(id, |(owner, _)| owner)
@@ -235,13 +245,20 @@ pub struct Place {
     pub symbol: Option<String>,
 }
 
+/// The link of the links file a line is about.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FactLink {
+    pub id: String,
+    pub role: String,
+    pub accepted: bool,
+}
+
 /// One line the detail pane lists about a card.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Fact {
     pub text: String,
     pub note: String,
-    /// The link of the links file it is about.
-    pub link: Option<String>,
+    pub link: Option<FactLink>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -256,12 +273,24 @@ pub struct SheetCard {
     /// What it is, in a few words more than its line.
     pub about: String,
     pub state: State,
+    /// What else to know about it at a glance, in a few words.
+    pub mark: String,
     /// A suggestion that is not kept yet.
     pub ghost: bool,
     /// There is a layer to open below it.
     pub has_inside: bool,
     pub place: Option<Place>,
     pub facts: Vec<Fact>,
+}
+
+impl SheetCard {
+    /// The path of the file it shows.
+    pub fn file(&self) -> Option<&str> {
+        match &self.stop {
+            Stop::File { path } => Some(path),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -290,6 +319,10 @@ pub struct Sheet {
     pub left_out: Vec<String>,
 }
 
+fn comparable(path: &str) -> String {
+    if cfg!(windows) { path.to_lowercase() } else { path.to_owned() }
+}
+
 /// Everything below the modules of a design that is known now. It is made
 /// off the UI thread, as a whole and new for each change.
 #[derive(Clone, Debug, Default)]
@@ -300,6 +333,10 @@ pub struct Atlas {
     sheets: HashMap<String, Arc<Sheet>>,
     /// What tells one content of a layer from another, by the layer's id.
     stamps: HashMap<String, u64>,
+    /// The ids of the cards that show a file, by its path.
+    files: HashMap<String, Vec<String>>,
+    /// The id of each card by its module and what a chat calls it.
+    called: HashMap<(String, String), String>,
 }
 
 impl Atlas {
@@ -312,7 +349,21 @@ impl Atlas {
         }
         let of_modules = cards.iter().map(|(id, cards)| (id.clone(), stamp(cards)));
         let of_sheets = sheets.iter().map(|(id, sheet)| (id.clone(), stamp(sheet)));
+        let mut files: HashMap<String, Vec<String>> = HashMap::new();
+        let mut called = HashMap::new();
+        let layers = cards.iter().chain(sheets.iter().map(|(id, sheet)| (id, &sheet.cards)));
+        for (layer, card) in layers.flat_map(|(layer, cards)| cards.iter().map(move |card| (layer, card))) {
+            let id = below(layer, &card.stop);
+            if let Some((module, stops)) = parse(&id) {
+                called.insert((module.to_owned(), words(&stops)), id.clone());
+            }
+            if let Some(path) = card.file() {
+                files.entry(comparable(path)).or_default().push(id);
+            }
+        }
         Self {
+            files,
+            called,
             stamps: of_modules.chain(of_sheets).collect(),
             cards: cards.into_iter().map(|(id, cards)| (id, cards.into_iter().map(Arc::new).collect())).collect(),
             sheets: sheets.into_iter().map(|(id, sheet)| (id, Arc::new(sheet))).collect(),
@@ -326,6 +377,25 @@ impl Atlas {
 
     pub fn sheet(&self, key: &str) -> Option<&Arc<Sheet>> {
         self.sheets.get(key)
+    }
+
+    /// The cards that show the file `path`, one for each module it is linked
+    /// to.
+    pub fn file(&self, path: &str) -> &[String] {
+        self.files.get(&comparable(path)).map_or(&[], Vec::as_slice)
+    }
+
+    /// The same for a path as an agent names it: from a folder of the
+    /// editor, or absolute, in either separator.
+    pub fn file_named(&self, name: &str) -> &[String] {
+        let name = comparable(&name.replace('\\', "/"));
+        let from_each_folder = std::iter::successors(Some(name.as_str()), |path| Some(path.split_once('/')?.1));
+        from_each_folder.into_iter().find_map(|path| self.files.get(path)).map_or(&[], Vec::as_slice)
+    }
+
+    /// The card of `module` that a chat calls `item`, as `words` does.
+    pub fn called(&self, module: &str, item: &str) -> Option<&str> {
+        self.called.get(&(module.to_owned(), item.to_owned())).map(String::as_str)
     }
 
     /// Changes when what `layer` shows does. 0 where nothing is known.

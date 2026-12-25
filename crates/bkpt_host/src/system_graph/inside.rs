@@ -3,9 +3,24 @@
 //! `SystemGraphView::route` ends at the module: whatever acts on a module of
 //! the design keeps acting on that one.
 
-use super::{SystemGraphView, model::Assembly, topology::Topology};
+use super::{
+    SystemGraphView, context_panel::{confined, watch_key}, links_file::LinksFile, model::Assembly, topology::Topology,
+};
 pub(super) use bkpt_system_graph::inside::*;
-use std::sync::Arc;
+use gpui::{AppContext as _, Context, Entity, EntityId, Subscription, Task};
+use language::{Buffer, BufferEvent};
+use project::buffer_store::BufferStoreEvent;
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    path::Path,
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use util::ResultExt as _;
+
+/// Files often change many at a time, so they are compared again only when
+/// none changed for this long.
+const SETTLED: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 pub(super) struct Opened {
@@ -13,11 +28,50 @@ pub(super) struct Opened {
     /// Empty while the module's own layer is open.
     stops: Vec<Stop>,
     atlas: Arc<Atlas>,
+    /// What the atlas was made from.
+    made: Option<Made>,
+    making: Option<Task<()>>,
+    /// Counts the changes to linked files on disk.
+    revision: u64,
+    /// The linked files that changed since they were last compared.
+    touched: BTreeSet<String>,
+    digests: Digests,
+    /// The path each linked file has in the links file, by the key a file
+    /// change is matched with.
+    watched: Arc<HashMap<String, String>>,
+    watch: Vec<Subscription>,
+    /// The open editors' buffers of linked files.
+    buffers: HashMap<EntityId, Subscription>,
+    buffers_changed: bool,
+    unsaved: BTreeSet<String>,
+}
+
+/// The state of everything the atlas is made from.
+#[derive(Clone)]
+struct Made {
+    links: Weak<LinksFile>,
+    assembly: Weak<Assembly>,
+    unsaved: BTreeSet<String>,
+    revision: u64,
+}
+
+impl PartialEq for Made {
+    fn eq(&self, other: &Self) -> bool {
+        self.links.ptr_eq(&other.links)
+            && self.assembly.ptr_eq(&other.assembly)
+            && self.unsaved == other.unsaved
+            && self.revision == other.revision
+    }
 }
 
 impl Opened {
     pub(super) fn is_open(&self) -> bool {
         !self.stops.is_empty()
+    }
+
+    /// What is open below the module, in words. Empty while nothing is.
+    pub(super) fn words(&self) -> String {
+        words(&self.stops)
     }
 
     /// Goes back up to the module's own layer.
@@ -65,7 +119,173 @@ impl Source {
     }
 }
 
+/// Everything read and worked out off the UI thread for one atlas.
+struct Read {
+    atlas: Atlas,
+    digests: Digests,
+    watched: HashMap<String, String>,
+}
+
+fn read(root: &Path, links: &LinksFile, assembly: &Assembly, unsaved: &BTreeSet<String>, mut digests: Digests) -> Read {
+    let links = files(links, assembly);
+    let found = digests.compare(root, &links);
+    let unsaved: HashSet<String> = unsaved.iter().cloned().collect();
+    let Layers { cards, sheets } = layers(&links, &found, &unsaved, assembly);
+    let watched = links.iter().filter_map(|link| Some((watch_key(&confined(root, &link.path).ok()?), link.path.clone())));
+    Read { atlas: Atlas::new(cards, sheets), watched: watched.collect(), digests }
+}
+
 impl SystemGraphView {
+    pub(super) fn atlas(&self) -> &Arc<Atlas> {
+        &self.inside.atlas
+    }
+
+    /// Makes the atlas again when what it was made from changed, one at a
+    /// time. The one shown stays until then.
+    pub(super) fn refresh_inside(&mut self, cx: &mut Context<Self>) {
+        let (Some((links, _)), Some(assembly), Some(root)) = (self.links_file(), &self.assembly, self.design_root(cx)) else {
+            if self.inside.made.is_some() {
+                self.inside.made = None;
+                self.set_atlas(Arc::default());
+            }
+            return;
+        };
+        let (links, assembly) = (links.clone(), assembly.clone());
+        self.watch_linked_files(cx);
+        self.refresh_unsaved(cx);
+        let wanted = Made {
+            links: Arc::downgrade(&links),
+            assembly: Arc::downgrade(&assembly),
+            unsaved: self.inside.unsaved.clone(),
+            revision: self.inside.revision,
+        };
+        if self.inside.making.is_some() || self.inside.made.as_ref() == Some(&wanted) {
+            return;
+        }
+        let mut digests = std::mem::take(&mut self.inside.digests);
+        for path in std::mem::take(&mut self.inside.touched) {
+            digests.forget(&path);
+        }
+        self.inside.making = Some(cx.spawn(async move |this, cx| {
+            let unsaved = wanted.unsaved.clone();
+            let work = cx.background_spawn(async move { read(&root, &links, &assembly, &unsaved, digests) });
+            let Read { atlas, digests, watched } = work.await;
+            this.update(cx, |this, cx| {
+                this.inside.making = None;
+                this.inside.made = Some(wanted);
+                this.inside.digests = digests;
+                if *this.inside.watched != watched {
+                    this.inside.watched = Arc::new(watched);
+                    this.inside.buffers_changed = true;
+                }
+                this.set_atlas(Arc::new(atlas));
+                cx.notify();
+            })
+            .log_err();
+        }));
+    }
+
+    fn set_atlas(&mut self, atlas: Arc<Atlas>) {
+        self.inside.atlas = atlas;
+        self.update_change_marks();
+    }
+
+    fn watch_linked_files(&mut self, cx: &mut Context<Self>) {
+        if !self.inside.watch.is_empty() {
+            return;
+        }
+        self.inside.buffers_changed = true;
+        let files = cx.subscribe(&self.project, |this, project, event: &project::Event, cx| {
+            let project::Event::WorktreeUpdatedEntries(id, changes) = event else {
+                return;
+            };
+            let Some(root) = project.read(cx).worktree_for_id(*id, cx).map(|tree| tree.read(cx).abs_path()) else {
+                return;
+            };
+            let before = this.inside.touched.len();
+            for (path, _, _) in changes.iter() {
+                let path = path.as_unix_str().split('/').fold(root.to_path_buf(), |whole, part| whole.join(part));
+                if let Some(path) = this.inside.watched.get(&watch_key(&path)) {
+                    this.inside.touched.insert(path.clone());
+                }
+            }
+            if this.inside.touched.len() > before {
+                this.compare_when_settled(cx);
+            }
+        });
+        let buffers = self.project.read(cx).buffer_store().clone();
+        let buffers = cx.subscribe(&buffers, |this, _, event, cx| {
+            if matches!(event, BufferStoreEvent::BufferAdded(_) | BufferStoreEvent::BufferDropped(_) | BufferStoreEvent::BufferChangedFilePath { .. }) {
+                this.inside.buffers_changed = true;
+                cx.notify();
+            }
+        });
+        self.inside.watch = vec![files, buffers];
+    }
+
+    fn compare_when_settled(&mut self, cx: &mut Context<Self>) {
+        let touched = self.inside.touched.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLED).await;
+            this.update(cx, |this, cx| {
+                // A later change waits for its own turn, and one that was
+                // compared meanwhile is done.
+                if !touched.is_empty() && this.inside.touched == touched {
+                    this.inside.revision = this.inside.revision.wrapping_add(1);
+                    cx.notify();
+                }
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    /// Works out which linked files have edits that are not on disk, when a
+    /// buffer was opened, closed or changed its state.
+    fn refresh_unsaved(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.inside.buffers_changed) {
+            return;
+        }
+        let path_of = |buffer: &Entity<Buffer>, cx: &Context<Self>| {
+            let file = project::File::from_dyn(buffer.read(cx).file())?;
+            let path = file.worktree.read(cx).absolutize(&file.path);
+            self.inside.watched.get(&watch_key(&path)).cloned()
+        };
+        let open: Vec<(Entity<Buffer>, String)> = self
+            .project
+            .read(cx)
+            .opened_buffers(cx)
+            .into_iter()
+            .filter_map(|buffer| Some((path_of(&buffer, cx)?, buffer)))
+            .map(|(path, buffer)| (buffer, path))
+            .collect();
+        let ids: HashSet<EntityId> = open.iter().map(|(buffer, _)| buffer.entity_id()).collect();
+        self.inside.buffers.retain(|id, _| ids.contains(id));
+        self.inside.unsaved = open.iter().filter(|(buffer, _)| buffer.read(cx).is_dirty()).map(|(_, path)| path.clone()).collect();
+        for (buffer, _) in open {
+            self.inside.buffers.entry(buffer.entity_id()).or_insert_with(|| {
+                cx.subscribe(&buffer, |this, _, event, cx| {
+                    if matches!(event, BufferEvent::DirtyChanged | BufferEvent::Saved | BufferEvent::Reloaded) {
+                        this.inside.buffers_changed = true;
+                        cx.notify();
+                    }
+                })
+            });
+        }
+    }
+
+    /// Opens the layer that shows the file `path` of `module`, or the layer
+    /// below the file when there is one, and selects its card.
+    pub(super) fn open_linked_file(&mut self, module: &str, path: &str) {
+        let card = self.atlas().file(path).iter().find(|card| owner(card) == module).cloned();
+        if let Some(card) = card {
+            self.navigate(&card);
+            self.wiring_detail = false;
+            self.layer_canvas.show_diagram();
+            self.select_card(&card);
+        }
+    }
+
     pub(super) fn source(&mut self, assembly: &Arc<Assembly>) -> Source {
         Source { assembly: assembly.clone(), topology: self.topology(assembly), atlas: self.inside.atlas.clone() }
     }

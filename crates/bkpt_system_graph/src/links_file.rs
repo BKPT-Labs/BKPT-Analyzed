@@ -112,6 +112,15 @@ pub struct LinkTarget {
     pub rest: Map<String, Value>,
 }
 
+impl Subject {
+    /// The id of the definition it names, and the revision if it says one.
+    pub fn definition(&self) -> Option<(&str, Option<&str>)> {
+        let definition = self.definition.as_ref()?;
+        let id = definition.get("id").unwrap_or(definition).as_str()?;
+        Some((id, definition.get("revision").and_then(Value::as_str)))
+    }
+}
+
 impl LinksFile {
     pub fn locked(file: String) -> Self {
         Self {
@@ -326,6 +335,8 @@ pub enum LinkOp {
     /// engineer accepts it.
     Propose { request: LinkRequest, basis: String },
     Accept { id: String },
+    /// The engineer states what the file is to the module: that accepts it.
+    SetRole { id: String, role: String },
     /// The engineer disputes a link: the engine never returns it again.
     Dismiss { id: String },
     Remove { id: String },
@@ -339,6 +350,8 @@ pub enum Refusal {
     NoEvidence { id: String },
     Path(&'static str),
     Role,
+    /// Another link says it already.
+    SameRole,
     Symbol,
     Basis,
     Subject,
@@ -367,6 +380,7 @@ impl fmt::Display for Refusal {
                 formatter,
                 "role must be a short id such as implements, drives, reads, configures, tests, schematic, datasheet, documents or notes"
             ),
+            Self::SameRole => write!(formatter, "The file is linked with that role already."),
             Self::Symbol => write!(
                 formatter,
                 "symbol must be one identifier (letters, digits and _, not starting with a digit)"
@@ -663,6 +677,23 @@ pub fn apply(file: &LinksFile, op: LinkOp) -> Result<Applied, Refusal> {
             set_review(&mut next, &id, "accepted")?;
             id
         }
+        LinkOp::SetRole { id, role } => {
+            checked_role(&role)?;
+            let link = file.link(&id).ok_or_else(|| Refusal::Gone { id: id.clone() })?;
+            let again = |other: &Link| other.id != id && other.subject == link.subject && other.target == link.target && other.role == role;
+            if file.known_links().any(again) {
+                return Err(Refusal::SameRole);
+            }
+            set_review(&mut next, &id, "accepted")?;
+            for entry in &mut next.links {
+                if let Entry::Known(link) = entry
+                    && link.id == id
+                {
+                    link.role = role.clone();
+                }
+            }
+            id
+        }
         LinkOp::Dismiss { id } => {
             set_review(&mut next, &id, "disputed")?;
             id
@@ -922,6 +953,9 @@ pub fn relative_inside(root: &Path, picked: &Path) -> anyhow::Result<String> {
     checked_path(&relative).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
     Ok(relative)
 }
+
+/// The roles of a file that describes a module and is no part of it.
+pub const DOCUMENT_ROLES: [&str; 4] = ["schematic", "datasheet", "documents", "notes"];
 
 /// The role a link from the engineer gets from the kind of file: source
 /// code implements the module, a schematic or drawing is its schematic,
@@ -1620,6 +1654,28 @@ mod tests {
         assert_eq!(unchanged_since_seen(Some("a"), Some("a")), Ok(()));
         assert_eq!(unchanged_since_seen(Some("a"), Some("b")), Err(Refusal::Changed));
         assert_eq!(unchanged_since_seen(None, Some("a")), Err(Refusal::Changed));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_role_accepts_the_link_and_is_refused_when_another_link_says_it() -> Result<()> {
+        use anyhow::Context as _;
+        let file = parsed(&sample())?;
+        let role = |id: &str, role: &str| LinkOp::SetRole { id: id.into(), role: role.into() };
+        let proposed = applied(&file, LinkOp::Propose { request: request("firmware/extra.c"), basis: "read".into() })?;
+        let changed = applied(&proposed.file, role(&proposed.id, "tests"))?;
+        let link = changed.file.link(&proposed.id).context("the link")?;
+        assert_eq!((link.role.as_str(), changed.file.review(link)), ("tests", Some("accepted")));
+        assert_eq!(changed.file.links.len(), proposed.file.links.len());
+        assert_eq!(changed.file.link("alarm-loop"), file.link("alarm-loop"), "the other link stays as it was");
+
+        assert_eq!(refused(&file, role("nothing", "tests")), Refusal::Gone { id: "nothing".into() });
+        assert_eq!(refused(&file, role("alarm-loop", "not a role")), Refusal::Role);
+        let mut twice = sample();
+        let again = json!({"id": "again", "subject": twice["links"][0]["subject"], "role": "tests",
+            "target": twice["links"][0]["target"], "evidence": "eng-1"});
+        twice["links"].as_array_mut().context("links")?.push(again);
+        assert_eq!(refused(&parsed(&twice)?, role("alarm-loop", "tests")), Refusal::SameRole);
         Ok(())
     }
 

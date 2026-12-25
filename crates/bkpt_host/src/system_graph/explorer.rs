@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use super::inside::{self, Atlas};
 use super::proposals::LinkedFile;
 use super::topology::{SearchHit, SearchTarget, Topology};
 use super::*;
@@ -282,6 +283,7 @@ struct FoundFor {
     query: String,
     topology: Weak<Topology>,
     linked: Option<Rc<[LinkedFile]>>,
+    atlas: Weak<Atlas>,
     found: Option<Rc<Found>>,
 }
 
@@ -328,6 +330,7 @@ fn same_read(first: &Option<Rc<[LinkedFile]>>, second: &Option<Rc<[LinkedFile]>>
 /// query, the topology or the read of the links file changed.
 pub(super) fn found(view: &mut SystemGraphView, topology: &Arc<Topology>, cx: &App) -> Option<Rc<Found>> {
     let linked = view.linked_files();
+    let atlas = view.atlas().clone();
     let find = view.explorer.find.as_mut()?;
     let value = find.input.read(cx).value();
     let query = value.trim();
@@ -335,21 +338,34 @@ pub(super) fn found(view: &mut SystemGraphView, topology: &Arc<Topology>, cx: &A
         && cached.query == query
         && cached.topology.as_ptr() == Arc::as_ptr(topology)
         && same_read(&cached.linked, &linked)
+        && cached.atlas.as_ptr() == Arc::as_ptr(&atlas)
     {
         return cached.found.clone();
     }
-    let found = found_marks(topology, query, linked.as_deref().unwrap_or_default()).map(Rc::new);
+    let files = linked.as_deref().unwrap_or_default();
+    let found = found_marks(topology, query, files).map(|mut found| {
+        found.modules.extend(found_files(&atlas, query, files));
+        Rc::new(found)
+    });
     find.found = Some(FoundFor {
         query: query.to_owned(),
         topology: Arc::downgrade(topology),
         linked,
+        atlas: Arc::downgrade(&atlas),
         found: found.clone(),
     });
     found
 }
 
+/// The cards of the linked files `query` matches, and the ones around them.
+fn found_files(atlas: &Atlas, query: &str, linked: &[LinkedFile]) -> HashSet<String> {
+    let query = query.trim().to_lowercase();
+    let matching = linked.iter().filter(|entry| entry.rank(&query).is_some());
+    matching.flat_map(|entry| atlas.file(&entry.path)).flat_map(|card| inside::chain(card)).map(str::to_owned).collect()
+}
+
 /// The linked files `query` matches as results, best first, at most
-/// `limit`. Each opens the module it is linked to, as a layer result does.
+/// `limit`. Each opens the layer that shows the file on its module.
 fn linked_hits(topology: &Topology, linked: &[LinkedFile], query: &str, limit: usize) -> Vec<SearchHit> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
@@ -374,7 +390,7 @@ fn linked_hits(topology: &Topology, linked: &[LinkedFile], query: &str, limit: u
                 instance: first.clone(),
                 additional_instances: rest.to_vec(),
                 label: format!("{} · linked to {module}", entry.label),
-                target: SearchTarget::Layer,
+                target: SearchTarget::File(entry.path.clone()),
                 rank,
             })
         })
@@ -438,7 +454,7 @@ fn open_target(view: &mut SystemGraphView, instance: &str, target: &SearchTarget
         return;
     };
     if !match target {
-        SearchTarget::Layer => true,
+        SearchTarget::Layer | SearchTarget::File(_) => true,
         SearchTarget::Contact(id) => scene.contacts.iter().any(|contact| &contact.id == id),
         SearchTarget::Part(id) => scene.parts.iter().any(|part| &part.id == id),
     } {
@@ -465,6 +481,7 @@ fn open_target(view: &mut SystemGraphView, instance: &str, target: &SearchTarget
                 view.explorer.selected_part = Some((instance.to_owned(), part.clone()));
             }
         }
+        SearchTarget::File(path) => view.open_linked_file(instance, path),
         SearchTarget::Layer => {}
     }
     if let Some(find) = &mut view.explorer.find {
@@ -518,7 +535,7 @@ fn route_stop(
     target: &SearchTarget,
 ) -> Option<(String, Option<String>)> {
     match target {
-        SearchTarget::Layer => Some((instance.to_owned(), None)),
+        SearchTarget::Layer | SearchTarget::File(_) => Some((instance.to_owned(), None)),
         SearchTarget::Contact(contact) => Some((instance.to_owned(), Some(contact.clone()))),
         SearchTarget::Part(part) => mounted
             .get(&(instance.to_owned(), part.clone()))
@@ -1446,6 +1463,30 @@ mod tests {
 
     fn endpoint(instance: &str, contact: &str) -> Endpoint {
         Endpoint { instance: instance.into(), contact: contact.into() }
+    }
+
+    #[test]
+    fn a_file_name_lights_its_card_and_the_layers_around_it_in_the_module() -> Result<()> {
+        use crate::system_graph::inside::{Atlas, Found, Stop, below, files, layers};
+        let a = assembly()?;
+        let links: Vec<serde_json::Value> = (0..20)
+            .map(|at| {
+                json!({"id": format!("l{at}"), "subject": {"occurrence": "root/CH569_MCU"}, "role": "implements",
+                       "target": {"path": format!("firmware/part{at:02}.c")}, "evidence": "ev"})
+            })
+            .collect();
+        let file: LinksFile = serde_json::from_value(json!({
+            "schema": links_file::SCHEMA, "links": links,
+            "evidence": {"ev": {"origin": "declaration", "review": "accepted", "source": "engineer", "locator": "Studio"}}
+        }))?;
+        let links = files(&file, &a);
+        let made = layers(&links, &vec![Found::NoDigest; links.len()], &HashSet::new(), &a);
+        let atlas = Atlas::new(made.cards, made.sheets);
+        let found = super::found_files(&atlas, " Part07 ", &linked_files(&file, &a));
+        let all = below("root/CH569_MCU", &Stop::Files);
+        let card = below(&all, &Stop::File { path: "firmware/part07.c".to_owned() });
+        assert_eq!(found, HashSet::from([all, card]));
+        Ok(())
     }
 
     #[test]

@@ -2,7 +2,9 @@
 use super::super::super::{
     Purpose,
     chat_panel::ContextChip,
-    inside::SheetCard,
+    context_panel::ROLES,
+    inside::{FactLink, SheetCard},
+    links_file::LinkOp,
     model::{Assembly, Contact, Endpoint, Scene},
     topology::{Topology, Wiring},
     view_file::{Op, Target},
@@ -2213,9 +2215,42 @@ pub(super) fn with_card_menu(
             Rc::new(move |view, window, cx| view.open_node_chat(chip.clone(), place, window, cx)),
         ));
     }
+    let links: Vec<(FactLink, String)> =
+        card.facts.iter().filter_map(|fact| Some((fact.link.clone()?, fact.text.clone()))).collect();
     right_click_menu::<ContextMenu>(menu)
         .trigger(move |open, _, _| trigger.when(!open && !tip.is_empty(), |el| el.tooltip(ui::Tooltip::text(tip))))
-        .menu(move |window, cx| menu_of(items.clone(), handle.clone(), window, cx))
+        .menu(move |window, cx| {
+            let (items, links, handle) = (items.clone(), links.clone(), handle.clone());
+            ContextMenu::build(window, cx, move |menu, _, _| {
+                let several = links.len() > 1;
+                links.into_iter().fold(with_items(menu, items, &handle), |menu, (link, text)| {
+                    with_link(menu, link, several.then_some(text), &handle)
+                })
+            })
+        })
+}
+
+/// Adds what the engineer can do with a link. `named` tells it from the
+/// other links of the same card.
+fn with_link(menu: ContextMenu, link: FactLink, named: Option<String>, handle: &WeakEntity<SystemGraphView>) -> ContextMenu {
+    let label = |action: &str| named.as_ref().map_or_else(|| action.to_owned(), |name| format!("{action}: {name}"));
+    let change = |op: LinkOp| -> MenuAction { Rc::new(move |view, _, cx| view.change_link(op.clone(), cx)) };
+    let mut items = Vec::new();
+    if !link.accepted {
+        items.push(("system-menu-accept-link", label("Accept link"), change(LinkOp::Accept { id: link.id.clone() })));
+    }
+    items.push(("system-menu-dismiss-link", label("Dismiss link"), change(LinkOp::Dismiss { id: link.id.clone() })));
+    let roles = label("Change role");
+    let handle_of_roles = handle.clone();
+    with_items(menu.separator(), items, handle).submenu(roles, move |menu, _, _| {
+        ROLES.into_iter().filter(|role| *role != link.role).fold(menu, |menu, role| {
+            let (handle, id) = (handle_of_roles.clone(), link.id.clone());
+            menu.entry(role, None, move |_, cx| {
+                let op = LinkOp::SetRole { id: id.clone(), role: role.to_owned() };
+                handle.update(cx, |view, cx| view.change_link(op, cx)).log_err();
+            })
+        })
+    })
 }
 
 fn menu_of(
@@ -2224,27 +2259,33 @@ fn menu_of(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<ContextMenu> {
-    ContextMenu::build(window, cx, move |mut menu, _, _| {
-        for (selector, label, action) in items {
-            let handle = handle.clone();
-            menu = menu.custom_entry(
-                move |_, _| {
-                    div()
-                        .id(selector)
-                        .debug_selector(move || selector.to_owned())
-                        .child(label.clone())
-                        .into_any_element()
-                },
-                move |window, cx| {
-                    let action = action.clone();
-                    handle
-                        .update(cx, |view, cx| action(view, window, cx))
-                        .log_err();
-                },
-            );
-        }
-        menu
-    })
+    ContextMenu::build(window, cx, move |menu, _, _| with_items(menu, items, &handle))
+}
+
+fn with_items(
+    mut menu: ContextMenu,
+    items: Vec<(&'static str, String, MenuAction)>,
+    handle: &WeakEntity<SystemGraphView>,
+) -> ContextMenu {
+    for (selector, label, action) in items {
+        let handle = handle.clone();
+        menu = menu.custom_entry(
+            move |_, _| {
+                div()
+                    .id(selector)
+                    .debug_selector(move || selector.to_owned())
+                    .child(label.clone())
+                    .into_any_element()
+            },
+            move |window, cx| {
+                let action = action.clone();
+                handle
+                    .update(cx, |view, cx| action(view, window, cx))
+                    .log_err();
+            },
+        );
+    }
+    menu
 }
 
 fn select(view: &mut SystemGraphView, picks: Vec<Pick>, cx: &mut Context<SystemGraphView>) {

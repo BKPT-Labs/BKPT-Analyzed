@@ -5,6 +5,7 @@ use super::super::{
     explorer::{self, Found},
     icon::{self, Icon},
     inside::{self, Atlas, Sheet, SheetCard, Source},
+    links_file,
     model::{Assembly, Display, Endpoint},
     topology::Topology,
     view_file,
@@ -1221,6 +1222,25 @@ impl SystemGraphView {
         let state = &mut self.layer_canvas.matrix;
         route::leave(state);
         state.shown_focus = None;
+    }
+}
+
+impl SystemGraphView {
+    /// Selects the card `id` in the layer that is open now.
+    pub(in super::super) fn select_card(&mut self, id: &str) {
+        let open = self.open_layer();
+        let state = &mut self.layer_canvas.matrix;
+        state.detail_hidden = false;
+        let card = state.card.as_ref().filter(|_| open.as_ref() == Some(&state.instance));
+        match card.and_then(|card| card.pick(id)) {
+            Some(pick) => (state.picks, state.detail) = (vec![pick], None),
+            None => state.carried = Some(vec![id.to_owned()]),
+        }
+    }
+
+    pub(super) fn change_link(&mut self, op: links_file::LinkOp, cx: &mut Context<Self>) {
+        let seen = self.links_file().and_then(|(_, digest)| digest.map(str::to_owned));
+        self.write_links(op, seen, cx);
     }
 }
 

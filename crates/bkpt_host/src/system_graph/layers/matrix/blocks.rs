@@ -1071,6 +1071,17 @@ impl Band {
     fn nameable(&self) -> bool {
         !self.inside && matches!(self.kind, tiers::BandKind::Declared(_) | tiers::BandKind::Derived(_))
     }
+
+    /// The role of files is one word, which would break inside at the least
+    /// text size.
+    fn one_word(&self) -> bool {
+        self.inside && !self.label.contains(char::is_whitespace)
+    }
+
+    /// One word may use the empty room before the first card.
+    fn label_room(&self) -> f32 {
+        if self.one_word() { GUTTER + PAD / 2. } else { GUTTER }
+    }
 }
 
 /// The engineer's name for each of `band_count` bands. A name lands on a
@@ -1521,7 +1532,8 @@ fn arrows_toward(flows: Option<&Flows>, ends: [usize; 2], drawn: [usize; 2]) -> 
 fn module_block(overview: &Overview, module: usize, child: &Child, rect: Rect) -> Block {
     let nets = overview.nets.iter().filter(|net| net.members.contains(&module)).map(|net| &net.name);
     let loops = overview.loops.iter().filter(|(slot, _)| *slot == module).map(|(_, label)| label);
-    let nets: Vec<&SharedString> = nets.chain(loops).collect();
+    let mark = child.inside.as_ref().map(|card| SharedString::from(&card.mark)).filter(|mark| !mark.is_empty());
+    let nets: Vec<&SharedString> = mark.iter().chain(nets).chain(loops).collect();
     let state = child.inside.as_ref().and_then(|card| card.state.label());
     let tip = [Some(child.title.as_str()), Some(&block_meta(child)), state, child.recorded.as_deref()];
     let tip: Vec<&str> = tip.into_iter().flatten().filter(|line| !line.is_empty()).collect();
@@ -1779,8 +1791,13 @@ impl Plan {
             }
             bottom += CARD.1 + ROW_GAP.1;
         }
-        if let Some(last) = self.bands.last().map(|band| band.rect) {
-            let from = last.y + last.h;
+        if let Some(last) = self.bands.last_mut() {
+            // The last row of modules ends at their lower edge, so the line
+            // between them and the cards goes halfway.
+            let from = last.rect.y + last.rect.h;
+            let from = from.max((from + top + ROW_GAP.1) / 2.);
+            last.rect.h = from - last.rect.y;
+            let last = last.rect;
             self.bands.push(Band {
                 rect: Rect { y: from, h: bottom - from, ..last },
                 kind: tiers::BandKind::Other,
@@ -2806,7 +2823,7 @@ impl Overview {
             if dots {
                 continue;
             }
-            let (left, width) = (bounds.origin.x + brush.control(10.), brush.length(GUTTER) - brush.control(20.));
+            let (left, width) = (bounds.origin.x + brush.control(10.), brush.length(band.label_room()) - brush.control(20.));
             let mut top = bounds.origin.y + brush.control(8.);
             if let Some(number) = band.number() {
                 let number = number.to_string();
@@ -5038,7 +5055,7 @@ pub(super) fn render(
                             .absolute()
                             .left(c(10.))
                             .top(c(8.))
-                            .w(z(GUTTER) - c(20.))
+                            .w(z(band.label_room()) - c(20.))
                             .flex()
                             .flex_col()
                             .gap(z(2.))
@@ -5070,8 +5087,7 @@ pub(super) fn render(
                                         .w_full()
                                         .text_size(t(11.))
                                         .line_height(t(13.))
-                                        .line_clamp(2)
-                                        .text_ellipsis()
+                                        .map(|line| if band.one_word() { line.truncate() } else { line.line_clamp(2).text_ellipsis() })
                                         .child(band.label.clone()),
                                 )
                             }),
@@ -5233,6 +5249,7 @@ pub(super) fn render(
         }
         let dots = up.map_or(dots, |(_, up)| up.place.zoom < DOT_ZOOM);
         let select_id = block.id.clone();
+        let file = block.inside.as_ref().and_then(|card| card.file());
         // Named as a selection of this card names it: in a leaf the card's
         // own title is a bundle of points, not the module they reach.
         let chip = ask.as_ref().filter(|_| !dots).map(|chip| chip(&block.id));
@@ -5288,7 +5305,7 @@ pub(super) fn render(
                 radius,
                 pending: pending.contains(block.id.as_ref()),
                 change: if let Some(module)=changes.modules.get(block.id.as_ref()) {Some(if module.added {"Added"} else {"Δ"})}
-                    else if changed.contains(block.id.as_ref()){Some("Δ inside")}
+                    else if changed.contains(block.id.as_ref()){Some(if file.is_some() {"Δ"} else {"Δ inside"})}
                     else if affected.contains_key(&pick){Some("Wire Δ")} else {None},
                 open: block.inside.as_ref().is_none_or(|card| card.has_inside || card.place.is_some()).then(|| {
                     let id = block.id.to_string();
@@ -5331,6 +5348,7 @@ pub(super) fn render(
                     .left(corner.x)
                     .top(corner.y)
                     .child(recorder(&shapes, ShapeKey::Module(block.id.to_string()), c(4.)))
+                    .children(file.map(|path| recorder(&shapes, ShapeKey::File(path.to_owned()), c(4.))))
                     .child(node_chat::focused(
                         asked,
                         // The picture under the node never sees this press,
@@ -5400,6 +5418,7 @@ pub(super) fn render(
         };
         let placed = placed
             .child(recorder_at(level, &shapes, ShapeKey::Module(block.id.to_string()), c(4.)))
+            .children(file.map(|path| recorder_at(level, &shapes, ShapeKey::File(path.to_owned()), c(4.))))
             .child(module)
             .children(inside)
             .into_any_element();
@@ -5719,6 +5738,9 @@ pub(super) fn render(
                             .on_click(
                                 cx.listener(move |this, _, _, cx| follow(this, &source, go, cx)),
                             );
+                    } else if !row.head {
+                        let whole = [row.name.as_ref(), row.note.as_ref()].join("\n");
+                        line = line.tooltip(ui::Tooltip::text(whole.trim_end().to_owned()));
                     }
                     Some(line.into_any_element())
                 })
@@ -8706,6 +8728,7 @@ mod tests {
             band,
             about: String::new(),
             state: inside::State::Plain,
+            mark: String::new(),
             ghost: false,
             has_inside: false,
             place: None,

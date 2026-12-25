@@ -1235,6 +1235,7 @@ impl SystemGraphView {
             .bg(background)
             .text_color(ink);
         self.refresh_proposals(cx);
+        self.refresh_inside(cx);
         self.refresh_chips(cx);
         if self
             .connecting

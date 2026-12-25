@@ -2,8 +2,8 @@
 
 //! The System Graph page shares selection and agent activity with the Zed Agent Panel.
 
-use super::SystemGraphView;
-use crate::agent_bridge::{self, ChatHandle, RowBody, StartAgent, StartRequest, TranscriptRow};
+use super::{SystemGraphView, inside};
+use crate::agent_bridge::{self, ChatHandle, RowBody, StartAgent, StartRequest, ToolMark, TranscriptRow};
 use acp_thread::{AcpThreadEvent, ThreadStatus};
 use agent_settings::AgentProfileId;
 use bkpt_debug_ui::{AgentCard, AgentCardState, running_border};
@@ -197,6 +197,27 @@ fn named_modules(chips: &[ContextChip]) -> Vec<(String, Option<String>)> {
 pub(crate) fn chat_scope(last: &[ContextChip], first: &[ContextChip]) -> Vec<(String, Option<String>)> {
     let named = named_modules(last);
     if named.is_empty() { named_modules(first) } else { named }
+}
+
+/// What the moving border is for while a chat about `chips` works: a card
+/// inside a module in place of its module. `called` finds the card by its
+/// module and what the chat calls it.
+fn working_on<'a>(
+    chips: &[ContextChip],
+    first: &[ContextChip],
+    called: impl Fn(&str, &str) -> Option<&'a str>,
+) -> Vec<(String, Option<String>)> {
+    let about = if named_modules(chips).is_empty() { first } else { chips };
+    let mut scope = chat_scope(chips, first);
+    for chip in about {
+        if let Subject::Item { instance, item } = &chip.subject
+            && let Some(card) = called(instance, item)
+            && let Some(named) = scope.iter_mut().find(|(module, peer)| module == instance && peer.is_none())
+        {
+            named.0 = card.to_owned();
+        }
+    }
+    scope
 }
 
 /// How the selection line of a message begins. The agent's skill and tool
@@ -547,6 +568,8 @@ struct Chat {
     /// The scope of the last message sent, used by the activity badge and tool queries.
     outline: Rc<[ContextChip]>,
     reads: VecDeque<String>,
+    /// The files its agent wrote lately, with when it was last seen to.
+    edits: VecDeque<(String, Instant)>,
     error: Option<SharedString>,
     /// Retired by the engineer: no badge, kept in the chats list.
     archived: bool,
@@ -584,6 +607,7 @@ impl Chat {
             folder: None,
             outline: Rc::from([]),
             reads: VecDeque::new(),
+            edits: VecDeque::new(),
             error: None,
             archived: false,
             asked: None,
@@ -678,15 +702,7 @@ impl Chat {
         }
         self.sent_chips.borrow_mut().retain(|index, _| *index >= first && *index < entries.len());
         for row in rows.iter().skip(from.saturating_sub(first)) {
-            if let RowBody::Tool { facts, .. } = &row.body
-                && let Some(read) = &facts.read
-                && !self.reads.contains(read)
-            {
-                self.reads.push_back(read.clone());
-                while self.reads.len() > MAX_READS {
-                    self.reads.pop_front();
-                }
-            }
+            remember_files(row, &mut self.reads, &mut self.edits);
         }
     }
 
@@ -703,17 +719,35 @@ impl Chat {
             return;
         };
         let row = agent_bridge::row(index, entry, thread, cx);
-        if let RowBody::Tool { facts: agent_bridge::ToolFacts { read: Some(read), .. }, .. } = &row.body
-            && !self.reads.contains(read)
-        {
-            self.reads.push_back(read.clone());
-            while self.reads.len() > MAX_READS {
-                self.reads.pop_front();
-            }
-        }
+        remember_files(&row, &mut self.reads, &mut self.edits);
         let mut rows = self.rows.borrow_mut();
         if let Some(slot) = rows.get_mut(position) {
             *slot = row;
+        }
+    }
+}
+
+/// Keeps the file a tool call reads or writes. A finished edit says nothing
+/// new unless it was seen going on: an old thread is read whole.
+fn remember_files(row: &TranscriptRow, reads: &mut VecDeque<String>, edits: &mut VecDeque<(String, Instant)>) {
+    let RowBody::Tool { facts, mark, .. } = &row.body else {
+        return;
+    };
+    if let Some(read) = facts.read.as_ref().filter(|read| !reads.contains(read)) {
+        reads.push_back(read.clone());
+        while reads.len() > MAX_READS {
+            reads.pop_front();
+        }
+    }
+    if let Some(edit) = &facts.edit {
+        let known = edits.iter().position(|(path, _)| path == edit);
+        let going = matches!(mark, ToolMark::Pending | ToolMark::Running | ToolMark::Waiting);
+        if known.is_some() || going {
+            known.and_then(|known| edits.remove(known));
+            edits.push_back((edit.clone(), Instant::now()));
+            while edits.len() > MAX_READS {
+                edits.pop_front();
+            }
         }
     }
 }
@@ -1737,6 +1771,7 @@ impl ChatPanel {
         let now = Instant::now();
         let mut modules = Vec::new();
         let mut wires = Vec::new();
+        let atlas = self.graph.read(cx).atlas();
         for chat in &self.chats {
             let Some(handle) = &chat.handle else {
                 continue;
@@ -1745,7 +1780,7 @@ impl ChatPanel {
                 continue;
             }
             let first = chat.sent_chips.borrow().iter().min_by_key(|(entry, _)| **entry).map(|(_, chips)| chips.clone());
-            for (instance, peer) in chat_scope(&chat.outline, first.as_deref().unwrap_or(&[])) {
+            for (instance, peer) in working_on(&chat.outline, first.as_deref().unwrap_or(&[]), |module, item| atlas.called(module, item)) {
                 for module in [Some(&instance), peer.as_ref()].into_iter().flatten() {
                     if !modules.contains(module) {
                         modules.push(module.clone());
@@ -1763,6 +1798,13 @@ impl ChatPanel {
                 }
                 if let (Some(instance), Some(peer)) = (&touch.instance, &touch.peer) {
                     wires.push((instance.clone(), peer.clone()));
+                }
+            }
+            for (path, _) in chat.edits.iter().filter(|(_, at)| now.saturating_duration_since(*at) < TOUCH_WINDOW) {
+                for card in atlas.file_named(path) {
+                    if !modules.contains(card) {
+                        modules.push(card.clone());
+                    }
                 }
             }
         }
@@ -1875,7 +1917,7 @@ impl ChatPanel {
                             _ => None,
                         })
                         .collect();
-                    marked_modules(&working, |module| topology.parent(module), &drawn)
+                    marked_modules(&working, |id| inside::parent(id).or_else(|| topology.parent(id)), &drawn)
                 };
                 for shape in shapes.iter() {
                     let (moving, read) = match &shape.key {
@@ -2235,6 +2277,44 @@ mod tests {
         assert_eq!(marked(&["left", "pump_a", "right"]), ["pump_a", "right"], "only the innermost one is marked");
         assert_eq!(marked(&["rig"]), ["rig"], "two inside the same module mark it once");
         assert!(marked(&["other"]).is_empty());
+    }
+
+    #[test]
+    fn a_file_is_worked_on_only_when_its_edit_was_seen_going_on() {
+        use super::{MAX_READS, RowBody, ToolMark, TranscriptRow, agent_bridge, remember_files};
+        use std::collections::VecDeque;
+        let row = |path: &str, mark: ToolMark| TranscriptRow {
+            entry: 0,
+            body: RowBody::Tool {
+                line: "edit".into(),
+                mark,
+                facts: agent_bridge::ToolFacts { edit: Some(path.to_owned()), ..Default::default() },
+                permission: None,
+            },
+        };
+        let (mut reads, mut edits) = (VecDeque::new(), VecDeque::new());
+        remember_files(&row("old.c", ToolMark::Done), &mut reads, &mut edits);
+        assert!(edits.is_empty(), "an old thread was read");
+        for mark in [ToolMark::Pending, ToolMark::Running, ToolMark::Done] {
+            remember_files(&row("main.c", mark), &mut reads, &mut edits);
+        }
+        assert_eq!(edits.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["main.c"]);
+        for index in 0..MAX_READS {
+            remember_files(&row(&format!("f{index}.c"), ToolMark::Running), &mut reads, &mut edits);
+        }
+        assert_eq!((edits.len(), reads.len()), (MAX_READS, 0));
+        assert!(edits.iter().all(|(path, _)| path != "main.c"));
+    }
+
+    #[test]
+    fn a_chat_about_a_file_is_marked_on_its_card_or_else_on_the_module() {
+        use super::working_on;
+        let called = |module: &str, item: &str| (module == "pump" && item == "src/main.c").then_some("the card");
+        let chip = |item: &str| ContextChip::item("pump".into(), "Pump driver".into(), item.into());
+        let card = ("the card".to_owned(), None);
+        assert_eq!(working_on(&[chip("src/main.c")], &[], called), [card.clone()]);
+        assert_eq!(working_on(&[], &[chip("src/main.c")], called), [card], "a reply that names nothing");
+        assert_eq!(working_on(&[chip("src/gone.c")], &[], called), [("pump".to_owned(), None)]);
     }
 
     #[test]

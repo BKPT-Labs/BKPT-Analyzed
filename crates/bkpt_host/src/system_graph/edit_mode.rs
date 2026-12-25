@@ -1895,7 +1895,10 @@ impl SystemGraphView {
             return None;
         }
         let document = self.draft_document(cx)?;
-        let layer = self.current_instance().map(|instance| (instance.to_owned(), self.topology.latest().layer_label(instance).to_owned()));
+        let layer = self.current_instance().map(|instance| {
+            let name = self.topology.latest().layer_label(instance);
+            (instance.to_owned(), [name.to_owned(), self.inside.words()].join(": ").trim_end_matches(": ").to_owned())
+        });
         let batches = self
             .edit
             .drafts

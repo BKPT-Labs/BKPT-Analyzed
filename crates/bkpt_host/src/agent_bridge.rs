@@ -607,6 +607,8 @@ impl ToolMark {
 pub(crate) struct ToolFacts {
     /// The file a read tool read, as the agent named it.
     pub(crate) read: Option<String>,
+    /// The file an edit tool writes, named the same way.
+    pub(crate) edit: Option<String>,
     pub(crate) search: bool,
 }
 
@@ -705,8 +707,9 @@ pub(crate) fn tool_line(name: Option<&str>, input: Option<&Value>, title: &str) 
 pub(crate) fn tool_facts(name: Option<&str>, input: Option<&Value>) -> ToolFacts {
     let path = || input.and_then(|input| input.get("path")).and_then(Value::as_str).map(str::to_owned);
     match name {
-        Some("read_file") => ToolFacts { read: path(), search: false },
-        Some("grep" | "find_path" | "search_web") => ToolFacts { read: None, search: true },
+        Some("read_file") => ToolFacts { read: path(), ..ToolFacts::default() },
+        Some("edit_file" | "write_file") => ToolFacts { edit: path(), ..ToolFacts::default() },
+        Some("grep" | "find_path" | "search_web") => ToolFacts { search: true, ..ToolFacts::default() },
         _ => ToolFacts::default(),
     }
 }
@@ -873,6 +876,14 @@ mod tests {
         assert_eq!(Counts::of(&facts).line(), "3 tool calls, 1 file read, 1 search");
         assert_eq!(Counts::of(&facts[..1]).line(), "1 tool call, 0 files read, 0 searches");
         assert_eq!(Counts::default().line(), "0 tool calls, 0 files read, 0 searches");
+    }
+
+    #[test]
+    fn a_tool_that_writes_a_file_names_it() {
+        for name in ["edit_file", "write_file"] {
+            let facts = tool_facts(Some(name), Some(&json!({"path": "tank/main.c"})));
+            assert_eq!(facts, ToolFacts { edit: Some("tank/main.c".to_owned()), ..ToolFacts::default() }, "{name}");
+        }
     }
 
     #[test]

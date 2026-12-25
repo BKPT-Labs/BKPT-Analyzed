@@ -357,11 +357,7 @@ impl Painter {
                         block.paint(&brush, nest::Disclosure { summary: 1. - shows, ..open }, painter.mark(block.id), window, cx);
                         let card = brush.bounds(block.rect);
                         painter.shapes.cover(Level::Layer, card);
-                        painter.shapes.record(
-                            ShapeKey::Module(block.id.to_owned()),
-                            ShapeKind::Rect { bounds: card, radius: brush.radius(4.) },
-                            bounds,
-                        );
+                        painter.record(Level::Layer, (&outside.laid, slot, block.id), (card, brush.radius(4.)), bounds);
                     }
                 });
             },
@@ -369,6 +365,23 @@ impl Painter {
         .absolute()
         .inset_0()
         .into_any_element()
+    }
+
+    /// Tells the chat page where the card `id`, in slot `slot` of its layer,
+    /// lies.
+    fn record(
+        &self,
+        level: Level,
+        (laid, slot, id): (&Laid, Option<usize>, &str),
+        (bounds, radius): (Bounds<Pixels>, Pixels),
+        clip: Bounds<Pixels>,
+    ) {
+        let kind = ShapeKind::Rect { bounds, radius };
+        let inside = slot.and_then(|slot| laid.card.children.get(slot)?.inside.as_ref());
+        if let Some(path) = inside.and_then(|card| card.file()) {
+            self.shapes.record_at(level, ShapeKey::File(path.to_owned()), kind.clone(), clip);
+        }
+        self.shapes.record_at(level, ShapeKey::Module(id.to_owned()), kind, clip);
     }
 
     fn brush(&self, place: Place, fade: f32) -> Brush {
@@ -406,12 +419,7 @@ impl Painter {
             let shown = nest::disclosure(place.zoom, inside.is_some());
             block.paint(&brush, shown, self.mark(block.id), window, cx);
             let bounds = brush.bounds(block.rect);
-            self.shapes.record_at(
-                self.level,
-                ShapeKey::Module(block.id.to_owned()),
-                ShapeKind::Rect { bounds, radius: brush.radius(4.) },
-                window.content_mask().bounds,
-            );
+            self.record(self.level, (laid, slot, block.id), (bounds, brush.radius(4.)), window.content_mask().bounds);
             if let Some(inside) = inside.filter(|_| depth < DEPTH && shown.inside > 0.)
                 && let Some(nest) = Nest::new(block.rect, inside.overview.size())
             {
