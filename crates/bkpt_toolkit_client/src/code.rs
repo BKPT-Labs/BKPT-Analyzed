@@ -7,6 +7,32 @@ use futures::{
 };
 use std::{path::Path, process::Stdio, time::Duration};
 
+/// Why the service answers nothing more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Broken {
+    /// It speaks another protocol than this app.
+    Protocol { app: u32, service: u32 },
+    Stopped,
+}
+
+impl std::fmt::Display for Broken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Protocol { app, service } => {
+                write!(formatter, "Code service protocol mismatch: app requires {app}, service reports {service}")
+            }
+            Self::Stopped => write!(formatter, "Code service stopped; reindex to restart"),
+        }
+    }
+}
+
+impl std::error::Error for Broken {}
+
+/// A write to a process that is gone fails with this.
+fn stopped(error: std::io::Error) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::BrokenPipe { Broken::Stopped.into() } else { error.into() }
+}
+
 pub struct CodeClient {
     executable: std::path::PathBuf,
     _child: smol::process::Child,
@@ -32,6 +58,14 @@ impl CodeClient {
         }
         self._child.status().await?;
         Ok(())
+    }
+    /// Waits until the service is gone. Between two requests it sends
+    /// nothing, so anything else that arrives breaks the connection too.
+    pub async fn ended(&mut self) {
+        if let Err(error) = self.output.fill_buf().await {
+            log::warn!("Code service: {error}");
+        }
+        self.healthy = false;
     }
     pub fn uses(&self, executable: &Path) -> bool {
         self.executable == executable
@@ -104,13 +138,14 @@ impl CodeClient {
         ensure!(bytes.len() <= MAX_FRAME_BYTES, "Code request exceeds 4 MiB");
         self.healthy = false;
         let exchange = async {
-            self.input.write_all(&bytes).await?;
-            self.input.flush().await?;
+            self.input.write_all(&bytes).await.map_err(stopped)?;
+            self.input.flush().await.map_err(stopped)?;
             let mut response = Vec::new();
             (&mut self.output)
                 .take(MAX_FRAME_BYTES as u64 + 1)
                 .read_until(b'\n', &mut response)
                 .await?;
+            ensure!(!response.is_empty(), Broken::Stopped);
             ensure!(
                 response.len() <= MAX_FRAME_BYTES && response.last() == Some(&b'\n'),
                 "Code service closed or sent an invalid frame"
@@ -118,8 +153,7 @@ impl CodeClient {
             let response: Response = serde_json::from_slice(&response)?;
             ensure!(
                 response.protocol == CODE_PROTOCOL_VERSION,
-                "Code service protocol mismatch: app requires {CODE_PROTOCOL_VERSION}, service reports {}",
-                response.protocol
+                Broken::Protocol { app: CODE_PROTOCOL_VERSION, service: response.protocol }
             );
             ensure!(
                 response.id == id,

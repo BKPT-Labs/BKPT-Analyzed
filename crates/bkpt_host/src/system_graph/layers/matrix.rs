@@ -927,7 +927,7 @@ fn trail(source: &Source, layer: &str, p: Palette, cx: &mut Context<SystemGraphV
     let mut layers: Vec<&str> = std::iter::successors(Some(layer), |layer| inside::parent(layer)).collect();
     layers.reverse();
     let last = layers.len().saturating_sub(1);
-    let mut row = div().min_w_0().flex().items_baseline().gap(sp(6.)).text_size(sp(14.));
+    let mut row = div().min_w_0().overflow_hidden().flex().items_baseline().gap(sp(6.)).text_size(sp(14.));
     for (index, layer) in layers.into_iter().enumerate() {
         let title = match source.atlas.sheet(layer) {
             Some(sheet) => sheet.title.clone(),
@@ -1252,14 +1252,19 @@ fn enter(view: &mut SystemGraphView, id: &str, cx: &mut Context<SystemGraphView>
 }
 
 /// Opens the card `id` of the open layer: the layer inside it, or where there
-/// is none its place in the editor.
+/// is none the one it leads to or its place in the editor.
 fn open_card(view: &mut SystemGraphView, id: &str, window: &mut Window, cx: &mut Context<SystemGraphView>) {
     let card = view.layer_canvas.matrix.card.as_ref();
     let closed = card.and_then(|card| card.children.iter().find(|child| child.id == id && !child.opens()));
-    match closed.map(|child| child.inside.as_ref().and_then(|card| card.place.clone())) {
-        None => enter(view, id, cx),
-        Some(Some(place)) => open_place(view, &place, window, cx),
-        Some(None) => {}
+    let Some(closed) = closed.map(|child| child.inside.clone()) else {
+        enter(view, id, cx);
+        return;
+    };
+    let Some(card) = closed else { return };
+    match (&card.leads, &card.place) {
+        (Some(layer), _) => enter(view, layer, cx),
+        (None, Some(place)) => open_place(view, place, window, cx),
+        (None, None) => {}
     }
 }
 
@@ -2237,6 +2242,16 @@ pub(super) fn render(
         wanted.extend(state.pointed.iter().chain(state.raised.iter().map(|raised| &raised.module)).cloned());
         state.nested.request(&wanted, &source, !generated, aspect, cx);
         (raised, behind) = raised::settle(view, &source, now, window, cx);
+        // The index starts with the first layer that shows files, open or
+        // drawn in its card, and not with a look at the modules.
+        let shown = nest::disclosure(zoom, true).inside > 0.;
+        let shown = shown.then(|| overview.modules_in(nested::seen(place, area, unit)));
+        let drawn_out = raised.iter().filter(|raised| raised.disclosure.inside > 0.);
+        let drawn_out = drawn_out.filter_map(|raised| Some(plain.children.get(raised.slot)?.id.as_str()));
+        let files = |layer: &str| source.atlas.shows_files(layer);
+        if files(layer) || shown.into_iter().flatten().chain(drawn_out).any(files) {
+            view.want_code(cx);
+        }
     }
     let state = &mut view.layer_canvas.matrix;
     let mut side = state.side.unwrap_or(sp(250.)).clamp(sp(180.), sp(640.));
@@ -2618,7 +2633,10 @@ pub(super) fn render(
             div()
                 .id("system-layer-stats")
                 .debug_selector(|| "system-layer-stats".into())
-                .flex_none()
+                // The name of the layer gives way last.
+                .flex_shrink(30.)
+                .min_w_0()
+                .truncate()
                 .font_family(MONO_FONT)
                 .text_color(p.text_dim)
                 .text_size(sp(12.))
@@ -2630,12 +2648,23 @@ pub(super) fn render(
                 div()
                     .id("system-layer-left-out")
                     .debug_selector(|| "system-layer-left-out".into())
+                    .flex_shrink(1000.)
                     .min_w_0()
                     .truncate()
                     .text_size(sp(11.))
                     .text_color(p.text_dim)
                     .tooltip(ui::Tooltip::text(text.clone()))
                     .child(text),
+            )
+        })
+        .when(view.code_failed() && source.atlas.shows_files(layer), |row| {
+            row.child(
+                Button::new("system-code-retry")
+                    .small()
+                    .map(|button| super::super::look::quiet(button, view.view_radius, cx))
+                    .label("Try again")
+                    .debug_selector(|| "system-code-retry".into())
+                    .on_click(cx.listener(|view, _, _, cx| view.retry_code(cx))),
             )
         })
         .when_some(card.recorded.clone(), |row, recorded| {

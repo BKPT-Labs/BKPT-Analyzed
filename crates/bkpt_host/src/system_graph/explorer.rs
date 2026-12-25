@@ -250,6 +250,8 @@ pub(super) fn render(
         )
 }
 const PAGE: usize = 6;
+/// How many declarations a query marks on the picture at most.
+const MARKED: usize = 512;
 
 struct Find {
     input: Entity<InputState>,
@@ -261,6 +263,7 @@ struct Find {
     limit: usize,
     /// The linked files the hits were found among.
     hits_linked: Option<Rc<[LinkedFile]>>,
+    hits_atlas: Weak<Atlas>,
     open: bool,
     instances: Option<(usize, usize)>,
     // The occurrence mounted in each part's place, by parent and part. Only
@@ -361,7 +364,33 @@ pub(super) fn found(view: &mut SystemGraphView, topology: &Arc<Topology>, cx: &A
 fn found_files(atlas: &Atlas, query: &str, linked: &[LinkedFile]) -> HashSet<String> {
     let query = query.trim().to_lowercase();
     let matching = linked.iter().filter(|entry| entry.rank(&query).is_some());
-    matching.flat_map(|entry| atlas.file(&entry.path)).flat_map(|card| inside::chain(card)).map(str::to_owned).collect()
+    let files = matching.flat_map(|entry| atlas.file(&entry.path));
+    let declared = if query.is_empty() { Vec::new() } else { atlas.declared(&query, MARKED) };
+    files.chain(declared.into_iter().map(|(_, declared)| &declared.card)).flat_map(|card| inside::chain(card)).map(str::to_owned).collect()
+}
+
+/// The declarations `query` matches as results, best first.
+fn declared_hits(topology: &Topology, atlas: &Atlas, query: &str, limit: usize) -> Vec<SearchHit> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let hits = atlas.declared(&query, limit).into_iter().map(|(rank, declared)| {
+        let module = inside::owner(&declared.card);
+        let stops = inside::parse(&declared.card).map(|(_, stops)| stops).unwrap_or_default();
+        let file = stops.iter().rev().find_map(|stop| match stop {
+            inside::Stop::Symbol { path, .. } => path.rsplit('/').next(),
+            _ => None,
+        });
+        SearchHit {
+            instance: module.to_owned(),
+            additional_instances: Vec::new(),
+            label: format!("{} · {} in {} · {}", declared.title, declared.tag, file.unwrap_or_default(), topology.layer_label(module)),
+            target: SearchTarget::Inside(declared.card.clone()),
+            rank,
+        }
+    });
+    hits.collect()
 }
 
 /// The linked files `query` matches as results, best first, at most
@@ -454,7 +483,7 @@ fn open_target(view: &mut SystemGraphView, instance: &str, target: &SearchTarget
         return;
     };
     if !match target {
-        SearchTarget::Layer | SearchTarget::File(_) => true,
+        SearchTarget::Layer | SearchTarget::File(_) | SearchTarget::Inside(_) => true,
         SearchTarget::Contact(id) => scene.contacts.iter().any(|contact| &contact.id == id),
         SearchTarget::Part(id) => scene.parts.iter().any(|part| &part.id == id),
     } {
@@ -482,6 +511,7 @@ fn open_target(view: &mut SystemGraphView, instance: &str, target: &SearchTarget
             }
         }
         SearchTarget::File(path) => view.open_linked_file(instance, path),
+        SearchTarget::Inside(card) => view.open_inside(card),
         SearchTarget::Layer => {}
     }
     if let Some(find) = &mut view.explorer.find {
@@ -535,7 +565,7 @@ fn route_stop(
     target: &SearchTarget,
 ) -> Option<(String, Option<String>)> {
     match target {
-        SearchTarget::Layer | SearchTarget::File(_) => Some((instance.to_owned(), None)),
+        SearchTarget::Layer | SearchTarget::File(_) | SearchTarget::Inside(_) => Some((instance.to_owned(), None)),
         SearchTarget::Contact(contact) => Some((instance.to_owned(), Some(contact.clone()))),
         SearchTarget::Part(part) => mounted
             .get(&(instance.to_owned(), part.clone()))
@@ -629,6 +659,7 @@ pub(super) fn find(
             limit: 0,
             hits: Vec::new(),
             hits_linked: None,
+            hits_atlas: Weak::new(),
             open: false,
             instances: None,
             mounted: HashMap::new(),
@@ -637,6 +668,7 @@ pub(super) fn find(
     }
     let topology = view.topology(assembly);
     let linked = view.linked_files();
+    let atlas = view.atlas().clone();
     let Some(find) = &mut view.explorer.find else {
         return div();
     };
@@ -682,15 +714,18 @@ pub(super) fn find(
         || limit != find.limit
         || find.revision.as_ptr() != Arc::as_ptr(&topology)
         || !same_read(&find.hits_linked, &linked)
+        || find.hits_atlas.as_ptr() != Arc::as_ptr(&atlas)
     {
         let mut hits = topology.search(query, limit);
         hits.extend(linked_hits(&topology, linked.as_deref().unwrap_or_default(), query, limit));
+        hits.extend(declared_hits(&topology, &atlas, query, limit));
         // A stable sort: within a rank, linked files follow the layers,
-        // parts and contacts.
+        // parts and contacts, and what they declare follows them.
         hits.sort_by_key(|hit| hit.rank);
         hits.truncate(limit);
         find.hits = hits;
         find.hits_linked = linked;
+        find.hits_atlas = Arc::downgrade(&atlas);
         find.query = query.to_owned();
         find.limit = limit;
         find.revision = Arc::downgrade(&topology);
@@ -1467,7 +1502,7 @@ mod tests {
 
     #[test]
     fn a_file_name_lights_its_card_and_the_layers_around_it_in_the_module() -> Result<()> {
-        use crate::system_graph::inside::{Atlas, Found, Stop, below, files, layers};
+        use crate::system_graph::inside::{Atlas, Found, OfCode, Stage, Stop, below, files, layers};
         let a = assembly()?;
         let links: Vec<serde_json::Value> = (0..20)
             .map(|at| {
@@ -1480,7 +1515,8 @@ mod tests {
             "evidence": {"ev": {"origin": "declaration", "review": "accepted", "source": "engineer", "locator": "Studio"}}
         }))?;
         let links = files(&file, &a);
-        let made = layers(&links, &vec![Found::NoDigest; links.len()], &HashSet::new(), &a);
+        let known = OfCode { code: None, stage: &Stage::Idle, indexes: &|_| true, name: &str::to_owned };
+        let made = layers(&links, &vec![Found::NoDigest; links.len()], &HashSet::new(), &a, known);
         let atlas = Atlas::new(made.cards, made.sheets);
         let found = super::found_files(&atlas, " Part07 ", &linked_files(&file, &a));
         let all = below("root/CH569_MCU", &Stop::Files);

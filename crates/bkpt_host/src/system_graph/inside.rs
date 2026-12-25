@@ -3,16 +3,19 @@
 //! `SystemGraphView::route` ends at the module: whatever acts on a module of
 //! the design keeps acting on that one.
 
+mod code;
+
 use super::{
     SystemGraphView, context_panel::{confined, watch_key}, links_file::LinksFile, model::Assembly, topology::Topology,
 };
+use crate::code_impact::supports_code;
 pub(super) use bkpt_system_graph::inside::*;
 use gpui::{AppContext as _, Context, Entity, EntityId, Subscription, Task};
 use language::{Buffer, BufferEvent};
-use project::buffer_store::BufferStoreEvent;
+use project::{PathChange, buffer_store::BufferStoreEvent};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -44,6 +47,7 @@ pub(super) struct Opened {
     buffers: HashMap<EntityId, Subscription>,
     buffers_changed: bool,
     unsaved: BTreeSet<String>,
+    index: code::Index,
 }
 
 /// The state of everything the atlas is made from.
@@ -51,6 +55,9 @@ pub(super) struct Opened {
 struct Made {
     links: Weak<LinksFile>,
     assembly: Weak<Assembly>,
+    topology: Weak<Topology>,
+    code: Option<Weak<Code>>,
+    stage: Stage,
     unsaved: BTreeSet<String>,
     revision: u64,
 }
@@ -59,6 +66,9 @@ impl PartialEq for Made {
     fn eq(&self, other: &Self) -> bool {
         self.links.ptr_eq(&other.links)
             && self.assembly.ptr_eq(&other.assembly)
+            && self.topology.ptr_eq(&other.topology)
+            && self.code.as_ref().map(Weak::as_ptr) == other.code.as_ref().map(Weak::as_ptr)
+            && self.stage == other.stage
             && self.unsaved == other.unsaved
             && self.revision == other.revision
     }
@@ -124,15 +134,34 @@ struct Read {
     atlas: Atlas,
     digests: Digests,
     watched: HashMap<String, String>,
+    scope: code::Scope,
 }
 
-fn read(root: &Path, links: &LinksFile, assembly: &Assembly, unsaved: &BTreeSet<String>, mut digests: Digests) -> Read {
-    let links = files(links, assembly);
+/// What it is made from.
+struct Known {
+    links: Arc<LinksFile>,
+    assembly: Arc<Assembly>,
+    topology: Arc<Topology>,
+    code: Option<Arc<Code>>,
+    stage: Stage,
+    unsaved: BTreeSet<String>,
+}
+
+fn read(root: &Path, known: &Known, mut digests: Digests) -> Read {
+    let links = files(&known.links, &known.assembly);
     let found = digests.compare(root, &links);
-    let unsaved: HashSet<String> = unsaved.iter().cloned().collect();
-    let Layers { cards, sheets } = layers(&links, &found, &unsaved, assembly);
+    let unsaved: HashSet<String> = known.unsaved.iter().cloned().collect();
+    let of_code = OfCode {
+        code: known.code.as_deref(),
+        stage: &known.stage,
+        indexes: &|path| supports_code(Path::new(path)),
+        name: &|module| known.topology.layer_label(module).to_owned(),
+    };
+    let Layers { cards, sheets } = layers(&links, &found, &unsaved, &known.assembly, of_code);
+    let there = links.iter().zip(&found).filter(|(_, found)| !matches!(found, Found::Missing | Found::Unread));
+    let scope = code::Scope::new(root, there.map(|(link, _)| link.path.as_str()));
     let watched = links.iter().filter_map(|link| Some((watch_key(&confined(root, &link.path).ok()?), link.path.clone())));
-    Read { atlas: Atlas::new(cards, sheets), watched: watched.collect(), digests }
+    Read { atlas: Atlas::new(cards, sheets), watched: watched.collect(), digests, scope }
 }
 
 impl SystemGraphView {
@@ -153,9 +182,14 @@ impl SystemGraphView {
         let (links, assembly) = (links.clone(), assembly.clone());
         self.watch_linked_files(cx);
         self.refresh_unsaved(cx);
+        let topology = self.topology(&assembly);
+        let (code, stage) = self.inside.index.known();
         let wanted = Made {
             links: Arc::downgrade(&links),
             assembly: Arc::downgrade(&assembly),
+            topology: Arc::downgrade(&topology),
+            code: code.as_ref().map(Arc::downgrade),
+            stage: stage.clone(),
             unsaved: self.inside.unsaved.clone(),
             revision: self.inside.revision,
         };
@@ -167,9 +201,9 @@ impl SystemGraphView {
             digests.forget(&path);
         }
         self.inside.making = Some(cx.spawn(async move |this, cx| {
-            let unsaved = wanted.unsaved.clone();
-            let work = cx.background_spawn(async move { read(&root, &links, &assembly, &unsaved, digests) });
-            let Read { atlas, digests, watched } = work.await;
+            let known = Known { links, assembly, topology, code, stage, unsaved: wanted.unsaved.clone() };
+            let work = cx.background_spawn(async move { read(&root, &known, digests) });
+            let Read { atlas, digests, watched, scope } = work.await;
             this.update(cx, |this, cx| {
                 this.inside.making = None;
                 this.inside.made = Some(wanted);
@@ -179,6 +213,7 @@ impl SystemGraphView {
                     this.inside.buffers_changed = true;
                 }
                 this.set_atlas(Arc::new(atlas));
+                this.set_code_scope(scope, cx);
                 cx.notify();
             })
             .log_err();
@@ -203,12 +238,19 @@ impl SystemGraphView {
                 return;
             };
             let before = this.inside.touched.len();
-            for (path, _, _) in changes.iter() {
+            let changes = changes.iter().map(|(path, _, change)| {
                 let path = path.as_unix_str().split('/').fold(root.to_path_buf(), |whole, part| whole.join(part));
-                if let Some(path) = this.inside.watched.get(&watch_key(&path)) {
+                (path, *change)
+            });
+            let changes: Vec<(PathBuf, PathChange)> = changes.collect();
+            for (path, _) in &changes {
+                if let Some(path) = this.inside.watched.get(&watch_key(path)) {
                     this.inside.touched.insert(path.clone());
                 }
             }
+            // What is found when a folder is opened did not change.
+            let changed = changes.iter().filter(|(_, change)| *change != PathChange::Loaded).map(|(path, _)| path.as_path());
+            this.code_changed(changed, cx);
             if this.inside.touched.len() > before {
                 this.compare_when_settled(cx);
             }
@@ -279,11 +321,17 @@ impl SystemGraphView {
     pub(super) fn open_linked_file(&mut self, module: &str, path: &str) {
         let card = self.atlas().file(path).iter().find(|card| owner(card) == module).cloned();
         if let Some(card) = card {
-            self.navigate(&card);
-            self.wiring_detail = false;
-            self.layer_canvas.show_diagram();
-            self.select_card(&card);
+            self.open_inside(&card);
         }
+    }
+
+    /// Opens the layer `card` leads to, or without one the layer that shows
+    /// the card, and selects it there.
+    pub(super) fn open_inside(&mut self, card: &str) {
+        self.navigate(card);
+        self.wiring_detail = false;
+        self.layer_canvas.show_diagram();
+        self.select_card(card);
     }
 
     pub(super) fn source(&mut self, assembly: &Arc<Assembly>) -> Source {

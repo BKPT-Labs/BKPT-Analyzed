@@ -2191,8 +2191,7 @@ pub(super) fn with_card_menu(
 ) -> impl IntoElement {
     let handle = cx.weak_entity();
     let mut items: Vec<(&'static str, String, MenuAction)> = Vec::new();
-    if card.has_inside {
-        let id = id.to_owned();
+    if let Some(id) = card.has_inside.then(|| id.to_owned()).or_else(|| card.leads.clone()) {
         items.push(("system-menu-open", "Open".to_owned(), Rc::new(move |view, _, cx| super::enter(view, &id, cx))));
     }
     if let Some(place) = card.place.clone() {

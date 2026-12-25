@@ -416,19 +416,31 @@ impl ProjectOwners {
 /// closed. The watches stop unless another window of the project, apart
 /// from `skip`, still shows one of them.
 fn bench_views_gone(owners: &std::rc::Rc<ProjectOwners>, skip: Option<EntityId>, cx: &mut App) {
-    let shown_elsewhere = cx
-        .global::<Hosts>()
+    if !any_window(owners, skip, DebugWorkspace::bench_views_shown, cx) && let Some(bench) = owners.bench.get().cloned() {
+        bench.update(cx, |bench, cx| bench.views_closed(cx));
+    }
+}
+
+/// A window of the project no longer has System Graph open, or was closed.
+/// The code index ends unless another window, apart from `skip`, has it open.
+fn graph_view_gone(owners: &std::rc::Rc<ProjectOwners>, skip: Option<EntityId>, cx: &mut App) {
+    let open = |debugger: &DebugWorkspace| debugger.panel_is_open(PanelKind::CapabilityGraph);
+    if !any_window(owners, skip, open, cx) && let Some(graph) = owners.system_graph.get().cloned() {
+        graph.update(cx, |graph, _| graph.stop_code());
+    }
+}
+
+/// Whether a window of the project, apart from `skip`, shows it.
+fn any_window(owners: &std::rc::Rc<ProjectOwners>, skip: Option<EntityId>, shows: impl Fn(&DebugWorkspace) -> bool, cx: &App) -> bool {
+    cx.global::<Hosts>()
         .0
         .values()
         .filter_map(WeakEntity::upgrade)
         .filter(|host| Some(host.entity_id()) != skip)
         .any(|host| {
             let host = host.read(cx);
-            std::rc::Rc::ptr_eq(&host.owners, owners) && host.debugger.read(cx).bench_views_shown()
-        });
-    if !shown_elsewhere && let Some(bench) = owners.bench.get().cloned() {
-        bench.update(cx, |bench, cx| bench.views_closed(cx));
-    }
+            std::rc::Rc::ptr_eq(&host.owners, owners) && shows(host.debugger.read(cx))
+        })
 }
 
 fn owners_for_project(project: EntityId, cx: &App) -> anyhow::Result<std::rc::Rc<ProjectOwners>> {
@@ -2083,6 +2095,7 @@ fn mount(
         cx.global_mut::<Hosts>().0.remove(&owner_id);
         // A closed window shows nothing: the project's other windows decide.
         bench_views_gone(&owners, None, cx);
+        graph_view_gone(&owners, None, cx);
     })
     .detach();
     let debugger = host.read(cx).debugger.clone();
@@ -2112,6 +2125,8 @@ struct BkptHost {
     /// Instruments or Traces was on screen when the workspace last changed.
     bench_views_shown: bool,
     graph_shown: bool,
+    /// Also behind another tab.
+    graph_open: bool,
 }
 impl BkptHost {
     /// A badge of the activity strip, or its "+N", was clicked: System
@@ -2300,6 +2315,10 @@ impl BkptHost {
                 }
                 if std::mem::replace(&mut this.bench_views_shown, shown) && !shown {
                     this.bench_views_closed(cx);
+                }
+                let graph_open = debugger.read(cx).panel_is_open(PanelKind::CapabilityGraph);
+                if std::mem::replace(&mut this.graph_open, graph_open) && !graph_open {
+                    graph_view_gone(&this.owners.clone(), Some(cx.entity_id()), cx);
                 }
             }),
             cx.observe_in(&builds, window, |_, builds, window, cx| {
@@ -2494,6 +2513,7 @@ impl BkptHost {
             automation_motion: Default::default(),
             _subscriptions: subscriptions,
             bench_views_shown: false,
+            graph_open: false,
             graph_shown: false,
         };
         cx.defer_in(window, |this, window, cx| this.load_project(window, cx));

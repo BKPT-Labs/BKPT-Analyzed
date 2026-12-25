@@ -1251,7 +1251,8 @@ fn control(id: &'static str, label: impl Into<SharedString>) -> Button {
         .when(id == "code-index", |button| button.label("Index"))
 }
 
-fn supports_code(path: &std::path::Path) -> bool {
+/// Whether bkpt-code reads files such as this one.
+pub(crate) fn supports_code(path: &std::path::Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {

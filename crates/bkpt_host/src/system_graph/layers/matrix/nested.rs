@@ -378,7 +378,7 @@ impl Painter {
     ) {
         let kind = ShapeKind::Rect { bounds, radius };
         let inside = slot.and_then(|slot| laid.card.children.get(slot)?.inside.as_ref());
-        if let Some(path) = inside.and_then(|card| card.file()) {
+        if let Some(path) = inside.and_then(|card| card.of_file()) {
             self.shapes.record_at(level, ShapeKey::File(path.to_owned()), kind.clone(), clip);
         }
         self.shapes.record_at(level, ShapeKey::Module(id.to_owned()), kind, clip);

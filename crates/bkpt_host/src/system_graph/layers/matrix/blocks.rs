@@ -850,6 +850,7 @@ pub(super) struct Flows {
     /// Links of a layer below a module, which are no signals.
     inside: bool,
     dashed: bool,
+    line: inside::Line,
 }
 
 impl Flows {
@@ -934,6 +935,11 @@ impl Bundle {
         }
     }
 
+    /// It is drawn only while one of its ends is selected.
+    fn for_selected(&self) -> bool {
+        self.flows.as_ref().is_some_and(|flows| flows.inside && flows.line == inside::Line::Selected)
+    }
+
     fn dashed(&self) -> bool {
         self.sketch.is_some() || self.flows.as_ref().is_some_and(|flows| flows.dashed)
     }
@@ -967,6 +973,8 @@ impl Bundle {
     fn label(&self) -> String {
         if let Some(flows) = self.flows.as_ref().filter(|flows| flows.inside) {
             return match (flows.labels.is_empty(), flows.count()) {
+                _ if flows.line < inside::Line::Labelled => String::new(),
+                (_, 2) if flows.forward == 1 && flows.backward == 1 => format!("{} / {}", flows.going(true), flows.going(false)),
                 (true, count) => count.to_string(),
                 (false, 1) => flows.what(),
                 (false, count) => format!("{} · {count}", flows.what()),
@@ -1193,6 +1201,8 @@ struct Trace {
     dashed: bool,
     /// A ghost of a suggestion batch: drawn in the accent tone.
     ghost: bool,
+    /// Drawn only while one of its ends is selected.
+    for_selected: bool,
     points: Vec<(f32, f32)>,
     /// Arrowheads of a one-way flow at the first and the last point.
     arrows: [bool; 2],
@@ -1722,6 +1732,7 @@ impl Plan {
                 pick: Pick::Module(index),
                 dashed: reach.beyond,
                 ghost: false,
+                for_selected: false,
                 arrows: [false; 2],
                 points: if right {
                     vec![(rect.right(), rect.middle()), (ghost.x, rect.middle())]
@@ -1867,10 +1878,17 @@ impl Plan {
         let heights: Vec<f32> = (0..count)
             .map(|module| CARD.1 + docks(module) as f32 * (4. + DOCK))
             .collect();
+        // A line that is not there most of the time takes no lane: with both
+        // ends on one module the layout leaves it out.
+        let lanes = overview.links.iter().zip(&links).map(|(link, laid)| {
+            let ends = if link.bundle.for_selected() { [0; 2] } else { laid.ends };
+            tiers::Link { ends, ..laid.clone() }
+        });
+        let lanes: Vec<tiers::Link> = lanes.collect();
         let layout = tiers::layout(
             &tiers::Input {
                 heights: &heights,
-                links: &links,
+                links: &lanes,
                 metrics: tiers::Metrics {
                     card_width: CARD.0,
                     gap: GAP,
@@ -1955,16 +1973,20 @@ impl Plan {
         };
         for (index, ((link, route), label)) in overview.links.iter().zip(&layout.routes).zip(labels).enumerate() {
             let Some(route) = route else {
+                plan.traces.extend(link.bundle.for_selected().then(|| plan.straight(index, link)).flatten());
                 continue;
             };
             plan.traces.push(Trace {
                 pick: Pick::Link(index),
                 dashed: link.bundle.dashed(),
                 ghost: link.bundle.sketch.as_ref().is_some_and(|sketch| sketch.ghost),
+                for_selected: false,
                 arrows: arrows_toward(link.bundle.flows.as_ref(), link.ends, link.ends),
                 points: route.points.iter().map(|(x, y)| (x + inset, y + top)).collect(),
             });
-            plan.chips.push(link_chip(overview, index, label, shift(route.label)));
+            if !label.is_empty() {
+                plan.chips.push(link_chip(overview, index, label, shift(route.label)));
+            }
         }
         let mut docked: HashMap<usize, usize> = HashMap::new();
         for exit in &overview.exits {
@@ -1982,6 +2004,20 @@ impl Plan {
             plan.chips.push(exit_chip(exit, rect));
         }
         (Some((plan, shaped)), ranks.tangle)
+    }
+
+    /// A link as a straight line between its modules.
+    fn straight(&self, index: usize, link: &Link) -> Option<Trace> {
+        let [first, second] = link.ends.map(|end| self.blocks.get(end).map(|block| block.rect));
+        let (first, second) = (first?, second?);
+        Some(Trace {
+            pick: Pick::Link(index),
+            dashed: link.bundle.dashed(),
+            ghost: link.bundle.sketch.as_ref().is_some_and(|sketch| sketch.ghost),
+            for_selected: link.bundle.for_selected(),
+            arrows: arrows_toward(link.bundle.flows.as_ref(), link.ends, link.ends),
+            points: vec![border(first, second), border(second, first)],
+        })
     }
 
     /// A layer tiers do not suit: modules on a grid, each link a straight
@@ -2021,13 +2057,8 @@ impl Plan {
             ..Self::default()
         };
         for (index, link) in overview.links.iter().enumerate() {
-            let (Some(near), Some(far)) = (
-                plan.blocks.get(link.ends[0]).map(|block| block.rect),
-                plan.blocks.get(link.ends[1]).map(|block| block.rect),
-            ) else {
-                continue;
-            };
-            let (first, second) = (border(near, far), border(far, near));
+            let Some(trace) = plan.straight(index, link) else { continue };
+            let [first, second] = trace.points.as_slice() else { continue };
             let label: SharedString = link.bundle.label().into();
             let width = chip_width(&label);
             let rect = Rect {
@@ -2036,14 +2067,10 @@ impl Plan {
                 w: width,
                 h: CHIP,
             };
-            plan.traces.push(Trace {
-                pick: Pick::Link(index),
-                dashed: link.bundle.dashed(),
-                ghost: link.bundle.sketch.as_ref().is_some_and(|sketch| sketch.ghost),
-                arrows: arrows_toward(link.bundle.flows.as_ref(), link.ends, link.ends),
-                points: vec![first, second],
-            });
-            plan.chips.push(link_chip(overview, index, label, rect));
+            plan.traces.push(trace);
+            if !label.is_empty() {
+                plan.chips.push(link_chip(overview, index, label, rect));
+            }
         }
         for exit in &overview.exits {
             if let Some(block) = plan.blocks.get(exit.module).map(|block| block.rect) {
@@ -2404,6 +2431,7 @@ impl Overview {
             }
             let flows = links.entry(([from.min(to), from.max(to)], link.dashed)).or_default();
             (flows.inside, flows.dashed) = (true, link.dashed);
+            flows.line = flows.line.max(link.line);
             flows.count_in(from < to, link.count, "");
             for label in &link.labels {
                 flows.count_in(from < to, 0, label);
@@ -2845,7 +2873,7 @@ impl Overview {
         // bands could leave for it once the picture is small.
         let clear = Rgba { a: 0., ..p.surface };
         brush.rect(brush.bounds(plan.frame), brush.radius(6.), clear, Some((p.border_strong, false)), window);
-        for trace in &plan.traces {
+        for trace in plan.traces.iter().filter(|trace| !trace.for_selected) {
             let reach = bounds_of(&trace.points);
             // A line shorter than a few pixels says nothing at this size.
             if !seen.overlaps(&reach, 0.) || brush.length(reach.w.max(reach.h)) < px(3.) {
@@ -3211,6 +3239,8 @@ impl Overview {
 enum Go {
     Wire(usize),
     Pick(Pick),
+    /// What a line about a card tells of, by the card's slot and the line.
+    Fact(usize, usize),
 }
 
 struct Row {
@@ -3750,8 +3780,11 @@ impl Detail {
         };
         let mut open = None;
         let (kicker, name, sub) = if let Some((slot, child, shown)) = picked {
-            open = (shown.has_inside || shown.place.is_some()).then_some(slot);
-            rows.extend(shown.facts.iter().map(|fact| row(false, fact.text.clone(), fact.note.clone(), None)));
+            open = (shown.has_inside || shown.leads.is_some() || shown.place.is_some()).then_some(slot);
+            rows.extend(shown.facts.iter().enumerate().map(|(line, fact)| {
+                let go = fact.opens.is_some().then_some(Go::Fact(slot, line));
+                row(false, fact.text.clone(), fact.note.clone(), go)
+            }));
             for (heading, outward) in [("To", true), ("From", false)] {
                 let ends = overview.links.iter().filter_map(|link| {
                     let other = *link.ends.iter().find(|end| **end != slot).filter(|_| link.ends.contains(&slot))?;
@@ -4485,6 +4518,17 @@ fn points_of(view: &mut SystemGraphView, card: &Card, overview: &Overview, pick:
 fn follow(view: &mut SystemGraphView, card: &Card, go: Go, cx: &mut Context<SystemGraphView>) {
     match go {
         Go::Pick(pick) => set(view, vec![pick], cx),
+        Go::Fact(slot, line) => {
+            let shown = card.children.get(slot).and_then(|child| child.inside.as_ref());
+            let Some(opens) = shown.and_then(|shown| shown.facts.get(line)?.opens.as_deref()) else { return };
+            match card.pick(opens) {
+                Some(pick) => set(view, vec![pick], cx),
+                None => {
+                    view.open_inside(opens);
+                    cx.notify();
+                }
+            }
+        }
         Go::Wire(wire) => {
             let Some(NodeId::Contact(endpoint)) = card.contacts.get(wire).map(|entry| &entry.id)
             else {
@@ -5003,9 +5047,10 @@ pub(super) fn render(
     let wire_origin = Rc::new(Cell::new(Point::default()));
     let hit_wire = {
         let origin = wire_origin.clone();
-        let overview = overview.clone();
+        let (overview, hit_picks) = (overview.clone(), picks.clone());
         Rc::new(move |position: Point<Pixels>| {
             let paths = overview.plan.traces.iter().filter(|trace| matches!(trace.pick, Pick::Link(_)))
+                .filter(|trace| !trace.for_selected || !matches!(overview.tone(&hit_picks, trace.pick), Tone::Idle | Tone::Dim))
                 .map(|trace| (trace.pick, trace.points.as_slice()));
             nearest_wire(position - origin.get(), zoom, paths)
         })
@@ -5107,7 +5152,12 @@ pub(super) fn render(
             .h(z(frame.h))
             .rounded(c(6.))
             .border_1()
-            .border_color(p.border_strong),
+            .border_color(p.border_strong)
+            .children(
+                inside::within_file(&card.instance)
+                    .into_iter()
+                    .map(|layer| recorder(&shapes, ShapeKey::Module(layer.to_owned()), c(6.))),
+            ),
     );
     let (menu_card, menu_overview) = (card.clone(), overview.clone());
     // A right-click on a band's stripe that hits no wire reaches this same
@@ -5145,6 +5195,9 @@ pub(super) fn render(
                             wire_lit.is_some(),
                             found_here,
                         );
+                        if trace.for_selected && !found_here && matches!(tone, Tone::Idle | Tone::Dim) {
+                            continue;
+                        }
                         let mut direct = direct_marks.get(&trace.pick).copied();
                         let mut both = false;
                         if !wire_marks.is_empty() && let Pick::Link(i) = trace.pick && let Some(link) = traces.links.get(i)
@@ -5264,6 +5317,7 @@ pub(super) fn render(
         let dots = up.map_or(dots, |(_, up)| up.place.zoom < DOT_ZOOM);
         let select_id = block.id.clone();
         let file = block.inside.as_ref().and_then(|card| card.file());
+        let of_file = block.inside.as_ref().and_then(|card| card.of_file());
         // Named as a selection of this card names it: in a leaf the card's
         // own title is a bundle of points, not the module they reach.
         let chip = ask.as_ref().filter(|_| !dots).map(|chip| chip(&block.id));
@@ -5321,7 +5375,7 @@ pub(super) fn render(
                 change: if let Some(module)=changes.modules.get(block.id.as_ref()) {Some(if module.added {"Added"} else {"Δ"})}
                     else if changed.contains(block.id.as_ref()){Some(if file.is_some() {"Δ"} else {"Δ inside"})}
                     else if affected.contains_key(&pick){Some("Wire Δ")} else {None},
-                open: block.inside.as_ref().is_none_or(|card| card.has_inside || card.place.is_some()).then(|| {
+                open: block.inside.as_ref().is_none_or(|card| card.has_inside || card.leads.is_some() || card.place.is_some()).then(|| {
                     let id = block.id.to_string();
                     let opener: Opener = Rc::new(move |view, window, cx| open_card(view, &id, window, cx));
                     (
@@ -5362,7 +5416,7 @@ pub(super) fn render(
                     .left(corner.x)
                     .top(corner.y)
                     .child(recorder(&shapes, ShapeKey::Module(block.id.to_string()), c(4.)))
-                    .children(file.map(|path| recorder(&shapes, ShapeKey::File(path.to_owned()), c(4.))))
+                    .children(of_file.map(|path| recorder(&shapes, ShapeKey::File(path.to_owned()), c(4.))))
                     .child(node_chat::focused(
                         asked,
                         // The picture under the node never sees this press,
@@ -5387,7 +5441,12 @@ pub(super) fn render(
             }
         }));
         let (press_drag, press_pan) = (drag.clone(), pan.clone());
-        let placed = div().absolute().left(corner.x).top(corner.y).when(up.is_some(), |el| {
+        // A line of the selected card passes behind the cards it does not join,
+        // also where they are faded.
+        let backed = overview.sheet && faint < 1. && up.is_none();
+        let band = plan.bands.iter().position(|band| (band.rect.y..band.rect.y + band.rect.h).contains(&block.rect.y));
+        let ground = if band.is_some_and(|index| index % 2 == 1) { stripe } else { p.surface };
+        let placed = div().absolute().left(corner.x).top(corner.y).when(backed, |el| el.rounded(c(4.)).bg(ground)).when(up.is_some(), |el| {
             // It covers the picture under it, which would otherwise answer
             // the pointer too.
             el.occlude()
@@ -5432,7 +5491,7 @@ pub(super) fn render(
         };
         let placed = placed
             .child(recorder_at(level, &shapes, ShapeKey::Module(block.id.to_string()), c(4.)))
-            .children(file.map(|path| recorder_at(level, &shapes, ShapeKey::File(path.to_owned()), c(4.))))
+            .children(of_file.map(|path| recorder_at(level, &shapes, ShapeKey::File(path.to_owned()), c(4.))))
             .child(module)
             .children(inside)
             .into_any_element();
@@ -5817,14 +5876,16 @@ pub(super) fn render(
         );
     }
     if let Some(child) = detail.open.and_then(|slot| card.children.get(slot)) {
-        let id = child.id.clone();
+        let leads = child.inside.as_ref().and_then(|card| card.leads.clone());
+        let opens = child.opens() || leads.is_some();
+        let id = leads.unwrap_or_else(|| child.id.clone());
         let place = child.inside.as_ref().and_then(|card| card.place.clone());
         heading = heading.child(
             div()
                 .pt(sp(4.))
                 .flex()
                 .gap(sp(4.))
-                .when(child.opens(), |row| {
+                .when(opens, |row| {
                     row.child(
                         Button::new("system-block-open-selected")
                             .small()
@@ -8745,13 +8806,14 @@ mod tests {
             mark: String::new(),
             ghost: false,
             has_inside: false,
+            leads: None,
             place: None,
             facts: Vec::new(),
         }
     }
 
     fn sheet_link(from: usize, to: usize, label: &str) -> inside::SheetLink {
-        inside::SheetLink { from, to, labels: vec![label.to_owned()], count: 1, dashed: false }
+        inside::SheetLink { from, to, labels: vec![label.to_owned()], count: 1, dashed: false, line: inside::Line::Labelled }
     }
 
     fn laid_out(sheet: inside::Sheet) -> (Card, Overview) {
@@ -8820,6 +8882,31 @@ mod tests {
         assert!(rows(&[Pick::Card(1)]).contains(&("stop".to_owned(), "halt".to_owned())));
         assert!(rows(&[Pick::Link(twice)]).contains(&("idle \u{2192} run".to_owned(), "start, retry (2)".to_owned())));
         assert_eq!(rows(&[]).len(), 4, "a heading and the three cards");
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_with_nothing_to_say_is_a_line_alone() -> Result<()> {
+        use inside::Line;
+        let quiet = |from: usize, to: usize| inside::SheetLink { line: Line::Plain, ..sheet_link(from, to, "1 possible call") };
+        let (_, drawn) = laid_out(inside::Sheet {
+            cards: ["idle", "run", "stop"].map(|name| sheet_card(name, None)).to_vec(),
+            links: vec![quiet(0, 1), quiet(1, 2), sheet_link(2, 1, "3 possible calls")],
+            ..inside::Sheet::default()
+        });
+        assert_eq!((drawn.plan.traces.len(), drawn.plan.chips.len()), (2, 1));
+        let (alone, both) = (link_between(&drawn, 0, 1)?, link_between(&drawn, 1, 2)?);
+        assert_eq!((drawn.links[alone].bundle.label().as_str(), drawn.links[alone].bundle.title().as_str()), ("", "1 possible call"));
+        assert_eq!(drawn.links[both].bundle.label(), "1 possible call / 3 possible calls");
+
+        let (_, drawn) = laid_out(inside::Sheet {
+            cards: ["idle", "run", "stop"].map(|name| sheet_card(name, None)).to_vec(),
+            links: vec![quiet(0, 1), inside::SheetLink { line: Line::Selected, ..quiet(0, 2) }],
+            ..inside::Sheet::default()
+        });
+        let hidden: Vec<bool> = drawn.plan.traces.iter().map(|trace| trace.for_selected).collect();
+        assert_eq!(hidden.iter().filter(|hidden| **hidden).count(), 1);
+        assert_eq!(drawn.tone(&[Pick::Card(2)], Pick::Link(link_between(&drawn, 0, 2)?)), Tone::Related);
         Ok(())
     }
 

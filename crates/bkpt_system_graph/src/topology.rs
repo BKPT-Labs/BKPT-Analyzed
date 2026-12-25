@@ -60,6 +60,8 @@ pub enum SearchTarget {
     Layer,
     /// A file linked to the occurrence, by its path.
     File(String),
+    /// Something inside the occurrence, by the key of its card.
+    Inside(String),
     Part(String),
     Contact(String),
 }
