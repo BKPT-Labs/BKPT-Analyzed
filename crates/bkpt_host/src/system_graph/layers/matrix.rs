@@ -2199,7 +2199,7 @@ pub(super) fn render(
         let (unit, area) = (f32::from(sp(1.)), area_of(viewport));
         if let Some(rest) = state.at_rest() {
             around = nested::outside(state.nested.layers(), &source, layer, overview.size(), rest, &state.bases, viewport)
-                .and_then(|outside| outside.around(place, overview.is_leaf(), unit));
+                .and_then(|outside| outside.around(place, !overview.shows_inside(), unit));
         }
         if let Some(around) = &around {
             fade *= around.shows;
@@ -2208,7 +2208,7 @@ pub(super) fn render(
         // them, and the ones inside its cards before a card can show one.
         let mut wanted: Vec<String> = layers.iter().rev().skip(1).cloned().collect();
         let nearing = state.motion.as_ref().and_then(|motion| motion.to).map_or(zoom, |to| to.zoom.max(zoom));
-        if nearing >= nest::PREPARE && !overview.is_leaf() {
+        if nearing >= nest::PREPARE {
             wanted.extend(overview.modules_in(nested::seen(place, area, unit)).map(str::to_owned));
         }
         if let Some(around) = &around {

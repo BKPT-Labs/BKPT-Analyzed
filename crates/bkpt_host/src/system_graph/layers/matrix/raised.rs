@@ -360,7 +360,7 @@ pub(super) fn settle(
         let risen = nest::risen(base.zoom, place.zoom);
         let course = state.course(&raised.module);
         let layer = course.map(|(nest, course)| (course, nest.inward(place, unit).zoom));
-        let pictured = state.nested.layers().get(&raised.module).is_some_and(|laid| !laid.overview.is_leaf());
+        let pictured = state.nested.layers().get(&raised.module).is_some_and(|laid| laid.overview.shows_inside());
         let disclosure = nest::drawn_out(base.zoom, place.zoom, pictured);
         // Where the cards of the picture show their layers, the words go
         // under that.

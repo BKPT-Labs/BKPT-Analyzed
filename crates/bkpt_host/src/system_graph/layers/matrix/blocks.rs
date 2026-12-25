@@ -1755,16 +1755,25 @@ impl Plan {
         if cards.is_empty() {
             return self;
         }
+        // On a leaf they stand under the two columns of its points, and take
+        // the room of a row that no point needs.
+        let gap = if overview.is_leaf() { GAP.0 } else { ROW_GAP.0 };
+        if overview.is_leaf() && self.blocks.is_empty() {
+            let unused = CARD.1 + 16. + ROW_GAP.1;
+            self.frame.h -= unused;
+            self.size.1 -= unused;
+        }
         let gutter = if self.bands.is_empty() { 0. } else { GUTTER };
         let room = self.frame.w - gutter - 2. * PAD;
-        let across = (((room + ROW_GAP.0) / (CARD.0 + ROW_GAP.0)).floor() as usize).max(1);
+        let across = (((room + gap) / (CARD.0 + gap)).floor() as usize).max(1);
         let top = self.frame.y + self.frame.h - FOOT;
         let mut bottom = top + ROW_GAP.1;
         for (row, listed) in cards.chunks(across).enumerate() {
-            let width = listed.len() as f32 * (CARD.0 + ROW_GAP.0) - ROW_GAP.0;
-            let left = self.frame.x + gutter + PAD + (room - width) / 2.;
+            let width = listed.len() as f32 * (CARD.0 + gap) - gap;
+            let indent = if overview.is_leaf() { 0. } else { (room - width) / 2. };
+            let left = self.frame.x + gutter + PAD + indent;
             for (column, child) in listed.iter().enumerate() {
-                let rect = Rect { x: left + column as f32 * (CARD.0 + ROW_GAP.0), y: bottom, w: CARD.0, h: CARD.1 };
+                let rect = Rect { x: left + column as f32 * (CARD.0 + gap), y: bottom, w: CARD.0, h: CARD.1 };
                 let slot = card.arranged().len() + row * across + column;
                 self.cards.push(module_block(overview, slot, child, rect));
             }
@@ -2216,7 +2225,7 @@ impl Overview {
             reaches,
             net_peers,
         });
-        overview.plan = Plan::leaf(&overview, card);
+        overview.plan = Plan::leaf(&overview, card).with_cards(&overview, card);
         overview
     }
 
@@ -2652,6 +2661,12 @@ impl Overview {
     /// nothing inside: its boxes are where its points go, not modules.
     pub(super) fn is_leaf(&self) -> bool {
         self.leaf.is_some()
+    }
+
+    /// Whether the picture shows something that is inside: a card with this
+    /// layer in it, or a zoom into it, has something to show.
+    pub(super) fn shows_inside(&self) -> bool {
+        !self.is_leaf() || !self.plan.cards.is_empty()
     }
 
     /// How tall the card in slot `slot` must be at `zoom` to show `words`
@@ -3361,10 +3376,13 @@ impl Detail {
                 )
             }
             _ => {
-                rows.push(head(format!(
-                    "Where its points go ({})",
-                    leaf.reaches.len()
-                )));
+                let cards = card_rows(card);
+                if !leaf.reaches.is_empty() || cards.is_empty() {
+                    rows.push(head(format!(
+                        "Where its points go ({})",
+                        leaf.reaches.len()
+                    )));
+                }
                 for (index, reach) in leaf.reaches.iter().enumerate() {
                     rows.push(item(
                         reach.title.clone(),
@@ -3399,6 +3417,7 @@ impl Detail {
                         Some(Go::Pick(Pick::Points { wired: false })),
                     ));
                 }
+                rows.extend(cards);
                 (
                     "This layer".into(),
                     card.title.clone().into(),
@@ -4214,7 +4233,8 @@ fn card_rows(card: &Card) -> Vec<Row> {
         })
         .collect();
     if !rows.is_empty() {
-        let name = format!("Also inside ({})", rows.len()).into();
+        let name = if card.arranged().is_empty() { "Inside" } else { "Also inside" };
+        let name = format!("{name} ({})", rows.len()).into();
         rows.insert(0, Row { head: true, name, note: SharedString::default(), go: None });
     }
     rows
@@ -8763,6 +8783,45 @@ mod tests {
         assert!(rows(&[Pick::Card(1)]).contains(&("stop".to_owned(), "halt".to_owned())));
         assert!(rows(&[Pick::Link(twice)]).contains(&("idle \u{2192} run".to_owned(), "start, retry (2)".to_owned())));
         assert_eq!(rows(&[]).len(), 4, "a heading and the three cards");
+        Ok(())
+    }
+
+    #[test]
+    fn a_leaf_shows_what_it_holds_under_its_points_and_moves_none() -> Result<()> {
+        let wired = gateway(Vec::new())?;
+        let bare = Assembly::parse(&serde_json::to_vec(&json!({
+            "schema":"bkpt.system-assembly.v1","name":"Library","basis":"test","root":"library",
+            "instances":[{"id":"library","definition":"library"},{"id":"crate","definition":"crate","parent":"library"}],
+            "scenes":[scene("library", &[]), scene("crate", &[])],"connections":[]
+        }))?)?;
+        for (assembly, layer, parent) in [(&wired, "cm", "board"), (&bare, "crate", "library")] {
+            let topology = Topology::new(assembly);
+            let (plain, before) = leaf(assembly, layer, parent)?;
+            assert!(!before.shows_inside());
+            for count in [0, 1, 5] {
+                let cards = (0..count).map(|index| sheet_card(&format!("{index}.c"), None)).collect();
+                let atlas = inside::Atlas::new(HashMap::from([(layer.to_owned(), cards)]), HashMap::new());
+                let card = plain.clone().with_cards(&atlas);
+                let drawn = Overview::leaf(&card, assembly, &topology, parent, None);
+                assert_eq!(drawn.shows_inside(), count > 0);
+                assert_cards_clear(&card, &drawn);
+                let points = |overview: &Overview| -> Vec<Rect> { overview.plan.blocks.iter().map(|block| block.rect).collect() };
+                assert_eq!(points(&drawn), points(&before), "{layer} with {count} cards");
+                let lowest = points(&drawn).iter().fold(0., |low: f32, rect| low.max(rect.y + rect.h));
+                assert!((0..count).filter_map(|slot| drawn.card_rect(slot)).all(|rect| rect.y > lowest));
+
+                // A place its points reach and a card in the same position
+                // are two different picks.
+                if count > 0 && !drawn.plan.blocks.is_empty() {
+                    assert!(card.picked(Pick::Module(0)).is_none());
+                    assert_eq!(card.picked(Pick::Card(0)).map(|child| child.title.as_str()), Some("0.c"));
+                    let place = Detail::new(&card, &drawn, &[Pick::Module(0)]).title;
+                    assert_eq!(place, Detail::new(&plain, &before, &[Pick::Module(0)]).title);
+                }
+                let listed = Detail::new(&card, &drawn, &[]);
+                assert_eq!(listed.rows.iter().filter(|row| matches!(row.go, Some(Go::Pick(Pick::Card(_))))).count(), count);
+            }
+        }
         Ok(())
     }
 

@@ -289,9 +289,9 @@ pub(super) struct Painter {
 impl Painter {
     /// The layer to show inside the card `id`, a child of its layer in card
     /// slot `slot`. The other boxes of a leaf are where its points go: they
-    /// hold no layer, and in a card they would read as what is inside it.
+    /// hold no layer, and in a card they alone would read as what is inside.
     pub(super) fn inner(&self, slot: Option<usize>, id: &str) -> Option<&Rc<Laid>> {
-        self.layers.get(id).filter(|laid| slot.is_some() && !laid.overview.is_leaf())
+        self.layers.get(id).filter(|laid| slot.is_some() && laid.overview.shows_inside())
     }
 
     /// The outline of a module a Find or a review of changes marks.
