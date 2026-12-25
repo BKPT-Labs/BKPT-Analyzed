@@ -2811,9 +2811,9 @@ impl Overview {
     ) {
         let (plan, p, zoom) = (&self.plan, brush.palette, brush.zoom());
         let (dots, roomy) = (zoom < DOT_ZOOM, zoom >= ROOMY);
-        brush.rect(brush.bounds(plan.frame), brush.radius(6.), p.surface, Some((p.border_strong, false)), window);
+        brush.rect(brush.bounds(plan.frame), brush.radius(6.), p.surface, None, window);
         for (index, band) in plan.bands.iter().enumerate().filter(|(_, band)| seen.overlaps(&band.rect, 0.)) {
-            let bounds = brush.bounds(Rect { x: band.rect.x + 1., w: band.rect.w - 2., ..band.rect });
+            let bounds = brush.bounds(band.rect);
             if index % 2 == 1 {
                 brush.rect(bounds, px(0.), stripe(p), None, window);
             }
@@ -2841,6 +2841,10 @@ impl Overview {
             };
             brush.text(label, point(left, top), width, window, cx);
         }
+        // Over the bands: a line of one pixel is wider than any gap the
+        // bands could leave for it once the picture is small.
+        let clear = Rgba { a: 0., ..p.surface };
+        brush.rect(brush.bounds(plan.frame), brush.radius(6.), clear, Some((p.border_strong, false)), window);
         for trace in &plan.traces {
             let reach = bounds_of(&trace.points);
             // A line shorter than a few pixels says nothing at this size.
@@ -5026,8 +5030,6 @@ pub(super) fn render(
                 .w(z(frame.w))
                 .h(z(frame.h))
                 .rounded(c(6.))
-                .border_1()
-                .border_color(p.border_strong)
                 .bg(p.surface),
         );
     let stripe = stripe(p);
@@ -5042,9 +5044,9 @@ pub(super) fn render(
             div()
                 .debug_selector(move || selector.clone())
                 .absolute()
-                .left(z(band.rect.x + 1.))
+                .left(z(band.rect.x))
                 .top(z(band.rect.y))
-                .w(z(band.rect.w - 2.))
+                .w(z(band.rect.w))
                 .h(z(band.rect.h))
                 .when(index % 2 == 1, |el| el.bg(stripe))
                 .when(index > 0, |el| el.border_t_1().border_color(p.border))
@@ -5095,6 +5097,18 @@ pub(super) fn render(
                 }),
         );
     }
+    // Over the bands, so that they never cover it at a small size.
+    sheet = sheet.child(
+        div()
+            .absolute()
+            .left(z(frame.x))
+            .top(z(frame.y))
+            .w(z(frame.w))
+            .h(z(frame.h))
+            .rounded(c(6.))
+            .border_1()
+            .border_color(p.border_strong),
+    );
     let (menu_card, menu_overview) = (card.clone(), overview.clone());
     // A right-click on a band's stripe that hits no wire reaches this same
     // overlay, which sits above the bands, so the band's menu is its fallback.
