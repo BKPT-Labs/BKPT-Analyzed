@@ -860,11 +860,6 @@ impl State {
         self.matrix.badge_counts()
     }
 
-    /// The engineer opened a layer: a pending zoom toward a module is dropped.
-    pub(super) fn drop_opening(&mut self) {
-        self.matrix.drop_opening();
-    }
-
     /// How the Diagram laid out the layer it drew last.
     #[cfg(feature = "automation")]
     pub(super) fn layout_report(&self) -> Option<serde_json::Value> {

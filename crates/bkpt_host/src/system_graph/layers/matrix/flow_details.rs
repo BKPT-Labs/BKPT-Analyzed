@@ -59,7 +59,7 @@ impl SystemGraphView {
         state.mode = Some(Mode::Diagram);
         state.before_route = None;
         state.detail_hidden = false;
-        state.own_zoom = false;
+        state.zoom = None;
         state.picks.clear();
         state.carried = None;
         state.review = None;

@@ -553,7 +553,6 @@ impl SystemGraphView {
     }
 
     fn navigate(&mut self, id: &str) {
-        self.layer_canvas.drop_opening();
         let Some(assembly) = self.assembly.clone() else {
             return;
         };
@@ -1002,7 +1001,6 @@ impl SystemGraphView {
             }
         };
         if route != self.route {
-            self.layer_canvas.drop_opening();
             self.explorer.selected_part = None;
             self.selected = None;
             self.route = route;

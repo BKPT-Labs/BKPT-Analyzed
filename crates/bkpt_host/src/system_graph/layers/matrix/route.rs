@@ -10,7 +10,7 @@ use super::blocks::{
     CARD, CHIP, Clear, EDGE, Face, GAP, LANE, Opener, Pane, Rect, Tone, bundle_name, chip_width,
     clicked, detail_line, face, heading, label_colors, paint_path, pill, place, shell,
 };
-use super::{Mode, State, enter};
+use super::{Mode, State, enter, nest};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Sizable,
@@ -2512,6 +2512,7 @@ pub(super) fn render(
                     opener,
                 ),
                 chat: None,
+                shown: nest::disclosure(zoom, false),
             },
             zoom,
             cx,
@@ -2811,7 +2812,7 @@ pub(super) fn render(
             pick_wire,
             // Route keeps its list; hiding is for the picture and the map.
             hidden: false,
-            centred: None,
+            nested: None,
         },
         scroll,
         pan,

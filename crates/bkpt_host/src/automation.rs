@@ -713,15 +713,18 @@ impl BkptHost {
                     .debug_element_bounds(selector)
                     .ok_or("Control is not rendered")?;
                 let delta = request["pixels"].as_f64().ok_or("Missing scroll pixels")? as f32;
-                let modifiers = if request["secondary"].as_bool().unwrap_or(false) {
+                let fraction = |key: &str| request[key].as_f64().unwrap_or(0.5).clamp(0., 1.) as f32;
+                let position = bounds.origin + point(bounds.size.width * fraction("x"), bounds.size.height * fraction("y"));
+                let mut modifiers = if request["secondary"].as_bool().unwrap_or(false) {
                     Modifiers::secondary_key(cx)
                 } else {
                     Modifiers::default()
                 };
+                modifiers.shift = request["shift"].as_bool().unwrap_or(false);
                 window.defer(cx, move |window, cx| {
                     window.simulate_input(
                         PlatformInput::Scroll(ScrollEvent {
-                            position: bounds.center(),
+                            position,
                             delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
                             modifiers,
                             ..Default::default()

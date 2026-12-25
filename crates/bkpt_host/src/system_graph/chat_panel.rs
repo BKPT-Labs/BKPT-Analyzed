@@ -29,7 +29,7 @@ const MAX_TOUCHES: usize = 64;
 const MAX_READS: usize = 64;
 /// Selected items one message names; the rest are counted.
 const MAX_NAMED: usize = 12;
-const MAX_SHAPES: usize = 1024;
+const MAX_SHAPES: usize = 4096;
 /// How long a touched module keeps the moving border while its chat runs.
 const TOUCH_WINDOW: Duration = Duration::from_secs(6);
 const FRAME: Duration = Duration::from_millis(33);
@@ -422,6 +422,17 @@ impl Shapes {
             shapes.push((key, kind, clip));
         }
     }
+}
+
+/// The modules to mark while an agent works on `working`: each one itself
+/// where the graph draws it, else the nearest module around it that is drawn.
+fn marked_modules<'a>(
+    working: &'a [String],
+    parent: impl Fn(&'a str) -> Option<&'a str>,
+    drawn: &HashSet<&str>,
+) -> HashSet<&'a str> {
+    let around = |module: &'a String| std::iter::successors(Some(module.as_str()), |module| parent(*module));
+    working.iter().filter_map(|module| around(module).find(|module| drawn.contains(module))).collect()
 }
 
 /// An empty element over its parent that records the parent's place.
@@ -1772,6 +1783,7 @@ impl ChatPanel {
         } else {
             Vec::new()
         };
+        let topology = self.graph.read(cx).topology.latest().clone();
         let still = cx.reduce_motion();
         let phase = running_border::phase(self.epoch.elapsed());
         let calm = p.accent;
@@ -1779,9 +1791,25 @@ impl ChatPanel {
         canvas(
             |_, _, _| (),
             move |_, _, window, _| {
-                for (key, kind, clip) in shapes.0.borrow().iter() {
+                let shapes = shapes.0.borrow();
+                let marked = if working.is_empty() {
+                    HashSet::new()
+                } else {
+                    let drawn = shapes
+                        .iter()
+                        .filter_map(|(key, kind, clip)| match (key, kind) {
+                            (ShapeKey::Module(module), ShapeKind::Rect { bounds, .. }) => {
+                                bounds.intersects(clip).then_some(module.as_str())
+                            }
+                            (ShapeKey::Module(module), _) => Some(module.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    marked_modules(&working, |module| topology.parent(module), &drawn)
+                };
+                for (key, kind, clip) in shapes.iter() {
                     let (moving, read) = match key {
-                        ShapeKey::Module(instance) => (working.contains(instance), false),
+                        ShapeKey::Module(instance) => (marked.contains(instance.as_str()), false),
                         ShapeKey::Wire(first, second) => (
                             wires.iter().any(|(a, b)| (a == first && b == second) || (a == second && b == first)),
                             false,
@@ -2080,7 +2108,7 @@ mod tests {
     use super::{
         AgentCardState, AgentTouch, ChatSummary, ContextChip, ContextRequest, MAX_BADGES, MAX_NAMED,
         MAX_TOUCHES, anchor_of, badge_label, badges, border_moves, chat_scope, compose, external_summaries, front_trim,
-        recent_touches, remember_touch, requests, selection_line, split_attached,
+        marked_modules, recent_touches, remember_touch, requests, selection_line, split_attached,
     };
     use gpui::WeakEntity;
     use std::collections::HashMap;
@@ -2092,6 +2120,26 @@ mod tests {
         assert!(!border_moves(false, true, false, true), "the turn ended");
         assert!(!border_moves(true, false, false, true), "AI highlights are off");
         assert!(!border_moves(true, true, true, true), "reduced motion");
+    }
+
+    #[test]
+    fn work_inside_a_module_is_marked_on_the_nearest_module_drawn() {
+        let parent = |module: &str| match module {
+            "pump_a" => Some("left"),
+            "pump_b" => Some("right"),
+            "left" | "right" => Some("rig"),
+            _ => None,
+        };
+        let working = ["pump_a".to_owned(), "pump_b".to_owned(), "elsewhere".to_owned()];
+        let marked = |drawn: &[&str]| {
+            let mut marked: Vec<_> = marked_modules(&working, parent, &drawn.iter().copied().collect()).into_iter().collect();
+            marked.sort_unstable();
+            marked
+        };
+        assert_eq!(marked(&["left", "right"]), ["left", "right"]);
+        assert_eq!(marked(&["left", "pump_a", "right"]), ["pump_a", "right"], "only the innermost one is marked");
+        assert_eq!(marked(&["rig"]), ["rig"], "two inside the same module mark it once");
+        assert!(marked(&["other"]).is_empty());
     }
 
     #[test]

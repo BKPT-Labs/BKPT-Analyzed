@@ -6,6 +6,7 @@ pub mod icon;
 pub mod journal;
 pub mod links_file;
 pub mod model;
+pub mod nest;
 pub mod sidecar;
 pub mod tiers;
 pub mod topology;

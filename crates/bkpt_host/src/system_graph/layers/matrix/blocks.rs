@@ -11,7 +11,7 @@ use super::super::super::context_panel;
 use super::super::super::explorer::Found;
 use super::super::super::node_chat;
 use super::super::super::test_points::{Markers, MenuChoice, with_test_point_menu, with_test_point_menu_or};
-use super::{Card, Child, Edge, Entry, Split, enter, enter_from_picture, route, tiers};
+use super::{Card, Child, Edge, Entry, Split, enter, nest, nested, route, tiers};
 pub(super) use super::tiers::Rect;
 use super::{drill::ZOOM, tiers::{chain_end, depths, neighbours}};
 use gpui::{prelude::*, *};
@@ -57,6 +57,8 @@ const GUTTER: f32 = 96.;
 const BEND: f32 = 8.;
 /// Below this zoom a module's name cannot be read, so it is drawn as a dot.
 pub(super) const DOT_ZOOM: f32 = 0.25;
+/// From this zoom on a module shows more than its name.
+pub(super) const ROOMY: f32 = 0.6;
 /// How far past the visible part of the picture modules and lines are still
 /// drawn, so a pan shows no gap before the next frame.
 const SIGHT_MARGIN: f32 = CARD.0 + GAP.0;
@@ -91,6 +93,9 @@ pub(super) struct Shown {
     /// The opacity of the picture: below 1 only while a change of layer
     /// moves.
     pub(super) fade: f32,
+    /// How far the picture lies past where its area can scroll it, which it
+    /// does only on its way there.
+    pub(super) slip: Point<Pixels>,
     pub(super) viewport: Size<Pixels>,
     /// Width of the wire list when it sits beside the picture.
     pub(super) side: Pixels,
@@ -132,6 +137,10 @@ pub(super) struct Shown {
     pub(super) ask: Option<Rc<dyn Fn(&str) -> String>>,
     /// The chat box open on a node, if one is.
     pub(super) chat: Option<node_chat::Shown>,
+    /// The layers inside the cards of this one, as far as they are laid out.
+    pub(super) layers: nested::Layers,
+    /// The layers around this one that show, the nearest first.
+    pub(super) around: Vec<nested::Around>,
 }
 
 /// How tall the list of points offered while connecting is: it scrolls, so
@@ -469,6 +478,57 @@ pub(super) fn searched(tone: Tone, searching: bool, lit: bool) -> Tone {
 }
 
 /// Fill, ink and edge of a label in each tone.
+/// Where a label chip is drawn: over its place in the picture, no larger
+/// than its text needs once the text has stopped growing. The chips docked
+/// under a module stay close under it.
+fn chip_rect(plan: &Plan, chip: &Chip, zoom: f32) -> Rect {
+    let share = nest::text_zoom(zoom) / zoom.max(f32::EPSILON);
+    let Rect { x, y, w, h } = chip.rect;
+    let (width, height) = (w * share, h * share);
+    let Pick::Exit(module) = chip.pick else {
+        return Rect { x: x + (w - width) / 2., y: y + (h - height) / 2., w: width, h: height };
+    };
+    let (left, bottom) = plan
+        .blocks
+        .get(module)
+        .map(|block| (block.rect.x, block.rect.y + block.rect.h))
+        .filter(|(_, bottom)| y >= *bottom)
+        .unwrap_or((x, y));
+    Rect { x: left + (x - left) * share, y: bottom + (y - bottom) * share, w: width, h: height }
+}
+
+/// The ground of every other band: a shade toward the raised surface, enough
+/// to tell bands apart on light and dark themes without competing with the
+/// boxes.
+fn stripe(p: Palette) -> Rgba {
+    va_gpui_kit::theme::mix(p.surface, p.surface_3, 0.4)
+}
+
+/// The outline of a module nothing is selected on.
+pub(super) fn idle_edge(ghost: bool, p: Palette) -> Rgba {
+    if ghost {
+        p.accent
+    } else if p.kind != super::ThemeKind::Light {
+        super::mix(p.border_strong, p.surface, 0.76)
+    } else {
+        p.border_strong
+    }
+}
+
+/// The name of a module nothing is selected on.
+pub(super) fn idle_name(p: Palette) -> Rgba {
+    if p.kind == super::ThemeKind::Light { p.text } else { super::mix(p.text, p.text_dim, 0.64) }
+}
+
+pub(super) fn badge_ink(badge: &Badge, p: Palette) -> Rgba {
+    match badge {
+        Badge::Declared => p.text_dim,
+        Badge::Planned | Badge::Suggested => p.accent,
+        Badge::Proposed | Badge::UnreviewedFlow => p.warn,
+        Badge::Differs(_) => p.err,
+    }
+}
+
 pub(super) fn label_colors(tone: Tone, palette: Palette) -> (Rgba, Rgba, Rgba) {
     match tone {
         Tone::Selected | Tone::Between => (palette.accent, palette.on_accent(), palette.accent),
@@ -948,6 +1008,16 @@ struct Band {
 }
 
 impl Band {
+    /// The number shown for it, unless the engineer named it.
+    fn number(&self) -> Option<usize> {
+        match self.kind {
+            _ if self.named => None,
+            tiers::BandKind::Declared(stage) => Some(stage + 1),
+            tiers::BandKind::Derived(tier) => Some(tier),
+            tiers::BandKind::Other | tiers::BandKind::Loose => None,
+        }
+    }
+
     /// Only a declared stage or a derived tier is a row the engineer names.
     fn nameable(&self) -> bool {
         matches!(self.kind, tiers::BandKind::Declared(_) | tiers::BandKind::Derived(_))
@@ -1341,11 +1411,13 @@ fn columns(count: usize, aspect: f32) -> usize {
 /// The part of the picture in view, in picture units, and a margin round it.
 /// None until the area has been measured, and then everything is drawn.
 fn sight(offset: Point<Pixels>, viewport: Size<Pixels>, unit: f32) -> Option<Rect> {
+    // Close in, the same distance on screen is fewer picture units.
+    let margin = SIGHT_MARGIN * (ZOOM.1 / unit.max(f32::EPSILON)).min(1.);
     (viewport.width > px(0.) && unit > 0.).then(|| Rect {
-        x: -f32::from(offset.x) / unit - SIGHT_MARGIN,
-        y: -f32::from(offset.y) / unit - SIGHT_MARGIN,
-        w: f32::from(viewport.width) / unit + 2. * SIGHT_MARGIN,
-        h: f32::from(viewport.height) / unit + 2. * SIGHT_MARGIN,
+        x: -f32::from(offset.x) / unit - margin,
+        y: -f32::from(offset.y) / unit - margin,
+        w: f32::from(viewport.width) / unit + 2. * margin,
+        h: f32::from(viewport.height) / unit + 2. * margin,
     })
 }
 
@@ -1508,8 +1580,11 @@ pub(super) fn fit(area: (f32, f32), size: (f32, f32)) -> f32 {
     (area.0 / size.0.max(1.)).min(area.1 / size.1.max(1.)).clamp(ZOOM.0, 1.)
 }
 
+/// How much one step of the wheel zooms.
+pub(super) const WHEEL_STEP: f32 = 1.1;
+
 pub(super) fn zoomed(current: f32, turned: f32) -> f32 {
-    (current * 1.1f32.powf(turned)).clamp(ZOOM.0, ZOOM.1)
+    (current * WHEEL_STEP.powf(turned)).clamp(ZOOM.0, ZOOM.1)
 }
 
 pub(super) fn chip_width(label: &str) -> f32 {
@@ -2462,6 +2537,150 @@ impl Overview {
     /// Where the box of the module in card slot `slot` is drawn.
     pub(super) fn module_rect(&self, slot: usize) -> Option<Rect> {
         self.plan.blocks.get(slot).map(|block| block.rect)
+    }
+
+    /// The card slot of the module drawn at a picture point.
+    pub(super) fn module_at(&self, (x, y): (f32, f32)) -> Option<usize> {
+        let over = |rect: &Rect| x >= rect.x && x < rect.right() && y >= rect.y && y < rect.y + rect.h;
+        self.plan.blocks.iter().position(|block| over(&block.rect))
+    }
+
+    /// The modules drawn within `seen`.
+    pub(super) fn modules_in(&self, seen: Rect) -> impl Iterator<Item = &str> {
+        self.plan.blocks.iter().filter(move |block| seen.overlaps(&block.rect, 0.)).map(|block| block.id.as_ref())
+    }
+
+    pub(super) fn painted_modules<'a>(&'a self, seen: &'a Rect) -> impl Iterator<Item = (usize, nested::PaintedModule<'a>)> {
+        self.plan.blocks.iter().enumerate().filter(|(_, block)| seen.overlaps(&block.rect, 0.)).map(|(slot, block)| {
+            let module = nested::PaintedModule {
+                id: &block.id,
+                rect: block.rect,
+                title: &block.title,
+                meta: &block.meta,
+                nets: &block.nets,
+                more: block.more,
+                dashed: block.group || block.planned || block.ghost,
+                ghost: block.ghost,
+                italic: block.renamed,
+                dim: block.hidden,
+                badge: block.badge.as_ref(),
+            };
+            (slot, module)
+        })
+    }
+
+    /// Paints the layer as a field with nothing in it told apart.
+    pub(super) fn paint_ground(&self, brush: &nested::Brush, window: &mut Window) {
+        let p = brush.palette;
+        let ground = super::mix(idle_edge(false, p), p.surface, 0.5);
+        brush.rect(brush.bounds(self.plan.frame), brush.radius(6.), ground, Some((p.border_strong, false)), window);
+    }
+
+    /// Paints everything of the layer but its modules, as the open layer
+    /// draws it with nothing selected.
+    pub(super) fn paint(
+        &self,
+        brush: &nested::Brush,
+        seen: &Rect,
+        labels_hidden: bool,
+        shapes: &Shapes,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (plan, p, zoom) = (&self.plan, brush.palette, brush.zoom());
+        let (dots, roomy) = (zoom < DOT_ZOOM, zoom >= ROOMY);
+        brush.rect(brush.bounds(plan.frame), brush.radius(6.), p.surface, Some((p.border_strong, false)), window);
+        for (index, band) in plan.bands.iter().enumerate().filter(|(_, band)| seen.overlaps(&band.rect, 0.)) {
+            let bounds = brush.bounds(Rect { x: band.rect.x + 1., w: band.rect.w - 2., ..band.rect });
+            if index % 2 == 1 {
+                brush.rect(bounds, px(0.), stripe(p), None, window);
+            }
+            if index > 0 {
+                window.paint_quad(fill(Bounds::new(bounds.origin, size(bounds.size.width, px(1.))), brush.color(p.border)));
+            }
+            if dots {
+                continue;
+            }
+            let (left, width) = (bounds.origin.x + brush.control(10.), brush.length(GUTTER) - brush.control(20.));
+            let mut top = bounds.origin.y + brush.control(8.);
+            if let Some(number) = band.number() {
+                let number = number.to_string();
+                let line = nested::Line { text: &number, size: 15., color: p.text_dim, strong: true, mono: false, italic: false };
+                brush.text(line, point(left, top), width, window, cx);
+                top += brush.control(20.);
+            }
+            let label = nested::Line {
+                text: &band.label,
+                size: if band.named { 13. } else { 11. },
+                color: p.text_dim,
+                strong: band.named,
+                mono: false,
+                italic: false,
+            };
+            brush.text(label, point(left, top), width, window, cx);
+        }
+        for trace in &plan.traces {
+            let reach = bounds_of(&trace.points);
+            // A line shorter than a few pixels says nothing at this size.
+            if !seen.overlaps(&reach, 0.) || brush.length(reach.w.max(reach.h)) < px(3.) {
+                continue;
+            }
+            let color = brush.color(if trace.ghost { p.accent } else { super::idle_wire(p) });
+            let points: Vec<_> = trace.points.iter().map(|(x, y)| brush.point(*x, *y)).collect();
+            if let Pick::Link(index) = trace.pick
+                && let Some([first, second]) = self.links.get(index).map(|link| link.ends)
+                && let (Some(first), Some(second)) = (plan.blocks.get(first), plan.blocks.get(second))
+            {
+                shapes.record(
+                    ShapeKey::Wire(first.id.to_string(), second.id.to_string()),
+                    ShapeKind::Path(points.clone()),
+                    window.content_mask().bounds,
+                );
+            }
+            let bend = if dots { 0. } else { f32::from(brush.length(BEND)) };
+            paint_bent(&points, trace.dashed, bend, 1., color, window);
+            if dots {
+                continue;
+            }
+            let head = f32::from(brush.control(9.)).max(5.);
+            if trace.arrows[1]
+                && let [.., before, tip] = points.as_slice()
+            {
+                paint_arrow(*before, *tip, head, 1., color, window);
+            }
+            if trace.arrows[0]
+                && let [tip, after, ..] = points.as_slice()
+            {
+                paint_arrow(*after, *tip, head, 1., color, window);
+            }
+        }
+        let (ground, ink, edge) = label_colors(Tone::Idle, p);
+        for chip in &plan.chips {
+            let link = matches!(chip.pick, Pick::Link(_));
+            // Smaller than this, the least size of text would run the exits
+            // docked under a module into each other.
+            if zoom < 0.4 || (link && (labels_hidden || !roomy)) {
+                continue;
+            }
+            let rect = chip_rect(plan, chip, zoom);
+            if !seen.overlaps(&rect, 0.) {
+                continue;
+            }
+            let bounds = brush.bounds(rect);
+            brush.rect(bounds, brush.radius(4.), ground, Some((edge, chip.leaves)), window);
+            let label = nested::Line { text: &chip.label, size: 10., color: ink, strong: false, mono: true, italic: false };
+            match &chip.note {
+                None => brush.text_in(label, bounds, brush.control(6.), window, cx),
+                Some(note) => {
+                    let (upper, lower) = (brush.text_height(10., window), brush.text_height(9., window));
+                    let (left, width) = (bounds.origin.x + brush.control(6.), bounds.size.width - brush.control(12.));
+                    let top = bounds.origin.y + (bounds.size.height - upper - lower) / 2.;
+                    brush.text(label, point(left, top), width, window, cx);
+                    let note = nested::Line { text: note, size: 9., color: ink, strong: false, mono: false, italic: false };
+                    brush.text(note, point(left, top + upper), width, window, cx);
+                }
+            }
+        }
     }
 
     /// The two modules link `index` joins, as card slots.
@@ -3731,7 +3950,7 @@ fn click(
 ) {
     // The picture's own click handler clears the selection.
     cx.stop_propagation();
-    super::finish_drill(view, cx);
+    super::finish_motion(view, cx);
     // Connecting two points by hand: a module clicked is where the wire goes.
     if let Pick::Module(slot) = pick
         && let Some(id) = view
@@ -4103,6 +4322,8 @@ pub(super) struct Face<'a> {
     /// Something on the module or inside it waits for review.
     pub(super) pending: bool,
     pub(super) change: Option<&'static str>,
+    /// How far the card has given way to the layer inside it.
+    pub(super) shown: nest::Disclosure,
 }
 
 /// The amber dot of a module, layer or node with a proposal waiting for
@@ -4138,12 +4359,13 @@ pub(super) fn badge_mark(
     radius: f32,
     p: Palette,
 ) -> Stateful<Div> {
-    let (ink, fill) = match badge {
-        Badge::Declared => (p.text_dim, p.surface_2),
-        Badge::Planned => (p.accent, p.accent_soft),
-        Badge::Suggested => (p.accent, p.bg),
-        Badge::Proposed | Badge::UnreviewedFlow => (p.warn, p.warn_soft),
-        Badge::Differs(_) => (p.err, p.err_soft),
+    let ink = badge_ink(badge, p);
+    let fill = match badge {
+        Badge::Declared => p.surface_2,
+        Badge::Planned => p.accent_soft,
+        Badge::Suggested => p.bg,
+        Badge::Proposed | Badge::UnreviewedFlow => p.warn_soft,
+        Badge::Differs(_) => p.err_soft,
     };
     div()
         .id(id)
@@ -4163,8 +4385,9 @@ pub(super) fn badge_mark(
 pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> Stateful<Div> {
     let p = current_palette(cx);
     let z = move |value: f32| sp(value * zoom);
-    let t = move |value: f32| sp((value * zoom).max(6.5));
-    let roomy = zoom >= 0.6;
+    let c = move |value: f32| sp(value * nest::text_zoom(zoom));
+    let t = move |value: f32| sp(nest::text_size(value, zoom));
+    let roomy = zoom >= ROOMY;
     let tone = face.tone;
     let changed = face.change.is_some();
     let quiet = tone == Tone::Idle && p.kind != super::ThemeKind::Light;
@@ -4175,12 +4398,12 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
             .debug_selector(move || selector.to_string())
             .w(z(face.size.0))
             .h(z(face.size.1))
-            .rounded(z(4.))
+            .rounded(c(4.))
             .bg(match tone {
                 _ if changed && tone == Tone::Selected => p.warn,
                 _ if changed => super::mix(p.warn, p.bg, 0.66),
                 Tone::Selected | Tone::Related | Tone::Between | Tone::Chain => p.accent,
-                Tone::Idle | Tone::Dim => p.border_strong,
+                Tone::Idle | Tone::Dim => idle_edge(false, p),
             })
             .when(changed && !matches!(tone, Tone::Idle | Tone::Dim), |el| el.border_1().border_color(p.accent))
             .when(tone == Tone::Dim || face.dim, |el| el.opacity(0.45))
@@ -4195,15 +4418,15 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
     let mark = face
         .badge
         .as_ref()
-        .map(|badge| badge_mark(SharedString::from(format!("{selector}-badge")), badge, zoom, compact, face.radius, p));
-    let mut badges = div().flex().items_center().gap(z(4.)).min_w_0();
+        .map(|badge| badge_mark(SharedString::from(format!("{selector}-badge")), badge, nest::text_zoom(zoom), compact, face.radius, p));
+    let mut badges = div().flex().items_center().gap(c(4.)).min_w_0();
     for net in face.nets {
         badges = badges.child(
             div()
-                .max_w(z(66.))
+                .max_w(c(66.))
                 .truncate()
-                .px(z(4.))
-                .rounded(z(2.))
+                .px(c(4.))
+                .rounded(c(2.))
                 .border_1()
                 .border_color(p.border_strong)
                 .font_family(MONO_FONT)
@@ -4223,9 +4446,8 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
     let edge = match tone {
         Tone::Selected | Tone::Related | Tone::Between | Tone::Chain => p.accent,
         _ if changed => p.warn,
-        Tone::Idle if face.ghost => p.accent,
-        Tone::Idle if quiet => super::mix(p.border_strong, p.surface, 0.76),
-        Tone::Idle | Tone::Dim => p.border_strong,
+        Tone::Idle => idle_edge(face.ghost, p),
+        Tone::Dim => p.border_strong,
     };
     div()
         .id(face.id)
@@ -4233,12 +4455,12 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
         .relative()
         .w(z(face.size.0))
         .h(z(face.size.1))
-        .px(z(10.))
-        .py(z(7.))
+        .px(c(10.))
+        .py(c(7.))
         .flex()
         .flex_col()
-        .gap(z(3.))
-        .rounded(z(4.))
+        .gap(c(3.))
+        .rounded(c(4.))
         .border_1()
         .when(face.dashed || tone == Tone::Chain, |el| el.border_dashed())
         .when(tone == Tone::Between || (changed && tone == Tone::Selected), |el| el.border_2())
@@ -4258,21 +4480,21 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
             div()
                 .flex()
                 .items_center()
-                .gap(z(4.))
+                .gap(c(4.))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .when(quiet, |el| el.text_color(super::mix(p.text, p.text_dim, 0.64)))
+                        .when(quiet, |el| el.text_color(idle_name(p)))
                         .text_size(t(12.))
                         .when(face.italic, |el| el.italic())
                         .child(face.title),
                 )
                 .children(mark)
                 .when_some(face.change, |row, text| row.child(div().text_color(if p.kind == super::ThemeKind::Light { p.text } else { p.warn }).text_size(t(10.)).child(text)))
-                .when(face.pending, |row| row.child(pending_dot(pending_id, z(7.), p)))
+                .when(face.pending, |row| row.child(pending_dot(pending_id, c(7.), p)))
                 .when_some(face.chat, |row, (chat_element, chat_selector, chip, place)| {
                     row.child(
                         div()
@@ -4281,7 +4503,7 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
                             .on_mouse_down(MouseButton::Left, |_, _, _| refuse_pan())
                             .debug_selector(move || chat_selector.to_string())
                             .flex_none()
-                            .px(z(2.))
+                            .px(c(2.))
                             .tooltip(ui::Tooltip::text("Ask the agent about this in a new thread"))
                             .child(
                                 svg()
@@ -4302,7 +4524,7 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
                         .on_mouse_down(MouseButton::Left, |_, _, _| refuse_pan())
                         .debug_selector(move || open_selector.to_string())
                         .flex_none()
-                        .px(z(4.))
+                        .px(c(4.))
                         .text_color(p.text_dim)
                         .hover(|el| el.text_color(p.accent))
                         .child("›")
@@ -4312,15 +4534,16 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
                         })),
                 ),
         )
-        .when(roomy, |el| {
+        .when(roomy && face.shown.summary.max(face.shown.note) > 0., |el| {
             // The count shares the meta line, so it appears without
             // moving anything when the layer's context arrives.
             el.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(z(4.))
+                    .gap(c(4.))
                     .min_w_0()
+                    .opacity(face.shown.summary.max(face.shown.note))
                     .text_size(t(10.))
                     .text_color(p.text_dim)
                     .child(div().flex_1().min_w_0().truncate().child(face.meta))
@@ -4328,7 +4551,7 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
                         line.child(div().flex_none().text_color(p.accent).child(linked))
                     }),
             )
-            .child(badges)
+            .when(face.shown.summary > 0., |el| el.child(badges.opacity(face.shown.summary)))
         })
 }
 
@@ -4352,6 +4575,7 @@ pub(super) fn render(
         stacked,
         zoom,
         fade,
+        slip,
         viewport,
         side,
         markers,
@@ -4368,6 +4592,8 @@ pub(super) fn render(
         pending, changed, found, changes, change_controls, affected, flow_panel,
         ask,
         chat,
+        layers,
+        around,
     } = shown;
     // A layer the term matches nothing in keeps its usual look: dimming all
     // of it would say nothing about where the match is.
@@ -4378,18 +4604,15 @@ pub(super) fn render(
     let is_lit = |pick: Pick| lit_picks.as_ref().is_some_and(|lit| lit.contains(&pick));
     let chosen = picks.clone();
     let z = move |value: f32| sp(value * zoom);
-    let t = move |value: f32| sp((value * zoom).max(6.5));
-    let roomy = zoom >= 0.6;
+    let c = move |value: f32| sp(value * nest::text_zoom(zoom));
+    let t = move |value: f32| sp(nest::text_size(value, zoom));
+    let roomy = zoom >= ROOMY;
     let dots = zoom < DOT_ZOOM;
     let plan = &overview.plan;
     // Only what is in view and a margin round it is drawn: a layer of
     // hundreds of modules would otherwise build every box every frame.
-    // A picture smaller than its area is centred in it, so it starts that
-    // far in from the area's edge.
-    let inset = point(
-        px(super::drill::span(f32::from(viewport.width), f32::from(z(plan.size.0)), true).inset),
-        px(super::drill::span(f32::from(viewport.height), f32::from(z(plan.size.1)), true).inset),
-    );
+    // The picture starts that far into what its area scrolls over.
+    let inset = super::inset(viewport, plan.size, zoom) + slip;
     let sight = sight(pan.offset() + inset, viewport, f32::from(z(1.)));
     let frame = plan.frame;
     let traces = overview.clone();
@@ -4429,24 +4652,17 @@ pub(super) fn render(
                 .top(z(frame.y))
                 .w(z(frame.w))
                 .h(z(frame.h))
-                .rounded(z(6.))
+                .rounded(c(6.))
                 .border_1()
                 .border_color(p.border_strong)
                 .bg(p.surface),
         );
-    // Every other band is a shade toward the raised surface, enough to tell
-    // bands apart on light and dark themes without competing with the boxes.
-    let stripe = va_gpui_kit::theme::mix(p.surface, p.surface_3, 0.4);
+    let stripe = stripe(p);
     for (index, band) in plan.bands.iter().enumerate() {
         if !in_sight(sight, &band.rect) {
             continue;
         }
-        let number = match band.kind {
-            _ if band.named => None,
-            tiers::BandKind::Declared(stage) => Some(stage + 1),
-            tiers::BandKind::Derived(tier) => Some(tier),
-            tiers::BandKind::Other | tiers::BandKind::Loose => None,
-        };
+        let number = band.number();
         let selector = format!("system-block-band-{index}");
         let title_selector = format!("system-block-band-title-{index}");
         sheet = sheet.child(
@@ -4464,9 +4680,9 @@ pub(super) fn render(
                         div()
                             .debug_selector(move || title_selector.clone())
                             .absolute()
-                            .left(z(10.))
-                            .top(z(8.))
-                            .w(z(GUTTER - 20.))
+                            .left(c(10.))
+                            .top(c(8.))
+                            .w(z(GUTTER) - c(20.))
                             .flex()
                             .flex_col()
                             .gap(z(2.))
@@ -4589,7 +4805,7 @@ pub(super) fn render(
                         );
                         // Arrowheads stay while the boxes are readable.
                         if !dots {
-                            let size = f32::from(z(9.)).max(5.);
+                            let size = f32::from(c(9.)).max(5.);
                             if trace.arrows[1]
                                 && let [.., before, tip] = points.as_slice()
                             {
@@ -4611,8 +4827,8 @@ pub(super) fn render(
             // The layer's own menu: right-click its name on the frame.
             div()
                 .absolute()
-                .left(z(frame.x + 12.))
-                .top(z(frame.y - 9.))
+                .left(z(frame.x) + c(12.))
+                .top(z(frame.y) - c(9.))
                 .max_w(z(frame.w - 24.))
                 .child(route::with_menu(
                     "system-block-layer-menu",
@@ -4620,7 +4836,7 @@ pub(super) fn render(
                         .id("system-block-layer-title")
                         .debug_selector(|| "system-block-layer-title".into())
                         .truncate()
-                        .px(z(6.))
+                        .px(c(6.))
                         .bg(p.well)
                         .text_size(t(11.))
                         .text_color(p.text_dim)
@@ -4635,6 +4851,14 @@ pub(super) fn render(
                 )),
         );
 
+    let painter = nested::Painter {
+        layers,
+        shapes: shapes.clone(),
+        palette: p,
+        labels_hidden,
+        found: found.as_ref().map(|(found, _)| found.clone()),
+        changed: changed.clone(),
+    };
     for (slot, block) in plan.blocks.iter().enumerate() {
         if !in_sight(sight, &block.rect) {
             continue;
@@ -4647,6 +4871,17 @@ pub(super) fn render(
         let drawn_zoom = asked.map_or(zoom, |asked| asked.zoom(zoom));
         let found_here = found.as_ref().is_some_and(|(found, _)| found.modules.contains(block.id.as_ref()))
             || is_lit(Pick::Module(slot));
+        let inside = painter.inner(overview, &block.id).cloned();
+        let opened = nest::disclosure(drawn_zoom, inside.is_some());
+        let tone = searched(
+            detail.between.shade(overview.tone(&picks, Pick::Module(slot)), Pick::Module(slot)),
+            searching,
+            found_here,
+        );
+        let faint = if tone == Tone::Dim || block.hidden { 0.45 } else { 1. };
+        let inside = inside
+            .filter(|_| opened.inside > 0.)
+            .and_then(|inside| painter.inside(inside, block.rect, drawn_zoom, opened.inside * faint));
         let module = face(
             Face {
                 id: ("system-block", slot).into(),
@@ -4656,11 +4891,8 @@ pub(super) fn render(
                 meta: block.meta.clone(),
                 nets: &block.nets,
                 more: block.more,
-                tone: searched(
-                    detail.between.shade(overview.tone(&picks, Pick::Module(slot)), Pick::Module(slot)),
-                    searching,
-                    found_here,
-                ),
+                tone,
+                shown: opened,
                 dashed: block.group || block.planned || block.ghost,
                 ghost: block.ghost,
                 italic: block.renamed,
@@ -4683,7 +4915,7 @@ pub(super) fn render(
                         let id = block.id.to_string();
                         Rc::new(
                             move |view: &mut SystemGraphView, cx: &mut Context<SystemGraphView>| {
-                                enter_from_picture(view, &id, cx)
+                                enter(view, &id, cx)
                             },
                         )
                     },
@@ -4718,14 +4950,16 @@ pub(super) fn render(
                     .absolute()
                     .left(corner.x)
                     .top(corner.y)
-                    .child(recorder(&shapes, ShapeKey::Module(block.id.to_string()), z(4.)))
+                    .child(recorder(&shapes, ShapeKey::Module(block.id.to_string()), c(4.)))
                     .child(node_chat::focused(
                         asked,
                         // The picture under the node never sees this press,
                         // so a refusal its buttons made is taken back here.
                         div()
+                            .relative()
                             .on_mouse_down(MouseButton::Left, |_, _, _| PAN_REFUSED.with(|refused| refused.set(false)))
-                            .child(module.border_color(p.accent)),
+                            .child(module.border_color(p.accent))
+                            .children(inside),
                         spot,
                         cx,
                     )),
@@ -4735,7 +4969,7 @@ pub(super) fn render(
         let module = module.on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
             if event.click_count() > 1 {
                 cx.stop_propagation();
-                enter_from_picture(this, &select_id, cx);
+                enter(this, &select_id, cx);
             } else {
                 click(this, Pick::Module(slot), event, cx);
             }
@@ -4749,7 +4983,7 @@ pub(super) fn render(
         }
         sheet = sheet.child(
             placed
-                .child(recorder(&shapes, ShapeKey::Module(block.id.to_string()), z(4.)))
+                .child(recorder(&shapes, ShapeKey::Module(block.id.to_string()), c(4.)))
                 .child(route::with_menu(
                     ("system-block-menu", slot),
                     module,
@@ -4761,7 +4995,8 @@ pub(super) fn render(
                         level: false,
                     }),
                     cx,
-                )),
+                ))
+                .children(inside),
         );
     }
 
@@ -4804,19 +5039,23 @@ pub(super) fn render(
         }
         let selector = chip.selector.clone();
         let (menu_card, menu_overview) = (card.clone(), overview.clone());
-        sheet = sheet.child(div().absolute().left(z(chip.rect.x)).top(z(chip.rect.y)).child(with_test_point_menu(
+        let place = chip_rect(plan, chip, zoom);
+        sheet = sheet.child(div().absolute().left(z(place.x)).top(z(place.y)).child(with_test_point_menu(
             ("system-block-chip-menu", index),
             div()
                 .id(("system-block-chip", index))
                 .debug_selector(move || selector.to_string())
-                .w(z(chip.rect.w))
-                .h(z(chip.rect.h))
-                .px(z(6.))
+                .w(z(place.w))
+                .h(z(place.h))
+                .px(c(6.))
                 .flex()
-                .flex_col()
                 .justify_center()
-                .when(chip.note.is_none(), |el| el.items_center())
-                .rounded(z(4.))
+                .map(|el| match chip.note {
+                    Some(_) => el.flex_col(),
+                    // One line: a badge under the label would leave it no height.
+                    None => el.items_center().gap(c(4.)),
+                })
+                .rounded(c(4.))
                 .border_1()
                 .when(chip.leaves, |el| el.border_dashed())
                 .border_color(edge)
@@ -4839,7 +5078,7 @@ pub(super) fn render(
                     el.child(div().max_w_full().truncate().text_size(t(9.)).child(note))
                 })
                 .when_some(chip.badge.as_ref().filter(|_| roomy), |el, badge| {
-                    el.child(badge_mark(("system-block-chip-badge", index), badge, zoom, true, radius, p))
+                    el.child(badge_mark(("system-block-chip-badge", index), badge, nest::text_zoom(zoom), true, radius, p))
                 })
                 .when_some(marker, |el, (short, full)| {
                     el.child(
@@ -4873,10 +5112,10 @@ pub(super) fn render(
             .left(z(frame.x + 14.))
             .top(z(frame.y + 18.))
             .w(z(frame.w - 28.))
-            .h(z(24.))
+            .h(c(24.))
             .flex()
             .items_center()
-            .gap(z(6.))
+            .gap(c(6.))
             .overflow_hidden()
             .child(
                 div()
@@ -4902,7 +5141,7 @@ pub(super) fn render(
                     net.wires
                         .iter()
                         .any(|wire| overview.outside.binary_search(wire).is_ok()),
-                    zoom,
+                    nest::text_zoom(zoom),
                     p,
                 )
                 .when_some(affected.get(&Pick::Net(index)), |pill,design|pill.border_color(if *design {p.accent} else {p.ok}))
@@ -4949,10 +5188,10 @@ pub(super) fn render(
             .left(z(frame.x + 14.))
             .top(z(frame.y + frame.h - 40.))
             .w(z(frame.w - 28.))
-            .h(z(24.))
+            .h(c(24.))
             .flex()
             .items_center()
-            .gap(z(6.))
+            .gap(c(6.))
             .overflow_hidden()
             .child(
                 div()
@@ -4989,7 +5228,7 @@ pub(super) fn render(
                         format!("{total} points {text}"),
                         searched(overview.tone(&picks, target), searching, is_lit(target)),
                         false,
-                        zoom,
+                        nest::text_zoom(zoom),
                         p,
                     )
                     .when_some(affected.get(&target),|pill,design|pill.border_color(if *design {p.accent} else {p.ok}))
@@ -5007,7 +5246,7 @@ pub(super) fn render(
                     format!("{} to hidden modules", overview.hidden_only.len()),
                     Tone::Idle,
                     true,
-                    zoom,
+                    nest::text_zoom(zoom),
                     p,
                 )
                 .tooltip(ui::Tooltip::text(
@@ -5126,7 +5365,7 @@ pub(super) fn render(
                     .small()
                     .map(|button| super::super::super::look::quiet(button, radius, cx))
                     .label("Open module")
-                    .on_click(cx.listener(move |this, _, _, cx| enter_from_picture(this, &id, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| enter(this, &id, cx))),
             ),
         );
     }
@@ -5199,7 +5438,20 @@ pub(super) fn render(
             clear: (selected || reviewing_flow).then_some(clear_picks as Clear),
             pick_wire,
             hidden: detail_hidden,
-            centred: Some(Centred { size: plan.size, zoom }),
+            nested: Some(Nested {
+                size: plan.size,
+                zoom,
+                slip,
+                around: {
+                    let pan = pan.clone();
+                    painter
+                        .around(around, move || {
+                            let offset = pan.offset() + inset;
+                            nest::Place { zoom, at: (f32::from(offset.x), f32::from(offset.y)) }
+                        })
+                        .into_any_element()
+                },
+            }),
         },
         scroll,
         pan,
@@ -5675,16 +5927,18 @@ pub(super) struct Pane {
     pub(super) pick_wire: WireClick,
     /// The detail pane is hidden and the picture has the whole width.
     pub(super) hidden: bool,
-    /// The picture when it is centred in its area wherever it is smaller
-    /// than the area.
-    pub(super) centred: Option<Centred>,
+    /// The picture is one layer among nested ones: the wheel goes from one
+    /// into the next, and it can be moved anywhere in its area.
+    pub(super) nested: Option<Nested>,
 }
 
-/// A picture centred in its area: its size in picture units, drawn at `zoom`.
-#[derive(Clone, Copy)]
-pub(super) struct Centred {
+/// The open layer among nested ones: its size in picture units, drawn at
+/// `zoom`, and what is painted around it.
+pub(super) struct Nested {
     pub(super) size: (f32, f32),
     pub(super) zoom: f32,
+    pub(super) slip: Point<Pixels>,
+    pub(super) around: AnyElement,
 }
 
 /// How far, in pixels, a press must move before it drags the picture
@@ -5752,8 +6006,12 @@ pub(super) fn shell(
         clear,
         pick_wire,
         hidden,
-        centred,
+        nested,
     } = pane;
+    let (nested, around) = match nested {
+        Some(Nested { size, zoom, slip, around }) => (Some((size, zoom, slip)), Some(around)),
+        None => (None, None),
+    };
     let measure = cx.weak_entity();
     let (zoomer, zoom_pan) = (cx.weak_entity(), pan.clone());
     let (press_drag, press_pan) = (drag.clone(), pan.clone());
@@ -5792,6 +6050,7 @@ pub(super) fn shell(
                 .flex_1()
                 .min_h_0()
                 .relative()
+                .children(around)
                 .child(
                     div()
                         .id(SharedString::from(diagram.clone()))
@@ -5805,7 +6064,7 @@ pub(super) fn shell(
                             if PAN_REFUSED.with(|refused| refused.replace(false)) {
                                 return;
                             }
-                            super::finish_drill(view, cx);
+                            super::finish_motion(view, cx);
                             press_drag.set(Some(PanDrag {
                                 press: event.position,
                                 from: press_pan.offset(),
@@ -5818,22 +6077,19 @@ pub(super) fn shell(
                                 clear(this, cx);
                             }
                         }))
-                        .map(|area| match centred {
+                        .map(|area| match nested {
                             // The scroll range comes from this extent, so it
-                            // is sized explicitly: the picture where it is
-                            // larger than the area, the area where it is
-                            // smaller, with the picture in its middle.
-                            Some(picture) => {
-                                let unit = f32::from(sp(1.));
-                                let across = super::drill::span(f32::from(viewport.width), picture.size.0 * unit * picture.zoom, true);
-                                let down = super::drill::span(f32::from(viewport.height), picture.size.1 * unit * picture.zoom, true);
+                            // is sized explicitly, with room around the
+                            // picture for every place it can be moved to.
+                            Some((picture, zoom, slip)) => {
+                                let (across, down) = super::rooms(viewport, picture, zoom);
                                 area.child(
                                     div()
-                                        .flex()
+                                        .relative()
                                         .flex_none()
                                         .w(px(across.extent))
                                         .h(px(down.extent))
-                                        .child(sheet.m_auto()),
+                                        .child(sheet.absolute().left(px(across.inset) + slip.x).top(px(down.inset) + slip.y)),
                                 )
                             }
                             None => area.child(sheet),
@@ -5848,10 +6104,7 @@ pub(super) fn shell(
                                 let (measured, handle) = (bounds.size, measure.clone());
                                 window.defer(cx, move |_, cx| {
                                     handle
-                                        .update(cx, |view, cx| {
-                                            view.layer_canvas.matrix.viewport = measured;
-                                            cx.notify();
-                                        })
+                                        .update(cx, |view, cx| super::measure(view, measured, nested.is_some(), cx))
                                         .log_err();
                                 });
                             }
@@ -5864,7 +6117,8 @@ pub(super) fn shell(
                             // The window sees the pointer also outside the picture,
                             // so a drag keeps going until the button comes up.
                             let (move_drag, move_pan) = (drag.clone(), zoom_pan.clone());
-                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+                            let holder = zoomer.clone();
+                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                                 if phase != DispatchPhase::Capture {
                                     return;
                                 }
@@ -5880,6 +6134,10 @@ pub(super) fn shell(
                                 {
                                     return;
                                 }
+                                if !pressed.panning && nested.is_some() {
+                                    // A fitted picture is moved by hand from here on.
+                                    holder.update(cx, |view, cx| super::hold(view, cx)).log_err();
+                                }
                                 pressed.panning = true;
                                 move_drag.set(Some(pressed));
                                 move_pan.set_offset(panned(
@@ -5890,7 +6148,7 @@ pub(super) fn shell(
                                 ));
                                 window.refresh();
                             });
-                            let release = drag.clone();
+                            let (release, wheel_drag) = (drag.clone(), drag.clone());
                             // Capture runs before the click handlers, so a release
                             // that ends a drag neither selects nor clears.
                             window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
@@ -5907,11 +6165,27 @@ pub(super) fn shell(
                                 if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
                                     return;
                                 }
+                                let pointer = event.position - bounds.origin;
+                                if nested.is_some() {
+                                    cx.stop_propagation();
+                                    // A drag holds the picture by the point pressed.
+                                    if wheel_drag.get().is_some() {
+                                        return;
+                                    }
+                                    let turned = event.delta.pixel_delta(px(40.));
+                                    zoomer
+                                        .update(cx, |view, cx| {
+                                            if event.modifiers.shift || turned.x.abs() > turned.y.abs() {
+                                                super::scrolled(view, turned, cx);
+                                            } else {
+                                                super::wheel(view, pointer, f32::from(turned.y) / 40., cx);
+                                            }
+                                        })
+                                        .log_err();
+                                    return;
+                                }
+                                // A plain scroll moves the picture itself.
                                 if !event.modifiers.secondary(cx) {
-                                    // A plain scroll moves the picture itself: a
-                                    // motion in progress ends first, so its next
-                                    // frame does not take the scroll back.
-                                    zoomer.update(cx, |view, cx| super::finish_drill(view, cx)).log_err();
                                     return;
                                 }
                                 let turned = f32::from(event.delta.pixel_delta(px(40.)).y) / 40.;
@@ -5919,34 +6193,20 @@ pub(super) fn shell(
                                     return;
                                 }
                                 cx.stop_propagation();
-                                let pointer = event.position - bounds.origin;
                                 let pan = zoom_pan.clone();
                                 zoomer
                                     .update(cx, |view, cx| {
-                                        super::finish_drill(view, cx);
                                         let state = &mut view.layer_canvas.matrix;
                                         let next = zoomed(state.shown_zoom, turned);
                                         let scale = next / state.shown_zoom;
-                                        // The point under the pointer stays under it, also
-                                        // where a smaller picture is centred.
-                                        let unit = f32::from(sp(1.));
-                                        let area = bounds.size;
-                                        let inset = |zoom: f32| match centred {
-                                            Some(picture) => (
-                                                super::drill::span(f32::from(area.width), picture.size.0 * unit * zoom, true).inset,
-                                                super::drill::span(f32::from(area.height), picture.size.1 * unit * zoom, true).inset,
-                                            ),
-                                            None => (0., 0.),
-                                        };
-                                        let (before, after) = (inset(state.shown_zoom), inset(next));
+                                        // The point under the pointer stays under it.
                                         let offset = pan.offset();
                                         pan.set_offset(point(
-                                            px(super::drill::anchored(f32::from(pointer.x), f32::from(offset.x), scale, before.0, after.0)),
-                                            px(super::drill::anchored(f32::from(pointer.y), f32::from(offset.y), scale, before.1, after.1)),
+                                            px(super::drill::anchored(f32::from(pointer.x), f32::from(offset.x), scale, 0., 0.)),
+                                            px(super::drill::anchored(f32::from(pointer.y), f32::from(offset.y), scale, 0., 0.)),
                                         ));
-                                        state.zoom = Some(next);
+                                        state.route_zoom = Some(next);
                                         state.shown_zoom = next;
-                                        state.own_zoom = true;
                                         cx.notify();
                                     })
                                     .log_err();
