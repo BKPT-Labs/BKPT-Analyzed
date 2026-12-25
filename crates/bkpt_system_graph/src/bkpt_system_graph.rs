@@ -3,6 +3,7 @@ pub mod declared;
 pub mod draft;
 pub mod drill;
 pub mod icon;
+pub mod inside;
 pub mod journal;
 pub mod links_file;
 pub mod model;
