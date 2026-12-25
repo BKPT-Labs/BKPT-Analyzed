@@ -707,6 +707,16 @@ impl BkptHost {
                 state["focused_panel"]=if c.read(cx).session.read(cx).timeline_focused(window,cx){json!("Timeline")}else{serde_json::Value::Null};
                 Ok(state)
             }
+            "ui-point" => {
+                let selector = request["selector"].as_str().ok_or("Missing selector")?;
+                let bounds = window.debug_element_bounds(selector).ok_or("Control is not rendered")?;
+                let fraction = |key: &str| request[key].as_f64().unwrap_or(0.5) as f32;
+                let position = bounds.origin + point(bounds.size.width * fraction("x"), bounds.size.height * fraction("y"));
+                window.defer(cx, move |window, cx| {
+                    window.simulate_input(PlatformInput::MouseMove(gpui::MouseMoveEvent { position, ..Default::default() }), cx);
+                });
+                Ok(json!({"queued":true}))
+            }
             "ui-scroll" => {
                 let selector = request["selector"].as_str().ok_or("Missing selector")?;
                 let bounds = window

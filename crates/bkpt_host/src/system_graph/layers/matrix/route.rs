@@ -1996,7 +1996,7 @@ pub(super) fn with_menu(
 ) -> impl IntoElement {
     let handle = cx.weak_entity();
     right_click_menu::<ContextMenu>(id)
-        .trigger(move |open, _, _| trigger.when(!open, |el| el.tooltip(ui::Tooltip::text(tip))))
+        .trigger(move |open, _, _| trigger.when(!open && !tip.is_empty(), |el| el.tooltip(ui::Tooltip::text(tip))))
         .menu(move |window, cx| {
             let facts = handle
                 .update(cx, |view, _| menu_facts(view, &stop, target.as_ref()))
@@ -2513,6 +2513,7 @@ pub(super) fn render(
                 ),
                 chat: None,
                 shown: nest::disclosure(zoom, false),
+                words: None,
             },
             zoom,
             cx,

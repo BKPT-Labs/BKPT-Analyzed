@@ -408,20 +408,76 @@ pub(crate) enum ShapeKind {
     Path(Vec<Point<Pixels>>),
 }
 
+/// How far up a shape lies: what a layer draws, over what lies around it and
+/// under the cards drawn out of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Level {
+    Around,
+    Layer,
+    Raised,
+}
+
+struct Shape {
+    key: ShapeKey,
+    kind: ShapeKind,
+    clip: Bounds<Pixels>,
+    level: Level,
+}
+
 #[derive(Default)]
-pub(crate) struct Shapes(RefCell<Vec<(ShapeKey, ShapeKind, Bounds<Pixels>)>>);
+pub(crate) struct Shapes {
+    drawn: RefCell<Vec<Shape>>,
+    /// What covers the shapes of the levels under it.
+    covers: RefCell<Vec<(Level, Bounds<Pixels>)>>,
+}
 
 impl Shapes {
     pub(crate) fn clear(&self) {
-        self.0.borrow_mut().clear();
+        self.drawn.borrow_mut().clear();
+        self.covers.borrow_mut().clear();
     }
 
     pub(crate) fn record(&self, key: ShapeKey, kind: ShapeKind, clip: Bounds<Pixels>) {
-        let mut shapes = self.0.borrow_mut();
-        if shapes.len() < MAX_SHAPES {
-            shapes.push((key, kind, clip));
+        self.record_at(Level::Layer, key, kind, clip);
+    }
+
+    pub(crate) fn record_at(&self, level: Level, key: ShapeKey, kind: ShapeKind, clip: Bounds<Pixels>) {
+        let mut drawn = self.drawn.borrow_mut();
+        if drawn.len() < MAX_SHAPES {
+            drawn.push(Shape { key, kind, clip, level });
         }
     }
+
+    pub(crate) fn cover(&self, level: Level, bounds: Bounds<Pixels>) {
+        self.covers.borrow_mut().push((level, bounds));
+    }
+}
+
+/// The parts of `clip` that none of `covers` lies over.
+fn uncovered(clip: Bounds<Pixels>, covers: impl Iterator<Item = Bounds<Pixels>>) -> Vec<Bounds<Pixels>> {
+    covers.fold(vec![clip], |parts, cover| {
+        let mut left = Vec::with_capacity(parts.len());
+        for part in parts {
+            let hole = part.intersect(&cover);
+            if hole.is_empty() {
+                left.push(part);
+                continue;
+            }
+            let (from, to) = (part.origin, part.bottom_right());
+            let (hole_from, hole_to) = (hole.origin, hole.bottom_right());
+            left.extend(
+                [
+                    Bounds::from_corners(from, point(to.x, hole_from.y)),
+                    Bounds::from_corners(point(from.x, hole_to.y), to),
+                    Bounds::from_corners(point(from.x, hole_from.y), point(hole_from.x, hole_to.y)),
+                    Bounds::from_corners(point(hole_to.x, hole_from.y), point(to.x, hole_to.y)),
+                ]
+                .into_iter()
+                .filter(|part| !part.is_empty()),
+            );
+        }
+        left
+    })
 }
 
 /// The modules to mark while an agent works on `working`: each one itself
@@ -436,11 +492,20 @@ fn marked_modules<'a>(
 }
 
 /// An empty element over its parent that records the parent's place.
-pub(crate) fn recorder(shapes: &Rc<Shapes>, key: ShapeKey, radius: Pixels) -> impl IntoElement {
+pub(crate) fn recorder(shapes: &Rc<Shapes>, key: ShapeKey, radius: Pixels) -> impl IntoElement + use<> {
+    recorder_at(Level::Layer, shapes, key, radius)
+}
+
+/// The same for an element that lies at `level`. A raised one covers what is
+/// under it.
+pub(crate) fn recorder_at(level: Level, shapes: &Rc<Shapes>, key: ShapeKey, radius: Pixels) -> impl IntoElement + use<> {
     let shapes = shapes.clone();
     canvas(
         move |bounds, window, _| {
-            shapes.record(key, ShapeKind::Rect { bounds, radius }, window.content_mask().bounds);
+            if level == Level::Raised {
+                shapes.cover(level, bounds);
+            }
+            shapes.record_at(level, key, ShapeKind::Rect { bounds, radius }, window.content_mask().bounds);
         },
         |_, _, _, _| {},
     )
@@ -1791,15 +1856,20 @@ impl ChatPanel {
         canvas(
             |_, _, _| (),
             move |_, _, window, _| {
-                let shapes = shapes.0.borrow();
+                let covers = shapes.covers.borrow();
+                let shapes = shapes.drawn.borrow();
+                let visible = |shape: &Shape| {
+                    let over = covers.iter().filter(|(level, _)| *level > shape.level);
+                    uncovered(shape.clip, over.map(|(_, bounds)| *bounds))
+                };
                 let marked = if working.is_empty() {
                     HashSet::new()
                 } else {
                     let drawn = shapes
                         .iter()
-                        .filter_map(|(key, kind, clip)| match (key, kind) {
+                        .filter_map(|shape| match (&shape.key, &shape.kind) {
                             (ShapeKey::Module(module), ShapeKind::Rect { bounds, .. }) => {
-                                bounds.intersects(clip).then_some(module.as_str())
+                                visible(shape).iter().any(|part| bounds.intersects(part)).then_some(module.as_str())
                             }
                             (ShapeKey::Module(module), _) => Some(module.as_str()),
                             _ => None,
@@ -1807,8 +1877,8 @@ impl ChatPanel {
                         .collect();
                     marked_modules(&working, |module| topology.parent(module), &drawn)
                 };
-                for (key, kind, clip) in shapes.iter() {
-                    let (moving, read) = match key {
+                for shape in shapes.iter() {
+                    let (moving, read) = match &shape.key {
                         ShapeKey::Module(instance) => (marked.contains(instance.as_str()), false),
                         ShapeKey::Wire(first, second) => (
                             wires.iter().any(|(a, b)| (a == first && b == second) || (a == second && b == first)),
@@ -1821,53 +1891,55 @@ impl ChatPanel {
                     if !(moving || read) {
                         continue;
                     }
-                    window.with_content_mask(Some(ContentMask { bounds: *clip }), |window| match kind {
-                        ShapeKind::Rect { bounds, radius } => {
-                            if read {
-                                window.paint_quad(fill(*bounds, lit));
-                            }
-                            if moving {
-                                let around = bounds.dilate(px(6.));
-                                if still {
-                                    window.paint_quad(quad(around, *radius + px(6.), transparent_black(), px(2.), calm, BorderStyle::Solid));
-                                } else {
-                                    running_border::paint_rounded_rectangle(around, *radius + px(6.), phase, running_border::STROKE, window);
+                    for part in visible(shape) {
+                        window.with_content_mask(Some(ContentMask { bounds: part }), |window| match &shape.kind {
+                            ShapeKind::Rect { bounds, radius } => {
+                                if read {
+                                    window.paint_quad(fill(*bounds, lit));
                                 }
-                            }
-                        }
-                        ShapeKind::Circle { center, radius } => {
-                            if moving && !still {
-                                running_border::paint_circle(*center, *radius + px(8.), phase, running_border::STROKE, window);
-                            }
-                            for (on, grow, width, color) in [
-                                (read, px(4.), px(3.), Hsla::from(p.ok)),
-                                (moving && still, px(8.), px(2.), Hsla::from(calm)),
-                            ] {
-                                if on {
-                                    let reach = *radius + grow;
-                                    window.paint_quad(quad(
-                                        Bounds::new(*center - point(reach, reach), size(reach * 2., reach * 2.)),
-                                        reach,
-                                        transparent_black(),
-                                        width,
-                                        color,
-                                        BorderStyle::Solid,
-                                    ));
-                                }
-                            }
-                        }
-                        ShapeKind::Path(points) => {
-                            if still {
-                                for pair in points.windows(2) {
-                                    if let [start, end] = pair {
-                                        crate::radial::paint_line(*start, *end, 3., calm, window);
+                                if moving {
+                                    let around = bounds.dilate(px(6.));
+                                    if still {
+                                        window.paint_quad(quad(around, *radius + px(6.), transparent_black(), px(2.), calm, BorderStyle::Solid));
+                                    } else {
+                                        running_border::paint_rounded_rectangle(around, *radius + px(6.), phase, running_border::STROKE, window);
                                     }
                                 }
-                            } else {
-                                running_border::paint_line(points, phase, 3., window);
                             }
-                        }
-                    });
+                            ShapeKind::Circle { center, radius } => {
+                                if moving && !still {
+                                    running_border::paint_circle(*center, *radius + px(8.), phase, running_border::STROKE, window);
+                                }
+                                for (on, grow, width, color) in [
+                                    (read, px(4.), px(3.), Hsla::from(p.ok)),
+                                    (moving && still, px(8.), px(2.), Hsla::from(calm)),
+                                ] {
+                                    if on {
+                                        let reach = *radius + grow;
+                                        window.paint_quad(quad(
+                                            Bounds::new(*center - point(reach, reach), size(reach * 2., reach * 2.)),
+                                            reach,
+                                            transparent_black(),
+                                            width,
+                                            color,
+                                            BorderStyle::Solid,
+                                        ));
+                                    }
+                                }
+                            }
+                            ShapeKind::Path(points) => {
+                                if still {
+                                    for pair in points.windows(2) {
+                                        if let [start, end] = pair {
+                                            crate::radial::paint_line(*start, *end, 3., calm, window);
+                                        }
+                                    }
+                                } else {
+                                    running_border::paint_line(points, phase, 3., window);
+                                }
+                            }
+                        });
+                    }
                 }
             },
         )
@@ -2108,10 +2180,33 @@ mod tests {
     use super::{
         AgentCardState, AgentTouch, ChatSummary, ContextChip, ContextRequest, MAX_BADGES, MAX_NAMED,
         MAX_TOUCHES, anchor_of, badge_label, badges, border_moves, chat_scope, compose, external_summaries, front_trim,
-        marked_modules, recent_touches, remember_touch, requests, selection_line, split_attached,
+        marked_modules, recent_touches, remember_touch, requests, selection_line, split_attached, uncovered,
     };
-    use gpui::WeakEntity;
+    use gpui::{Bounds, WeakEntity, point, px, size};
     use std::collections::HashMap;
+
+    #[test]
+    fn a_shape_is_marked_only_where_nothing_covers_it() {
+        let bounds = |x: f32, y: f32, width: f32, height: f32| Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
+        let area = |parts: &[Bounds<gpui::Pixels>]| {
+            parts.iter().map(|part| f32::from(part.size.width) * f32::from(part.size.height)).sum::<f32>()
+        };
+        let clip = bounds(0., 0., 100., 60.);
+        assert_eq!(uncovered(clip, [].into_iter()), vec![clip]);
+        assert_eq!(uncovered(clip, [bounds(200., 0., 10., 10.)].into_iter()), vec![clip]);
+        assert!(uncovered(clip, [bounds(-5., -5., 200., 200.)].into_iter()).is_empty());
+        for (cover, left) in [
+            (bounds(20., 10., 30., 20.), 6000. - 600.),
+            (bounds(80., 40., 50., 50.), 6000. - 400.),
+            (bounds(-10., 20., 200., 10.), 6000. - 1000.),
+        ] {
+            let parts = uncovered(clip, [cover].into_iter());
+            assert_eq!(area(&parts), left);
+            assert!(parts.iter().all(|part| part.intersect(&cover).is_empty()), "{parts:?} under {cover:?}");
+        }
+        let covers = [bounds(0., 0., 50., 60.), bounds(40., 0., 20., 60.)];
+        assert_eq!(uncovered(clip, covers.into_iter()), vec![bounds(60., 0., 40., 60.)]);
+    }
 
     #[test]
     fn the_border_moves_only_while_a_window_shows_the_graph() {

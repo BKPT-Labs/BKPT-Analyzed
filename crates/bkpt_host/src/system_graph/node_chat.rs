@@ -335,6 +335,10 @@ impl SystemGraphView {
         cx.notify();
     }
 
+    pub(super) fn has_node_chat(&self) -> bool {
+        self.node_chat.open.is_some()
+    }
+
     /// The open chat box, for the picture that draws its node. While the box
     /// opens this keeps the frames coming.
     pub(super) fn node_chat_shown(&self, window: &mut Window, cx: &App) -> Option<Shown> {

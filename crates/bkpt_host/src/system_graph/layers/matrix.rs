@@ -64,6 +64,7 @@ pub(in crate::system_graph) fn review_flow_ranks(
 
 mod map;
 mod nested;
+mod raised;
 mod route;
 
 fn changed_fill(p: Palette, selected: bool) -> Rgba {
@@ -180,8 +181,21 @@ pub(super) struct State {
     /// A change of layer waiting for its new layer to be laid out before it
     /// moves.
     arrival: Option<Arrival>,
-    /// Where the layer that is opening lies, when a zoom led into it.
+    /// What the turn of the wheel that led to the change goes on to.
     landing: Option<Landing>,
+    /// The cards drawn out of the picture, the last on top.
+    raised: Vec<raised::Raised>,
+    /// The module the pointer is on, and the wait before its card rises.
+    pointed: Option<String>,
+    rising: Option<Task<()>>,
+    /// The way the wheel turned, and when it last did, after a turn that is
+    /// over: what still comes of the same turn does nothing more.
+    spent: Option<(bool, Instant)>,
+    /// Where the layers around the open one were left lying, by layer. One
+    /// that is not here was fitted.
+    bases: HashMap<String, nested::Left>,
+    /// The pointer was in the window when it was drawn last.
+    in_window: bool,
     /// Where the open layer was drawn last.
     drawn: Option<nest::Place>,
     /// How far it was drawn past where its area can scroll it.
@@ -191,19 +205,21 @@ pub(super) struct State {
 }
 
 /// Another layer opened: how the two lie to each other, the layer that was
-/// open and where it was drawn.
+/// open, and where it was drawn or, when its card opened, that card.
 struct Arrival {
     change: drill::Change,
     from: String,
     place: Option<nest::Place>,
 }
 
-/// A zoom led from one layer into another: where the opening layer lies on
-/// screen already, and where the zoom takes it.
-struct Landing {
-    layer: String,
-    from: nest::Place,
-    to: nest::Place,
+/// The wheel led from one layer into another.
+enum Landing {
+    /// The card opened. Its layer comes to rest, or stays as large as this
+    /// where the card was larger than that already.
+    Inside(Option<nest::Place>),
+    /// The open layer became a card again, still drawn out until its layer
+    /// has this zoom.
+    Around(f32),
 }
 
 /// The picture on its way from one place to another.
@@ -226,24 +242,30 @@ enum Moving {
     Glide,
     /// Only fading in: the two layers do not lie in each other.
     Fade,
+    /// A card rising under the pointer, or going back from there.
+    Lift,
 }
+
+/// How soon after a turn of the wheel the next one is still the same turn.
+const SAME_TURN: std::time::Duration = std::time::Duration::from_millis(160);
 
 impl Motion {
     fn progress(&self, now: Instant) -> f32 {
         let elapsed = now.saturating_duration_since(self.started);
         match self.kind {
-            Moving::Glide => nest::glided(elapsed),
+            Moving::Glide | Moving::Lift => nest::glided(elapsed, self.length),
             Moving::Zoom | Moving::Fade => drill::eased(elapsed, self.length),
         }
     }
 
-    /// "in", "glide" or "fade" and how far it is, from 0 to 1.
+    /// What kind it is and how far it is, from 0 to 1.
     #[cfg(feature = "automation")]
     fn report(&self, now: Instant) -> serde_json::Value {
         let name = match self.kind {
             Moving::Zoom => "zoom",
             Moving::Glide => "glide",
             Moving::Fade => "fade",
+            Moving::Lift => "lift",
         };
         serde_json::json!({"phase": name, "progress": self.progress(now)})
     }
@@ -278,6 +300,7 @@ impl State {
                 .motion
                 .as_ref()
                 .map_or(serde_json::Value::Null, |motion| motion.report(Instant::now()));
+            report["raised"] = self.raised_report();
             report["layer"] = self.instance.as_str().into();
             report["fitted"] = self.zoom.is_none().into();
             report["place"] = self.drawn.map_or(serde_json::Value::Null, |place| {
@@ -1158,16 +1181,16 @@ impl State {
     }
 }
 
-/// Puts the open layer where this frame draws it, and gives that place, the
-/// zoom it rests at fitted and how much it has faded in. A change of layer
-/// starts to move here, once its new layer is laid out.
+/// Puts the open layer where this frame draws it, and gives that place and how
+/// much it has faded in. A change of layer starts to move here, once its new
+/// layer is laid out.
 fn settle(
     view: &mut SystemGraphView,
     topology: &Topology,
     now: Instant,
     window: &mut Window,
     cx: &mut Context<SystemGraphView>,
-) -> (nest::Place, f32, f32) {
+) -> (nest::Place, f32) {
     let still = cx.reduce_motion();
     let state = &mut view.layer_canvas.matrix;
     let (arrival, landing) = (state.arrival.take(), state.landing.take());
@@ -1175,33 +1198,53 @@ fn settle(
         (state.motion, state.drawn) = (None, None);
         let zoom = state.zoom.unwrap_or(1.);
         state.shown_zoom = zoom;
-        return (nest::Place { zoom, at: (0., 0.) }, zoom, 1.);
+        return (nest::Place { zoom, at: (0., 0.) }, 1.);
     };
     let (viewport, size, unit) = (state.viewport, overview.size(), f32::from(sp(1.)));
-    if let Some(landing) = landing.filter(|landing| landing.layer == state.instance) {
-        let to = state.put(landing.to);
-        state.zoom = Some(to.zoom);
-        // The card of a module with nothing inside showed no picture of it.
-        let (kind, length) = if overview.is_leaf() { (Moving::Fade, drill::FADE) } else { (Moving::Glide, nest::GLIDE) };
-        if !still {
-            state.motion = Some(motion(kind, landing.from, Some(to), length, cx));
-        }
-    } else if let Some(arrival) = arrival.filter(|_| !still) {
-        let before = state.nested.layers().get(&arrival.from);
-        let from = arrival.place.zip(before).and_then(|(place, before)| match arrival.change {
-            drill::Change::Child => Some(before.nest(&state.instance, size)?.inward(place, unit)),
-            drill::Change::Parent => {
-                let slot = state.card.as_ref()?.children.iter().position(|child| child.id == arrival.from)?;
-                let nest = nest::Nest::new(overview.module_rect(slot)?, before.overview.size())?;
-                Some(nest.outward(place, unit))
+    if let Some(arrival) = arrival {
+        let before = state.nested.layers().get(&arrival.from).cloned();
+        match arrival.change {
+            drill::Change::Child => {
+                let from = arrival.place.zip(before).and_then(|(place, before)| Some(before.nest(&state.instance, size)?.inward(place, unit)));
+                let to = match landing {
+                    Some(Landing::Inside(to)) => to.map(|to| state.put(to)),
+                    _ => None,
+                };
+                state.zoom = to.map(|to| to.zoom);
+                state.motion = from.filter(|_| !still).map(|from| match landing {
+                    Some(_) => motion(Moving::Glide, from, to, nest::SETTLE, cx),
+                    None => motion(Moving::Zoom, from, None, from.travel(rest), cx),
+                });
             }
-            drill::Change::Elsewhere | drill::Change::Same => None,
-        });
-        state.motion = match from {
-            Some(from) => Some(motion(Moving::Zoom, from, None, from.travel(rest), cx)),
-            None if topology.path(&arrival.from).is_some() => Some(motion(Moving::Fade, rest, None, drill::FADE, cx)),
-            None => None,
-        };
+            // The layer that was open is a card of this one again, on its
+            // way back to its seat.
+            drill::Change::Parent => {
+                let base = state.bases.remove(&state.instance).filter(|left| left.size == size).map(|left| left.place);
+                state.zoom = base.map(|base| base.zoom);
+                let base = state.put(base.unwrap_or(rest));
+                let slot = state.card.as_ref().and_then(|card| card.children.iter().position(|child| child.id == arrival.from));
+                let nest = slot
+                    .and_then(|slot| overview.module_rect(slot))
+                    .zip(before)
+                    .and_then(|(card, before)| nest::Nest::new(card, before.overview.size()));
+                if let Some((place, nest)) = arrival.place.zip(nest) {
+                    let from = nest.outward(place, unit);
+                    let (reach, moving) = match landing {
+                        Some(Landing::Around(zoom)) => (raised::Reach::Layer(zoom), motion(Moving::Glide, from, None, nest::GLIDE, cx)),
+                        _ => (raised::Reach::Seat, motion(Moving::Zoom, from, None, from.travel(base), cx)),
+                    };
+                    state.raised.push(raised::Raised::new(arrival.from, reach, from, (!still).then_some(moving)));
+                } else if !still {
+                    // A hidden module has no card here to go back to.
+                    state.motion = Some(motion(Moving::Fade, base, state.zoom.map(|_| base), drill::FADE, cx));
+                }
+            }
+            drill::Change::Elsewhere | drill::Change::Same => {
+                if !still && topology.path(&arrival.from).is_some() {
+                    state.motion = Some(motion(Moving::Fade, rest, None, drill::FADE, cx));
+                }
+            }
+        }
     }
     let state = &mut view.layer_canvas.matrix;
     let settled = match state.zoom {
@@ -1214,7 +1257,7 @@ fn settle(
         let progress = motion.progress(now);
         match motion.kind {
             Moving::Fade => shown = drill::DIM + (1. - drill::DIM) * progress,
-            Moving::Zoom | Moving::Glide => place = motion.from.toward(to, progress),
+            Moving::Zoom | Moving::Glide | Moving::Lift => place = motion.from.toward(to, progress),
         }
         if progress < 1. && !still {
             window.request_animation_frame();
@@ -1226,13 +1269,13 @@ fn settle(
     let lies = state.put(place);
     if state.motion.is_none() {
         state.slip = Point::default();
-        return (lies, rest.zoom, shown);
+        return (lies, shown);
     }
     // A layer takes over exactly where it was painted, also where its area
     // could not have scrolled it to, and moves into reach from there.
     state.slip = point(px(place.at.0 - lies.at.0), px(place.at.1 - lies.at.1));
     state.drawn = Some(place);
-    (place, rest.zoom, shown)
+    (place, shown)
 }
 
 /// Ends a motion at once, where it was going.
@@ -1259,6 +1302,13 @@ pub(super) fn hold(view: &mut SystemGraphView, cx: &mut Context<SystemGraphView>
 /// where the engineer set the place of a layer among nested ones.
 pub(super) fn measure(view: &mut SystemGraphView, viewport: Size<Pixels>, nested: bool, cx: &mut Context<SystemGraphView>) {
     let state = &mut view.layer_canvas.matrix;
+    if measured(state.viewport) && measured(viewport) {
+        let moved = viewport - state.viewport;
+        for left in state.bases.values_mut() {
+            left.place.at.0 += f32::from(moved.width) / 2.;
+            left.place.at.1 += f32::from(moved.height) / 2.;
+        }
+    }
     if nested && state.zoom.is_some() && measured(state.viewport) && measured(viewport) {
         finish_motion(view, cx);
         let state = &mut view.layer_canvas.matrix;
@@ -1291,10 +1341,12 @@ pub(super) fn scrolled(view: &mut SystemGraphView, delta: Point<Pixels>, cx: &mu
     cx.notify();
 }
 
-/// A turn of the wheel zooms the picture about the pointer: into the module
-/// under it once that module's layer is large enough, and out into the layer
-/// around the open one once this one is small.
-pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: f32, cx: &mut Context<SystemGraphView>) {
+/// A turn of the wheel over a module draws that module's card out of the
+/// picture, which stays where it is, until the module's layer opens. The
+/// other way puts the card back, or makes the open layer a card again.
+/// Beside the modules, or anywhere if `whole`, it zooms the whole picture
+/// about the pointer.
+pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: f32, whole: bool, cx: &mut Context<SystemGraphView>) {
     let Some(assembly) = view.assembly.clone().filter(|_| turned != 0.) else {
         return;
     };
@@ -1305,55 +1357,88 @@ pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: 
     if view.route.last() != Some(&state.instance) || state.revision.as_ptr() != Arc::as_ptr(&topology) {
         return;
     }
-    let (Some(overview), Some(card), Some(drawn), Some(rest)) =
-        (state.overview.clone(), state.card.clone(), state.drawn, state.at_rest())
-    else {
+    let (Some(overview), Some(drawn), Some(rest)) = (state.overview.clone(), state.drawn, state.at_rest()) else {
         return;
     };
-    let (viewport, size, unit) = (state.viewport, overview.size(), f32::from(sp(1.)));
-    let (pointer, aspect) = ((f32::from(pointer.x), f32::from(pointer.y)), aspect(viewport));
-    // A turn during a glide goes on from where the glide was going, so quick
-    // turns add up.
+    let (closer, now) = (turned > 0., Instant::now());
+    if state.spent.is_some_and(|(way, last)| way == closer && now.saturating_duration_since(last) < SAME_TURN) {
+        state.spent = Some((closer, now));
+        return;
+    }
+    state.spent = None;
+    let (unit, aspect, factor) = (f32::from(sp(1.)), aspect(state.viewport), blocks::WHEEL_STEP.powf(turned));
+    if whole {
+        state.put_back(cx);
+    }
+    let under = state.module_under(pointer).filter(|_| !whole);
+    let at = (f32::from(pointer.x), f32::from(pointer.y));
+    let out = state.drawn_out().map(|raised| raised.module.clone());
+    if let Some(module) = out.or_else(|| under.clone().filter(|_| closer)) {
+        let card = state.raised.iter().find(|raised| raised.module == module);
+        let (place, reach) = card.map_or((drawn, raised::Reach::Seat), |raised| (raised.place, raised.reach));
+        let Some((nest, course)) = state.course(&module) else {
+            // Its layer is still being laid out.
+            state.raise(&module, raised::Reach::Pointer, Moving::Lift, cx);
+            state.pointed = Some(module);
+            cx.notify();
+            return;
+        };
+        let inner = nest.inward(place, unit);
+        // A turn during a glide goes on from where the glide was going, so
+        // quick turns add up.
+        let zoom = if let raised::Reach::Layer(zoom) = reach { zoom } else { inner.zoom };
+        match course.turned(zoom, factor) {
+            nest::Turned::Out(zoom) => state.raise(&module, raised::Reach::Layer(zoom), Moving::Glide, cx),
+            nest::Turned::Back => {
+                let reach = if under.as_ref() == Some(&module) { raised::Reach::Pointer } else { raised::Reach::Seat };
+                state.raise(&module, reach, Moving::Lift, cx);
+                state.spent = Some((closer, now));
+            }
+            nest::Turned::Opens => {
+                if state.nested.current(&module, &topology, aspect).is_some() {
+                    let larger = inner.zoom >= course.rest.zoom;
+                    state.landing = Some(Landing::Inside(larger.then(|| inner.zoomed(at, inner.zoom * factor))));
+                    state.spent = Some((closer, now));
+                    enter(view, &module, cx);
+                    return;
+                }
+            }
+        }
+        cx.notify();
+        return;
+    }
+    // On its way to rest it needs no more of the same.
+    if closer && state.motion.as_ref().is_some_and(|motion| motion.to.is_none()) {
+        return;
+    }
     let from = state
         .motion
         .as_ref()
         .filter(|motion| motion.kind == Moving::Glide)
         .and_then(|motion| motion.to)
         .unwrap_or(drawn);
-    let under = overview
-        .module_at(drawn.point(pointer, unit))
-        .filter(|_| !overview.is_leaf())
-        .and_then(|slot| {
-            let id = &card.children.get(slot)?.id;
-            let inner = state.nested.current(id, &topology, aspect)?.overview.size();
-            let nest = nest::Nest::new(overview.module_rect(slot)?, inner)?;
-            Some((id, nest::Under { nest, rest: fitted(viewport, inner) }))
-        });
-    let around = topology.parent(&state.instance).and_then(|parent| {
-        let nest = state.nested.current(parent, &topology, aspect)?.nest(&state.instance, size)?;
-        Some((parent, nest))
-    });
-    let factor = blocks::WHEEL_STEP.powf(turned);
-    let reached = nest::zoom(from, factor, pointer, unit, rest.zoom, under.map(|(_, under)| under), around.map(|(_, nest)| nest));
-    let landing = match (reached, under, around) {
-        (nest::Reached::Here(to), _, _) => {
-            if to != from {
-                state.send(Moving::Glide, Some(to), cx);
-                cx.notify();
+    let (wanted, paced) = (from.zoom * factor, nest::paced(from.zoom, factor));
+    let around = nested::outside(state.nested.layers(), &topology, &state.instance, overview.size(), rest, &state.bases, state.viewport);
+    let around = around.filter(|around| state.nested.current(&around.parent, &topology, aspect).is_some());
+    let to = match around {
+        Some(around) if !closer && wanted < rest.zoom => {
+            if around.course.closes(paced) {
+                state.landing = Some(Landing::Around(paced));
+                enter(view, &around.parent, cx);
+                return;
             }
-            return;
+            Some(from.reaching(around.course.closing, paced))
         }
-        (nest::Reached::Inside(to), Some((id, under)), _) => {
-            Landing { layer: id.clone(), from: under.nest.inward(drawn, unit), to }
+        Some(_) if closer && from.zoom < rest.zoom * 0.999 => (paced < rest.zoom).then(|| from.reaching(rest, paced)),
+        _ => {
+            let limit = if closer { wanted.min(drill::ZOOM.1.max(from.zoom)) } else { wanted.max(drill::ZOOM.0.min(from.zoom)) };
+            Some(from.zoomed(at, limit))
         }
-        (nest::Reached::Around(to), _, Some((parent, nest))) => {
-            Landing { layer: parent.to_owned(), from: nest.outward(drawn, unit), to }
-        }
-        _ => return,
     };
-    let layer = landing.layer.clone();
-    state.landing = Some(landing);
-    enter(view, &layer, cx);
+    if to != Some(from) {
+        state.send(Moving::Glide, to, cx);
+        cx.notify();
+    }
 }
 
 /// How a plane of the layer deck is drawn.
@@ -1647,8 +1732,19 @@ pub(super) fn render(
     let arrival = (state.instance != instance && !state.instance.is_empty()).then(|| Arrival {
         change: drill::change(&state.instance, instance, topology.parent(&state.instance), topology.parent(instance)),
         from: state.instance.clone(),
-        place: state.drawn,
+        place: state.raised.iter().find(|raised| raised.module == instance).map(|raised| raised.place).or(state.drawn),
     });
+    match &arrival {
+        // Zooming out again finds this layer as it lies now.
+        Some(Arrival { change: drill::Change::Child, from, .. }) => {
+            state.bases.remove(from);
+            if let Some((place, overview)) = state.drawn.filter(|_| state.zoom.is_some()).zip(state.overview.as_ref()) {
+                state.bases.insert(from.clone(), nested::Left { place, size: overview.size() });
+            }
+        }
+        Some(Arrival { change: drill::Change::Elsewhere, .. }) => state.bases.clear(),
+        _ => {}
+    }
     if arrival.is_some()
         && let (Some(card), Some(overview)) = (&state.card, &state.overview)
     {
@@ -1671,6 +1767,9 @@ pub(super) fn render(
                 route_zoom: state.route_zoom,
                 nested: std::mem::take(&mut state.nested),
                 landing: state.landing.take(),
+                spent: state.spent,
+                bases: std::mem::take(&mut state.bases),
+                in_window: state.in_window,
                 stack_scroll: state.stack_scroll.clone(),
                 expanded: std::mem::take(&mut state.expanded),
                 visited: std::mem::take(&mut state.visited),
@@ -1884,24 +1983,30 @@ pub(super) fn render(
         // A change of layer made while the Diagram is not shown is over by
         // the time it is shown again.
         (state.arrival, state.landing) = (None, None);
+        state.raised.clear();
+        state.pointed = None;
     }
-    let (place, rest_zoom, fade) = match (routed, &diagram) {
+    let (place, fade) = match (routed, &diagram) {
         (Some(zoom), _) => {
             state.shown_zoom = zoom;
-            (nest::Place { zoom, at: (0., 0.) }, zoom, 1.)
+            (nest::Place { zoom, at: (0., 0.) }, 1.)
         }
         (None, Some(_)) => settle(view, &topology, now, window, cx),
-        (None, None) => (nest::Place { zoom: 1., at: (0., 0.) }, 1., 1.),
+        (None, None) => (nest::Place { zoom: 1., at: (0., 0.) }, 1.),
     };
     let zoom = place.zoom;
     let slip = view.layer_canvas.matrix.slip;
     let state = &mut view.layer_canvas.matrix;
-    let mut around = Vec::new();
+    let (mut around, mut raised, mut behind, mut fade) = (None, Vec::new(), 1., fade);
     if let Some(overview) = diagram.as_ref().filter(|_| measured(viewport)) {
         let (unit, area) = (f32::from(sp(1.)), area_of(viewport));
-        around = nested::around(state.nested.layers(), &topology, instance, overview.size(), place, rest_zoom, unit, |size| {
-            fitted(viewport, size)
-        });
+        if let Some(rest) = state.at_rest() {
+            around = nested::outside(state.nested.layers(), &topology, instance, overview.size(), rest, &state.bases, viewport)
+                .and_then(|outside| outside.around(place, overview.is_leaf(), unit));
+        }
+        if let Some(around) = &around {
+            fade *= around.shows;
+        }
         // The layers around this one are laid out before a zoom out reaches
         // them, and the ones inside its cards before a card can show one.
         let mut wanted: Vec<String> = view.route.iter().rev().skip(1).cloned().collect();
@@ -1909,10 +2014,12 @@ pub(super) fn render(
         if nearing >= nest::PREPARE && !overview.is_leaf() {
             wanted.extend(overview.modules_in(nested::seen(place, area, unit)).map(str::to_owned));
         }
-        if let Some(nearest) = around.first() {
-            wanted.extend(nearest.beside(area, unit).map(str::to_owned));
+        if let Some(around) = &around {
+            wanted.extend(around.beside(area, unit).map(str::to_owned));
         }
+        wanted.extend(state.pointed.iter().chain(state.raised.iter().map(|raised| &raised.module)).cloned());
         state.nested.request(&wanted, assembly, &topology, !generated, aspect, cx);
+        (raised, behind) = raised::settle(view, assembly, &topology, now, window, cx);
     }
     let state = &mut view.layer_canvas.matrix;
     let mut side = state.side.unwrap_or(sp(250.)).clamp(sp(180.), sp(640.));
@@ -2037,14 +2144,20 @@ pub(super) fn render(
                     if mapping {
                         state.map.fit();
                     } else {
-                        // Off, the picture stays as it is on screen.
+                        // Off, the picture stays as it is on screen. A card
+                        // drawn out of a fitted picture goes back first.
                         match (routing, fit) {
                             (true, fit) => state.route_zoom = fit.then_some(state.shown_zoom),
                             (false, true) => {
-                                state.motion = None;
-                                state.zoom = Some(state.shown_zoom);
+                                if !state.put_back(cx) {
+                                    state.motion = None;
+                                    state.zoom = Some(state.shown_zoom);
+                                }
                             }
-                            (false, false) => state.send(Moving::Zoom, None, cx),
+                            (false, false) => {
+                                state.put_back(cx);
+                                state.send(Moving::Zoom, None, cx);
+                            }
                         }
                     }
                     cx.notify();
@@ -2065,7 +2178,7 @@ pub(super) fn render(
                 .tooltip(if mapping {
                     "The wheel zooms the map, dragging moves it. Fit centres it again."
                 } else if !routing {
-                    "Draw the picture at full size. The wheel zooms into the module under the pointer and back out, dragging moves the picture."
+                    "Draw the picture at full size. The wheel zooms into the module under the pointer and back out, or the whole picture beside the modules and with Ctrl. Dragging moves the picture."
                 } else if cfg!(target_os = "macos") {
                     "Draw the picture at full size. Cmd and the wheel zoom it."
                 } else {
@@ -2076,6 +2189,7 @@ pub(super) fn render(
                     if routing {
                         state.route_zoom = Some(1.);
                     } else if let Some(drawn) = state.drawn {
+                        state.put_back(cx);
                         let area = area_of(state.viewport);
                         state.send(Moving::Zoom, Some(drawn.zoomed((area.0 / 2., area.1 / 2.), 1.)), cx);
                     }
@@ -2437,6 +2551,8 @@ pub(super) fn render(
                 chat: view.node_chat_shown(window, cx),
                 layers: view.layer_canvas.matrix.nested.layers().clone(),
                 around,
+                raised,
+                behind,
             },
             &detail_scroll,
             &pan,

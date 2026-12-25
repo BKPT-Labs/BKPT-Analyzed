@@ -60,6 +60,7 @@ impl SystemGraphView {
         state.before_route = None;
         state.detail_hidden = false;
         state.zoom = None;
+        state.raised.clear();
         state.picks.clear();
         state.carried = None;
         state.review = None;

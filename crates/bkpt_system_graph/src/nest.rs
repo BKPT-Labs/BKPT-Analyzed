@@ -4,11 +4,12 @@
 //! its area at a `Place`, and a `Nest` turns the place of a layer into the
 //! place of the layer inside one of its cards and back. Both name the same
 //! pixels, so changing which of the two is open moves nothing on screen.
+//!
+//! A card grows out of the picture it is in, which stays where it is. The
+//! place of such a card is the place the whole picture would lie at if it
+//! had grown with it.
 
-use super::{
-    drill::{Span, ZOOM},
-    tiers::Rect,
-};
+use super::{drill::Span, tiers::Rect};
 use std::time::Duration;
 
 /// Where a picture lies on its area: its zoom, and where in the area, in
@@ -28,8 +29,12 @@ const CLOSES: f32 = 0.62;
 /// The part of a card, in picture units, above and around the layer in it.
 const HEAD: f32 = 18.;
 const EDGE: f32 = 5.;
-/// The card zooms between which its summary fades into its layer.
+/// The card zooms between which its summary goes and its layer comes, one
+/// after the other so that they are never drawn through each other.
 const INSIDE: (f32, f32) = (1.25, 1.6);
+/// How much further one turn of the wheel draws a card out than it zooms a
+/// picture: the card has to grow to the size of the whole area.
+const PACE: f32 = 1.5;
 /// The card zooms between which its header has room for the summary again.
 const NOTE: (f32, f32) = (3., 3.5);
 /// From this card zoom on, the layers inside the cards in view are laid out.
@@ -38,11 +43,25 @@ pub const PREPARE: f32 = 0.9;
 const TEXT: f32 = 1.35;
 /// The pixels of a picture that stay in its area however far it is moved.
 const KEEP: f32 = 48.;
+/// How much larger the card under the pointer is drawn, and the least zoom
+/// it is drawn at, so that it reads in a picture fitted small.
+const RAISED: f32 = 1.12;
+const READS: f32 = 1.2;
+/// How much of a picture still shows behind a card that is about to open.
+const BEHIND: f32 = 0.3;
 
 /// 0 up to `from`, 1 from `to` on, and smooth between them.
 fn step((from, to): (f32, f32), value: f32) -> f32 {
     let along = ((value - from) / (to - from)).clamp(0., 1.);
     along * along * (3. - 2. * along)
+}
+
+/// How far a zoom is from one zoom to another, from 0 to 1, by the same
+/// factor for each equal part of the way.
+fn along((from, to): (f32, f32), zoom: f32) -> f32 {
+    let log = |zoom: f32| zoom.max(f32::EPSILON).ln();
+    let way = log(to) - log(from);
+    if way.abs() < 1e-3 { 1. } else { ((log(zoom) - log(from)) / way).clamp(0., 1.) }
 }
 
 /// How a picture `length` pixels long lies in an area `area` pixels long
@@ -98,6 +117,11 @@ impl Place {
         }
     }
 
+    /// The place on the way to `to` that has this zoom.
+    pub fn reaching(self, to: Self, zoom: f32) -> Self {
+        self.toward(to, along((self.zoom, to.zoom), zoom))
+    }
+
     /// How long a motion from here to `to` takes: longer the more it zooms.
     pub fn travel(self, to: Self) -> Duration {
         let doublings = (to.zoom.max(f32::EPSILON) / self.zoom.max(f32::EPSILON)).log2().abs();
@@ -107,12 +131,43 @@ impl Place {
 
 /// How long one turn of the wheel takes to settle.
 pub const GLIDE: Duration = Duration::from_millis(130);
+/// How long a layer the wheel opened takes to come to rest.
+pub const SETTLE: Duration = Duration::from_millis(240);
+/// How long the card under the pointer takes to rise, and to go back.
+pub const LIFT: Duration = Duration::from_millis(130);
 
-/// Quick at first and slowing to a stop: how far a turn of the wheel is
-/// `elapsed` after it, from 0 to 1.
-pub fn glided(elapsed: Duration) -> f32 {
-    let left = 1. - (elapsed.as_secs_f32() / GLIDE.as_secs_f32()).clamp(0., 1.);
+/// Quick at first and slowing to a stop: how far a motion of this length is
+/// after `elapsed`, from 0 to 1.
+pub fn glided(elapsed: Duration, length: Duration) -> f32 {
+    if length.is_zero() {
+        return 1.;
+    }
+    let left = 1. - (elapsed.as_secs_f32() / length.as_secs_f32()).clamp(0., 1.);
     1. - left * left * left
+}
+
+/// Along one side of the area: how far a card that starts at `from` must move
+/// to lie over its own seat, which is where the pointer is, and in the area,
+/// or to fill the area where the card is the longer of the two.
+fn kept(from: f32, length: f32, (seat, seat_length): (f32, f32), area: f32) -> f32 {
+    let over = from.clamp((seat + seat_length - length).min(seat), seat);
+    let spare = area - length;
+    over.clamp(spare.min(0.), spare.max(0.)) - from
+}
+
+/// Where the picture at `outer` would lie to have its `card` drawn out as at
+/// `place`, but over the card's seat and in the area. `height` is the card's
+/// in pixels. A card that is still rising has moved as far as it has risen.
+pub fn held(card: Rect, outer: Place, place: Place, height: f32, area: (f32, f32), unit: f32) -> Place {
+    let (scale, seat, risen) = (place.zoom * unit, outer.zoom * unit, risen(outer.zoom, place.zoom));
+    let across = kept(
+        place.at.0 + card.x * scale,
+        card.w * scale,
+        (outer.at.0 + card.x * seat, card.w * seat),
+        area.0,
+    );
+    let down = kept(place.at.1 + card.y * scale, height, (outer.at.1 + card.y * seat, card.h * seat), area.1);
+    Place { at: (place.at.0 + across * risen, place.at.1 + down * risen), ..place }
 }
 
 /// How the layer of a module lies inside the module's card.
@@ -161,55 +216,106 @@ impl Nest {
     }
 }
 
-/// A module under the pointer whose layer is ready to open.
+/// The zoom the card under the pointer is raised to in a picture at `zoom`.
+pub fn raised(zoom: f32) -> f32 {
+    (zoom * RAISED).max(READS)
+}
+
+/// How far a card of a picture at `zoom` has risen when it is drawn at
+/// `card`: 0 in its seat, 1 once it is raised or larger.
+pub fn risen(zoom: f32, card: f32) -> f32 {
+    along((zoom, raised(zoom)), card)
+}
+
+/// The way of a module's layer from the module's card, while the picture
+/// around it stays where it is, to where the layer rests as the open one.
 #[derive(Clone, Copy, Debug)]
-pub struct Under {
-    pub nest: Nest,
-    /// The zoom its layer rests at on its own.
-    pub rest: f32,
+pub struct Course {
+    /// Where the layer lies inside its card in the picture.
+    pub seat: Place,
+    pub rest: Place,
+    /// Where it lies when the open layer has become small enough to be a card
+    /// again.
+    pub closing: Place,
+    /// Its zoom while its card is raised under the pointer.
+    raised: f32,
 }
 
-/// What a zoom of the open layer leads to.
+/// The zoom a layer between its card and its rest has after a turn of the
+/// wheel by `factor`.
+pub fn paced(zoom: f32, factor: f32) -> f32 {
+    zoom * factor.powf(PACE)
+}
+
+/// What a turn of the wheel makes of a card.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Reached {
-    /// It stays open and lies here.
-    Here(Place),
-    /// The layer inside the module under the pointer opens and lies here.
-    Inside(Place),
-    /// The layer around the open one opens and lies here.
-    Around(Place),
+pub enum Turned {
+    /// It goes back to its picture.
+    Back,
+    /// It is drawn out until the layer in it has this zoom.
+    Out(f32),
+    /// Its layer opens.
+    Opens,
 }
 
-/// Zooms the open layer, lying at `from` and resting at zoom `rest`, by
-/// `factor` about `pointer`. `under` is the module under the pointer and
-/// `around` is how the open layer lies in the one around it; both are None
-/// while that layer is not laid out, and the zoom then stays in this layer.
-pub fn zoom(
-    from: Place,
-    factor: f32,
-    pointer: (f32, f32),
-    unit: f32,
-    rest: f32,
-    under: Option<Under>,
-    around: Option<Nest>,
-) -> Reached {
-    let wanted = from.zoom * factor;
-    if factor > 1. {
-        if let Some(Under { nest, rest }) = under {
-            let to = from.zoomed(pointer, wanted);
-            let inner = nest.inward(to, unit);
-            return if inner.zoom >= rest * OPENS { Reached::Inside(inner) } else { Reached::Here(to) };
-        }
-        // Nothing opens here: a picture already closer than the limit, on
-        // its way into a card, stays as close as it is.
-        return Reached::Here(from.zoomed(pointer, wanted.min(ZOOM.1.max(from.zoom))));
+impl Course {
+    /// `outer` is where the picture lies that has the `card`.
+    pub fn new(nest: &Nest, card: Rect, outer: Place, rest: Place, area: (f32, f32), unit: f32) -> Self {
+        let seat = nest.inward(outer, unit);
+        let raised = seat.zoom * raised(outer.zoom) / outer.zoom.max(f32::EPSILON);
+        let closing = nest.outward(seat.reaching(rest, (rest.zoom * CLOSES).max(seat.zoom)), unit);
+        let closing = held(card, outer, closing, card.h * closing.zoom * unit, area, unit);
+        Self { seat, rest, closing: nest.inward(closing, unit), raised }
     }
-    // The least zoom holds only where nothing lies around: a layer that rests
-    // near it could not be left otherwise.
-    match around {
-        Some(nest) if wanted <= rest * CLOSES => Reached::Around(nest.outward(from.zoomed(pointer, wanted), unit)),
-        Some(_) => Reached::Here(from.zoomed(pointer, wanted)),
-        None => Reached::Here(from.zoomed(pointer, wanted.max(ZOOM.0.min(from.zoom)))),
+
+    /// Where the layer lies once it is drawn out to `zoom`.
+    pub fn at(&self, zoom: f32) -> Place {
+        self.seat.reaching(self.rest, zoom)
+    }
+
+    /// Turns the wheel by `factor` over a card whose layer is at `zoom`.
+    pub fn turned(&self, zoom: f32, factor: f32) -> Turned {
+        let wanted = paced(zoom, factor);
+        if factor > 1. {
+            // From its seat in a small picture a turn at least raises it.
+            if wanted >= self.rest.zoom * OPENS { Turned::Opens } else { Turned::Out(wanted.max(self.raised)) }
+        } else if wanted <= self.raised {
+            Turned::Back
+        } else {
+            Turned::Out(wanted)
+        }
+    }
+
+    /// Whether the open layer gives way to the one around it at `zoom`. A
+    /// card that is large in its picture has the layer back in its seat
+    /// before it is small.
+    pub fn closes(&self, zoom: f32) -> bool {
+        zoom <= self.closing.zoom
+    }
+
+    /// How far the card is drawn out: 0 while it is only raised, 1 where its
+    /// layer opens.
+    fn out(&self, zoom: f32) -> f32 {
+        if zoom <= self.raised {
+            return 0.;
+        }
+        // A card that opens at once has no way of its own to fade over.
+        along((self.raised, (self.rest.zoom * OPENS).max(self.raised * 1.5)), zoom)
+    }
+
+    /// How much of the picture around the card shows while the layer in it
+    /// is drawn at `zoom`: all of it while the card is only raised, and none
+    /// once the layer rests as the open one.
+    pub fn behind(&self, zoom: f32) -> f32 {
+        let back = 1. - (1. - BEHIND) * step((0., 0.7), self.out(zoom));
+        back * surroundings(zoom, self.rest.zoom)
+    }
+
+    /// How much of its words a card keeps while it is drawn out. They give way
+    /// to the layer inside it, or where it has none to show, to that layer
+    /// opening over them.
+    pub fn speaks(&self, zoom: f32, pictured: bool) -> f32 {
+        1. - step(if pictured { (0., 0.35) } else { (0.7, 1.) }, self.out(zoom))
     }
 }
 
@@ -237,8 +343,16 @@ pub fn disclosure(zoom: f32, ready: bool) -> Disclosure {
     if !ready {
         return Disclosure { summary: 1., inside: 0., note: 0. };
     }
-    let inside = step(INSIDE, zoom);
-    Disclosure { summary: 1. - inside, inside, note: step(NOTE, zoom) }
+    let (from, to) = INSIDE;
+    let between = (from + to) / 2.;
+    Disclosure { summary: 1. - step((from, between), zoom), inside: step((between, to), zoom), note: step(NOTE, zoom) }
+}
+
+/// What a card shows that is drawn out to `zoom` of a picture at `picture`.
+/// Raised, it still shows what the cards of its picture show.
+pub fn drawn_out(picture: f32, zoom: f32, ready: bool) -> Disclosure {
+    let share = if disclosure(picture, ready).inside > 0. { 1. } else { (INSIDE.0 / raised(picture)).min(1.) };
+    disclosure(zoom * share, ready)
 }
 
 /// The zoom text, padding and controls are drawn at in a picture at `zoom`.
@@ -294,24 +408,6 @@ mod tests {
     }
 
     #[test]
-    fn a_layer_that_rests_near_the_least_zoom_can_be_left() {
-        let nest = Nest::new(CARD, INNER).expect("a card has room");
-        for rest in [0.05, 0.06, 0.08] {
-            let mut place = Place { zoom: rest, at: (0., 0.) };
-            let left = (0..40).any(|_| match zoom(place, 1. / 1.02, (500., 300.), 1., rest, None, Some(nest)) {
-                Reached::Here(to) => {
-                    place = to;
-                    false
-                }
-                reached => matches!(reached, Reached::Around(_)),
-            });
-            assert!(left, "resting at {rest}");
-        }
-        let alone = zoom(Place { zoom: 0.05, at: (0., 0.) }, 0.5, (0., 0.), 1., 0.05, None, None);
-        assert!(matches!(alone, Reached::Here(to) if to.zoom == 0.05), "{alone:?}");
-    }
-
-    #[test]
     fn a_zoom_keeps_what_is_under_the_pointer_there() {
         let from = Place { zoom: 0.7, at: (40., -30.) };
         let pointer = (610., 222.);
@@ -348,80 +444,153 @@ mod tests {
         (AREA.0 / size.0).min(AREA.1 / size.1).min(1.)
     }
 
+    /// A picture fitted to `AREA` with `CARD` in it, and the way of a layer
+    /// of `size` out of that card.
+    fn course(outer: Place, size: (f32, f32)) -> (Nest, Course) {
+        let nest = Nest::new(CARD, size).expect("a card has room");
+        let rest = Place::centred(AREA, size, 1., fitted(size));
+        (nest, Course::new(&nest, CARD, outer, rest, AREA, 1.))
+    }
+
+    fn picture() -> Place {
+        let size = (1500., 900.);
+        Place::centred(AREA, size, 1., fitted(size))
+    }
+
     #[test]
-    fn turning_the_wheel_in_opens_the_module_under_the_pointer_and_out_returns_the_same_way() {
-        for size in [INNER, (460., 260.), (4000., 2600.)] {
-            let outer_size = (1500., 900.);
-            let nest = Nest::new(CARD, size).expect("a card has room");
-            let pointer = (420., 300.);
-            let mut place = Place::centred(AREA, outer_size, 1., fitted(outer_size));
-            // Over the card from the start, as a pointer that aims at it is.
-            place.at = (pointer.0 - (CARD.x + 80.) * place.zoom, pointer.1 - (CARD.y + 40.) * place.zoom);
-            let start = place;
-            let under = Some(Under { nest, rest: fitted(size) });
-            let mut turns = 0;
-            let mut inner = loop {
-                turns += 1;
-                assert!(turns < 60, "it never opened");
-                let last = place;
-                match zoom(place, 1.1, pointer, 1., fitted(outer_size), under, None) {
-                    Reached::Here(next) => place = next,
-                    Reached::Inside(inner) => {
-                        // Nothing moved: the same pixels, named by the other layer.
-                        near(nest.outward(inner, 1.), last.zoomed(pointer, last.zoom * 1.1));
-                        break inner;
-                    }
-                    Reached::Around(_) => panic!("zooming in never goes out"),
+    fn turning_the_wheel_draws_a_card_out_until_its_layer_opens_and_back_the_same_way() {
+        for size in [INNER, (460., 260.), (4000., 2600.), (300., 2400.)] {
+            let (_, course) = course(picture(), size);
+            let mut zoom = course.seat.zoom;
+            let turns = (1..80).find(|_| match course.turned(zoom, 1.1) {
+                Turned::Out(next) => {
+                    assert!(next > zoom);
+                    zoom = next;
+                    false
                 }
-            };
-            // One turn back does not close it again.
-            assert!(matches!(
-                zoom(inner, 1. / 1.1, pointer, 1., fitted(size), None, Some(nest)),
-                Reached::Here(_)
-            ));
-            let mut back = 0;
-            let outer = loop {
-                back += 1;
-                assert!(back < 60, "it never closed");
-                match zoom(inner, 1. / 1.1, pointer, 1., fitted(size), None, Some(nest)) {
-                    Reached::Here(next) => inner = next,
-                    Reached::Around(outer) => break outer,
-                    Reached::Inside(_) => panic!("zooming out never goes in"),
-                }
-            };
-            // As many turns out as in lead back to where it started.
-            let mut place = outer;
-            for _ in back..turns {
-                match zoom(place, 1. / 1.1, pointer, 1., fitted(outer_size), under, None) {
-                    Reached::Here(next) => place = next,
-                    other => panic!("{other:?}"),
-                }
+                turned => turned == Turned::Opens,
+            });
+            assert!(turns.is_some(), "{size:?} never opened");
+            // Open, one turn back does not close it again.
+            assert!(!course.closes(zoom / 1.1), "{size:?}");
+            while !course.closes(zoom) {
+                zoom /= 1.1;
             }
-            assert!((place.zoom / start.zoom - 1.).abs() < 0.01, "{place:?} {start:?}");
-            assert!((place.at.0 - start.at.0).abs() < 2. && (place.at.1 - start.at.1).abs() < 2., "{place:?} {start:?}");
+            let mut back = 0;
+            while let Turned::Out(next) = course.turned(zoom, 1. / 1.1) {
+                (zoom, back) = (next, back + 1);
+                assert!(back < 80, "{size:?} never went back");
+            }
+            assert!(zoom / course.seat.zoom < 2.5, "{size:?} stopped at {zoom}, far from its seat");
         }
     }
 
     #[test]
-    fn with_no_layer_to_open_a_zoom_stops_at_its_limits_and_never_springs_back() {
-        let place = |zoom: f32| Place { zoom, at: (0., 0.) };
-        let turned = |from: f32, factor: f32| match zoom(place(from), factor, (10., 10.), 1., 1., None, None) {
-            Reached::Here(place) => place.zoom,
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(turned(1.95, 1.5), ZOOM.1);
-        assert_eq!(turned(0.06, 0.2), ZOOM.0);
-        // Close in on a card, the pointer moved off it: it stays, and out works.
-        assert_eq!(turned(5., 1.5), 5.);
-        assert!(turned(5., 0.5) < 5.);
+    fn a_card_on_its_way_out_stays_over_the_pointer_and_in_view() {
+        for size in [INNER, (460., 260.), (4000., 2600.), (300., 2400.)] {
+            for (left, top) in [(0., 0.), (400., 220.), (1320., 820.)] {
+                let card = Rect { x: left, y: top, ..CARD };
+                let nest = Nest::new(card, size).expect("a card has room");
+                let outer = picture();
+                let course = Course::new(&nest, card, outer, Place::centred(AREA, size, 1., fitted(size)), AREA, 1.);
+                let side = |place: Place, at: f32, start: f32, length: f32| (at + start * place.zoom, length * place.zoom);
+                let lies = |place: Place| {
+                    for (now, seat, area) in [
+                        (side(place, place.at.0, card.x, card.w), side(outer, outer.at.0, card.x, card.w), AREA.0),
+                        (side(place, place.at.1, card.y, card.h), side(outer, outer.at.1, card.y, card.h), AREA.1),
+                    ] {
+                        let covers = now.0 <= seat.0 + 0.1 && now.0 + now.1 >= seat.0 + seat.1 - 0.1;
+                        assert!(covers, "{size:?} {left} lets go");
+                        let cut = now.0 < -0.1 || now.0 + now.1 > area + 0.1;
+                        assert!(!cut || now.1 > area, "{size:?} {left} is cut off with room to spare");
+                    }
+                };
+                for step in 0..=20 {
+                    let zoom = course.raised * (course.rest.zoom / course.raised).powf(step as f32 / 20.);
+                    let place = nest.outward(course.at(zoom), 1.);
+                    lies(held(card, outer, place, card.h * place.zoom, AREA, 1.));
+                }
+                // The open layer comes back to where its card is drawn, so
+                // nothing moves when it becomes that card.
+                let closing = nest.outward(course.closing, 1.);
+                lies(closing);
+                near(held(card, outer, closing, card.h * closing.zoom, AREA, 1.), closing);
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_that_already_fills_the_area_opens_and_closes_with_one_turn() {
+        let close = Place { zoom: 12., at: (-5000., -2750.) };
+        let (_, course) = course(close, INNER);
+        assert!(course.seat.zoom > course.rest.zoom);
+        assert_eq!(course.turned(course.seat.zoom, 1.1), Turned::Opens);
+        assert!(!course.closes(course.seat.zoom * 1.1) && course.closes(course.seat.zoom * 0.99));
+        assert_eq!(course.behind(course.rest.zoom), 0.);
+    }
+
+    #[test]
+    fn the_picture_stays_whole_behind_a_raised_card_and_fades_as_the_card_is_drawn_out() {
+        for size in [INNER, (460., 260.), (4000., 2600.)] {
+            let (_, course) = course(picture(), size);
+            assert_eq!(course.behind(course.seat.zoom), 1.);
+            assert_eq!(course.behind(course.raised), 1.);
+            assert_eq!(course.behind(course.rest.zoom), 0.);
+            let opens = course.rest.zoom * OPENS;
+            assert!((course.behind(opens) - BEHIND).abs() < 0.01, "{size:?}: {}", course.behind(opens));
+            for pictured in [false, true] {
+                assert_eq!((course.speaks(course.raised, pictured), course.speaks(opens, pictured)), (1., 0.));
+            }
+            let mut last = 1.;
+            for step in 0..200 {
+                let shown = course.behind(course.seat.zoom * 1.03_f32.powi(step));
+                assert!(shown <= last && last - shown < 0.2, "{size:?} jumps from {last} to {shown}");
+                last = shown;
+            }
+        }
+    }
+
+    #[test]
+    fn a_raised_card_reads_however_small_its_picture_is() {
+        assert_eq!(raised(0.1), READS);
+        assert!(raised(2.) > 2.);
+        assert_eq!((risen(0.5, 0.5), risen(0.5, READS), risen(0.5, 9.)), (0., 1., 1.));
+        assert_eq!((risen(3., 3.), risen(3., raised(3.))), (0., 1.));
+    }
+
+    #[test]
+    fn a_card_moves_no_further_than_it_must() {
+        let seat = (100., 80.);
+        assert_eq!(kept(60., 160., seat, 500.), 0.);
+        assert_eq!(kept(130., 160., seat, 500.), -30.);
+        assert_eq!(kept(-20., 160., seat, 500.), 40.);
+        // Raised at the edge of the area, it comes into view.
+        assert_eq!(kept(-10., 100., (0., 80.), 500.), 10.);
+        assert_eq!(kept(410., 100., (420., 80.), 500.), -10.);
+        // Longer than the area, it fills it.
+        assert_eq!(kept(40., 700., seat, 500.), -40.);
+        // Growing past the size of the area moves nothing at once.
+        assert!((kept(12., 499.9, seat, 500.) - kept(12., 500.1, seat, 500.)).abs() < 0.3);
+    }
+
+    #[test]
+    fn a_place_on_the_way_has_the_zoom_asked_for() {
+        let (from, to) = (Place { zoom: 0.4, at: (10., 20.) }, Place { zoom: 2., at: (-300., -80.) });
+        for zoom in [0.4, 0.7, 1.3, 2.] {
+            assert!((from.reaching(to, zoom).zoom - zoom).abs() < 1e-3);
+            assert!((to.reaching(from, zoom).zoom - zoom).abs() < 1e-3);
+        }
+        assert_eq!(from.reaching(to, 9.), to);
+        assert_eq!(from.reaching(to, 0.1), from);
     }
 
     #[test]
     fn a_turn_of_the_wheel_starts_at_once_and_settles() {
-        assert_eq!(glided(Duration::ZERO), 0.);
-        assert_eq!(glided(GLIDE), 1.);
-        assert_eq!(glided(GLIDE * 9), 1.);
-        assert!(glided(GLIDE / 4) > 0.5);
+        assert_eq!(glided(Duration::ZERO, GLIDE), 0.);
+        assert_eq!(glided(GLIDE, GLIDE), 1.);
+        assert_eq!(glided(GLIDE * 9, GLIDE), 1.);
+        assert!(glided(GLIDE / 4, GLIDE) > 0.5);
+        assert_eq!(glided(Duration::ZERO, Duration::ZERO), 1.);
     }
 
     #[test]
@@ -438,15 +607,32 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_of_a_card_fades_into_its_layer() {
+    fn the_summary_of_a_card_is_gone_before_its_layer_comes() {
         assert_eq!(disclosure(1., true), Disclosure { summary: 1., inside: 0., note: 0. });
         assert_eq!(disclosure(2., true), Disclosure { summary: 0., inside: 1., note: 0. });
         assert_eq!(disclosure(6., true), Disclosure { summary: 0., inside: 1., note: 1. });
         assert_eq!(disclosure(6., false), Disclosure { summary: 1., inside: 0., note: 0. });
         for step in 0..200 {
             let shown = disclosure(step as f32 / 50., true);
-            assert!((shown.summary + shown.inside - 1.).abs() < 0.001, "a card is never empty: {shown:?}");
+            assert!(shown.summary == 0. || shown.inside == 0., "drawn through each other: {shown:?}");
         }
+    }
+
+    #[test]
+    fn a_raised_card_shows_what_its_picture_does_and_its_layer_only_once_it_is_drawn_out() {
+        for picture in [0.1, 0.6, 1., 1.12, 1.3, 1.4] {
+            assert_eq!(drawn_out(picture, raised(picture), true), disclosure(1., true), "{picture}");
+            assert_eq!(drawn_out(picture, raised(picture) * 1.6, true).inside, 1., "{picture}");
+        }
+        assert_eq!(drawn_out(1.8, raised(1.8), true).inside, 1.);
+        assert_eq!(drawn_out(0.6, 9., false), disclosure(9., false));
+    }
+
+    #[test]
+    fn the_first_turn_on_a_small_card_raises_it_at_least() {
+        let (_, course) = course(picture(), INNER);
+        assert_eq!(course.turned(course.seat.zoom, 1.05), Turned::Out(course.raised));
+        assert_eq!(course.turned(course.raised, 0.99), Turned::Back);
     }
 
     #[test]

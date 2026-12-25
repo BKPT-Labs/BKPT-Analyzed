@@ -4,7 +4,7 @@
 //! the open layer takes input.
 
 use super::super::super::{
-    chat_panel::{ShapeKey, ShapeKind, Shapes},
+    chat_panel::{Level, ShapeKey, ShapeKind, Shapes},
     declared::Badge,
     explorer::Found,
     model::Assembly,
@@ -14,7 +14,7 @@ use super::super::SystemGraphView;
 use super::{
     Card,
     blocks::{self, Overview, Rect},
-    nest::{self, Nest, Place},
+    nest::{self, Course, Nest, Place},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -23,7 +23,7 @@ use std::{
     sync::{Arc, Weak},
 };
 use util::ResultExt as _;
-use va_gpui_kit::theme::{MONO_FONT, Palette, sp};
+use va_gpui_kit::theme::{MONO_FONT, Palette, alpha, sp};
 
 /// Layers kept laid out at most, beside the ones the picture asks for now.
 const KEPT: usize = 96;
@@ -177,24 +177,82 @@ pub(super) fn lay_out(
     Some((card, overview))
 }
 
-/// A layer around the open one: where it lies while the open layer lies
-/// where it does now, and how much of it shows.
-pub(super) struct Around {
+/// Where a layer was left lying, and how large it was laid out. A place says
+/// nothing about another layout of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Left {
+    pub(super) place: Place,
+    pub(super) size: (f32, f32),
+}
+
+/// The layer around the open one, which stays where it is while the open
+/// layer goes back into its card, and the way there.
+pub(super) struct Outside {
+    pub(super) parent: String,
+    pub(super) course: Course,
     laid: Rc<Laid>,
     nest: Nest,
     place: Place,
-    /// The layer inside it that is drawn already.
+    /// The open layer.
     inner: String,
-    fade: f32,
+}
+
+/// The layer around `instance`, which is `size` large and rests at `rest`.
+/// `bases` tells where the layers around it were left lying.
+pub(super) fn outside(
+    layers: &Layers,
+    topology: &Topology,
+    instance: &str,
+    size: (f32, f32),
+    rest: Place,
+    bases: &HashMap<String, Left>,
+    viewport: Size<Pixels>,
+) -> Option<Outside> {
+    let parent = topology.parent(instance)?;
+    let laid = layers.get(parent)?.clone();
+    let (nest, unit, area) = (laid.nest(instance, size)?, f32::from(sp(1.)), super::area_of(viewport));
+    let slot = laid.card.children.iter().position(|child| child.id == instance)?;
+    let outer = laid.overview.size();
+    let place = match bases.get(parent).filter(|left| left.size == outer) {
+        Some(left) => super::within(viewport, outer, left.place),
+        None => Place::centred(area, outer, unit, super::fitted(viewport, outer)),
+    };
+    let course = Course::new(&nest, laid.overview.module_rect(slot)?, place, rest, area, unit);
+    Some(Outside { parent: parent.to_owned(), course, laid, nest, place, inner: instance.to_owned() })
+}
+
+impl Outside {
+    /// What of it shows while the open layer lies at `place`; None once that
+    /// layer rests. A `leaf` does not show in its card: it fades in over it.
+    pub(super) fn around(self, place: Place, leaf: bool, unit: f32) -> Option<Around> {
+        let frame = nest::surroundings(place.zoom, self.course.rest.zoom);
+        if frame <= 0. {
+            return None;
+        }
+        let card = nest::disclosure(self.nest.outward(place, unit).zoom, !leaf);
+        let (behind, shows) = (self.course.behind(place.zoom), card.inside.max(1. - frame));
+        Some(Around { outside: self, behind, frame, shows })
+    }
+}
+
+/// The layer around the open one as this frame draws it.
+pub(super) struct Around {
+    outside: Outside,
+    /// How much of it shows, and of the card the open layer lies in.
+    behind: f32,
+    frame: f32,
+    /// How much of the open layer itself shows.
+    pub(super) shows: f32,
 }
 
 impl Around {
     /// The modules in an area of this size that are large enough to show
     /// what is inside them soon, beside the open one.
     pub(super) fn beside(&self, area: (f32, f32), unit: f32) -> impl Iterator<Item = &str> {
-        let near = self.place.zoom >= nest::PREPARE && !self.laid.overview.is_leaf();
-        let seen = near.then(|| seen(self.place, area, unit));
-        seen.into_iter().flat_map(|seen| self.laid.overview.modules_in(seen)).filter(|id| *id != self.inner)
+        let Outside { laid, place, inner, .. } = &self.outside;
+        let near = place.zoom >= nest::PREPARE && !laid.overview.is_leaf();
+        let seen = near.then(|| seen(*place, area, unit));
+        seen.into_iter().flat_map(|seen| laid.overview.modules_in(seen)).filter(move |id| id != inner)
     }
 }
 
@@ -204,44 +262,12 @@ pub(super) fn seen(place: Place, area: (f32, f32), unit: f32) -> Rect {
     Rect { x: from.0, y: from.1, w: to.0 - from.0, h: to.1 - from.1 }
 }
 
-/// The layers around `instance` that show, the nearest first. It is `size`
-/// large, lies at `place` and rests at zoom `rest`.
-pub(super) fn around(
-    layers: &Layers,
-    topology: &Topology,
-    instance: &str,
-    size: (f32, f32),
-    mut place: Place,
-    mut rest: f32,
-    unit: f32,
-    fitted: impl Fn((f32, f32)) -> f32,
-) -> Vec<Around> {
-    let mut shown = Vec::new();
-    let (mut inner, mut size) = (instance.to_owned(), size);
-    loop {
-        let fade = nest::surroundings(place.zoom, rest);
-        if fade <= 0. {
-            return shown;
-        }
-        let Some((parent, laid)) = topology.parent(&inner).and_then(|parent| Some((parent, layers.get(parent)?))) else {
-            return shown;
-        };
-        let Some(nest) = laid.nest(&inner, size) else {
-            return shown;
-        };
-        place = nest.outward(place, unit);
-        size = laid.overview.size();
-        rest = fitted(size);
-        shown.push(Around { laid: laid.clone(), nest, place, inner, fade });
-        inner = parent.to_owned();
-    }
-}
-
 /// What a painted layer needs besides its place.
 #[derive(Clone)]
 pub(super) struct Painter {
     pub(super) layers: Layers,
     pub(super) shapes: Rc<Shapes>,
+    pub(super) level: Level,
     pub(super) palette: Palette,
     pub(super) labels_hidden: bool,
     /// The modules a Find matched and the ones a review of changes marks.
@@ -293,26 +319,38 @@ impl Painter {
         )
     }
 
-    /// The layers around the open one, for an element that lies exactly over
+    /// The layer around the open one, for an element that lies exactly over
     /// the picture area. `place` gives where the open layer lies as it is
     /// painted, after the area has scrolled.
-    pub(super) fn around(&self, layers: Vec<Around>, place: impl Fn() -> Place + 'static) -> AnyElement {
-        let painter = self.clone();
+    pub(super) fn around(&self, around: Around, place: impl Fn() -> Place + 'static) -> AnyElement {
+        let painter = Self { level: Level::Around, ..self.clone() };
         canvas(
             |_, _, _| (),
             move |bounds, _, window, cx| {
-                let unit = f32::from(sp(1.));
-                let mut place = place();
-                place.at.0 += f32::from(bounds.origin.x);
-                place.at.1 += f32::from(bounds.origin.y);
-                let mut placed = Vec::with_capacity(layers.len());
-                for layer in &layers {
-                    place = layer.nest.outward(place, unit);
-                    placed.push((layer, place));
-                }
+                let Around { outside, behind, frame, shows } = &around;
+                let moved = |place: Place| Place {
+                    at: (place.at.0 + f32::from(bounds.origin.x), place.at.1 + f32::from(bounds.origin.y)),
+                    ..place
+                };
+                let card = moved(outside.nest.outward(place(), f32::from(sp(1.))));
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    for (layer, place) in placed.into_iter().rev() {
-                        painter.layer(&layer.laid, place, layer.fade, Some(&layer.inner), 1, window, cx);
+                    let slot = outside.laid.card.children.iter().position(|child| child.id == outside.inner);
+                    let brush = painter.brush(card, *frame);
+                    if *behind > 0. {
+                        painter.layer(&outside.laid, moved(outside.place), 1., Some(&outside.inner), 1, window, cx);
+                        window.paint_quad(fill(bounds, alpha(painter.palette.well, 1. - behind)));
+                    }
+                    let seen = brush.seen(window);
+                    if let Some((_, block)) = outside.laid.overview.painted_modules(&seen).find(|(at, _)| Some(*at) == slot) {
+                        let open = nest::disclosure(card.zoom, true);
+                        block.paint(&brush, nest::Disclosure { summary: 1. - shows, ..open }, painter.mark(block.id), window, cx);
+                        let card = brush.bounds(block.rect);
+                        painter.shapes.cover(Level::Layer, card);
+                        painter.shapes.record(
+                            ShapeKey::Module(block.id.to_owned()),
+                            ShapeKind::Rect { bounds: card, radius: brush.radius(4.) },
+                            bounds,
+                        );
                     }
                 });
             },
@@ -320,6 +358,10 @@ impl Painter {
         .absolute()
         .inset_0()
         .into_any_element()
+    }
+
+    fn brush(&self, place: Place, fade: f32) -> Brush {
+        Brush { place, scale: f32::from(sp(place.zoom)), fade, palette: self.palette }
     }
 
     /// Paints one layer with its picture's corner at `place`, in window
@@ -338,34 +380,28 @@ impl Painter {
         if fade <= 0. {
             return;
         }
-        let brush = Brush {
-            place,
-            scale: f32::from(sp(place.zoom)),
-            fade,
-            palette: self.palette,
-        };
+        let brush = self.brush(place, fade);
         let seen = brush.seen(window);
         if laid.overview.module_rect(0).is_some_and(|rect| brush.length(rect.w) < SPECK) {
             laid.overview.paint_ground(&brush, window);
             return;
         }
-        laid.overview.paint(&brush, &seen, self.labels_hidden, &self.shapes, window, cx);
+        laid.overview.paint(&brush, &seen, self.labels_hidden, (self.level, &self.shapes), window, cx);
         for (slot, block) in laid.overview.painted_modules(&seen) {
-            let inside = self.inner(&laid.overview, block.id);
-            let is_open = open == Some(block.id);
-            let mut shown = nest::disclosure(place.zoom, inside.is_some() || is_open);
-            if is_open {
-                // The open layer covers it, at a small zoom only in part.
-                shown.summary = 0.;
+            if open == Some(block.id) {
+                continue;
             }
+            let inside = self.inner(&laid.overview, block.id);
+            let shown = nest::disclosure(place.zoom, inside.is_some());
             block.paint(&brush, shown, self.mark(block.id), window, cx);
             let bounds = brush.bounds(block.rect);
-            self.shapes.record(
+            self.shapes.record_at(
+                self.level,
                 ShapeKey::Module(block.id.to_owned()),
                 ShapeKind::Rect { bounds, radius: brush.radius(4.) },
                 window.content_mask().bounds,
             );
-            if let Some(inside) = inside.filter(|_| !is_open && depth < DEPTH && shown.inside > 0.)
+            if let Some(inside) = inside.filter(|_| depth < DEPTH && shown.inside > 0.)
                 && let Some(nest) = laid
                     .overview
                     .module_rect(slot)
@@ -623,7 +659,7 @@ impl PaintedModule<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::super::super::{topology::Topology, view_file::tests::assembly};
-    use super::{Laid, Layers, Nest, Place, around, lay_out};
+    use super::{Laid, Layers, Left, Nest, Place, lay_out, outside};
     use anyhow::{Context as _, Result};
     use std::{collections::HashMap, rc::Rc, sync::Arc};
 
@@ -669,18 +705,30 @@ mod tests {
     }
 
     #[test]
-    fn the_layers_around_the_open_one_show_as_it_gets_smaller() -> Result<()> {
+    fn the_layer_around_the_open_one_shows_where_it_was_left_as_the_open_one_gets_smaller() -> Result<()> {
         let (topology, layers, _, inner) = layers()?;
         let size = layers.get(&inner).context("laid out")?.overview.size();
-        let shown = |zoom: f32, layers: &Layers| {
-            around(layers, &topology, &inner, size, Place { zoom, at: (0., 0.) }, 1., UNIT, |_| 1.)
+        let (viewport, rest) = (gpui::size(gpui::px(900.), gpui::px(600.)), Place { zoom: 1., at: (0., 0.) });
+        let parent = topology.parent(&inner).context("a parent")?.to_owned();
+        let shown = |zoom: f32, bases: &HashMap<String, Left>| {
+            outside(&layers, &topology, &inner, size, rest, bases, viewport)?.around(Place { zoom, ..rest }, false, UNIT)
         };
-        assert!(shown(1., &layers).is_empty(), "nothing shows around a layer that fills its area");
-        let near = shown(0.66, &layers);
-        assert_eq!(near.first().map(|layer| layer.inner.as_str()), Some(inner.as_str()));
-        assert!(near.iter().all(|layer| layer.fade > 0. && layer.fade <= 1.));
+        let fitted = HashMap::new();
+        assert!(shown(1., &fitted).is_none(), "nothing shows around a layer that fills its area");
+        let near = shown(0.66, &fitted).context("the layer around it")?;
+        assert_eq!((near.outside.inner.as_str(), &near.outside.parent), (inner.as_str(), &parent));
+        assert!(near.frame == 1. && near.behind > 0. && near.behind < 1.);
+        // It was left somewhere else than fitted, and is there still.
+        let left = Left { place: Place { zoom: 0.4, at: (12., 34.) }, size: layers.get(&parent).context("laid out")?.overview.size() };
+        let moved = shown(0.66, &HashMap::from([(parent.clone(), left)])).context("the layer around it")?;
+        assert_eq!(moved.outside.place, super::super::within(viewport, left.size, left.place));
+        assert_eq!(moved.outside.place.zoom, 0.4);
+        // Laid out in another shape since, the place it had means nothing.
+        let other = Left { size: (left.size.0 + 40., left.size.1), ..left };
+        let again = shown(0.66, &HashMap::from([(parent, other)])).context("the layer around it")?;
+        assert_eq!(again.outside.place, near.outside.place);
         // One that is not laid out yet is left out, not guessed.
-        assert!(shown(0.66, &Layers::default()).is_empty());
+        assert!(outside(&Layers::default(), &topology, &inner, size, rest, &fitted, viewport).is_none());
         Ok(())
     }
 
