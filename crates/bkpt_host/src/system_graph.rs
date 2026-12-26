@@ -576,7 +576,7 @@ impl SystemGraphView {
 
     /// Opens the layer of a module a chat was about.
     pub(crate) fn show_module(&mut self, instance: &str, cx: &mut Context<Self>) {
-        if self.assembly.as_ref().is_some_and(|assembly| assembly.scene(instance).is_some()) {
+        if self.assembly.as_ref().is_some_and(|assembly| assembly.scene(inside::owner(instance)).is_some()) {
             self.navigate(instance);
             cx.notify();
         }

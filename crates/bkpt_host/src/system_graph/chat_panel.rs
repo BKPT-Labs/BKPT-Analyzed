@@ -2280,6 +2280,26 @@ mod tests {
     }
 
     #[test]
+    fn a_diagram_is_marked_in_every_layer_that_shows_it_and_else_on_its_module() -> anyhow::Result<()> {
+        use super::super::diagram_list::tests::{MCU, charging, drawn};
+        use super::inside::{self, Stop};
+        use anyhow::Context as _;
+        let (_, atlas) = drawn(&[charging("Charging", None)?])?;
+        let diagram = atlas.diagrams().first().context("a diagram")?.clone();
+        let working = [diagram.clone()];
+        let marked = |drawn: &[&str]| {
+            marked_modules(&working, inside::parent, &drawn.iter().copied().collect()).into_iter().map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(marked(&[MCU, &diagram]), [diagram.clone()]);
+        assert_eq!(marked(&[MCU]), [MCU], "the layer around the module shows no diagram");
+        // In the layer of a file its card is recorded as the one on the module.
+        let there = inside::SheetCard { leads: Some(diagram.clone()), ..atlas.card(&diagram).context("its card")?.clone() };
+        let file = inside::below(MCU, &Stop::File { path: "src/charge.c".to_owned() });
+        assert_eq!(marked(&[there.home(&inside::below(&file, &there.stop))]), [diagram.clone()]);
+        Ok(())
+    }
+
+    #[test]
     fn a_file_is_worked_on_only_when_its_edit_was_seen_going_on() {
         use super::{MAX_READS, RowBody, ToolMark, TranscriptRow, agent_bridge, remember_files};
         use std::collections::VecDeque;

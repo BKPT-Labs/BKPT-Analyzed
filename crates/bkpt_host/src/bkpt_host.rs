@@ -1129,6 +1129,24 @@ fn record_agent_touch(project: EntityId, touch: system_graph::chat_panel::AgentT
     cx.defer(move |cx| page.update(cx, |page, cx| page.record_touch(touch, cx)));
 }
 
+/// Marks the diagrams an agent just drew as what its conversation works on.
+fn touch_drawn_diagrams(project: EntityId, document: &Entity<system_graph::SystemGraphView>, batch: &str, cx: &mut App) {
+    let Some((conversation, cards)) = document.read(cx).diagram_cards_of(batch) else {
+        return;
+    };
+    for card in cards {
+        let touch = system_graph::chat_panel::AgentTouch {
+            conversation: conversation.clone(),
+            instance: Some(card),
+            peer: None,
+            contact: None,
+            operation: "draft_put".to_owned(),
+            at: std::time::Instant::now(),
+        };
+        record_agent_touch(project, touch, cx);
+    }
+}
+
 fn graph_opening(document: &Entity<system_graph::SystemGraphView>, cx: &App) -> bool {
     let (opening_workspace, busy) = document.read(cx).graph_opening();
     opening_workspace || busy
@@ -1593,6 +1611,7 @@ pub fn agent_apply_system_draft(
             let states = document.read_with(cx, |view, _| view.drawn_states(&id, revision));
             if let Some(states) = states {
                 reply["states"] = states;
+                cx.update(|cx| touch_drawn_diagrams(project, &document, &id, cx));
                 return Ok(reply);
             }
             if started.elapsed() >= system_graph::edit_mode::PREVIEW_WAIT {

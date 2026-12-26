@@ -2430,6 +2430,13 @@ impl SystemGraphView {
         }
     }
 
+    /// The chat that sent batch `id`, and the cards of its diagrams.
+    pub(crate) fn diagram_cards_of(&self, id: &str) -> Option<(String, Vec<String>)> {
+        let batch = self.edit.store()?.get(id)?;
+        let cards = self.edit.suggested_diagrams().into_iter().filter(|(of, _, _)| *of == id).map(|(_, _, card)| card);
+        Some((batch.conversation.clone(), cards.collect()))
+    }
+
     /// The item states of batch `id` at `revision`, once the picture has
     /// checked that revision; `None` while it is still being checked.
     pub(crate) fn drawn_states(&self, id: &str, revision: u32) -> Option<Value> {
