@@ -25,7 +25,7 @@ use gpui_component::{
 };
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map},
     rc::Rc,
     sync::Arc,
 };
@@ -1103,6 +1103,11 @@ struct Band {
 }
 
 impl Band {
+    /// The one behind rows of cards that stand apart from what is laid out.
+    fn of_cards(rect: Rect) -> Self {
+        Self { rect, kind: tiers::BandKind::Other, label: SharedString::default(), named: false, members: Vec::new(), inside: true }
+    }
+
     /// The number shown for it, unless the engineer named it.
     fn number(&self) -> Option<usize> {
         match self.kind {
@@ -1583,15 +1588,36 @@ fn arrows_toward(flows: Option<&Flows>, ends: [usize; 2], drawn: [usize; 2]) -> 
     [into(drawn[0]), into(drawn[1])]
 }
 
+/// What cards of a module are that have no words of their own over them.
+fn kinds_of(cards: &[Child]) -> &'static str {
+    let chip = |child: &&Child| {
+        let stop = child.inside.as_ref().map(|card| &card.stop);
+        matches!(stop, Some(inside::Stop::Chip { .. } | inside::Stop::Part { .. }))
+    };
+    match cards.iter().filter(chip).count() {
+        0 => "Files",
+        chips if chips == cards.len() => "Capabilities",
+        _ => "Files and capabilities",
+    }
+}
+
+/// The most room of the first label on a card inside a module, in units of its
+/// text. Alone it has the whole line: it is written out nowhere else there.
+pub(super) fn first_label(labels: usize, more: usize) -> f32 {
+    const LINE: f32 = CARD.0 - 2. * CARD_PAD.0 - 4.;
+    if labels < 2 && more == 0 { LINE } else { LINE - 54. }
+}
+
 /// A module's box as the picture draws it.
 fn module_block(overview: &Overview, module: usize, child: &Child, rect: Rect) -> Block {
     let nets = overview.nets.iter().filter(|net| net.members.contains(&module)).map(|net| &net.name);
     let loops = overview.loops.iter().filter(|(slot, _)| *slot == module).map(|(_, label)| label);
-    let mark = child.inside.as_ref().map(|card| SharedString::from(&card.mark)).filter(|mark| !mark.is_empty());
-    let nets: Vec<&SharedString> = mark.iter().chain(nets).chain(loops).collect();
+    let says = child.inside.iter().flat_map(|card| [&card.drawings, &card.mark]).filter(|words| !words.is_empty());
+    let says: Vec<SharedString> = says.map(SharedString::from).collect();
+    let nets: Vec<&SharedString> = says.iter().chain(nets).chain(loops).collect();
     let state = child.inside.as_ref().and_then(|card| card.state.label());
     let tip = [Some(child.title.as_str()), Some(&block_meta(child)), state, child.recorded.as_deref()];
-    let tip: Vec<&str> = tip.into_iter().flatten().filter(|line| !line.is_empty()).collect();
+    let tip: Vec<&str> = tip.into_iter().flatten().chain(says.iter().map(|words| words.as_ref())).filter(|line| !line.is_empty()).collect();
     Block {
         rect,
         id: child.id.clone().into(),
@@ -1817,7 +1843,8 @@ impl Plan {
     }
 
     /// Puts what the layer shows besides its modules in rows of their own
-    /// under them. The frame grows for the rows, so nothing else moves.
+    /// under them, and what was drawn from a file over what the file declares.
+    /// The frame grows for the rows, so nothing else is laid out differently.
     fn with_cards(mut self, overview: &Overview, card: &Card) -> Self {
         let cards = card.children.get(card.arranged().len()..).unwrap_or_default();
         if cards.is_empty() {
@@ -1834,13 +1861,17 @@ impl Plan {
         let gutter = if self.bands.is_empty() { 0. } else { GUTTER };
         let room = self.frame.w - gutter - 2. * PAD;
         let across = (((room + gap) / (CARD.0 + gap)).floor() as usize).max(1);
-        let top = self.frame.y + self.frame.h - FOOT;
-        let mut bottom = top + ROW_GAP.1;
+        let above = overview.sheet;
+        let top = self.frame.y + if above { HEAD } else { self.frame.h - FOOT };
+        let mut bottom = if above { top } else { top + ROW_GAP.1 };
         let mut slot = card.arranged().len();
         let apart = |child: &Child| child.inside.as_ref().map(|card| card.apart.clone()).unwrap_or_default();
         for cards in cards.chunk_by(|first, second| apart(first) == apart(second)) {
             let from = bottom;
-            if let Some(words) = cards.first().map(apart).filter(|words| !words.is_empty()) {
+            // Without words of their own they would read as more of those above.
+            let words = cards.first().map(apart).filter(|words| !words.is_empty());
+            let words = words.or_else(|| (!self.headings.is_empty()).then(|| kinds_of(cards).to_owned()));
+            if let Some(words) = words {
                 let rect = Rect { x: self.frame.x + gutter + PAD, y: bottom, w: room, h: HEADING };
                 self.headings.push((words.into(), rect));
                 bottom += HEADING;
@@ -1856,25 +1887,28 @@ impl Plan {
                 }
                 bottom += CARD.1 + ROW_GAP.1;
             }
-            if let Some(last) = self.bands.last_mut() {
+            if let Some(last) = self.bands.last_mut().filter(|_| !above) {
                 // The last row of modules ends at their lower edge, so the line
                 // between them and the cards goes halfway.
                 let end = last.rect.y + last.rect.h;
                 let from = if last.inside { from - ROW_GAP.1 / 2. } else { end.max((end + from) / 2.) };
                 last.rect.h = from - last.rect.y;
                 let last = last.rect;
-                self.bands.push(Band {
-                    rect: Rect { y: from, h: bottom - from, ..last },
-                    kind: tiers::BandKind::Other,
-                    label: SharedString::default(),
-                    named: false,
-                    members: Vec::new(),
-                    inside: true,
-                });
+                self.bands.push(Band::of_cards(Rect { y: from, h: bottom - from, ..last }));
             }
         }
-        self.frame.h += bottom - top;
-        self.size.1 += bottom - top;
+        let grown = bottom - top;
+        if above {
+            let lower = |rect: &mut Rect| rect.y += grown;
+            self.blocks.iter_mut().for_each(|block| lower(&mut block.rect));
+            self.chips.iter_mut().for_each(|chip| lower(&mut chip.rect));
+            self.traces.iter_mut().flat_map(|trace| &mut trace.points).for_each(|(_, y)| *y += grown);
+            let first = self.bands.first().map(|band| Rect { h: grown, ..band.rect });
+            self.bands.iter_mut().for_each(|band| lower(&mut band.rect));
+            self.bands.splice(0..0, first.map(Band::of_cards));
+        }
+        self.frame.h += grown;
+        self.size.1 += grown;
         self
     }
 
@@ -2954,6 +2988,7 @@ impl Overview {
                 meta: &block.meta,
                 nets: &block.nets,
                 more: block.more,
+                inside: block.inside.is_some(),
                 dashed: block.group || block.planned || block.ghost,
                 ghost: block.ghost,
                 italic: block.renamed,
@@ -4094,10 +4129,17 @@ impl Detail {
             }
             ("Link".to_owned(), link.bundle.title(), format!("{} \u{2194} {}", title(first), title(second)))
         } else {
-            let of_band = |band: Option<usize>| -> Vec<Row> {
-                let cards = card.children.iter().enumerate().filter(|(_, child)| child.stage == band);
+            let rows_of = |of: &dyn Fn(&Child) -> bool| -> Vec<Row> {
+                let cards = card.children.iter().enumerate().filter(|(_, child)| of(child));
                 cards.map(|(slot, child)| row(false, child.title.clone(), block_meta(child), Some(Go::Pick(Pick::Card(slot))))).collect()
             };
+            let apart = |child: &Child| child.inside.as_ref().map(|card| card.apart.clone()).filter(|words| !words.is_empty());
+            for words in card.children.iter().filter_map(apart).collect::<BTreeSet<_>>() {
+                let cards = rows_of(&|child| apart(child).as_ref() == Some(&words));
+                rows.push(row(true, format!("{words} ({})", cards.len()), String::new(), None));
+                rows.extend(cards);
+            }
+            let of_band = |band: Option<usize>| rows_of(&|child| child.stage == band && apart(child).is_none());
             let bands = card.stages.iter().enumerate().map(|(band, label)| (label.as_str(), of_band(Some(band))));
             for (label, cards) in bands.chain([("Other", of_band(None))]) {
                 if !cards.is_empty() {
@@ -4984,6 +5026,8 @@ pub(super) struct Face<'a> {
     pub(super) meta: SharedString,
     pub(super) nets: &'a [SharedString],
     pub(super) more: usize,
+    /// It is something inside a module, and `nets` is what it says of itself.
+    pub(super) inside: bool,
     pub(super) tone: Tone,
     pub(super) dashed: bool,
     /// A ghost of the agent's unsaved suggestion: an accent outline, lighter.
@@ -5106,10 +5150,14 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
         .as_ref()
         .map(|badge| badge_mark(SharedString::from(format!("{selector}-badge")), badge, nest::text_zoom(zoom), compact, face.radius, p));
     let mut badges = div().flex().items_center().gap(c(4.)).min_w_0();
-    for net in face.nets {
+    for (at, net) in face.nets.iter().enumerate() {
         badges = badges.child(
             div()
-                .max_w(c(66.))
+                .map(|el| match (face.inside, at) {
+                    (false, _) => el.max_w(c(66.)),
+                    (true, 0) => el.flex_none().max_w(c(first_label(face.nets.len(), face.more))),
+                    (true, _) => el.min_w_0(),
+                })
                 .truncate()
                 .px(c(4.))
                 .rounded(c(2.))
@@ -5691,6 +5739,7 @@ pub(super) fn render(
                 meta: block.meta.clone(),
                 nets: &block.nets,
                 more: block.more,
+                inside: block.inside.is_some(),
                 tone,
                 shown: opened,
                 words: up.and_then(|(_, up)| up.words.clone()),
@@ -5708,7 +5757,7 @@ pub(super) fn render(
                 },
                 badge: block.badge.clone(),
                 radius,
-                pending: pending.contains(block.id.as_ref()),
+                pending: pending.contains(home),
                 change: if let Some(module)=changes.modules.get(block.id.as_ref()) {Some(if module.added {"Added"} else {"Δ"})}
                     else if changed.contains(block.id.as_ref()){Some(if file.is_some() {"Δ"} else {"Δ inside"})}
                     else if affected.contains_key(&pick){Some("Wire Δ")} else {None},
@@ -7157,9 +7206,9 @@ pub(super) fn shell(
 mod tests {
     use super::super::super::super::{model::Assembly, topology::Topology};
     use super::{
-        CARD, Card, ContextChip, DOCK, Detail, Go, MOST_TIERS, Overview, Pick, Rect, SIGHT_MARGIN, Tone,
+        CARD, CARD_PAD, Card, ContextChip, DOCK, Detail, Go, MOST_TIERS, Overview, Pick, Rect, SIGHT_MARGIN, Tone,
         ZOOM, band_menu, between, bounds_of, bundle_name, candidates, chain, clicked, context_subject,
-        excluded, grid, in_sight, inside, place, searched, selection, sight, zoomed,
+        excluded, first_label, grid, in_sight, inside, place, searched, selection, sight, zoomed,
     };
     use anyhow::Result;
     use gpui::SharedString;
@@ -9146,6 +9195,7 @@ mod tests {
             about: String::new(),
             state: inside::State::Plain,
             mark: String::new(),
+            drawings: String::new(),
             ghost: false,
             has_inside: false,
             has_text: false,
@@ -9167,6 +9217,64 @@ mod tests {
         let sheet = card.sheet.clone().unwrap_or_default();
         let drawn = Overview::sheet(&card, &sheet, 1.6);
         (card, drawn)
+    }
+
+    fn diagram_card(id: &str) -> inside::SheetCard {
+        inside::SheetCard {
+            stop: inside::Stop::Diagram { id: id.to_owned() },
+            leads: Some(inside::below("root/a", &inside::Stop::Diagram { id: id.to_owned() })),
+            apart: "Diagrams".to_owned(),
+            ..sheet_card(id, None)
+        }
+    }
+
+    #[test]
+    fn what_was_drawn_from_a_file_stands_over_what_it_declares() -> Result<()> {
+        for functions in [0, 1, 12, 60] {
+            let sheet = |diagrams: &[&str]| inside::Sheet {
+                title: "main.c".to_owned(),
+                cards: (0..functions).map(|index| sheet_card(&format!("{index}"), None)).chain(diagrams.iter().map(|id| diagram_card(id))).collect(),
+                links: (1..functions).map(|index| sheet_link(index - 1, index, "calls")).collect(),
+                ..inside::Sheet::default()
+            };
+            let ((_, before), (card, drawn)) = (laid_out(sheet(&[])), laid_out(sheet(&["charge", "boot"])));
+            assert_cards_clear(&card, &drawn);
+            let rect = |of: &Overview, slot: usize| of.card_rect(slot).ok_or_else(|| anyhow::anyhow!("no card {slot}"));
+            let lowest = [rect(&drawn, functions)?, rect(&drawn, functions + 1)?].into_iter().fold(0., |low: f32, rect| low.max(rect.y + rect.h));
+            let grown = drawn.plan.frame.h - before.plan.frame.h;
+            for slot in 0..functions {
+                let (was, now) = (rect(&before, slot)?, rect(&drawn, slot)?);
+                assert!(now.y > lowest, "function {slot} of {functions} is over a diagram");
+                assert!(now.x == was.x && (now.y - was.y - grown).abs() < 0.01, "all of them move down as one");
+            }
+            let points = |of: &Overview| of.plan.traces.iter().flat_map(|trace| trace.points.clone()).collect::<Vec<_>>();
+            let (was, now) = (points(&before), points(&drawn));
+            assert_eq!(was.len(), now.len());
+            assert!(was.iter().zip(&now).all(|(was, now)| was.0 == now.0 && (now.1 - was.1 - grown).abs() < 0.01), "with their lines");
+            assert_eq!(drawn.plan.headings.iter().map(|(words, _)| words.as_ref()).collect::<Vec<_>>(), ["Diagrams"]);
+            let bands: Vec<Rect> = drawn.plan.bands.iter().map(|band| band.rect).collect();
+            assert!(bands.iter().zip(bands.iter().skip(1)).all(|(one, next)| (one.y + one.h - next.y).abs() < 0.01), "no gap between the bands");
+
+            let detail = Detail::inside(&card, &drawn, None);
+            let heads: Vec<_> = detail.rows.iter().filter(|row| row.head).map(|row| row.name.to_string()).collect();
+            let functions = (functions > 0).then(|| format!("In this layer ({functions})"));
+            assert_eq!(heads, ["Diagrams (2)".to_owned()].into_iter().chain(functions).collect::<Vec<_>>());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_says_what_was_drawn_from_it_also_while_it_is_edited() {
+        let labels = |drawings: &str, mark: &str| {
+            let file = inside::SheetCard { drawings: drawings.to_owned(), mark: mark.to_owned(), ..sheet_card("main.c", None) };
+            let (_, drawn) = laid_out(inside::Sheet { cards: vec![file], ..inside::Sheet::default() });
+            let block = drawn.child(0).map(|block| (block.nets.iter().map(ToString::to_string).collect::<Vec<_>>(), block.tip.contains(drawings)));
+            block.unwrap_or_default()
+        };
+        assert_eq!(labels("State machine", ""), (vec!["State machine".to_owned()], true));
+        assert_eq!(labels("2 diagrams", "Unsaved"), (vec!["2 diagrams".to_owned(), "Unsaved".to_owned()], true));
+        // Beside another one "State machine" still fits, and "Unsaved" after it.
+        assert!(first_label(1, 0) > 134. && first_label(2, 0) > 80. && first_label(2, 0) + 4. + 48. < CARD.0 - 2. * CARD_PAD.0);
     }
 
     /// No card on another, each one inside the frame, and found where it is.
@@ -9419,6 +9527,21 @@ mod tests {
         assert!(over.y >= one.y + one.h && apart.y >= over.y + over.h);
         let bands = drawn.plan.bands.iter().filter(|band| band.inside).count();
         assert_eq!(bands, if drawn.plan.bands.is_empty() { 0 } else { 2 });
+
+        // The files of a module do not read as more of its diagrams.
+        let chip = || inside::SheetCard { stop: inside::Stop::Chip { route: "r".to_owned(), target: "t".to_owned() }, ..sheet_card("chip", None) };
+        let (file, diagram) = (|| sheet_card("0.c", None), || diagram_card("charge"));
+        for (cards, expected) in [
+            (vec![file(), chip()], &[][..]),
+            (vec![diagram(), file()], &["Diagrams", "Files"]),
+            (vec![diagram(), file(), chip()], &["Diagrams", "Files and capabilities"]),
+            (vec![diagram(), chip()], &["Diagrams", "Capabilities"]),
+        ] {
+            let card = plain.clone().with_cards(&inside::Atlas::new(HashMap::from([("board".to_owned(), cards)]), HashMap::new()));
+            let drawn = Overview::new(&card, &topology, None, 1.6);
+            assert_cards_clear(&card, &drawn);
+            assert_eq!(drawn.plan.headings.iter().map(|(words, _)| words.as_ref()).collect::<Vec<_>>(), expected);
+        }
 
         // One that stands for a card elsewhere is asked about as that one.
         let there = inside::key("other", &[inside::Stop::Files, inside::Stop::File { path: "src/0.c".to_owned() }]);

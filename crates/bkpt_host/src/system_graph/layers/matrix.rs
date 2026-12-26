@@ -830,9 +830,14 @@ impl Card {
     }
 
     /// The children its picture is laid out by. What else a module's layer
-    /// shows lies below them.
+    /// shows lies below them, and what was drawn from a file above what the
+    /// file declares.
     fn arranged(&self) -> &[Child] {
-        let count = if self.sheet.is_some() { self.children.len() } else { self.modules };
+        let apart = |child: &Child| child.inside.as_ref().is_some_and(|card| !card.apart.is_empty());
+        let count = match &self.sheet {
+            Some(_) => self.children.iter().position(apart).unwrap_or(self.children.len()),
+            None => self.modules,
+        };
         self.children.get(..count).unwrap_or_default()
     }
 
@@ -1409,6 +1414,13 @@ impl State {
         card.is_some_and(Child::opens)
     }
 
+    /// The layer of the diagram that `card` of a file's layer only leads to.
+    fn drawn_elsewhere(&self, card: &str) -> Option<String> {
+        let child = self.card.as_ref()?.children.iter().find(|child| child.id == card)?;
+        let card = child.inside.as_ref().filter(|card| matches!(card.stop, inside::Stop::Diagram { .. }) && !card.has_inside)?;
+        card.leads.clone()
+    }
+
     /// Sends the picture to `place`, or to where it rests fitted.
     fn send(&mut self, kind: Moving, to: Option<nest::Place>, cx: &mut Context<SystemGraphView>) {
         let to = to.map(|to| match &self.overview {
@@ -1634,9 +1646,21 @@ pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: 
     if whole {
         state.put_back(cx);
     }
-    let under = state.module_under(pointer).filter(|module| !whole && state.opens(module));
+    let pointed = state.module_under(pointer).filter(|_| !whole);
+    let under = pointed.clone().filter(|module| state.opens(module));
     let at = (f32::from(pointer.x), f32::from(pointer.y));
     let out = state.drawn_out().map(|raised| raised.module.clone());
+    // There is no layer to draw such a card out to here, so the picture gets
+    // larger, and where another card would show its inside this one opens.
+    if closer
+        && out.is_none()
+        && nest::disclosure(drawn.zoom * factor, true).inside >= 1.
+        && let Some(layer) = pointed.and_then(|card| state.drawn_elsewhere(&card))
+    {
+        state.spent = Some((closer, now));
+        enter(view, &layer, cx);
+        return;
+    }
     if let Some(module) = out.or_else(|| under.clone().filter(|_| closer)) {
         let card = state.raised.iter().find(|raised| raised.module == module);
         let (place, reach) = card.map_or((drawn, raised::Reach::Seat), |raised| (raised.place, raised.reach));

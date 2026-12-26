@@ -2225,7 +2225,8 @@ pub(super) fn with_card_menu(
         }
     }
     if let CardStop::Diagram { id: diagram } = &card.stop {
-        let (keep, discard, check, remove) = (id.to_owned(), id.to_owned(), diagram.clone(), diagram.clone());
+        let own = card.home(id);
+        let (keep, discard, check, remove) = (own.to_owned(), own.to_owned(), diagram.clone(), diagram.clone());
         if card.ghost {
             items.push(("system-menu-keep", "Keep".to_owned(), Rc::new(move |view, window, cx| view.keep_diagram(&keep, window, cx))));
             items.push(("system-menu-discard", "Discard".to_owned(), Rc::new(move |view, _, cx| view.discard_diagram(&discard, cx))));
@@ -2619,6 +2620,7 @@ pub(super) fn render(
                 meta: item.meta.clone(),
                 nets: &item.nets,
                 more: item.more,
+                inside: false,
                 tone: route.tone(&picks, Pick::Card(card)),
                 dashed: item.stop.is_none(),
                 ghost: false,

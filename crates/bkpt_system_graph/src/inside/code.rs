@@ -679,7 +679,10 @@ impl Layering<'_> {
         let code = self.code;
         let outer: Vec<u32> = code.of_file(path).iter().copied().filter(|at| code.parent(*at).is_none()).collect();
         let (cards, loose): (Vec<u32>, Vec<u32>) = outer.into_iter().partition(|at| code.has_card(*at));
-        let mut sheet = Sheet { title: file_name(path).to_owned(), note: code.kinds(path), ..Sheet::default() };
+        // What the picture shows, as the layer of a diagram says it of its own.
+        let functions = code.counted(code.of_file(path)).filter(|kind| kind.callable()).count();
+        let picture = if functions > 1 { "calls between functions" } else { "declarations" };
+        let mut sheet = Sheet { title: file_name(path).to_owned(), note: format!("{picture} \u{b7} {}", code.kinds(path)), ..Sheet::default() };
         let mut slots = HashMap::new();
         if loose.len() > MOST_LOOSE {
             slots.extend(loose.iter().map(|at| (*at, sheet.cards.len())));

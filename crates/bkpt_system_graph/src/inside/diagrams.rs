@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The flow and state diagrams of a module, as the layers below it show them.
 
-use super::{Arrow, Fact, Found, Layers, Line, Place, Sheet, SheetCard, SheetLink, State, Stop, below, file_name, owner};
+use super::{
+    Arrow, Below, Fact, Found, Layers, Line, Place, Sheet, SheetCard, SheetLink, State, Stop, below, file_name, files::folder, last, owner, stamped,
+};
 use crate::{
     diagram::{self, Anchor, Diagram, Edge, Kind, Node},
     model::Assembly,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
 
-/// The words over the row of diagrams in the layer of their module.
-const DIAGRAMS: &str = "Diagrams";
+/// The words over the row of diagrams in the layer of their module and in
+/// those of the files they were drawn from.
+pub(super) const DIAGRAMS: &str = "Diagrams";
 /// What is said of a kept diagram, wherever it is shown. A suggested one says
 /// that it is suggested, which only an agent does.
 const BY_AGENT: &str = "Drawn by the agent";
@@ -37,6 +43,26 @@ impl Kind {
             Self::Flow => "flow diagram",
             Self::State => "state diagram",
         }
+    }
+
+    /// The same on the card of a file, where it stands alone.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Flow => "Flow diagram",
+            Self::State => "State machine",
+        }
+    }
+}
+
+/// What the card of a file says of the diagrams drawn from it.
+fn drawings(drawn: &[&Drawn]) -> String {
+    let suggested = drawn.iter().filter(|drawn| drawn.ghost()).count();
+    match drawn {
+        [] => String::new(),
+        [one] if suggested > 0 => format!("Suggested {}", one.diagram.kind.name().to_lowercase()),
+        [one] => one.diagram.kind.name().to_owned(),
+        _ if suggested > 0 => format!("{} diagrams, {suggested} suggested", drawn.len()),
+        _ => format!("{} diagrams", drawn.len()),
     }
 }
 
@@ -87,6 +113,19 @@ impl Drawn {
             Some(Found::Differs) => State::Stale,
             Some(Found::Missing) => State::Missing,
             _ => State::NotChecked,
+        }
+    }
+
+    /// The line about it on the card of a file it was drawn from.
+    fn fact(&self) -> Fact {
+        Fact {
+            text: format!("{}: {}", self.diagram.kind.tag(), self.diagram.label),
+            note: match self.state() {
+                _ if self.ghost() => "suggested".to_owned(),
+                state => state.label().unwrap_or_default().to_lowercase(),
+            },
+            opens: Some(below(&self.diagram.subject, &Stop::Diagram { id: self.id.clone() })),
+            ..Fact::default()
         }
     }
 
@@ -224,8 +263,9 @@ impl Drawn {
 
 impl Layers {
     /// Adds the card of each diagram to the layer of its module, and its
-    /// layer. The card of a file it was drawn from says so. One of a module
-    /// that `assembly` does not have is left out.
+    /// layer. The card of a file it was drawn from says so, and the layer of
+    /// that file has a card that leads there. One of a module that `assembly`
+    /// does not have is left out.
     pub fn add_diagrams(&mut self, diagrams: &[Drawn], assembly: &Assembly) {
         let known: HashSet<&str> = assembly.instances.iter().map(|instance| instance.id.as_str()).collect();
         let diagrams: Vec<&Drawn> = diagrams.iter().filter(|drawn| known.contains(drawn.diagram.subject.as_str())).collect();
@@ -233,42 +273,86 @@ impl Layers {
             return;
         }
         let spelling = self.spelling;
-        let mut drawn_from: HashMap<String, Vec<Fact>> = HashMap::new();
+        let mut drawn_from: HashMap<String, Vec<&Drawn>> = HashMap::new();
         for drawn in &diagrams {
-            let fact = Fact {
-                text: format!("{}: {}", drawn.diagram.kind.tag(), drawn.diagram.label),
-                note: match drawn.state() {
-                    _ if drawn.ghost() => "suggested".to_owned(),
-                    state => state.label().unwrap_or_default().to_lowercase(),
-                },
-                opens: Some(below(&drawn.diagram.subject, &Stop::Diagram { id: drawn.id.clone() })),
-                ..Fact::default()
-            };
             for path in diagram::files(&drawn.diagram.nodes, &drawn.diagram.edges) {
-                drawn_from.entry(spelling.key(path)).or_default().push(fact.clone());
+                drawn_from.entry(spelling.key(path)).or_default().push(drawn);
             }
         }
         let mut cards: HashMap<String, Vec<String>> = HashMap::new();
         let layers = self.cards.iter_mut().chain(self.sheets.iter_mut().map(|(layer, sheet)| (layer, &mut sheet.cards)));
         for (layer, card) in layers.flat_map(|(layer, cards)| cards.iter_mut().map(move |card| (layer, card))) {
             let Some(path) = card.file().map(|path| spelling.key(path)) else { continue };
-            let Some(facts) = drawn_from.get(&path) else { continue };
-            card.facts.extend(facts.iter().cloned());
+            let Some(drawn) = drawn_from.get(&path) else { continue };
+            card.facts.extend(drawn.iter().map(|drawn| drawn.fact()));
+            card.drawings = drawings(drawn);
+            // What was drawn from it stands beside its text.
+            card.has_inside |= card.has_text;
             cards.entry(path).or_default().push(below(layer, &card.stop));
         }
         cards.values_mut().for_each(|cards| cards.sort());
+        let mut of_module: BTreeMap<&str, Vec<SheetCard>> = BTreeMap::new();
+        let mut of_file: HashMap<String, Vec<SheetCard>> = HashMap::new();
         for drawn in diagrams {
             let subject = drawn.diagram.subject.as_str();
-            let of_file = |path: &str| {
+            let card_of = |path: &str| {
                 let cards = cards.get(&spelling.key(path))?;
                 cards.iter().find(|card| owner(card) == subject).or(cards.first()).cloned()
             };
-            let files = diagram::files(&drawn.diagram.nodes, &drawn.diagram.edges);
-            let files = files.into_iter().filter_map(|path| Some((path.to_owned(), of_file(path)?))).collect();
+            let paths = diagram::files(&drawn.diagram.nodes, &drawn.diagram.edges);
+            let files = paths.iter().filter_map(|path| Some(((*path).to_owned(), card_of(path)?))).collect();
             let card = drawn.card(&files);
-            self.sheets.insert(below(subject, &card.stop), drawn.sheet(&files));
-            self.cards.entry(subject.to_owned()).or_default().push(card);
+            let layer = below(subject, &card.stop);
+            for path in paths {
+                let there = SheetCard { has_inside: false, leads: Some(layer.clone()), ..card.clone() };
+                of_file.entry(spelling.key(path)).or_default().push(there);
+            }
+            self.sheets.insert(layer, drawn.sheet(&files));
+            of_module.entry(subject).or_default().push(card);
         }
+        for (module, diagrams) in of_module {
+            self.cards.entry(module.to_owned()).or_default().splice(0..0, diagrams);
+        }
+        self.show_in_files(&cards, &of_file);
+    }
+
+    /// Puts the cards `drawn` from each file in the layer of that file, below
+    /// each of its `cards`. They come last, so that every other card of that
+    /// layer keeps its place in what joins them.
+    fn show_in_files(&mut self, cards: &HashMap<String, Vec<String>>, drawn: &HashMap<String, Vec<SheetCard>>) {
+        // The modules that shared a layer of a file share the new one.
+        let mut made: HashMap<(Option<[*const Below; 2]>, &str), Arc<Below>> = HashMap::new();
+        let mut now: Vec<(&String, Arc<Below>)> = Vec::new();
+        for (path, card) in cards.iter().flat_map(|(path, cards)| cards.iter().map(move |card| (path, card))) {
+            let (Some(drawn), Some(Stop::File { path: written })) = (drawn.get(path), last(card)) else { continue };
+            let before = self.contents.get(card);
+            // Nothing opens below a file that is gone, or that the index still
+            // has to read.
+            if before.is_none() && !self.has_text(card) {
+                continue;
+            }
+            let shares = before.map(|contents| [&contents.shared, &contents.own].map(Arc::as_ptr));
+            let own = made.entry((shares, path)).or_insert_with(|| {
+                let mut sheet = match before.and_then(|contents| contents.sheet("")) {
+                    Some((_, sheet)) => Sheet::clone(sheet),
+                    None => Sheet { title: file_name(&written).to_owned(), note: folder(&written).to_owned(), ..Sheet::default() },
+                };
+                sheet.cards.extend(drawn.iter().cloned());
+                let (mut sheets, called) = before.map(|contents| (contents.own.sheets.clone(), contents.own.called.clone())).unwrap_or_default();
+                sheets.insert(String::new(), stamped(sheet));
+                Arc::new(Below { sheets, called })
+            });
+            now.push((card, own.clone()));
+        }
+        for (card, own) in now {
+            self.contents.entry(card.clone()).or_default().own = own;
+        }
+    }
+
+    fn has_text(&self, card: &str) -> bool {
+        let Some((layer, stop)) = super::parent(card).zip(last(card)) else { return false };
+        let cards = self.cards.get(layer).or_else(|| Some(&self.sheets.get(layer)?.cards));
+        cards.into_iter().flatten().any(|card| card.stop == stop && card.has_text)
     }
 }
 
@@ -384,7 +468,7 @@ mod tests {
         let links = [link("SRC/charge.c", &[MCU, IO]), link("src/fault.c", &[IO])];
         let atlas = atlas(&links, &[kept(MCU)?, kept("root/nowhere")?], None)?;
         let titles = |module: &str| atlas.cards(module).iter().map(|card| card.title.clone()).collect::<Vec<_>>();
-        assert_eq!(titles(MCU), ["charge.c", "Charging"]);
+        assert_eq!(titles(MCU), ["Charging", "charge.c"], "what was drawn stands before the files");
         assert!(titles("root").iter().all(|title| title != "Charging"), "one of a module that is gone is not shown elsewhere");
         let cards = atlas.file("src/charge.c");
         assert_eq!(cards.len(), 2);
@@ -399,6 +483,112 @@ mod tests {
         assert_eq!(opens.first(), Some(&("src/charge.c", Some(own))), "the card in its own module first");
         let other = opens.get(1).and_then(|(_, opens)| opens.as_deref()).context("the other file")?;
         assert!(atlas.card(other).is_some_and(|card| card.file() == Some("src/fault.c")), "or the one of another module");
+        Ok(())
+    }
+
+    fn flow(id: &str, path: &str, standing: Standing) -> Result<Drawn> {
+        let flow = json!({"id": id, "kind": "flow", "label": "Boot", "subject": MCU, "sources": [],
+            "nodes": [{"id": "a", "label": "Start", "role": "start", "at": {"path": path, "line": 1}}]});
+        Ok(Drawn { id: id.to_owned(), diagram: serde_json::from_value(flow)?, standing })
+    }
+
+    /// The titles of the diagrams in the layer of each card of `path`, with
+    /// where they lead.
+    fn in_files(atlas: &Atlas, path: &str) -> Result<Vec<Vec<(String, String)>>> {
+        let layers = atlas.file(path).iter().map(|file| {
+            let sheet = atlas.sheet(file).with_context(|| format!("the layer of {}", super::super::shown(file)))?;
+            let diagrams = sheet.cards.iter().filter(|card| matches!(card.stop, Stop::Diagram { .. }));
+            Ok(diagrams.map(|card| (card.title.clone(), card.leads.clone().unwrap_or_default())).collect())
+        });
+        layers.collect()
+    }
+
+    fn functions(path: &str, count: u32) -> Vec<Declaration> {
+        let function = |at: u32| super::super::code::tests::declared(super::super::code::Kind::Function, path, &format!("step_{at:03}"), (at * 10 + 1, at * 10 + 9));
+        (0..count).map(function).collect()
+    }
+
+    fn code(declared: Vec<Declaration>) -> Arc<Code> {
+        let calls = if declared.len() > 1 { vec![super::super::code::tests::call(0, 1)] } else { Vec::new() };
+        Arc::new(Code::new(declared, calls, HashMap::new(), Spelling { case_sensitive: false }))
+    }
+
+    #[test]
+    fn the_layer_of_a_file_leads_to_what_was_drawn_from_it_in_every_module() -> Result<()> {
+        // Both modules link the file, and the diagram is on one of them.
+        let links = [link("SRC/charge.c", &[MCU, IO]), link("src/fault.c", &[IO])];
+        let mut declared = functions("SRC/charge.c", 2);
+        declared.extend(functions("src/fault.c", 2));
+        let atlas = atlas(&links, &[kept(MCU)?], Some(code(declared)))?;
+        let there = vec![("Charging".to_owned(), key(MCU))];
+        assert_eq!(in_files(&atlas, "src/charge.c")?, [there.clone(), there.clone()], "from the module that has it and from the other");
+        assert_eq!(in_files(&atlas, "src/fault.c")?, [there], "and in the second file it was drawn from");
+
+        for file in atlas.file("src/charge.c") {
+            let shown = below(file, &Stop::Diagram { id: "charging".to_owned() });
+            let card = atlas.card(&shown).context("its card there")?;
+            assert_eq!((card.home(&shown), card.has_inside, card.place.is_some()), (key(MCU).as_str(), false, true), "one chat and one mark for both");
+            assert!(!atlas.holds(&shown), "it has the one layer below its module");
+        }
+        let found: Vec<String> = atlas.declared("charging").into_iter().flat_map(|(_, declared)| declared.cards()).collect();
+        assert_eq!((found, atlas.called(MCU, "diagram charging")), (vec![key(MCU)], Some(key(MCU))), "Find and a chat know it once");
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_with_many_functions_keeps_their_places_beside_its_diagrams() -> Result<()> {
+        let links = [link("src/charge.c", &[MCU, IO])];
+        let code = code(functions("src/charge.c", 200));
+        let (without, with) = (atlas(&links, &[], Some(code.clone()))?, atlas(&links, &[kept(MCU)?, flow("boot", "src/charge.c", Standing::Suggested(None))?], Some(code))?);
+        for file in with.file("src/charge.c") {
+            let (before, after) = (without.sheet(file).context("before")?, with.sheet(file).context("after")?);
+            let functions = after.cards.get(..before.cards.len()).context("the functions")?;
+            assert_eq!((functions, &after.links, &after.left_out), (before.cards.as_slice(), &before.links, &before.left_out));
+            let drawn: Vec<_> = after.cards.iter().skip(functions.len()).map(|card| (card.title.as_str(), card.ghost, card.apart.as_str())).collect();
+            assert_eq!(drawn, [("Charging", false, "Diagrams"), ("Boot", true, "Diagrams")], "all of them in the first layer of the file");
+            let part = after.cards.iter().find(|card| matches!(card.stop, Stop::Part { .. })).context("a part")?;
+            let part = with.sheet(&below(file, &part.stop)).context("its layer")?;
+            assert!(part.cards.iter().all(|card| !matches!(card.stop, Stop::Diagram { .. })));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_card_of_a_file_says_what_was_drawn_from_it() -> Result<()> {
+        let of = |diagrams: &[Drawn]| -> Result<String> {
+            let atlas = atlas(&[link("src/charge.c", &[MCU])], diagrams, None)?;
+            let file = atlas.file("src/charge.c").first().context("the file")?;
+            Ok(atlas.card(file).context("its card")?.drawings.clone())
+        };
+        let (kept_flow, suggested_flow) = (flow("boot", "src/charge.c", Standing::Kept(Vec::new()))?, flow("boot", "src/charge.c", Standing::Suggested(None))?);
+        assert_eq!(of(&[])?, "");
+        assert_eq!(of(&[kept(MCU)?])?, "State machine");
+        assert_eq!(of(&[drawn(MCU, Standing::Suggested(None))?])?, "Suggested state machine");
+        assert_eq!(of(std::slice::from_ref(&kept_flow))?, "Flow diagram");
+        assert_eq!(of(&[kept(MCU)?, kept_flow])?, "2 diagrams");
+        assert_eq!(of(&[kept(MCU)?, suggested_flow])?, "2 diagrams, 1 suggested");
+        assert_eq!(of(&[flow("boot", "src/other.c", Standing::Kept(Vec::new()))?])?, "", "one of another file");
+        Ok(())
+    }
+
+    #[test]
+    fn what_was_drawn_from_a_file_without_declarations_stands_beside_its_text() -> Result<()> {
+        let links = [link("src/charge.c", &[MCU]), link("src/fault.c", &[MCU])];
+        // The index has nothing of either file.
+        let atlas = atlas(&links, &[flow("boot", "src/charge.c", Standing::Kept(Vec::new()))?], Some(code(Vec::new())))?;
+        let [file] = atlas.file("src/charge.c") else { anyhow::bail!("one card") };
+        let boot = below(MCU, &Stop::Diagram { id: "boot".to_owned() });
+        assert_eq!(in_files(&atlas, "src/charge.c")?, [[("Boot".to_owned(), boot.clone())]]);
+        assert!(atlas.card(file).is_some_and(|card| card.has_inside && card.has_text));
+
+        let text = atlas.extract(file).context("the text")?.find(b"int state;\n").map_err(anyhow::Error::msg)?;
+        let (_, sheet) = atlas.read(file, Ok((text, Vec::new()))).context("the layer with its text")?;
+        assert_eq!((sheet.bands.as_slice(), sheet.cards.len()), (["Named by its links".to_owned(), "Diagrams".to_owned()].as_slice(), 1));
+        assert!(sheet.cards.iter().all(|card| card.band == Some(1) && card.apart.is_empty() && card.leads.as_ref() == Some(&boot)));
+        let beside: Vec<_> = sheet.body.iter().flat_map(|text| &text.beside).map(|beside| (beside.card, beside.right)).collect();
+        assert_eq!(beside, [(0, true)]);
+        let [other] = atlas.file("src/fault.c") else { anyhow::bail!("one card") };
+        assert!(atlas.sheet(other).is_none() && atlas.card(other).is_some_and(|card| card.has_text && !card.has_inside), "as before");
         Ok(())
     }
 

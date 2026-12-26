@@ -645,6 +645,8 @@ pub(super) struct PaintedModule<'a> {
     pub(super) meta: &'a str,
     pub(super) nets: &'a [SharedString],
     pub(super) more: usize,
+    /// As in `blocks::Face`.
+    pub(super) inside: bool,
     pub(super) dashed: bool,
     pub(super) ghost: bool,
     pub(super) italic: bool,
@@ -706,10 +708,15 @@ impl PaintedModule<'_> {
         top += brush.text_height(10., window) + brush.control(3.);
         let (summary, height) = (brush.faded(shown.summary), brush.text_height(9., window) + px(2.));
         let mut across = left;
-        for net in self.nets {
+        for (at, net) in self.nets.iter().enumerate() {
             let label = Line { text: net, size: 9., color: p.text_dim, strong: false, mono: true, italic: false };
             let inset = brush.control(4.) + px(1.);
-            let took = summary.text(label, point(across + inset, top + px(1.)), brush.control(66.) - inset * 2., window, cx);
+            let room = match (self.inside, at) {
+                (false, _) => brush.control(66.),
+                (true, 0) => brush.control(blocks::first_label(self.nets.len(), self.more)),
+                (true, _) => left + width - across - brush.control(if self.more > 0 { 18. } else { 0. }),
+            };
+            let took = summary.text(label, point(across + inset, top + px(1.)), room - inset * 2., window, cx);
             let outline = Bounds::new(point(across, top), size(took + inset * 2., height));
             summary.rect(outline, brush.radius(2.), Rgba { a: 0., ..p.bg }, Some((p.border_strong, false)), window);
             across += outline.size.width + brush.control(4.);

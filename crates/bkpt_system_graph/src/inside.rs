@@ -350,6 +350,8 @@ pub struct SheetCard {
     pub state: State,
     /// What else to know about it at a glance, in a few words.
     pub mark: String,
+    /// The same of what was drawn from it.
+    pub drawings: String,
     /// A suggestion that is not kept yet.
     pub ghost: bool,
     /// There is a layer to open below it.
@@ -382,6 +384,7 @@ impl SheetCard {
             about: String::new(),
             state: State::Plain,
             mark: String::new(),
+            drawings: String::new(),
             ghost: false,
             has_inside: false,
             has_text: false,
@@ -418,11 +421,12 @@ impl SheetCard {
         }
     }
 
-    /// The card of the same file, declaration or record where that lies, for
-    /// the one called `id`: itself unless it stands beside a text. A chat is
-    /// about that card, and an agent's work is marked by it.
+    /// The card of the same file, declaration, record or diagram where that
+    /// lies, for the one called `id`: itself unless it stands beside a text or
+    /// in the layer of a file. A chat is about that card, and an agent's work is
+    /// marked by it.
     pub fn home<'a>(&'a self, id: &'a str) -> &'a str {
-        let same = self.of_file().is_some() || matches!(self.stop, Stop::Record { .. });
+        let same = self.of_file().is_some() || matches!(self.stop, Stop::Record { .. } | Stop::Diagram { .. });
         self.leads.as_deref().filter(|_| same).unwrap_or(id)
     }
 }
@@ -931,11 +935,16 @@ impl Atlas {
                     code.beside(at, room, &|path, id| self.leads(module, path, id), &mut sheet, &mut text);
                 }
             }
-            // What its links name lies in it somewhere.
+            // What its links name lies in it somewhere, and what was drawn from
+            // it stands on the other side.
             _ if !sheet.cards.is_empty() => {
-                sheet.bands = vec!["Named by its links".to_owned()];
-                sheet.cards.iter_mut().for_each(|card| card.band = Some(0));
-                text.beside = (0..sheet.cards.len()).map(|card| Beside { card, ..Beside::default() }).collect();
+                sheet.bands = vec!["Named by its links".to_owned(), diagrams::DIAGRAMS.to_owned()];
+                for (at, card) in sheet.cards.iter_mut().enumerate() {
+                    let right = matches!(card.stop, Stop::Diagram { .. });
+                    card.band = Some(usize::from(right));
+                    card.apart.clear();
+                    text.beside.push(Beside { card: at, right, ..Beside::default() });
+                }
             }
             _ => {}
         }
