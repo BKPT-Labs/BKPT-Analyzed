@@ -161,13 +161,18 @@ pub(crate) fn catalog_targets(cancelled: &AtomicBool) -> Result<(Vec<(String, Ta
 
 /// Blocking: resolves the tools, verifies a new bundle and pages the catalog
 /// of one target.
-fn load(route: String, target: String, show_candidates: bool, cancelled: &AtomicBool) -> Result<Loaded, String> {
+pub(crate) fn read(route: &str, target: &str, cancelled: &AtomicBool) -> Result<(Firmware, CapabilityGraph), String> {
     let settings = firmware::load_settings(&firmware::settings_path())?;
     let firmware = firmware::resolve(&settings, None, &firmware::data_directory(), cancelled)?;
-    let describe = |error: anyhow::Error| format!("{error:#}");
     let mut run = query(&firmware, cancelled);
-    let graph = CapabilityGraph::load(&mut run, &route, &target).map_err(describe)?;
+    let graph = CapabilityGraph::load(&mut run, route, target).map_err(|error| format!("{error:#}"))?;
     drop(run);
+    Ok((firmware, graph))
+}
+
+/// Blocking: `read` with the pictures of the view.
+fn load(route: String, target: String, show_candidates: bool, cancelled: &AtomicBool) -> Result<Loaded, String> {
+    let (firmware, graph) = read(&route, &target, cancelled)?;
     let network = graph.layout(show_candidates, cancelled);
     let rings = graph.rings();
     let labels = graph.labels();

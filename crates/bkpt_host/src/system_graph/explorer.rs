@@ -283,6 +283,8 @@ struct Matched {
     cards: Vec<(u8, String, String)>,
     /// How many there are, also where that is more than are kept.
     all: usize,
+    /// Whether some of them are records of a chip's catalog.
+    records: bool,
 }
 
 impl Matched {
@@ -293,7 +295,8 @@ impl Matched {
         let cards = declared.iter().flat_map(|(rank, declared)| {
             declared.cards().map(|card| (*rank, format!("{} \u{b7} {}", declared.title, declared.tag), card))
         });
-        Self { cards: cards.take(MARKED).collect(), all, atlas: atlas.known(), query }
+        let records = declared.iter().filter_map(|(_, declared)| declared.cards().next()).any(|card| inside::chip(&card).is_some());
+        Self { cards: cards.take(MARKED).collect(), all, records, atlas: atlas.known(), query }
     }
 
     fn of(kept: &mut Option<Rc<Self>>, atlas: &Atlas, query: &str) -> Rc<Self> {
@@ -307,7 +310,8 @@ impl Matched {
     /// What to know where not all are shown.
     fn more(&self) -> Option<String> {
         let shown = self.cards.len();
-        (self.all > shown).then(|| format!("{} declarations match. The first {shown} are listed here and marked in the graph.", self.all))
+        let what = if self.records { "declarations and catalog records" } else { "declarations" };
+        (self.all > shown).then(|| format!("{} {what} match. The first {shown} are listed here and marked in the graph.", self.all))
     }
 }
 
@@ -368,6 +372,13 @@ fn same_read(first: &Option<Rc<[LinkedFile]>>, second: &Option<Rc<[LinkedFile]>>
     }
 }
 
+impl SystemGraphView {
+    /// Whether anything is typed in Find.
+    pub(super) fn is_searching(&self, cx: &App) -> bool {
+        self.explorer.find.as_ref().is_some_and(|find| !find.input.read(cx).value().trim().is_empty())
+    }
+}
+
 /// The marks of what is typed in Find, worked out again only when the
 /// query, the topology or the read of the links file changed.
 pub(super) fn found(view: &mut SystemGraphView, topology: &Arc<Topology>, cx: &App) -> Option<Rc<Found>> {
@@ -416,14 +427,15 @@ fn declared_hits(topology: &Topology, declared: &Matched, limit: usize) -> Vec<S
     let hits = declared.cards.iter().take(limit).map(|(rank, title, card)| {
         let module = inside::owner(card);
         let stops = inside::parse(card).map(|(_, stops)| stops).unwrap_or_default();
-        let file = stops.iter().rev().find_map(|stop| match stop {
+        let within = stops.iter().rev().find_map(|stop| match stop {
             inside::Stop::Symbol { path, .. } => path.rsplit('/').next(),
+            inside::Stop::Chip { target, .. } => Some(target.as_str()),
             _ => None,
         });
         SearchHit {
             instance: module.to_owned(),
             additional_instances: Vec::new(),
-            label: format!("{title} in {} · {}", file.unwrap_or_default(), topology.layer_label(module)),
+            label: format!("{title} in {} · {}", within.unwrap_or_default(), topology.layer_label(module)),
             target: SearchTarget::Inside(card.clone()),
             rank: *rank,
         }
@@ -708,6 +720,7 @@ pub(super) fn find(
     let topology = view.topology(assembly);
     let linked = view.linked_files();
     let atlas = view.atlas().clone();
+    let unsearched = view.unsearched_catalogs();
     let Some(find) = &mut view.explorer.find else {
         return div();
     };
@@ -903,10 +916,12 @@ pub(super) fn find(
             }
         }
     }
-    if let Some(more) = find.declared.as_ref().and_then(|declared| declared.more()) {
+    let more = find.declared.as_ref().and_then(|declared| declared.more());
+    for (selector, more) in [("system-find-more", more), ("system-find-catalogs", unsearched)] {
+        let Some(more) = more else { continue };
         results = results.child(
             div()
-                .debug_selector(|| "system-find-more".into())
+                .debug_selector(move || selector.into())
                 .flex_none()
                 .p(sp(6.))
                 .text_size(sp(11.))

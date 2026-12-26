@@ -10,7 +10,7 @@ use super::super::{
     view_file,
 };
 use super::{NodeId, SystemGraphView, escaped};
-use super::super::chat_panel::ContextChip;
+use super::super::chat_panel::{ContextChip, Subject};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, Sizable,
@@ -143,7 +143,7 @@ pub(super) struct State {
     focus_wire: Option<usize>,
     proposed_flow: Option<flow_details::Target>,
     // For these picks, with these notes on what they do not show.
-    detail: Option<(Vec<blocks::Pick>, Vec<String>, Rc<blocks::Detail>)>,
+    detail: Option<(Vec<blocks::Pick>, [Vec<String>; 2], Rc<blocks::Detail>)>,
     detail_scroll: UniformListScrollHandle,
     // The layers whose inner layers the layer list shows under them. It is
     // kept from layer to layer: opening a layer folds nothing, so no row
@@ -569,8 +569,12 @@ struct Child {
 
 impl Child {
     /// The card of `layer` that shows something inside a module.
-    fn of(layer: &str, card: Arc<SheetCard>) -> Self {
+    fn of(layer: &str, mut card: Arc<SheetCard>) -> Self {
         use inside::State;
+        let leads = card.leads.as_deref().and_then(|leads| inside::led(layer, leads));
+        if leads != card.leads {
+            Arc::make_mut(&mut card).leads = leads;
+        }
         Self {
             id: inside::below(layer, &card.stop),
             title: card.title.clone(),
@@ -939,6 +943,17 @@ impl Card {
 /// as the chat names it.
 fn inside_chip(module: &str, name: String, stops: &[inside::Stop]) -> ContextChip {
     ContextChip::item(module.to_owned(), name, inside::words(stops))
+}
+
+/// The same with the part it is about, where it is of a chip's catalog. That
+/// tells apart the chips of two modules with one name.
+fn with_part(chip: ContextChip, atlas: &Atlas) -> ContextChip {
+    let Subject::Item { instance, item } = &chip.subject else { return chip };
+    let card = atlas.called(instance, item);
+    match card.as_deref().and_then(|card| atlas.part(card)) {
+        Some(part) => ContextChip::item(instance.clone(), format!("{} (part {part})", chip.name), item.clone()),
+        None => chip,
+    }
 }
 
 /// The way from the module down to the open layer below it, each layer of
@@ -2269,7 +2284,13 @@ fn render_layer(
         [blocks::Pick::Card(slot)] => plain.children.get(*slot).map(|child| child.id.as_str()),
         _ => None,
     };
-    let notes = picked.map(|id| source.atlas.notes(id)).unwrap_or_default();
+    let module = match &*picks {
+        [] => Some(layer),
+        [pick] => plain.picked(*pick).map(|child| child.id.as_str()),
+        _ => None,
+    };
+    let missing = module.map(|module| source.atlas.without_catalog(module).to_vec()).unwrap_or_default();
+    let notes = [picked.map(|id| source.atlas.notes(id)).unwrap_or_default(), missing];
     let detail = diagram.as_ref().map(|overview| {
         if let Some((shown, noted, detail)) = &state.detail
             && shown.as_slice() == &*picks
@@ -2277,7 +2298,8 @@ fn render_layer(
         {
             return detail.clone();
         }
-        let detail = Rc::new(blocks::Detail::new(&plain, overview, &picks).with_notes(&notes));
+        let [out_of_date, missing] = &notes;
+        let detail = Rc::new(blocks::Detail::new(&plain, overview, &picks).with_missing(missing).with_notes(out_of_date));
         state.detail = Some((picks.to_vec(), notes, detail.clone()));
         detail
     });
@@ -2345,10 +2367,13 @@ fn render_layer(
         let texts: Vec<String> = std::iter::once(layer.to_owned()).chain(near.iter().chain(&wanted).cloned()).collect();
         // Those are drawn over the others.
         let most = blocks::most_open(area, unit) + near.len() + 1;
+        let first = std::iter::once(layer).chain(picked).chain(state.awaited.as_deref());
+        let first: Vec<String> = first.map(str::to_owned).collect();
         wanted.extend(near);
         wanted.extend(sheet.then(|| layer.to_owned()));
         state.nested.request(&wanted, &source, !generated, aspect, cx);
         view.look_again(inside::Shown { layer: layer.to_owned(), cards: texts.clone(), active: window.is_window_active() }, cx);
+        view.want_catalogs(&first, &texts, cx);
         view.want_texts(texts, most, cx);
         (raised, behind) = raised::settle(view, &source, now, window, cx);
         // The index starts with the first layer that shows files, open or
@@ -2673,7 +2698,7 @@ fn render_layer(
             None => ContextChip::layer(plain.instance.clone(), plain.title.clone()),
         });
     }
-    view.set_selection_draft(chips);
+    view.set_selection_draft(chips.into_iter().map(|chip| with_part(chip, &source.atlas)).collect());
     let link_counts = diagram
         .as_ref()
         .filter(|_| plain.sheet.is_none())
@@ -2727,7 +2752,9 @@ fn render_layer(
     } else {
         metadata
     };
+    let without_catalog = source.atlas.without_catalog(layer);
     let mut left_out = source.atlas.notes(layer);
+    left_out.extend_from_slice(without_catalog);
     left_out.extend(card.sheet.iter().flat_map(|sheet| sheet.left_out.iter().cloned()));
     // The open layer's name and counts are part of its picture and sit
     // inside its area, under the line that separates it from the controls.
@@ -2792,6 +2819,41 @@ fn render_layer(
                     .label("Try again")
                     .debug_selector(|| "system-code-retry".into())
                     .on_click(cx.listener(|view, _, _, cx| view.retry_code(cx))),
+            )
+        })
+        .when(inside::chip(layer).is_some(), |row| {
+            let shown = view.shows_candidates();
+            row.child(
+                Button::new("system-chip-candidates")
+                    .small()
+                    .self_center()
+                    .map(|button| super::super::look::quiet(button, view.view_radius, cx))
+                    .label(if shown { "Hide candidates" } else { "Show candidates" })
+                    .debug_selector(|| "system-chip-candidates".into())
+                    .tooltip("Resources of the kind a capability asks for. The catalog did not evaluate whether they fit.")
+                    .on_click(cx.listener(move |view, _, _, cx| view.show_candidates(!shown, cx))),
+            )
+        })
+        .when(!without_catalog.is_empty(), |row| {
+            row.child(
+                Button::new("system-chip-install")
+                    .small()
+                    .self_center()
+                    .map(|button| super::super::look::quiet(button, view.view_radius, cx))
+                    .label("Install a catalog\u{2026}")
+                    .debug_selector(|| "system-chip-install".into())
+                    .on_click(cx.listener(|view, _, window, cx| view.edit_catalog_packs(None, window, cx))),
+            )
+        })
+        .when(view.catalogs_failed(layer), |row| {
+            row.child(
+                Button::new("system-catalog-retry")
+                    .small()
+                    .self_center()
+                    .map(|button| super::super::look::quiet(button, view.view_radius, cx))
+                    .label("Read the catalog again")
+                    .debug_selector(|| "system-catalog-retry".into())
+                    .on_click(cx.listener(|view, _, _, cx| view.retry_catalogs(cx))),
             )
         })
         .when_some(card.recorded.clone(), |row, recorded| {
@@ -2938,9 +3000,9 @@ fn render_layer(
                 ask: (!super::super::chat_panel::ai_disabled(cx)
                     && super::super::chat_panel::chat_page(view, cx).is_some())
                 .then(|| {
-                    let topology = topology.clone();
+                    let (topology, atlas) = (topology.clone(), source.atlas.clone());
                     Rc::new(move |id: &str| match inside::parse(id) {
-                        Some((module, stops)) => inside_chip(module, topology.layer_label(module).to_owned(), &stops),
+                        Some((module, stops)) => with_part(inside_chip(module, topology.layer_label(module).to_owned(), &stops), &atlas),
                         None => ContextChip::module(id.to_owned(), topology.layer_label(id).to_owned()),
                     }) as Rc<dyn Fn(&str) -> ContextChip>
                 }),
@@ -3040,13 +3102,18 @@ fn render_layer(
         );
     } else if diagram.is_some() {
         let text = plain.sheet.as_ref().and_then(|sheet| sheet.body.as_ref());
+        let of_file = plain.sheet.as_ref().is_some_and(|sheet| sheet.place.is_some());
+        let candidates = plain.sheet.as_ref().filter(|_| inside::chip(layer).is_some()).is_some_and(|sheet| {
+            sheet.links.iter().any(|link| link.dashed) || text.is_some_and(|text| text.beside.iter().any(|beside| beside.dashed))
+        });
         main = main.child(
             legend("system-block-legend")
-                .child(if let Some(text) = text { if text.rows.is_empty() { "drag to move" } else { "drag to move, double click a line to edit it" } } else if plain.sheet.is_some() { "point at a card for more, zoom into one that opens" } else if leaf { "dashed: what its points reach" } else if labels_hidden { "line: recorded connection" } else { "line: recorded wires, with the count" })
+                .child(if let Some(text) = text { if text.rows.is_empty() || !of_file { "drag to move" } else { "drag to move, double click a line to edit it" } } else if plain.sheet.is_some() { "point at a card for more, zoom into one that opens" } else if leaf { "dashed: what its points reach" } else if labels_hidden { "line: recorded connection" } else { "line: recorded wires, with the count" })
                 .when(diagram.as_ref().is_some_and(|overview| overview.has_flows()), |row| row.child("→ one-way flow"))
                 .when(diagram.as_ref().is_some_and(|overview| overview.has_planned()), |row| row.child(
                     if plain.sheet.is_some() { "dashed: proposed or planned" } else { "dashed: planned, not built" }
                 ))
+                .when(candidates, |row| row.child("dashed: candidate, not evaluated"))
                 .when(diagram.as_ref().is_some_and(|overview| overview.has_ghosts()), |row| row.child(
                     div().flex().items_center().gap(sp(6.))
                         .child(div().w(sp(12.)).h(sp(8.)).rounded(sp(2.)).border_1().border_dashed().border_color(p.accent))

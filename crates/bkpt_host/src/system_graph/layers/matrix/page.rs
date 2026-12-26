@@ -37,6 +37,9 @@ pub(super) fn size_of(text: &Text) -> (f32, f32) {
 
 /// The room for the line numbers, up to where the text starts.
 fn gutter(text: &Text) -> f32 {
+    if text.first_line == 0 {
+        return PAD;
+    }
     let digits = text.last_line().max(1).ilog10() + 1;
     PAD + digits as f32 * LETTER + PAD
 }
@@ -44,13 +47,22 @@ fn gutter(text: &Text) -> f32 {
 pub(super) struct Page {
     text: Arc<Text>,
     frame: Rect,
-    /// What stands over the cards beside it.
-    headings: Vec<(SharedString, Rect)>,
+}
+
+/// Paints the words that stand over cards.
+pub(super) fn paint_headings(headings: &[(SharedString, Rect)], brush: &Brush, window: &mut Window, cx: &mut App) {
+    if brush.zoom() < 0.4 {
+        return;
+    }
+    for (heading, rect) in headings {
+        let line = nested::Line { text: heading, size: 11., color: brush.palette.text_dim, strong: false, mono: false, italic: false };
+        brush.text(line, brush.point(rect.x, rect.y), brush.length(rect.w), window, cx);
+    }
 }
 
 impl Page {
-    pub(super) fn new(text: Arc<Text>, frame: Rect, headings: Vec<(SharedString, Rect)>) -> Self {
-        Self { text, frame, headings }
+    pub(super) fn new(text: Arc<Text>, frame: Rect) -> Self {
+        Self { text, frame }
     }
 
     #[cfg(any(test, feature = "automation"))]
@@ -60,7 +72,7 @@ impl Page {
 
     /// The number in its file of the line at the height `y` of the picture.
     pub(super) fn line_at(&self, y: f32) -> Option<u32> {
-        let last = self.text.rows.len().checked_sub(1)?;
+        let last = self.text.rows.len().checked_sub(1).filter(|_| self.text.first_line > 0)?;
         let row = ((y - self.frame.y - PAD) / LINE).max(0.) as usize;
         Some(self.text.first_line + u32::try_from(row.min(last)).ok()?)
     }
@@ -75,12 +87,6 @@ impl Page {
 
     pub(super) fn paint(&self, brush: &Brush, seen: &Rect, window: &mut Window, cx: &mut App) {
         let palette = brush.palette;
-        if brush.zoom() >= 0.4 {
-            for (heading, rect) in &self.headings {
-                let line = nested::Line { text: heading, size: 11., color: palette.text_dim, strong: false, mono: false, italic: false };
-                brush.text(line, brush.point(rect.x, rect.y), brush.length(rect.w), window, cx);
-            }
-        }
         let frame = brush.bounds(self.frame);
         if self.text.rows.is_empty() {
             let line = nested::Line { text: &self.text.instead, size: 12., color: palette.text_dim, strong: false, mono: false, italic: false };
@@ -120,10 +126,12 @@ impl Page {
             for at in rows {
                 let Some(row) = self.text.rows.get(at) else { continue };
                 let y = top + at as f32 * LINE;
-                let number = Row { text: (self.text.first_line as usize + at).to_string(), parts: Vec::new() };
-                let number = shape(&number, letters, brush, palette.text_faint, &syntax, window);
-                let from = brush.point(left - PAD, y) - point(number.width(), px(0.));
-                number.paint(from, height, TextAlign::Left, None, window, cx).log_err();
+                if self.text.first_line > 0 {
+                    let number = Row { text: (self.text.first_line as usize + at).to_string(), parts: Vec::new() };
+                    let number = shape(&number, letters, brush, palette.text_faint, &syntax, window);
+                    let from = brush.point(left - PAD, y) - point(number.width(), px(0.));
+                    number.paint(from, height, TextAlign::Left, None, window, cx).log_err();
+                }
                 if !row.text.is_empty() {
                     let line = shape(row, letters, brush, palette.text, &syntax, window);
                     line.paint(brush.point(left, y), height, TextAlign::Left, None, window, cx).log_err();
@@ -163,7 +171,7 @@ mod tests {
     fn page(lines: usize) -> Page {
         let text = Text { first_line: 95, rows: vec![Row { text: "x".repeat(20), parts: Vec::new() }; lines], ..Text::default() };
         let (w, h) = size_of(&text);
-        Page::new(Arc::new(text), Rect { x: 100., y: 50., w, h }, Vec::new())
+        Page::new(Arc::new(text), Rect { x: 100., y: 50., w, h })
     }
 
     #[test]
@@ -183,7 +191,7 @@ mod tests {
         assert_eq!(page.line_at(50. + PAD + 0.5 * LINE), Some(95));
         assert_eq!(page.line_at(50. + PAD + 9.5 * LINE), Some(104));
         assert_eq!((page.line_at(0.), page.line_at(1e6)), (Some(95), Some(104)), "the first and the last line at most");
-        let empty = Page::new(Arc::default(), Rect::default(), Vec::new());
+        let empty = Page::new(Arc::default(), Rect::default());
         assert_eq!(empty.line_at(10.), None);
     }
 
@@ -196,5 +204,8 @@ mod tests {
         let row = |text: String| Text { first_line: 1, rows: vec![Row { text, parts: Vec::new() }], ..Text::default() };
         let (wide, narrow) = (size_of(&row("\u{4e2d}".repeat(50))), size_of(&row("x".repeat(100))));
         assert_eq!(wide, narrow, "a character as wide as two letters has the room of two");
+        let of_no_file = Text { first_line: 0, ..page(1).text().clone() };
+        assert!((short.0 - size_of(&of_no_file).0 - 2. * LETTER - PAD).abs() < 0.01, "no numbers");
+        assert_eq!(Page::new(Arc::new(of_no_file), Rect::default()).line_at(10.), None);
     }
 }

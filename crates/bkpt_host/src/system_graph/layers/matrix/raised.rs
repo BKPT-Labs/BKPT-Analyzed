@@ -325,7 +325,11 @@ fn about(assembly: &Assembly, topology: &Topology, module: &str, recorded: Optio
 fn about_card(source: &Source, child: Option<&Child>, module: &str) -> Option<String> {
     match child.and_then(|child| child.inside.as_ref()) {
         Some(card) => Some(card.about.clone()).filter(|text| !text.is_empty()),
-        None => about(&source.assembly, &source.topology, module, child.and_then(|child| child.recorded.as_deref())),
+        None => {
+            let said = about(&source.assembly, &source.topology, module, child.and_then(|child| child.recorded.as_deref()));
+            let missing = source.atlas.without_catalog(module).iter().cloned();
+            Some(said.into_iter().chain(missing).collect::<Vec<_>>().join(". ")).filter(|text| !text.is_empty())
+        }
     }
 }
 

@@ -30,8 +30,9 @@ impl State {
             // An update can replace the graph without changing its route or
             // target. Leave unrelated selections and layouts intact.
             view.chips = Default::default();
+            let route = cx.global::<CatalogsChanged>().0.clone();
+            view.renew_catalog(&route);
             if let Some(graph) = &view.silicon {
-                let route = cx.global::<CatalogsChanged>().0.clone();
                 graph.update(cx, |graph, cx| graph.refresh_catalog(&route, cx));
             }
             view.refresh_chips(cx);
@@ -160,7 +161,7 @@ impl SystemGraphView {
         }));
     }
 
-    fn edit_catalog_packs(
+    pub(super) fn edit_catalog_packs(
         &mut self,
         remove: Option<CatalogInfo>,
         window: &mut Window,

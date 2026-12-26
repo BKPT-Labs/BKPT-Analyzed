@@ -1260,6 +1260,8 @@ struct Plan {
     bands: Vec<Band>,
     /// The text in the frame of a layer that shows one.
     page: Option<Page>,
+    /// What stands over some of its cards.
+    headings: Vec<(SharedString, Rect)>,
 }
 
 /// What one layer looks like as modules and the recorded conductors between
@@ -1820,32 +1822,42 @@ impl Plan {
         let across = (((room + gap) / (CARD.0 + gap)).floor() as usize).max(1);
         let top = self.frame.y + self.frame.h - FOOT;
         let mut bottom = top + ROW_GAP.1;
-        for (row, listed) in cards.chunks(across).enumerate() {
-            let width = listed.len() as f32 * (CARD.0 + gap) - gap;
-            let indent = if overview.is_leaf() { 0. } else { (room - width) / 2. };
-            let left = self.frame.x + gutter + PAD + indent;
-            for (column, child) in listed.iter().enumerate() {
-                let rect = Rect { x: left + column as f32 * (CARD.0 + gap), y: bottom, w: CARD.0, h: CARD.1 };
-                let slot = card.arranged().len() + row * across + column;
-                self.cards.push(module_block(overview, slot, child, rect));
+        let mut slot = card.arranged().len();
+        let apart = |child: &Child| child.inside.as_ref().map(|card| card.apart.clone()).unwrap_or_default();
+        for cards in cards.chunk_by(|first, second| apart(first) == apart(second)) {
+            let from = bottom;
+            if let Some(words) = cards.first().map(apart).filter(|words| !words.is_empty()) {
+                let rect = Rect { x: self.frame.x + gutter + PAD, y: bottom, w: room, h: HEADING };
+                self.headings.push((words.into(), rect));
+                bottom += HEADING;
             }
-            bottom += CARD.1 + ROW_GAP.1;
-        }
-        if let Some(last) = self.bands.last_mut() {
-            // The last row of modules ends at their lower edge, so the line
-            // between them and the cards goes halfway.
-            let from = last.rect.y + last.rect.h;
-            let from = from.max((from + top + ROW_GAP.1) / 2.);
-            last.rect.h = from - last.rect.y;
-            let last = last.rect;
-            self.bands.push(Band {
-                rect: Rect { y: from, h: bottom - from, ..last },
-                kind: tiers::BandKind::Other,
-                label: SharedString::default(),
-                named: false,
-                members: Vec::new(),
-                inside: true,
-            });
+            for listed in cards.chunks(across) {
+                let width = listed.len() as f32 * (CARD.0 + gap) - gap;
+                let indent = if overview.is_leaf() { 0. } else { (room - width) / 2. };
+                let left = self.frame.x + gutter + PAD + indent;
+                for (column, child) in listed.iter().enumerate() {
+                    let rect = Rect { x: left + column as f32 * (CARD.0 + gap), y: bottom, w: CARD.0, h: CARD.1 };
+                    self.cards.push(module_block(overview, slot, child, rect));
+                    slot += 1;
+                }
+                bottom += CARD.1 + ROW_GAP.1;
+            }
+            if let Some(last) = self.bands.last_mut() {
+                // The last row of modules ends at their lower edge, so the line
+                // between them and the cards goes halfway.
+                let end = last.rect.y + last.rect.h;
+                let from = if last.inside { from - ROW_GAP.1 / 2. } else { end.max((end + from) / 2.) };
+                last.rect.h = from - last.rect.y;
+                let last = last.rect;
+                self.bands.push(Band {
+                    rect: Rect { y: from, h: bottom - from, ..last },
+                    kind: tiers::BandKind::Other,
+                    label: SharedString::default(),
+                    named: false,
+                    members: Vec::new(),
+                    inside: true,
+                });
+            }
         }
         self.frame.h += bottom - top;
         self.size.1 += bottom - top;
@@ -2155,7 +2167,7 @@ impl Plan {
                 };
                 traces.push(Trace {
                     pick: Pick::Card(beside.card),
-                    dashed: false,
+                    dashed: beside.dashed,
                     ghost: false,
                     for_selected: false,
                     points,
@@ -2171,7 +2183,8 @@ impl Plan {
             frame,
             blocks: blocks.collect(),
             traces,
-            page: Some(Page::new(text.clone(), frame, headings)),
+            page: Some(Page::new(text.clone(), frame)),
+            headings,
             ..Self::default()
         };
         (plan, whole > LEAST_SHOWN.max(tallest))
@@ -2803,8 +2816,11 @@ impl Overview {
                 "cycles": self.tangle.cycles,
             },
         });
-        // Only a layer that shows text says so, so a report of another one
-        // reads as before.
+        // Only a layer that shows text or words over its cards says so, so a
+        // report of another one reads as before.
+        if !self.plan.headings.is_empty() {
+            report["headings"] = self.plan.headings.iter().map(|(words, _)| words.to_string()).collect();
+        }
         if let Some(text) = self.plan.page.as_ref().map(Page::text) {
             report["text"] = serde_json::json!({
                 "first_line": text.first_line,
@@ -2992,6 +3008,7 @@ impl Overview {
         if let Some(page) = &plan.page {
             page.paint(brush, seen, window, cx);
         }
+        page::paint_headings(&plan.headings, brush, window, cx);
         for trace in plan.traces.iter().filter(|trace| !trace.for_selected) {
             let reach = bounds_of(&trace.points);
             // A line shorter than a few pixels says nothing at this size.
@@ -3434,6 +3451,7 @@ impl Overview {
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 enum Go {
+    InstallCatalog,
     Wire(usize),
     Pick(Pick),
     /// What a line about a card tells of, by the card's slot and the line.
@@ -3958,6 +3976,18 @@ impl Detail {
         if !notes.is_empty() {
             self.rows.push(row(true, "Not up to date"));
             self.rows.extend(notes.iter().map(|note| row(false, note)));
+        }
+        self
+    }
+
+    /// The same with what to say of a module that is a chip without a catalog,
+    /// and what to do about it.
+    pub(super) fn with_missing(mut self, missing: &[String]) -> Self {
+        let row = |head: bool, name: &str| Row { head, name: name.to_owned().into(), note: SharedString::default(), go: None };
+        if !missing.is_empty() {
+            self.rows.push(row(true, "Capability catalog"));
+            self.rows.extend(missing.iter().map(|text| row(false, text)));
+            self.rows.push(Row { go: Some(Go::InstallCatalog), ..row(false, "Install a catalog from a file\u{2026}") });
         }
         self
     }
@@ -4723,16 +4753,18 @@ fn points_of(view: &mut SystemGraphView, card: &Card, overview: &Overview, pick:
     candidates(card, overview, &topology, &assembly, pick)
 }
 
-fn follow(view: &mut SystemGraphView, card: &Card, go: Go, cx: &mut Context<SystemGraphView>) {
+fn follow(view: &mut SystemGraphView, card: &Card, go: Go, window: &mut Window, cx: &mut Context<SystemGraphView>) {
     match go {
+        Go::InstallCatalog => view.edit_catalog_packs(None, window, cx),
         Go::Pick(pick) => set(view, vec![pick], cx),
         Go::Fact(slot, line) => {
             let shown = card.children.get(slot).and_then(|child| child.inside.as_ref());
-            let Some(opens) = shown.and_then(|shown| shown.listed().nth(line)?.opens.as_deref()) else { return };
-            match card.pick(opens) {
+            let opens = shown.and_then(|shown| shown.listed().nth(line)?.opens.as_deref());
+            let Some(opens) = opens.and_then(|opens| inside::led(&card.instance, opens)) else { return };
+            match card.pick(&opens) {
                 Some(pick) => set(view, vec![pick], cx),
                 None => {
-                    view.open_inside(opens);
+                    view.open_inside(&opens);
                     cx.notify();
                 }
             }
@@ -5517,7 +5549,7 @@ pub(super) fn render(
         found: found.as_ref().map(|(found, _)| found.clone()),
         changed: changed.clone(),
     };
-    if plan.page.is_some() {
+    if plan.page.is_some() || !plan.headings.is_empty() {
         let (shown, painter) = (overview.clone(), painter.clone());
         sheet = sheet.child(
             canvas(
@@ -5528,6 +5560,7 @@ pub(super) fn render(
                     if let Some(page) = &shown.plan.page {
                         page.paint(&brush, &seen, window, cx);
                     }
+                    page::paint_headings(&shown.plan.headings, &brush, window, cx);
                 },
             )
             .absolute()
@@ -6041,7 +6074,7 @@ pub(super) fn render(
                             .hover(|el| el.bg(p.surface_hover))
                             .tooltip(ui::Tooltip::text(row.name.clone()))
                             .on_click(
-                                cx.listener(move |this, _, _, cx| follow(this, &source, go, cx)),
+                                cx.listener(move |this, _, window, cx| follow(this, &source, go, window, cx)),
                             );
                     } else if !row.head {
                         let whole = [row.name.as_ref(), row.note.as_ref()].join("\n");
@@ -9172,6 +9205,52 @@ mod tests {
     }
 
     #[test]
+    fn a_record_beside_another_is_the_card_it_leads_to() -> Result<()> {
+        use inside::{RecordKind, Stop};
+        let chip = Stop::Chip { route: "lab".to_owned(), target: "one".to_owned() };
+        let record = |id: &str| Stop::Record { kind: RecordKind::Resource, id: id.to_owned() };
+        let layer = inside::key("root/b", &[chip.clone(), record("line")]);
+        let leads = inside::key("", &[record("clock")]);
+        let beside = inside::SheetCard {
+            stop: record("clock"),
+            leads: Some(leads.clone()),
+            facts: vec![inside::Fact { text: "To clock".to_owned(), opens: Some(leads), ..inside::Fact::default() }],
+            ..sheet_card("clock", Some(1))
+        };
+        let text = inside::Text { beside: vec![inside::Beside { right: true, outward: true, dashed: true, ..Default::default() }], ..Default::default() };
+        let sheet = inside::Sheet {
+            bands: vec!["From".to_owned(), "To".to_owned()],
+            cards: vec![beside],
+            body: Some(Arc::new(text)),
+            ..inside::Sheet::default()
+        };
+        let card = Card::from_sheet(&layer, &Arc::new(sheet));
+        let there = inside::key("root/b", &[chip, record("clock")]);
+        let drawn = Overview::sheet(&card, &card.sheet.clone().unwrap_or_default(), 1.6);
+        assert_eq!(card.children.first().and_then(|child| child.inside.as_ref()?.leads.clone()), Some(there));
+        assert!(drawn.plan.traces.iter().all(|trace| trace.dashed) && drawn.plan.traces.len() == 1);
+        assert_eq!(drawn.plan.headings.iter().map(|(words, _)| words.as_ref()).collect::<Vec<_>>(), ["To"]);
+        let chips = selection(&card, &drawn, &[Pick::Card(0)], &|id| format!("<{id}>"));
+        let item = "resource clock of target one in catalog lab".to_owned();
+        assert_eq!(chips, [ContextChip::item("root/b".to_owned(), "<root/b>".to_owned(), item)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_module_without_a_catalog_says_so_and_how_to_install_one() -> Result<()> {
+        let assembly = gateway(Vec::new())?;
+        let (card, drawn) = overview(&assembly, "board")?;
+        let rows = |missing: &[String]| Detail::new(&card, &drawn, &[]).with_missing(missing).with_notes(&["late".to_owned()]).rows;
+        let missing = "No capability catalog for PART1".to_owned();
+        let (before, after) = (rows(&[]).len(), rows(std::slice::from_ref(&missing)));
+        assert_eq!(after.len(), before + 3);
+        let place = after.iter().position(|row| row.name.as_ref() == missing).ok_or_else(|| anyhow::anyhow!("it is not said"))?;
+        assert_eq!(after.get(place + 1).and_then(|row| row.go), Some(Go::InstallCatalog));
+        assert_eq!(after.last().map(|row| row.name.as_ref()), Some("late"));
+        Ok(())
+    }
+
+    #[test]
     fn a_link_with_nothing_to_say_is_a_line_alone() -> Result<()> {
         use inside::Line;
         let quiet = |from: usize, to: usize| inside::SheetLink { line: Line::Plain, ..sheet_link(from, to, "1 possible call") };
@@ -9261,6 +9340,21 @@ mod tests {
         assert!(candidates(&card, &drawn, &topology, &assembly, pick).is_empty());
         let chips = selection(&card, &drawn, &[pick], &|id| format!("<{id}>"));
         assert_eq!(chips, [ContextChip::item("board".to_owned(), "<board>".to_owned(), "src/0.c".to_owned())]);
+
+        // One that belongs to no module has words over a row of its own.
+        let mut cards: Vec<inside::SheetCard> = (0..2).map(|index| sheet_card(&format!("{index}.c"), None)).collect();
+        cards.push(inside::SheetCard { apart: "Not bound".to_owned(), ..sheet_card("chip", None) });
+        let atlas = inside::Atlas::new(HashMap::from([("board".to_owned(), cards)]), HashMap::new());
+        let (card, first) = (plain.clone().with_cards(&atlas), plain.children.len());
+        let drawn = Overview::new(&card, &topology, None, 1.6);
+        assert_cards_clear(&card, &drawn);
+        let [(words, over)] = drawn.plan.headings.as_slice() else { anyhow::bail!("one heading") };
+        let rows: Vec<Rect> = (first..first + 3).filter_map(|slot| drawn.card_rect(slot)).collect();
+        let [one, two, apart] = rows.as_slice() else { anyhow::bail!("three cards") };
+        assert_eq!((words.as_ref(), one.y), ("Not bound", two.y));
+        assert!(over.y >= one.y + one.h && apart.y >= over.y + over.h);
+        let bands = drawn.plan.bands.iter().filter(|band| band.inside).count();
+        assert_eq!(bands, if drawn.plan.bands.is_empty() { 0 } else { 2 });
 
         // One that stands for a card elsewhere is asked about as that one.
         let there = inside::key("other", &[inside::Stop::Files, inside::Stop::File { path: "src/0.c".to_owned() }]);

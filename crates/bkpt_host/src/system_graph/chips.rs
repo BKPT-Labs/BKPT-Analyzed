@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::SystemGraphView;
+use super::inside;
 use super::links_file::{self, LinksFile};
 use crate::capability_graph::{self, ChipTarget};
 use bkpt_firmware_client::graph::Target;
@@ -176,6 +177,42 @@ pub(crate) fn matches(chips: &[Chip], targets: &[(String, Target)]) -> Vec<Match
     found
 }
 
+/// The chips as their modules show them: those with a catalog target, and
+/// those bound to a module for which there is none, or `error` is why nobody
+/// knows.
+fn shown(chips: &[Chip], targets: &[(String, Target)], error: Option<&str>) -> Vec<inside::Chip> {
+    let found = matches(chips, targets).into_iter().map(|found| inside::Chip {
+        part: found.chip.part,
+        route: found.chip.route,
+        target: found.chip.target,
+        modules: found.occurrences,
+        catalog: inside::Reading::Waiting,
+    });
+    let mut shown: Vec<inside::Chip> = found.collect();
+    let with_catalog = shown.len();
+    for chip in chips.iter().filter(|chip| target_for(&chip.part, targets).is_none()) {
+        let Some(module) = &chip.occurrence else { continue };
+        let missing = shown.get_mut(with_catalog..).unwrap_or_default();
+        if let Some(known) = missing.iter_mut().find(|known| known.part == chip.part) {
+            if !known.modules.contains(module) {
+                known.modules.push(module.clone());
+            }
+            continue;
+        }
+        let fitting = targets.iter().filter(|(_, target)| part_fit(&chip.part, &target.part).or(part_fit(&chip.part, &target.id)).is_some());
+        let fitting: Vec<&str> = fitting.map(|(_, target)| target.id.as_str()).collect();
+        let several = (!fitting.is_empty()).then(|| format!("{} targets fit this name: {}", fitting.len(), fitting.join(", ")));
+        shown.push(inside::Chip {
+            part: chip.part.clone(),
+            route: String::new(),
+            target: String::new(),
+            modules: vec![module.clone()],
+            catalog: inside::Reading::Missing(several.or_else(|| error.map(str::to_owned))),
+        });
+    }
+    shown
+}
+
 /// What the Capability catalog tab does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Choice {
@@ -271,6 +308,11 @@ impl State {
     pub(super) fn settings_changed(&mut self) {
         self.settings = self.settings.wrapping_add(1);
     }
+
+    /// Lists the catalogs again though nothing changed.
+    pub(super) fn list_again(&mut self) {
+        self.key = None;
+    }
 }
 
 /// Only the project document can record the workspace's chips.
@@ -285,6 +327,7 @@ impl SystemGraphView {
         let Some(root) = self.project_folder(cx) else {
             let settings = self.chips.settings;
             self.chips = State { settings, ..State::default() };
+            self.list_chips(Vec::new());
             return;
         };
         let key = Key {
@@ -321,6 +364,7 @@ impl SystemGraphView {
                     Err(error) => (None, Some(error)),
                 };
                 this.chips.error = if chips.is_empty() { None } else { warning };
+                this.list_chips(shown(&chips, targets.as_deref().unwrap_or_default(), this.chips.error.as_deref()));
                 this.chips.matches = targets
                     .as_deref()
                     .map(|targets| matches(&chips, targets))
@@ -474,6 +518,38 @@ mod tests {
             found.iter().map(|found| (found.chip.target.as_str(), found.occurrences.clone())).collect::<Vec<_>>(),
             [("g474-nucleo", vec!["root/mcu".to_owned()]), ("ch569", vec!["root/probe".to_owned()])]
         );
+    }
+
+    #[test]
+    fn a_bound_chip_without_a_catalog_says_so_or_why_it_is_not_known() {
+        use crate::system_graph::inside::Reading;
+        let targets = vec![("lab".to_owned(), target("one", "PART100A")), ("lab".to_owned(), target("two", "PART100B"))];
+        let chips = [
+            chip("PART100B", Some("root/b")),
+            chip("PART100A", Some("root/a")),
+            chip("PART100B", Some("root/c")),
+            chip("OTHER9", Some("root/d")),
+            chip("OTHER9", Some("root/e")),
+            chip("UNBOUND7", None),
+            chip("PART100", Some("root/f")),
+        ];
+        let said = |error: Option<&str>| {
+            let shown = super::shown(&chips, &targets, error).into_iter().map(|chip| {
+                let reason = match chip.catalog {
+                    Reading::Missing(reason) => Some(reason.unwrap_or_default()),
+                    _ => None,
+                };
+                (chip.target, chip.modules.join(" "), reason)
+            });
+            shown.collect::<Vec<_>>()
+        };
+        let row = |target: &str, modules: &str, reason: Option<&str>| (target.to_owned(), modules.to_owned(), reason.map(str::to_owned));
+        let several = "2 targets fit this name: one, two";
+        assert_eq!(
+            said(None),
+            [row("two", "root/b root/c", None), row("one", "root/a", None), row("", "root/d root/e", Some("")), row("", "root/f", Some(several))]
+        );
+        assert_eq!(said(Some("no tool")).get(2), Some(&row("", "root/d root/e", Some("no tool"))));
     }
 
     fn found(target: &str, occurrences: &[&str]) -> Match {

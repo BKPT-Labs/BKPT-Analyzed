@@ -3,6 +3,7 @@
 //! `SystemGraphView::route` ends at the module: whatever acts on a module of
 //! the design keeps acting on that one.
 
+mod catalogs;
 mod code;
 mod look;
 mod text;
@@ -54,6 +55,7 @@ pub(super) struct Opened {
     unsaved: BTreeSet<String>,
     index: code::Index,
     texts: text::Texts,
+    catalogs: catalogs::Catalogs,
 }
 
 /// The linked files, as a change on disk or an open editor names them.
@@ -80,6 +82,7 @@ struct Made {
     /// How the index is doing as long as it found nothing.
     stage: Stage,
     revision: u64,
+    catalogs: u64,
 }
 
 /// What a layer says without an index depends on no more than this. With one
@@ -100,6 +103,7 @@ impl PartialEq for Made {
             && self.same_code(other)
             && self.stage == other.stage
             && self.revision == other.revision
+            && self.catalogs == other.catalogs
     }
 }
 
@@ -203,6 +207,7 @@ struct Basis {
     code: Option<Arc<Code>>,
     stage: Stage,
     spelling: Spelling,
+    chips: Vec<Chip>,
 }
 
 fn read(root: &Path, known: &Basis, mut digests: Digests) -> Read {
@@ -217,7 +222,8 @@ fn read(root: &Path, known: &Basis, mut digests: Digests) -> Read {
         name: &|module| known.topology.layer_label(module).to_owned(),
         spelling: known.spelling,
     };
-    let layers = layers(&links, &found, &known.assembly, of_code);
+    let mut layers = layers(&links, &found, &known.assembly, of_code);
+    layers.add_chips(&known.chips, &known.assembly);
     let there = links.iter().zip(&found).filter(|(_, found)| !matches!(found, Found::Missing | Found::Unread));
     let scope = code::Scope::new(root, there.map(|(link, _)| link.path.as_str()), known.spelling);
     let paths = links.iter().filter_map(|link| Some((path_key(&confined(root, &link.path).ok()?, known.spelling), link.path.clone())));
@@ -252,6 +258,7 @@ impl SystemGraphView {
             code: code.as_ref().map(Arc::downgrade),
             stage: without_code(code.as_ref(), &stage),
             revision: self.inside.revision,
+            catalogs: self.inside.catalogs.revision(),
         };
         // Until the layers are made from it, what the index found is still to
         // come.
@@ -267,8 +274,9 @@ impl SystemGraphView {
             digests.forget(&path);
         }
         let spelling = self.spelling(cx);
+        let chips = self.inside.catalogs.listed();
         self.inside.making = Some(cx.spawn(async move |this, cx| {
-            let known = Basis { links, assembly, topology, code, stage, spelling };
+            let known = Basis { links, assembly, topology, code, stage, spelling, chips };
             let work = cx.background_spawn(async move { read(&root, &known, digests) });
             let Read { atlas, digests, watched, seen, scope } = work.await;
             this.update(cx, |this, cx| {
