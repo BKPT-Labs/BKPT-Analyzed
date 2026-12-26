@@ -1284,6 +1284,21 @@ mod tests {
     }
 
     #[test]
+    fn system_design_skill_names_a_diagram_before_and_after_it_is_drawn() {
+        let skills = super::builtin_skills();
+        let skill = skills.iter().find(|skill| skill.name == "bkpt-system-design").expect("system design skill");
+        let content = super::builtin_skill_content(&skill.skill_file_path).expect("embedded instructions");
+        let steps = [
+            "Suggest one only when the engineer asks",
+            "Before you draw, say in one line what the diagram will be called and on which module it goes",
+            "After `draft_put`, the reply lists `diagrams`, each with the `label`, `module` and `layer` that the graph shows.",
+            "it is in the **Diagrams** list",
+        ];
+        let order = steps.map(|step| content.find(step).expect(step));
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
     fn viewalyzer_skill_orders_a_capture_and_says_what_the_agent_cannot_do() {
         let skills = super::builtin_skills();
         let skill = skills.iter().find(|skill| skill.name == "bkpt-viewalyzer").expect("ViewAlyzer skill");

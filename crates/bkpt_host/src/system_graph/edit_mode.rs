@@ -909,6 +909,24 @@ pub(super) fn suggested(assembly: &Assembly, instance: &str, contact: Option<&st
     })
 }
 
+/// Where the picture shows each diagram of `batch`, in the words it uses, so
+/// that the agent can tell the engineer.
+fn diagram_places(batch: &draft::Batch, topology: &super::topology::Topology) -> Vec<Value> {
+    let place = |item: &draft::Item| {
+        let draft::Item::Diagram(diagram) = item else { return None };
+        let module = diagram.subject.occurrence.as_str();
+        let route = topology.path(module)?;
+        let names = route.iter().map(|id| topology.layer_label(id)).chain([diagram.label.as_str()]);
+        Some(json!({
+            "ref": diagram.reference,
+            "label": diagram.label,
+            "module": topology.layer_label(module),
+            "layer": names.collect::<Vec<_>>().join(" \u{203a} "),
+        }))
+    };
+    batch.items.iter().filter_map(place).collect()
+}
+
 impl SystemGraphView {
     pub(super) fn is_suggestion(&self, instance: &str, contact: Option<&str>) -> bool {
         self.assembly.as_ref().is_some_and(|assembly| suggested(assembly, instance, contact))
@@ -1587,6 +1605,7 @@ impl SystemGraphView {
             return Err("The graph is being drawn again after a change. Read it again and put the batch then.".to_owned());
         }
         let links_sha256 = self.projected_links();
+        let topology = self.assembly.clone().map(|assembly| self.topology(&assembly));
         let drafts = self.edit.drafts.get_or_insert_with(|| Drafts {
             design: design.clone(),
             store: draft::Store::new(document.clone()),
@@ -1601,6 +1620,7 @@ impl SystemGraphView {
             return Err("The open batches belong to another design. Reopen it, or have the engineer discard them.".to_owned());
         }
         let (id, revision) = (batch.id.clone(), batch.revision);
+        let diagrams = topology.map(|topology| diagram_places(&batch, &topology)).unwrap_or_default();
         let stored = drafts.store.put(batch, &design_sha256, links_sha256.as_deref())?;
         if stored != draft::Stored::Unchanged {
             if self.edit.confirm.as_ref().is_some_and(|confirm| confirm.batch == id) {
@@ -1613,7 +1633,11 @@ impl SystemGraphView {
             draft::Stored::Replaced => "replaced",
             draft::Stored::Unchanged => "unchanged",
         };
-        Ok(json!({"batch": id, "revision": revision, "stored": stored}))
+        let mut reply = json!({"batch": id, "revision": revision, "stored": stored});
+        if !diagrams.is_empty() {
+            reply["diagrams"] = json!(diagrams);
+        }
+        Ok(reply)
     }
 
     /// Reads the files the diagrams of `batch` name, off the UI thread.
@@ -2896,6 +2920,17 @@ mod tests {
         assert_eq!(store.get("b-1"), Some(&batch), "the batch is back as ghosts");
         assert!(!batch.is_stale(&design_sha256, Some(&sidecar::digest(&std::fs::read(&links_path)?))), "and it is current again");
         assert_eq!(snapshot(root)?, initial);
+        Ok(())
+    }
+
+    #[test]
+    fn the_agent_is_told_where_its_diagrams_are_in_the_words_of_the_graph() -> Result<()> {
+        let DiagramBatch { batch, assembly, .. } = diagram_batch(true)?;
+        let topology = crate::system_graph::topology::Topology::new(&assembly);
+        let (board, module) = (topology.layer_label("root"), topology.layer_label("root/CH569_MCU"));
+        assert_ne!(module, "root/CH569_MCU", "a name and no path");
+        let place = |label: &str| json!({"ref": label, "label": label, "module": module, "layer": format!("{board} \u{203a} {module} \u{203a} {label}")});
+        assert_eq!(super::diagram_places(&batch, &topology), [place("charge"), place("fault")], "the module of the batch is no diagram");
         Ok(())
     }
 

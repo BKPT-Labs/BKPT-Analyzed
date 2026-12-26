@@ -78,6 +78,9 @@ use std::sync::Arc;
 /// subject is the module that the file is linked to. At most 64 nodes and 128 edges; for more,
 /// draw a part of it and say what is left out. To draw a kept diagram again, give its id as
 /// replaces. Studio reads the files and says per item what is wrong: fix it and put the batch again.
+/// Before you draw, say in one line what the diagram will be called and on which module it goes. The
+/// reply has diagrams [{ref, label, module, layer}] as the graph shows them: tell the engineer the
+/// name and the place in those words, and that it is in the Diagrams list of the System Graph.
 /// A diagram whose file is not linked is preview_only until the engineer links that file. A place is {"occurrence": path} or {"ref": r}, a point end {"occurrence", "contact"} or
 /// {"ref": r}; a ref is unique in its batch and names only items of that batch. At most 64 items
 /// (each module point counts), 256 KiB and 4 open batches per graph; why is one line. Nothing is
