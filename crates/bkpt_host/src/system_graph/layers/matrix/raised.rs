@@ -11,8 +11,8 @@ use super::super::super::{
 };
 use super::super::SystemGraphView;
 use super::{
-    Motion, Moving, State, area_of, blocks, fitted, motion,
-    nest::{self, Course, Nest, Place},
+    Child, Motion, Moving, State, area_of, blocks, fitted, motion, nested,
+    nest::{self, Course, Lift, Nest, Place},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -53,9 +53,6 @@ pub(super) struct Raised {
     /// Where it was drawn last: the place its picture would lie at if it had
     /// grown with the card.
     pub(super) place: Place,
-    /// The same before it was moved into view, which is where a motion that
-    /// is cut short goes on from.
-    way: Place,
     motion: Option<Motion>,
     /// What it covered last, from the corner of the picture's area.
     bounds: Bounds<Pixels>,
@@ -64,7 +61,7 @@ pub(super) struct Raised {
 
 impl Raised {
     pub(super) fn new(module: String, reach: Reach, place: Place, motion: Option<Motion>) -> Self {
-        Self { module, reach, place, way: place, motion, bounds: Bounds::default(), about: OnceCell::new() }
+        Self { module, reach, place, motion, bounds: Bounds::default(), about: OnceCell::new() }
     }
 }
 
@@ -98,9 +95,17 @@ impl State {
         self.card.as_ref()?.children.iter().position(|child| child.id == module)
     }
 
+    /// How the card of `module` rises, which has to be `needed` pixels tall
+    /// for what it says then.
+    fn lift(&self, module: &str, needed: f32) -> Option<Lift> {
+        let card = self.overview.as_ref()?.card_rect(self.slot(module)?)?;
+        Some(Lift::new(card, self.drawn?, needed, area_of(self.viewport), f32::from(sp(1.))))
+    }
+
     /// How the layer of `module` lies in its card, and its way from there to
-    /// where it rests; None while that layer is not laid out.
-    pub(super) fn course(&self, module: &str) -> Option<(Nest, Course)> {
+    /// where it rests; None while that layer is not laid out. `needed` as for
+    /// `lift`: it moves the way, and changes no zoom on it.
+    pub(super) fn course(&self, module: &str, needed: f32) -> Option<(Nest, Course)> {
         let overview = self.overview.as_ref()?;
         let inner = self.nested.layers().get(module)?.overview.front();
         let card = overview.card_rect(self.slot(module)?)?;
@@ -108,7 +113,7 @@ impl State {
         let unit = f32::from(sp(1.));
         let area = area_of(self.viewport);
         let rest = Place::centred(area, inner, unit, fitted(self.viewport, inner));
-        Some((nest, Course::new(&nest, card, self.drawn?, rest, area, unit)))
+        Some((nest, Course::new(&nest, card, &self.lift(module, needed)?, rest, area, unit)))
     }
 
     /// The raised card at `pointer`, also one on its way back.
@@ -155,21 +160,17 @@ impl State {
         self.raised.iter().rev().find(|raised| matches!(raised.reach, Reach::Layer(_)))
     }
 
-    fn reached(&self, module: &str, reach: Reach) -> Option<Place> {
-        let (base, unit) = (self.drawn?, f32::from(sp(1.)));
+    fn reached(&self, module: &str, reach: Reach, needed: f32) -> Option<Place> {
         match reach {
-            Reach::Seat => return Some(base),
+            Reach::Seat => return self.drawn,
             Reach::Layer(zoom) => {
-                if let Some((nest, course)) = self.course(module) {
-                    return Some(nest.outward(course.at(zoom), unit));
+                if let Some((nest, course)) = self.course(module, needed) {
+                    return Some(nest.outward(course.at(zoom), f32::from(sp(1.))));
                 }
             }
             Reach::Pointer => {}
         }
-        let rect = self.overview.as_ref()?.card_rect(self.slot(module)?)?;
-        let scale = base.zoom * unit;
-        let middle = (base.at.0 + (rect.x + rect.w / 2.) * scale, base.at.1 + (rect.y + rect.h / 2.) * scale);
-        Some(base.zoomed(middle, nest::raised(base.zoom)))
+        Some(self.lift(module, needed)?.raised)
     }
 
     /// Sends the card of `module` as far out as `reach`. Any other card goes
@@ -186,7 +187,8 @@ impl State {
                 self.raise(&other, Reach::Seat, Moving::Zoom, cx);
             }
         }
-        let Some((base, end)) = self.drawn.zip(self.reached(module, reach)) else {
+        // Its zoom alone counts here: a frame sends it to its place.
+        let Some((base, end)) = self.drawn.zip(self.reached(module, reach, 0.)) else {
             return;
         };
         let mut raised = match self.raised.iter().position(|raised| raised.module == module) {
@@ -199,10 +201,10 @@ impl State {
         let length = match kind {
             Moving::Glide => nest::GLIDE,
             Moving::Lift => nest::LIFT,
-            Moving::Zoom | Moving::Fade => raised.way.travel(end),
+            Moving::Zoom | Moving::Fade => raised.place.travel(end),
         };
         raised.reach = reach;
-        raised.motion = (!cx.reduce_motion()).then(|| motion(kind, raised.way, None, length, cx));
+        raised.motion = (!cx.reduce_motion()).then(|| motion(kind, raised.place, None, length, cx));
         self.raised.push(raised);
     }
 
@@ -221,7 +223,10 @@ impl State {
         self.raised
             .iter()
             .map(|raised| {
+                let nest = self.course(&raised.module, 0.).map(|(nest, _)| nest);
+                let inner = nest.map(|nest| nest.inward(raised.place, f32::from(sp(1.))));
                 serde_json::json!({
+                    "inner": inner.map(|inner| serde_json::json!({"zoom": inner.zoom, "left": inner.at.0, "top": inner.at.1})),
                     "module": inside::shown(&raised.module),
                     "reach": match raised.reach {
                         Reach::Seat => "seat",
@@ -313,6 +318,54 @@ fn about(assembly: &Assembly, topology: &Topology, module: &str, recorded: Optio
     (!parts.is_empty()).then(|| parts.join(". "))
 }
 
+/// What the card of `module` says about it while it is raised.
+fn about_card(source: &Source, child: Option<&Child>, module: &str) -> Option<String> {
+    match child.and_then(|child| child.inside.as_ref()) {
+        Some(card) => Some(card.about.clone()).filter(|text| !text.is_empty()),
+        None => about(&source.assembly, &source.topology, module, child.and_then(|child| child.recorded.as_deref())),
+    }
+}
+
+/// `text` as the card in `slot` of a picture at `zoom` shows it once it is
+/// raised, and how tall the card must be for it, in pixels. The words keep
+/// their size and lines however far the card is drawn out. `pictured` cards
+/// have a layer inside them to show.
+fn said(
+    overview: &blocks::Overview,
+    slot: usize,
+    child: Option<&Child>,
+    text: &str,
+    pictured: bool,
+    zoom: f32,
+    window: &Window,
+) -> Option<(Words, f32)> {
+    let (rect, raised) = (overview.card_rect(slot)?, nest::raised(zoom));
+    // Where the cards of the picture show their layers, the words go under
+    // that, and the name has one line above it.
+    let below = nest::disclosure(zoom, pictured).inside > 0.;
+    let title = overview.title_lines(slot, raised, window);
+    let named = child.filter(|_| below && title > 1);
+    let text = named.map_or_else(|| text.to_owned(), |child| format!("{}. {text}", child.title));
+    let words = Words { title: if below { 1 } else { title }, below, ..words(&text, rect.w, raised, window) };
+    let needed = f32::from(overview.height_with(slot, raised, &words, window));
+    Some((words, needed))
+}
+
+/// How tall the card of the open layer `inner` is in the layer around it,
+/// `laid` at `zoom`, once it is raised with its words, in pixels.
+pub(super) fn needed_around(
+    source: &Source,
+    laid: &nested::Laid,
+    (slot, inner): (usize, &str),
+    pictured: bool,
+    zoom: f32,
+    window: &Window,
+) -> f32 {
+    let child = laid.card.children.get(slot);
+    let text = about_card(source, child, inner);
+    text.and_then(|text| said(&laid.overview, slot, child, &text, pictured, zoom, window)).map_or(0., |(_, needed)| needed)
+}
+
 /// Puts the raised cards where this frame draws them, the last on top, and
 /// gives them with how much of the picture shows behind them.
 pub(super) fn settle(
@@ -337,13 +390,19 @@ pub(super) fn settle(
     let Some((base, overview)) = state.drawn.zip(state.overview.clone()) else {
         return (Vec::new(), 1.);
     };
-    let (area, unit) = (area_of(state.viewport), f32::from(sp(1.)));
+    let unit = f32::from(sp(1.));
     let (mut shown, mut behind) = (Vec::new(), 1_f32);
     all.retain_mut(|raised| {
-        let Some((slot, to)) = state.slot(&raised.module).zip(state.reached(&raised.module, raised.reach)) else {
+        let Some(slot) = state.slot(&raised.module) else {
             return false;
         };
-        let Some(rect) = overview.card_rect(slot) else {
+        let child = state.card.as_ref().and_then(|card| card.children.get(slot));
+        let pictured = state.nested.layers().get(&raised.module).is_some_and(|laid| laid.overview.shows_inside());
+        let about = raised.about.get_or_init(|| about_card(source, child, &raised.module));
+        let said = about.as_ref().and_then(|text| said(&overview, slot, child, text, pictured, base.zoom, window));
+        let needed = said.as_ref().map_or(0., |(_, needed)| *needed);
+        let to = state.reached(&raised.module, raised.reach, needed);
+        let Some(((to, rect), lift)) = to.zip(overview.card_rect(slot)).zip(state.lift(&raised.module, needed)) else {
             return false;
         };
         let mut place = to;
@@ -358,42 +417,20 @@ pub(super) fn settle(
             }
         }
         let risen = nest::risen(base.zoom, place.zoom);
-        let course = state.course(&raised.module);
+        let course = state.course(&raised.module, needed);
+        let rest = course.map(|(nest, course)| nest.outward(course.rest, unit).zoom);
         let layer = course.map(|(nest, course)| (course, nest.inward(place, unit).zoom));
-        let pictured = state.nested.layers().get(&raised.module).is_some_and(|laid| laid.overview.shows_inside());
         let disclosure = nest::drawn_out(base.zoom, place.zoom, pictured);
-        // Where the cards of the picture show their layers, the words go
-        // under that.
-        let below = nest::disclosure(base.zoom, pictured).inside > 0.;
-        let room = if below { 1. } else { disclosure.summary };
-        let speaks = risen * room * layer.map_or(1., |(course, zoom)| course.speaks(zoom, pictured));
+        let words = said.map(|(words, _)| words).and_then(|words| {
+            let room = if words.below { 1. } else { disclosure.summary };
+            let shown = risen * room * layer.map_or(1., |(course, zoom)| course.speaks(zoom, pictured));
+            (shown > 0.).then_some(Words { shown, ..words })
+        });
         if let Some((course, zoom)) = layer {
             behind = behind.min(course.behind(zoom));
         }
-        let child = state.card.as_ref().and_then(|card| card.children.get(slot));
-        let about = raised.about.get_or_init(|| match child.and_then(|child| child.inside.as_ref()) {
-            Some(card) => Some(card.about.clone()).filter(|text| !text.is_empty()),
-            None => {
-                let recorded = child.and_then(|child| child.recorded.as_deref());
-                about(&source.assembly, &source.topology, &raised.module, recorded)
-            }
-        });
-        let words = about.as_ref().filter(|_| speaks > 0.).map(|text| {
-            let title = overview.title_lines(slot, place.zoom, window);
-            let named = child.filter(|_| below && title > 1);
-            // Its name has one line above a layer.
-            let text = named.map_or_else(|| text.clone(), |child| format!("{}. {text}", child.title));
-            let zoom = place.zoom.max(nest::raised(base.zoom));
-            Words { title: if below { 1 } else { title }, below, shown: speaks, ..words(&text, rect.w, zoom, window) }
-        });
         let scale = place.zoom * unit;
-        let mut height = rect.h * scale;
-        if let Some(words) = &words {
-            let needed = overview.height_with(slot, place.zoom, words, window);
-            height += (f32::from(needed) - height).max(0.) * words.shown;
-        }
-        raised.way = place;
-        place = nest::held(rect, base, place, height, area, unit);
+        let height = rect.h * scale + lift.taller(place.zoom, rest);
         raised.place = place;
         raised.bounds = Bounds::new(
             point(px(place.at.0 + rect.x * scale), px(place.at.1 + rect.y * scale)),
@@ -406,8 +443,7 @@ pub(super) fn settle(
     (shown, behind)
 }
 
-/// Lays `text` out for a card `width` picture units wide, drawn at `zoom`. It
-/// keeps its size and its lines while the card rises to that.
+/// Lays `text` out for a card `width` picture units wide, drawn at `zoom`.
 fn words(text: &str, width: f32, zoom: f32, window: &Window) -> Words {
     let size = sp(nest::text_size(10.5, zoom));
     let width = sp(width * zoom) - sp(blocks::CARD_PAD.0 * 2. * nest::text_zoom(zoom)) - px(2.);

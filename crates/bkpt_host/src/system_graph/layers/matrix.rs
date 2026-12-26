@@ -204,6 +204,9 @@ pub(super) struct State {
     in_window: bool,
     /// Where the open layer was drawn last.
     drawn: Option<nest::Place>,
+    /// How tall its card is in the layer around it, once raised with its
+    /// words, in pixels, as the last frame measured it.
+    needed_around: f32,
     /// How far it was drawn past where its area can scroll it.
     slip: Point<Pixels>,
     /// The layers inside the cards of the open one and around it.
@@ -1593,7 +1596,7 @@ pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: 
     if let Some(module) = out.or_else(|| under.clone().filter(|_| closer)) {
         let card = state.raised.iter().find(|raised| raised.module == module);
         let (place, reach) = card.map_or((drawn, raised::Reach::Seat), |raised| (raised.place, raised.reach));
-        let Some((nest, course)) = state.course(&module) else {
+        let Some((nest, course)) = state.course(&module, 0.) else {
             // Its layer is still being laid out.
             state.raise(&module, raised::Reach::Pointer, Moving::Lift, cx);
             state.pointed = Some(module);
@@ -1635,7 +1638,9 @@ pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: 
         .and_then(|motion| motion.to)
         .unwrap_or(drawn);
     let (wanted, paced) = (from.zoom * factor, nest::paced(from.zoom, factor));
-    let around = nested::outside(state.nested.layers(), &source, &state.instance, overview.front(), rest, &state.bases, state.viewport);
+    let needed = state.needed_around;
+    let around =
+        nested::outside(state.nested.layers(), &source, &state.instance, overview.front(), rest, &state.bases, state.viewport, |_, _, _| needed);
     let around = around.filter(|around| state.nested.current(&around.parent, &source, aspect).is_some());
     let to = match around {
         Some(around) if !closer && wanted < rest.zoom => {
@@ -2288,8 +2293,13 @@ fn render_layer(
     if let Some(overview) = diagram.as_ref().filter(|_| measured(viewport)) {
         let (unit, area) = (f32::from(sp(1.)), area_of(viewport));
         if let Some(rest) = state.at_rest() {
-            around = nested::outside(state.nested.layers(), &source, layer, overview.front(), rest, &state.bases, viewport)
-                .and_then(|outside| outside.around(place, !overview.shows_inside(), unit));
+            let pictured = overview.shows_inside();
+            let needed = &mut state.needed_around;
+            around = nested::outside(state.nested.layers(), &source, layer, overview.front(), rest, &state.bases, viewport, |laid, slot, zoom| {
+                *needed = raised::needed_around(&source, laid, (slot, layer), pictured, zoom, window);
+                *needed
+            })
+            .and_then(|outside| outside.around(place, !pictured, unit));
         }
         if let Some(around) = &around {
             fade *= around.shows;

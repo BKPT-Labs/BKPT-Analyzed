@@ -14,7 +14,7 @@ use super::super::SystemGraphView;
 use super::{
     Card,
     blocks::{self, Overview, Rect},
-    nest::{self, Course, Nest, Place},
+    nest::{self, Course, Lift, Nest, Place},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -215,11 +215,15 @@ pub(super) struct Outside {
     place: Place,
     /// The open layer.
     inner: String,
+    lift: Lift,
 }
 
 /// The layer around `instance`, which shows a part of `size` at rest, at
 /// `rest`.
-/// `bases` tells where the layers around it were left lying.
+/// `bases` tells where the layers around it were left lying, and `needed`
+/// how tall its card is in one of them, in a slot and at a zoom, once it is
+/// raised with its words.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn outside(
     layers: &Layers,
     source: &Source,
@@ -228,6 +232,7 @@ pub(super) fn outside(
     rest: Place,
     bases: &HashMap<String, Left>,
     viewport: Size<Pixels>,
+    needed: impl FnOnce(&Laid, usize, f32) -> f32,
 ) -> Option<Outside> {
     let parent = source.parent(instance)?;
     let laid = layers.get(parent)?.clone();
@@ -238,8 +243,10 @@ pub(super) fn outside(
         Some(left) => super::within(viewport, outer, left.place),
         None => Place::centred(area, outer, unit, super::fitted(viewport, outer)),
     };
-    let course = Course::new(&nest, laid.overview.card_rect(slot)?, place, rest, area, unit);
-    Some(Outside { parent: parent.to_owned(), course, laid, nest, place, inner: instance.to_owned() })
+    let card = laid.overview.card_rect(slot)?;
+    let lift = Lift::new(card, place, needed(&laid, slot, place.zoom), area, unit);
+    let course = Course::new(&nest, card, &lift, rest, area, unit);
+    Some(Outside { parent: parent.to_owned(), course, laid, nest, place, inner: instance.to_owned(), lift })
 }
 
 impl Outside {
@@ -368,7 +375,9 @@ impl Painter {
                         window.paint_quad(fill(bounds, alpha(painter.palette.well, 1. - behind)));
                     }
                     let seen = brush.seen(window);
-                    if let Some((_, block)) = outside.laid.overview.painted_modules(&seen).find(|(at, _)| at.is_some() && *at == slot) {
+                    if let Some((_, mut block)) = outside.laid.overview.painted_modules(&seen).find(|(at, _)| at.is_some() && *at == slot) {
+                        let rest = outside.nest.outward(outside.course.rest, f32::from(sp(1.))).zoom;
+                        block.rect.h += outside.lift.taller(card.zoom, Some(rest)) / brush.scale;
                         let open = nest::disclosure(card.zoom, true);
                         block.paint(&brush, nest::Disclosure { summary: 1. - shows, ..open }, painter.mark(block.id), window, cx);
                         let card = brush.bounds(block.rect);
@@ -554,6 +563,9 @@ impl Brush {
         // Text is shaped as one line, which a line break in a name is not.
         let text = line.text.replace(['\n', '\r'], " ");
         let whole = self.shape(line, text.clone().into(), window);
+        // Cut where it would be at its exact size, not one letter earlier or
+        // later with every step of its size.
+        let width = width * (nest::text_size(line.size, self.place.zoom) / nest::exact_size(line.size, self.place.zoom));
         if whole.width() <= width {
             return whole;
         }
@@ -765,7 +777,7 @@ mod tests {
         let (viewport, rest) = (gpui::size(gpui::px(900.), gpui::px(600.)), Place { zoom: 1., at: (0., 0.) });
         let parent = source.parent(&inner).context("a parent")?.to_owned();
         let shown = |zoom: f32, bases: &HashMap<String, Left>| {
-            outside(&layers, &source, &inner, size, rest, bases, viewport)?.around(Place { zoom, ..rest }, false, UNIT)
+            outside(&layers, &source, &inner, size, rest, bases, viewport, |_, _, _| 0.)?.around(Place { zoom, ..rest }, false, UNIT)
         };
         let fitted = HashMap::new();
         assert!(shown(1., &fitted).is_none(), "nothing shows around a layer that fills its area");
@@ -782,7 +794,7 @@ mod tests {
         let again = shown(0.66, &HashMap::from([(parent, other)])).context("the layer around it")?;
         assert_eq!(again.outside.place, near.outside.place);
         // One that is not laid out yet is left out, not guessed.
-        assert!(outside(&Layers::default(), &source, &inner, size, rest, &fitted, viewport).is_none());
+        assert!(outside(&Layers::default(), &source, &inner, size, rest, &fitted, viewport, |_, _, _| 0.).is_none());
         Ok(())
     }
 

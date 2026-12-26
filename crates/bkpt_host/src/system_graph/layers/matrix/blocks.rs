@@ -4766,7 +4766,8 @@ pub(super) fn pill(
         .debug_selector(move || selector.clone())
         .on_mouse_down(MouseButton::Left, |_, _, _| refuse_pan())
         .flex_none()
-        .max_w(sp(190. * zoom))
+        // The border stays as wide as it is at every zoom.
+        .max_w(sp(190. * zoom) + px(2.))
         .h(sp(22. * zoom))
         .px(sp(7. * zoom))
         .flex()

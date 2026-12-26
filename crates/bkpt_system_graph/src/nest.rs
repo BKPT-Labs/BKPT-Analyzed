@@ -157,9 +157,10 @@ fn kept(from: f32, length: f32, (seat, seat_length): (f32, f32), area: f32) -> f
 
 /// Where the picture at `outer` would lie to have its `card` drawn out as at
 /// `place`, but over the card's seat and in the area. `height` is the card's
-/// in pixels. A card that is still rising has moved as far as it has risen.
-pub fn held(card: Rect, outer: Place, place: Place, height: f32, area: (f32, f32), unit: f32) -> Place {
-    let (scale, seat, risen) = (place.zoom * unit, outer.zoom * unit, risen(outer.zoom, place.zoom));
+/// in pixels. Only the ends of a way are held: done all along it, the card
+/// would turn round where it gets longer than the area.
+fn held(card: Rect, outer: Place, place: Place, height: f32, area: (f32, f32), unit: f32) -> Place {
+    let (scale, seat) = (place.zoom * unit, outer.zoom * unit);
     let across = kept(
         place.at.0 + card.x * scale,
         card.w * scale,
@@ -167,7 +168,43 @@ pub fn held(card: Rect, outer: Place, place: Place, height: f32, area: (f32, f32
         area.0,
     );
     let down = kept(place.at.1 + card.y * scale, height, (outer.at.1 + card.y * seat, card.h * seat), area.1);
-    Place { at: (place.at.0 + across * risen, place.at.1 + down * risen), ..place }
+    Place { at: (place.at.0 + across, place.at.1 + down), ..place }
+}
+
+/// How far `zoom` is from one zoom to a larger one, in step with the edges of
+/// a card on that way.
+fn grown((from, to): (f32, f32), zoom: f32) -> f32 {
+    if to > from { ((zoom - from) / (to - from)).clamp(0., 1.) } else { 0. }
+}
+
+/// A card that rises from its seat to where it lies raised under the pointer.
+#[derive(Clone, Copy, Debug)]
+pub struct Lift {
+    /// Where the picture lies that has the card.
+    pub seat: Place,
+    pub raised: Place,
+    /// How many pixels taller its words make the raised card.
+    taller: f32,
+}
+
+impl Lift {
+    /// The `card` of a picture at `outer`, which has to be `needed` pixels
+    /// tall to say what it says while it is raised.
+    pub fn new(card: Rect, outer: Place, needed: f32, area: (f32, f32), unit: f32) -> Self {
+        let scale = outer.zoom * unit;
+        let middle = (outer.at.0 + (card.x + card.w / 2.) * scale, outer.at.1 + (card.y + card.h / 2.) * scale);
+        let raised = outer.zoomed(middle, raised(outer.zoom));
+        let height = card.h * raised.zoom * unit;
+        Self { seat: outer, raised: held(card, outer, raised, height.max(needed), area, unit), taller: (needed - height).max(0.) }
+    }
+
+    /// How many pixels taller the card is at `zoom` than it has grown. A card
+    /// whose layer rests at the zoom `rest` loses them in step with its
+    /// edges, so that none of these turns round on the way there.
+    pub fn taller(&self, zoom: f32, rest: Option<f32>) -> f32 {
+        let gone = rest.map_or(0., |rest| grown((self.raised.zoom, rest), zoom));
+        self.taller * grown((self.seat.zoom, self.raised.zoom), zoom) * (1. - gone)
+    }
 }
 
 /// How the layer of a module lies inside the module's card.
@@ -237,8 +274,11 @@ pub struct Course {
     /// Where it lies when the open layer has become small enough to be a card
     /// again.
     pub closing: Place,
-    /// Its zoom while its card is raised under the pointer.
-    raised: f32,
+    /// Where it lies while its card is raised under the pointer.
+    raised: Place,
+    /// Where it would lie as large as it rests if its card stayed over its
+    /// seat, which is where the pointer is.
+    out: Place,
 }
 
 /// The zoom a layer between its card and its rest has after a turn of the
@@ -259,18 +299,21 @@ pub enum Turned {
 }
 
 impl Course {
-    /// `outer` is where the picture lies that has the `card`.
-    pub fn new(nest: &Nest, card: Rect, outer: Place, rest: Place, area: (f32, f32), unit: f32) -> Self {
-        let seat = nest.inward(outer, unit);
-        let raised = seat.zoom * raised(outer.zoom) / outer.zoom.max(f32::EPSILON);
-        let closing = nest.outward(seat.reaching(rest, (rest.zoom * CLOSES).max(seat.zoom)), unit);
-        let closing = held(card, outer, closing, card.h * closing.zoom * unit, area, unit);
-        Self { seat, rest, closing: nest.inward(closing, unit), raised }
+    /// `card` is the one that holds the layer, and `lift` how it rises.
+    pub fn new(nest: &Nest, card: Rect, lift: &Lift, rest: Place, area: (f32, f32), unit: f32) -> Self {
+        let out = nest.outward(rest, unit);
+        let out = held(card, lift.seat, out, card.h * out.zoom * unit, area, unit);
+        let place = |outer: Place| nest.inward(outer, unit);
+        let mut course = Self { seat: place(lift.seat), rest, closing: rest, raised: place(lift.raised), out: place(out) };
+        course.closing = course.at((rest.zoom * CLOSES).max(course.seat.zoom));
+        course
     }
 
-    /// Where the layer lies once it is drawn out to `zoom`.
+    /// Where the layer lies once it is drawn out to `zoom`: in its card on the
+    /// way up, and from there straight on, so that each edge of the card moves
+    /// one way only.
     pub fn at(&self, zoom: f32) -> Place {
-        self.seat.reaching(self.rest, zoom)
+        if zoom <= self.raised.zoom { self.seat.reaching(self.raised, zoom) } else { self.raised.reaching(self.out, zoom) }
     }
 
     /// Turns the wheel by `factor` over a card whose layer is at `zoom`.
@@ -278,8 +321,8 @@ impl Course {
         let wanted = paced(zoom, factor);
         if factor > 1. {
             // From its seat in a small picture a turn at least raises it.
-            if wanted >= self.rest.zoom * OPENS { Turned::Opens } else { Turned::Out(wanted.max(self.raised)) }
-        } else if wanted <= self.raised {
+            if wanted >= self.rest.zoom * OPENS { Turned::Opens } else { Turned::Out(wanted.max(self.raised.zoom)) }
+        } else if wanted <= self.raised.zoom {
             Turned::Back
         } else {
             Turned::Out(wanted)
@@ -296,11 +339,12 @@ impl Course {
     /// How far the card is drawn out: 0 while it is only raised, 1 where its
     /// layer opens.
     fn out(&self, zoom: f32) -> f32 {
-        if zoom <= self.raised {
+        let raised = self.raised.zoom;
+        if zoom <= raised {
             return 0.;
         }
         // A card that opens at once has no way of its own to fade over.
-        along((self.raised, (self.rest.zoom * OPENS).max(self.raised * 1.5)), zoom)
+        along((raised, (self.rest.zoom * OPENS).max(raised * 1.5)), zoom)
     }
 
     /// How much of the picture around the card shows while the layer in it
@@ -363,9 +407,16 @@ pub fn text_zoom(zoom: f32) -> f32 {
 }
 
 /// The size of text that is `size` at zoom 1, in half steps, so that a zoom
-/// in motion draws glyphs at a few sizes only.
+/// in motion draws glyphs at a few sizes only. Never more than `exact_size`,
+/// so that words with room for them at zoom 1 are not cut on the way.
 pub fn text_size(size: f32, zoom: f32) -> f32 {
-    ((size * text_zoom(zoom)).max(6.5) * 2.).round() / 2.
+    // A little more, for a zoom that misses a step by a rounding error.
+    (exact_size(size, zoom) * 2. + 0.01).floor() / 2.
+}
+
+/// The same between the steps.
+pub fn exact_size(size: f32, zoom: f32) -> f32 {
+    (size * text_zoom(zoom)).max(6.5)
 }
 
 #[cfg(test)]
@@ -449,7 +500,7 @@ mod tests {
     fn course(outer: Place, size: (f32, f32)) -> (Nest, Course) {
         let nest = Nest::new(CARD, size).expect("a card has room");
         let rest = Place::centred(AREA, size, 1., fitted(size));
-        (nest, Course::new(&nest, CARD, outer, rest, AREA, 1.))
+        (nest, Course::new(&nest, CARD, &Lift::new(CARD, outer, 0., AREA, 1.), rest, AREA, 1.))
     }
 
     fn picture() -> Place {
@@ -485,37 +536,79 @@ mod tests {
         }
     }
 
+    /// Where the `card` starts and ends across and down while its picture would
+    /// lie at `place` with it, `taller` pixels taller than it has grown.
+    fn sides(place: Place, card: Rect, taller: f32) -> [(f32, f32); 2] {
+        let (left, top) = (place.at.0 + card.x * place.zoom, place.at.1 + card.y * place.zoom);
+        [(left, left + card.w * place.zoom), (top, top + card.h * place.zoom + taller)]
+    }
+
+    /// Cards at every side and corner of a picture and in its middle, in areas
+    /// of any shape, with layers of any shape in them. Some have words that
+    /// make them taller while they are raised.
+    fn cases() -> impl Iterator<Item = (Rect, (f32, f32), (f32, f32), f32)> {
+        let cards = [0., 664., 1328.].into_iter().flat_map(|x| [0., 412., 824.].map(|y| Rect { x, y, ..CARD }));
+        let areas = [(1408., 620.), AREA, (1900., 420.), (430., 900.)];
+        let sizes = [INNER, (460., 260.), (4000., 2600.), (300., 2400.), (6000., 200.)];
+        cards
+            .flat_map(move |card| areas.map(|area| (card, area)))
+            .flat_map(move |(card, area)| sizes.map(|size| (card, area, size)))
+            .flat_map(|(card, area, size)| [0., 170.].map(|needed| (card, area, size, needed)))
+    }
+
     #[test]
-    fn a_card_on_its_way_out_stays_over_the_pointer_and_in_view() {
-        for size in [INNER, (460., 260.), (4000., 2600.), (300., 2400.)] {
-            for (left, top) in [(0., 0.), (400., 220.), (1320., 820.)] {
-                let card = Rect { x: left, y: top, ..CARD };
-                let nest = Nest::new(card, size).expect("a card has room");
-                let outer = picture();
-                let course = Course::new(&nest, card, outer, Place::centred(AREA, size, 1., fitted(size)), AREA, 1.);
-                let side = |place: Place, at: f32, start: f32, length: f32| (at + start * place.zoom, length * place.zoom);
-                let lies = |place: Place| {
-                    for (now, seat, area) in [
-                        (side(place, place.at.0, card.x, card.w), side(outer, outer.at.0, card.x, card.w), AREA.0),
-                        (side(place, place.at.1, card.y, card.h), side(outer, outer.at.1, card.y, card.h), AREA.1),
-                    ] {
-                        let covers = now.0 <= seat.0 + 0.1 && now.0 + now.1 >= seat.0 + seat.1 - 0.1;
-                        assert!(covers, "{size:?} {left} lets go");
-                        let cut = now.0 < -0.1 || now.0 + now.1 > area + 0.1;
-                        assert!(!cut || now.1 > area, "{size:?} {left} is cut off with room to spare");
-                    }
-                };
-                for step in 0..=20 {
-                    let zoom = course.raised * (course.rest.zoom / course.raised).powf(step as f32 / 20.);
-                    let place = nest.outward(course.at(zoom), 1.);
-                    lies(held(card, outer, place, card.h * place.zoom, AREA, 1.));
-                }
-                // The open layer comes back to where its card is drawn, so
-                // nothing moves when it becomes that card.
-                let closing = nest.outward(course.closing, 1.);
-                lies(closing);
-                near(held(card, outer, closing, card.h * closing.zoom, AREA, 1.), closing);
+    fn a_card_on_its_way_to_its_layer_and_back_never_turns_round_or_leaves_its_seat() {
+        for case in cases() {
+            let (card, area, size, needed) = case;
+            let fit = |size: (f32, f32)| (area.0 / size.0).min(area.1 / size.1).min(1.);
+            let outer = Place::centred(area, (1500., 900.), 1., fit((1500., 900.)));
+            let nest = Nest::new(card, size).expect("a card has room");
+            let lift = Lift::new(card, outer, needed, area, 1.);
+            let course = Course::new(&nest, card, &lift, Place::centred(area, size, 1., fit(size)), area, 1.);
+            let rest = nest.outward(course.rest, 1.);
+            let lies = |place: Place| sides(place, card, lift.taller(place.zoom, Some(rest.zoom)));
+            let seat = sides(outer, card, 0.);
+            for (now, area) in lies(lift.raised).into_iter().zip([area.0, area.1]) {
+                assert!(now.0 >= -0.1 && now.1 <= area + 0.1, "{case:?}: raised, it is cut off at {now:?}");
             }
+            let steps = |from: f32, to: f32| (0..=200).map(move |step| from * (to / from).powf(step as f32 / 200.));
+            let opens = course.rest.zoom * OPENS;
+            if opens <= course.raised.zoom {
+                continue;
+            }
+            let drawn_out = |zoom: f32| nest.outward(course.at(zoom), 1.);
+            for zoom in steps(course.seat.zoom, opens) {
+                for (now, seat) in lies(drawn_out(zoom)).into_iter().zip(seat) {
+                    assert!(now.0 <= seat.0 + 0.1 && now.1 >= seat.1 - 0.1, "{case:?}: {now:?} lets go of {seat:?}");
+                }
+            }
+            // The layer opens on the way and comes to rest, and is a card
+            // again on the way back.
+            let opened = nest.outward(course.at(opens), 1.);
+            let out = steps(course.raised.zoom, opens).map(drawn_out).chain((0..=100).map(|step| opened.toward(rest, step as f32 / 100.)));
+            let closing = steps(course.rest.zoom, course.closing.zoom).map(|zoom| nest.outward(course.rest.reaching(course.closing, zoom), 1.));
+            let back = closing.chain(steps(course.closing.zoom, course.raised.zoom).map(drawn_out));
+            for way in [out.collect::<Vec<_>>(), back.collect()] {
+                let sides: Vec<_> = way.into_iter().map(lies).collect();
+                for axis in [0, 1] {
+                    let along: Vec<(f32, f32)> = sides.iter().filter_map(|sides| sides.get(axis).copied()).collect();
+                    never_turns(along.iter().map(|side| side.0), &format!("{case:?}: start {axis}"));
+                    never_turns(along.iter().map(|side| side.1), &format!("{case:?}: end {axis}"));
+                    never_turns(along.iter().map(|side| (side.0 + side.1) / 2.), &format!("{case:?}: middle {axis}"));
+                }
+            }
+        }
+    }
+
+    /// The whole of a way goes one way, but for a tenth of a pixel that the
+    /// numbers round to, and in small steps.
+    fn never_turns(way: impl Iterator<Item = f32>, what: &str) {
+        let way: Vec<f32> = way.collect();
+        let whole = way.last().zip(way.first()).map_or(0., |(last, first)| last - first);
+        for (from, to) in way.iter().zip(way.iter().skip(1)) {
+            let moved = (to - from) * whole.signum();
+            assert!(moved >= -0.1, "{what} turns round at {from}, by {moved} of {whole}");
+            assert!(moved <= whole.abs() * 0.04 + 0.1, "{what} jumps at {from}, by {moved} of {whole}");
         }
     }
 
@@ -534,12 +627,12 @@ mod tests {
         for size in [INNER, (460., 260.), (4000., 2600.)] {
             let (_, course) = course(picture(), size);
             assert_eq!(course.behind(course.seat.zoom), 1.);
-            assert_eq!(course.behind(course.raised), 1.);
+            assert_eq!(course.behind(course.raised.zoom), 1.);
             assert_eq!(course.behind(course.rest.zoom), 0.);
             let opens = course.rest.zoom * OPENS;
             assert!((course.behind(opens) - BEHIND).abs() < 0.01, "{size:?}: {}", course.behind(opens));
             for pictured in [false, true] {
-                assert_eq!((course.speaks(course.raised, pictured), course.speaks(opens, pictured)), (1., 0.));
+                assert_eq!((course.speaks(course.raised.zoom, pictured), course.speaks(opens, pictured)), (1., 0.));
             }
             let mut last = 1.;
             for step in 0..200 {
@@ -631,8 +724,8 @@ mod tests {
     #[test]
     fn the_first_turn_on_a_small_card_raises_it_at_least() {
         let (_, course) = course(picture(), INNER);
-        assert_eq!(course.turned(course.seat.zoom, 1.05), Turned::Out(course.raised));
-        assert_eq!(course.turned(course.raised, 0.99), Turned::Back);
+        assert_eq!(course.turned(course.seat.zoom, 1.05), Turned::Out(course.raised.zoom));
+        assert_eq!(course.turned(course.raised.zoom, 0.99), Turned::Back);
     }
 
     #[test]
@@ -652,6 +745,10 @@ mod tests {
         for step in 1..80 {
             let size = text_size(11., step as f32 / 20.) * 2.;
             assert_eq!(size, size.round());
+        }
+        for (size, step) in [9., 10., 11., 12., 15.].into_iter().flat_map(|size| (1..400).map(move |step| (size, step as f32 / 250.))) {
+            let short = exact_size(size, step) - text_size(size, step);
+            assert!((-0.01..0.5).contains(&short), "{size} at {step} is short by {short}");
         }
     }
 }
