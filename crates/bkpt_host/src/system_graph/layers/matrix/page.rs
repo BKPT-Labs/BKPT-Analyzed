@@ -77,6 +77,11 @@ impl Page {
         Some(self.text.first_line + u32::try_from(row.min(last)).ok()?)
     }
 
+    /// The row the text is about.
+    fn marked(&self) -> Option<usize> {
+        self.text.marked?.checked_sub(self.text.first_line).map(|row| row as usize)
+    }
+
     /// The rows that `seen` shows a part of.
     fn rows_in(&self, seen: &Rect) -> std::ops::Range<usize> {
         let row = |y: f32| (y - self.frame.y - PAD) / LINE;
@@ -105,6 +110,10 @@ impl Page {
                 // while it moves.
                 for at in (rows.start.next_multiple_of(every)..rows.end).step_by(every) {
                     let Some(row) = self.text.rows.get(at) else { continue };
+                    if self.marked().is_some_and(|marked| (at..at + every).contains(&marked)) {
+                        let rect = Rect { y: top + at as f32 * LINE, h: every as f32 * LINE, ..self.frame };
+                        window.paint_quad(fill(brush.bounds(rect), brush.color(palette.accent_soft)));
+                    }
                     let indent = row.text.chars().take_while(|character| *character == ' ').count();
                     let columns = inside::columns(row.text.trim_end()).saturating_sub(indent);
                     if columns > 0 {
@@ -126,6 +135,9 @@ impl Page {
             for at in rows {
                 let Some(row) = self.text.rows.get(at) else { continue };
                 let y = top + at as f32 * LINE;
+                if self.marked() == Some(at) {
+                    window.paint_quad(fill(brush.bounds(Rect { y, h: LINE, ..self.frame }), brush.color(palette.accent_soft)));
+                }
                 if self.text.first_line > 0 {
                     let number = Row { text: (self.text.first_line as usize + at).to_string(), parts: Vec::new() };
                     let number = shape(&number, letters, brush, palette.text_faint, &syntax, window);

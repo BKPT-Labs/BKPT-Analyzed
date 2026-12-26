@@ -558,7 +558,7 @@ pub(super) fn state_ink(state: inside::State, p: Palette) -> Rgba {
     match state {
         inside::State::Plain | inside::State::NotChecked => p.text_dim,
         inside::State::Planned => p.accent,
-        inside::State::Changed | inside::State::Proposed => p.warn,
+        inside::State::Changed | inside::State::Proposed | inside::State::Stale => p.warn,
         inside::State::Missing => p.err,
     }
 }
@@ -838,6 +838,19 @@ impl Between {
     }
 }
 
+/// The first of `labels`, cut where it is long, and how many more there are.
+fn short(labels: &[impl AsRef<str>]) -> String {
+    let first = labels.first().map_or("flow", AsRef::as_ref);
+    let mut text: String = first.chars().take(28).collect();
+    if first.chars().count() > 28 {
+        text.push('\u{2026}');
+    }
+    if labels.len() > 1 {
+        text.push_str(&format!(" +{}", labels.len() - 1));
+    }
+    text
+}
+
 /// Conductors drawn as one line. The name is only a label taken from their
 /// own signal names. Membership always comes from recorded connectivity.
 /// Or, apart from any conductor, the one-way flows between two places.
@@ -894,15 +907,13 @@ impl Flows {
 
     /// What flows, short enough for a label.
     fn what(&self) -> String {
-        let first = self.labels.first().map(String::as_str).unwrap_or("flow");
-        let mut text: String = first.chars().take(28).collect();
-        if first.chars().count() > 28 {
-            text.push('\u{2026}');
-        }
-        if self.labels.len() > 1 {
-            text.push_str(&format!(" +{}", self.labels.len() - 1));
-        }
-        text
+        short(&self.labels)
+    }
+
+    /// What flows one way, short enough for a label.
+    fn what_goes(&self, forward: bool) -> String {
+        let labels: Vec<&String> = self.directed.iter().filter(|(way, _)| *way == forward).map(|(_, label)| label).collect();
+        if labels.is_empty() { String::new() } else { short(&labels) }
     }
 
     fn add(&mut self, forward: bool, label: &str, badge: Option<Badge>, chain:usize) {
@@ -998,7 +1009,10 @@ impl Bundle {
         if let Some(flows) = self.flows.as_ref().filter(|flows| flows.inside) {
             return match (flows.labels.is_empty(), flows.count()) {
                 _ if flows.line < inside::Line::Labelled => String::new(),
-                (_, 2) if flows.forward == 1 && flows.backward == 1 => format!("{} / {}", flows.going(true), flows.going(false)),
+                (_, 2) if flows.forward == 1 && flows.backward == 1 => {
+                    let ways = [true, false].map(|forward| flows.what_goes(forward));
+                    ways.into_iter().filter(|what| !what.is_empty()).collect::<Vec<_>>().join(" / ")
+                }
                 (true, count) => count.to_string(),
                 (false, 1) => flows.what(),
                 (false, count) => format!("{} · {count}", flows.what()),
@@ -3456,6 +3470,8 @@ enum Go {
     Pick(Pick),
     /// What a line about a card tells of, by the card's slot and the line.
     Fact(usize, usize),
+    /// The line of one arrow of a diagram, in the editor.
+    Arrow(usize),
 }
 
 struct Row {
@@ -4016,6 +4032,19 @@ impl Detail {
                 what => format!("{what} ({count})"),
             })
         };
+        // A diagram lists each arrow apart, with the line it is at.
+        let sheet = card.sheet.as_ref();
+        let arrows = sheet.map_or(&[][..], |sheet| &sheet.arrows);
+        let arrow = |index: usize, name: String| {
+            let arrow = arrows.get(index)?;
+            let line = arrow.place.line.map(|line| format!("line {line}"));
+            let note: Vec<&str> = [Some(arrow.label.as_str()), line.as_deref()].into_iter().flatten().filter(|part| !part.is_empty()).collect();
+            Some(row(false, name, note.join(" \u{b7} "), Some(Go::Arrow(index))))
+        };
+        let both = |from: usize, to: usize| if from == to { format!("{} to itself", title(from)) } else { format!("{} \u{2192} {}", title(from), title(to)) };
+        let arrows_of = |of: &dyn Fn(usize, usize) -> Option<String>| -> Vec<Row> {
+            arrows.iter().enumerate().filter_map(|(index, found)| arrow(index, of(found.from, found.to)?)).collect()
+        };
         let mut open = None;
         let (kicker, name, sub) = if let Some((slot, child, shown)) = picked {
             open = (shown.has_inside || shown.leads.is_some() || shown.place.is_some()).then_some(slot);
@@ -4024,6 +4053,17 @@ impl Detail {
                 row(false, fact.text.clone(), fact.note.clone(), go)
             }));
             for (heading, outward) in [("To", true), ("From", false)] {
+                if !arrows.is_empty() {
+                    let ends = arrows_of(&|from, to| {
+                        let (own, other) = if outward { (from, to) } else { (to, from) };
+                        (own == slot && other != slot).then(|| title(other))
+                    });
+                    if !ends.is_empty() {
+                        rows.push(row(true, format!("{heading} ({})", ends.len()), String::new(), None));
+                        rows.extend(ends);
+                    }
+                    continue;
+                }
                 let ends = overview.links.iter().filter_map(|link| {
                     let other = *link.ends.iter().find(|end| **end != slot).filter(|_| link.ends.contains(&slot))?;
                     let what = flows_of(link, (link.ends[0] == slot) == outward)?;
@@ -4035,7 +4075,8 @@ impl Detail {
                     rows.extend(ends);
                 }
             }
-            let loops = overview.loops.iter().filter(|(of, _)| *of == slot);
+            rows.extend(arrows_of(&|from, to| (from == slot && to == slot).then(|| "To itself".to_owned())));
+            let loops = overview.loops.iter().filter(|(of, _)| *of == slot && arrows.is_empty());
             rows.extend(loops.map(|(_, label)| row(false, "To itself".to_owned(), label.to_string(), None)));
             let kicker = if shown.tag.is_empty() { "Inside a module".to_owned() } else { shown.tag.clone() };
             let line = [Some(shown.meta.as_str()), shown.state.label()];
@@ -4044,7 +4085,9 @@ impl Detail {
         } else if let Some(link) = link {
             let [first, second] = link.ends;
             for (forward, from, to) in [(true, first, second), (false, second, first)] {
-                if let Some(what) = flows_of(link, forward) {
+                if !arrows.is_empty() {
+                    rows.extend(arrows_of(&|start, end| ((start, end) == (from, to)).then(|| both(from, to))));
+                } else if let Some(what) = flows_of(link, forward) {
                     let ends = format!("{} \u{2192} {}", title(from), title(to));
                     rows.push(row(false, ends, what, Some(Go::Pick(Pick::Card(to)))));
                 }
@@ -4063,7 +4106,10 @@ impl Detail {
                     rows.extend(cards);
                 }
             }
-            let sheet = card.sheet.as_ref();
+            if let Some(sheet) = sheet.filter(|_| !arrows.is_empty()) {
+                rows.push(row(true, format!("{} ({})", sheet.arrow_words, arrows.len()), String::new(), None));
+                rows.extend(arrows_of(&|from, to| Some(both(from, to))));
+            }
             let left_out = sheet.map_or(&[][..], |sheet| &sheet.left_out);
             if !left_out.is_empty() {
                 rows.push(row(true, "Not shown".to_owned(), String::new(), None));
@@ -4757,6 +4803,11 @@ fn follow(view: &mut SystemGraphView, card: &Card, go: Go, window: &mut Window, 
     match go {
         Go::InstallCatalog => view.edit_catalog_packs(None, window, cx),
         Go::Pick(pick) => set(view, vec![pick], cx),
+        Go::Arrow(index) => {
+            if let Some(arrow) = card.sheet.as_ref().and_then(|sheet| sheet.arrows.get(index)) {
+                open_place(view, &arrow.place, window, cx);
+            }
+        }
         Go::Fact(slot, line) => {
             let shown = card.children.get(slot).and_then(|child| child.inside.as_ref());
             let opens = shown.and_then(|shown| shown.listed().nth(line)?.opens.as_deref());

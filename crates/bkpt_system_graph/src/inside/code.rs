@@ -149,7 +149,7 @@ impl Declaration {
     pub fn line_in(&self, bytes: &[u8]) -> Option<u32> {
         let lines = (self.first_line, self.last_line);
         match &self.block {
-            Some(block) => Extract { path: String::new(), lines: Some((lines, Some(block.clone()))) }.find(bytes).ok().map(|found| found.first_line()),
+            Some(block) => Extract { path: String::new(), lines: Some((lines, Some(block.clone()))), around: None }.find(bytes).ok().map(|found| found.first_line()),
             // Nothing is kept of the lines of a file that no layer shows.
             None => {
                 let text = String::from_utf8_lossy(bytes);
@@ -339,6 +339,12 @@ impl Code {
 
     pub fn get(&self, at: u32) -> Option<&Declaration> {
         self.declarations.get(at as usize)
+    }
+
+    /// The innermost declaration of `path` that has the line in its text.
+    pub(super) fn around(&self, path: &str, line: u32) -> Option<&Declaration> {
+        let has = |declared: &&Declaration| declared.kind.shown() && (declared.first_line..=declared.last_line).contains(&line);
+        self.of_file(path).iter().rev().filter_map(|at| self.get(*at)).find(has)
     }
 
     /// The declaration of `path` with this id.

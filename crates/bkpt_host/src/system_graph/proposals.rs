@@ -479,6 +479,7 @@ impl SystemGraphView {
                     this.proposals.pending = None;
                     this.proposals.marks = None;
                     this.proposals.shown = Some(Shown { key, links, file, groups: groups.into(), linked: linked.into() });
+                    this.refresh_inside(cx);
                     cx.notify();
                 })
                 .log_err();

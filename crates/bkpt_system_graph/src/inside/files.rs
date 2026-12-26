@@ -7,11 +7,13 @@ use super::{
     described, file_name, key, last, parent, parse, stamped, words,
 };
 use crate::{
+    diagram::{Diagram, Files, Reading},
     links_file::{self, DOCUMENT_ROLES, LinksFile},
     model::Assembly,
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs::Metadata,
     io::ErrorKind,
     path::Path,
     sync::Arc,
@@ -118,7 +120,7 @@ pub enum Found {
 }
 
 impl Found {
-    fn words(self) -> &'static str {
+    pub(super) fn words(self) -> &'static str {
         match self {
             Self::NoDigest | Self::Unread | Self::TooLarge => "not checked",
             Self::Same => "unchanged",
@@ -138,10 +140,20 @@ impl Found {
     }
 }
 
-/// The digests of linked files, each kept while the file on disk has the
+/// What was read of linked files, each kept while the file on disk has the
 /// time and the length it was read with.
 #[derive(Default)]
-pub struct Digests(HashMap<String, (Option<SystemTime>, u64, Option<String>)>);
+pub struct Digests(HashMap<String, (Option<SystemTime>, u64, Option<Reading>)>);
+
+/// What the project folder says about everything that names a file of it.
+#[derive(Default)]
+pub struct Checked {
+    pub links: Vec<Found>,
+    /// Of each diagram, each of its sources.
+    pub diagrams: Vec<Vec<Found>>,
+    /// The files suggested diagrams name.
+    pub files: Files,
+}
 
 impl Digests {
     pub fn forget(&mut self, path: &str) {
@@ -150,52 +162,83 @@ impl Digests {
 
     /// Compares each link with its file under `root`. Reads the disk.
     pub fn compare(&mut self, root: &Path, links: &[FileLink]) -> Vec<Found> {
+        self.check(root, links, &[], &BTreeSet::new()).links
+    }
+
+    /// The same with the sources of kept diagrams, and reads the files at
+    /// `paths`. Nothing else is remembered for the next time.
+    pub fn check(&mut self, root: &Path, links: &[FileLink], diagrams: &[&Diagram], paths: &BTreeSet<&str>) -> Checked {
+        let recorded = links.iter().map(|link| (link.path.as_str(), link.sha256.as_deref()));
+        let sources = |diagram: &&Diagram| diagram.sources.iter().map(|source| (source.path.clone(), source.sha256.clone())).collect::<Vec<_>>();
+        let sources: Vec<Vec<(String, String)>> = diagrams.iter().map(sources).collect();
         // A project folder that cannot be read says nothing about its files.
         let Ok(folder) = std::fs::canonicalize(root) else {
-            return vec![Found::Unread; links.len()];
+            return Checked {
+                links: vec![Found::Unread; links.len()],
+                diagrams: sources.iter().map(|sources| vec![Found::Unread; sources.len()]).collect(),
+                files: paths.iter().map(|path| ((*path).to_owned(), Err("The project folder cannot be read".to_owned()))).collect(),
+            };
         };
-        let linked: HashSet<&str> = links.iter().map(|link| link.path.as_str()).collect();
-        self.0.retain(|path, _| linked.contains(path.as_str()));
-        links
-            .iter()
-            .map(|link| {
-                if links_file::checked_path(&link.path).is_err() {
-                    return Found::Unread;
-                }
-                let resolved = match std::fs::canonicalize(folder.join(&link.path)) {
-                    Ok(resolved) if resolved.starts_with(&folder) => resolved,
-                    Ok(_) => return Found::Unread,
-                    Err(error) if error.kind() == ErrorKind::NotFound => return Found::Missing,
-                    Err(_) => return Found::Unread,
-                };
-                let metadata = match std::fs::metadata(&resolved) {
-                    Ok(metadata) if metadata.is_file() => metadata,
-                    _ => return Found::Unread,
-                };
-                let Some(recorded) = &link.sha256 else {
-                    return Found::NoDigest;
-                };
-                let (modified, length) = (metadata.modified().ok(), metadata.len());
-                if length > links_file::MAX_HASHED_BYTES {
-                    return Found::TooLarge;
-                }
-                let kept = self.0.get(&link.path).filter(|(time, size, _)| time.is_some() && *time == modified && *size == length);
-                let digest = match kept {
-                    Some((_, _, digest)) => digest.clone(),
-                    None => {
-                        let digest = links_file::target_file(&folder, &link.path).ok().flatten();
-                        self.0.insert(link.path.clone(), (modified, length, digest.clone()));
-                        digest
-                    }
-                };
-                match digest {
-                    None => Found::Unread,
-                    Some(digest) if digest.eq_ignore_ascii_case(recorded) => Found::Same,
-                    Some(_) => Found::Differs,
-                }
-            })
-            .collect()
+        let mut named: HashSet<&str> = links.iter().map(|link| link.path.as_str()).chain(paths.iter().copied()).collect();
+        named.extend(sources.iter().flatten().map(|(path, _)| path.as_str()));
+        self.0.retain(|path, _| named.contains(path.as_str()));
+        let files = paths.iter().map(|path| {
+            let read = self.read(&folder, path).map_err(|found| match found {
+                Found::Missing => format!("{path} is not a file in the project folder"),
+                Found::TooLarge => format!("{path} is larger than {} MiB", links_file::MAX_HASHED_BYTES >> 20),
+                _ => format!("{path} cannot be read as a file of the project folder"),
+            });
+            ((*path).to_owned(), read)
+        });
+        let files = files.collect();
+        Checked {
+            files,
+            links: recorded.map(|(path, recorded)| self.found(&folder, path, recorded)).collect(),
+            diagrams: sources.iter().map(|sources| sources.iter().map(|(path, recorded)| self.found(&folder, path, Some(recorded))).collect()).collect(),
+        }
     }
+
+    fn found(&mut self, folder: &Path, path: &str, recorded: Option<&str>) -> Found {
+        let Some(recorded) = recorded else {
+            return stat(folder, path).map_or_else(|found| found, |_| Found::NoDigest);
+        };
+        match self.read(folder, path) {
+            Ok(read) if read.sha256.eq_ignore_ascii_case(recorded) => Found::Same,
+            Ok(_) => Found::Differs,
+            Err(found) => found,
+        }
+    }
+
+    /// Reads the file `path` of `folder` unless that was done, or tells what
+    /// was found instead.
+    fn read(&mut self, folder: &Path, path: &str) -> Result<Reading, Found> {
+        let metadata = stat(folder, path)?;
+        let (modified, length) = (metadata.modified().ok(), metadata.len());
+        if length > links_file::MAX_HASHED_BYTES {
+            return Err(Found::TooLarge);
+        }
+        let kept = self.0.get(path).filter(|(time, size, _)| time.is_some() && *time == modified && *size == length);
+        let read = match kept {
+            Some((_, _, read)) => read.clone(),
+            None => {
+                let read = links_file::target_reading(folder, path).ok().flatten();
+                self.0.insert(path.to_owned(), (modified, length, read.clone()));
+                read
+            }
+        };
+        read.ok_or(Found::Unread)
+    }
+}
+
+/// The file `path` of `folder`, or what was found instead.
+fn stat(folder: &Path, path: &str) -> Result<Metadata, Found> {
+    links_file::checked_path(path).map_err(|_| Found::Unread)?;
+    let resolved = match std::fs::canonicalize(folder.join(path)) {
+        Ok(resolved) if resolved.starts_with(folder) => resolved,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Err(Found::Missing),
+        _ => return Err(Found::Unread),
+    };
+    std::fs::metadata(&resolved).ok().filter(Metadata::is_file).ok_or(Found::Unread)
 }
 
 /// What else the layers are made from.

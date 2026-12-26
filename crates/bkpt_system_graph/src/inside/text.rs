@@ -18,6 +18,8 @@ pub const MOST_BYTES: u64 = 2 * 1024 * 1024;
 const MOST_LINES: usize = 400;
 const MOST_COLUMNS: usize = 160;
 const TAB: usize = 4;
+/// How many lines before and after a state of a diagram its text has.
+const AROUND: usize = 20;
 /// The name of a declaration stands in one of its first lines, after what a
 /// template or an attribute says.
 const MOST_HEADER: usize = 6;
@@ -82,6 +84,8 @@ pub struct Text {
     /// Why there are no lines.
     pub instead: String,
     pub beside: Vec<Beside>,
+    /// The line it is about, by its number in the file.
+    pub marked: Option<u32>,
 }
 
 impl Text {
@@ -218,6 +222,9 @@ pub struct Extract {
     /// The lines of a declaration when it was indexed, and their block where
     /// it is known. None for the whole file.
     pub(super) lines: Option<((u32, u32), Option<Block>)>,
+    /// Only what is near this line. `lines` are then of the declaration that
+    /// has it, and nothing outside of that one is shown.
+    pub(super) around: Option<u32>,
 }
 
 /// The lines found for an extract.
@@ -240,13 +247,27 @@ impl Extract {
         }
         let text = String::from_utf8_lossy(bytes);
         let lines: Vec<&str> = text.lines().collect();
-        let (first, count) = match self.lines {
-            None => (0, lines.len()),
-            Some(((first, last), ref block)) => {
-                let count = (last as usize + 1).saturating_sub(first as usize);
-                let at = block.as_ref().and_then(|block| Lines::new(lines.clone(), block.headers.clone()).place(first, count, block));
-                (at.ok_or_else(|| "It moved or changed since bkpt-code read the file".to_owned())?, count)
+        let declared = self.lines.as_ref().map(|((first, last), block)| {
+            let count = (*last as usize + 1).saturating_sub(*first as usize);
+            let at = block.as_ref().and_then(|block| Lines::new(lines.clone(), block.headers.clone()).place(*first, count, block));
+            (at, count)
+        });
+        let (first, count) = match (self.around, declared) {
+            (Some(line), declared) => {
+                let line = line as usize;
+                if line == 0 || line > lines.len() {
+                    return Err(format!("This was line {line}, and the file has {} now", self::lines(lines.len())));
+                }
+                let near = (line.saturating_sub(AROUND + 1), (line + AROUND).min(lines.len()));
+                let declared = declared.and_then(|(at, count)| at.map(|at| (at, at + count)));
+                let (first, end) = match declared.filter(|(first, end)| (first + 1..=*end).contains(&line)) {
+                    Some((first, end)) => (near.0.max(first), near.1.min(end)),
+                    None => near,
+                };
+                (first, end - first)
             }
+            (None, None) => (0, lines.len()),
+            (None, Some((at, count))) => (at.ok_or_else(|| "It moved or changed since bkpt-code read the file".to_owned())?, count),
         };
         let shown: Vec<&str> = lines.into_iter().skip(first).take(count.min(MOST_LINES)).collect();
         if shown.is_empty() {
@@ -381,8 +402,13 @@ impl Row {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// The block of these lines of `file`, in which nothing holds others.
+    pub fn block_of(file: &str, lines: (u32, u32)) -> Option<Block> {
+        indexed(file, lines).lines?.1
+    }
 
     const FILE: &str = "one\ntwo {\n\tthree\n}\n\ntwo {\n\tfour\n}\nlast\n";
 
@@ -394,7 +420,7 @@ mod tests {
     fn within(file: &str, lines: (u32, u32), around: &[(&str, (u32, u32))]) -> Extract {
         let all: Vec<&str> = file.lines().collect();
         let headers = around.iter().filter_map(|(name, lines)| Header::of(&all, *lines, name)).collect();
-        Extract { path: "a.rs".to_owned(), lines: Some((lines, Lines::new(all, headers).block(lines))) }
+        Extract { path: "a.rs".to_owned(), lines: Some((lines, Lines::new(all, headers).block(lines))), around: None }
     }
 
     fn found(extract: &Extract, file: &str) -> Option<(u32, String)> {
@@ -459,7 +485,7 @@ mod tests {
 
     #[test]
     fn a_whole_file_shows_its_first_lines_and_says_how_many_it_has() -> Result<(), String> {
-        let whole = Extract { path: "a.md".to_owned(), lines: None };
+        let whole = Extract { path: "a.md".to_owned(), lines: None, around: None };
         let long: String = (1..=1280).map(|line| format!("{line}\n")).collect();
         let (text, left_out) = whole.find(long.as_bytes())?.drawn(&[]);
         assert_eq!((text.first_line, text.rows.len(), text.last_line()), (1, 400, 400));
@@ -473,7 +499,7 @@ mod tests {
 
     #[test]
     fn a_file_in_another_encoding_is_shown_and_says_so() -> Result<(), String> {
-        let whole = Extract { path: "a.c".to_owned(), lines: None };
+        let whole = Extract { path: "a.c".to_owned(), lines: None, around: None };
         let (text, left_out) = whole.find(b"/* gr\xfc\xdfe */\nint a;")?.drawn(&[]);
         assert_eq!(text.rows.first().map(|row| row.text.as_str()), Some("/* gr\u{fffd}\u{fffd}e */"));
         assert_eq!(left_out.len(), 1);
@@ -482,7 +508,7 @@ mod tests {
 
     #[test]
     fn a_line_is_drawn_with_its_tabs_and_styles_and_no_wider_than_fits() -> Result<(), String> {
-        let whole = Extract { path: "a.c".to_owned(), lines: None };
+        let whole = Extract { path: "a.c".to_owned(), lines: None, around: None };
         let text = format!("a\tint \u{e9}x;\n{}", "y".repeat(200));
         let (drawn, left_out) = whole.find(text.as_bytes())?.drawn(&[(2..5, 7), (6..8, 9), (10..12, 7)]);
         let [first, second] = drawn.rows.as_slice() else { return Err("two lines".to_owned()) };
@@ -496,7 +522,7 @@ mod tests {
 
     #[test]
     fn a_wide_character_takes_the_room_of_two_letters() -> Result<(), String> {
-        let whole = Extract { path: "a.c".to_owned(), lines: None };
+        let whole = Extract { path: "a.c".to_owned(), lines: None, around: None };
         assert_eq!((columns("a\u{4e2d}\u{6587}b"), columns("e\u{301}"), columns("\u{1f600}")), (6, 1, 2));
         let text = format!("// {}\n\u{4e2d}\tint a;", "\u{4e2d}".repeat(100));
         let (drawn, left_out) = whole.find(text.as_bytes())?.drawn(&[]);

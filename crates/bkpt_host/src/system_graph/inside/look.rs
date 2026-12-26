@@ -94,7 +94,7 @@ impl SystemGraphView {
             if !changed.is_empty() {
                 let whole: Vec<PathBuf> = changed.iter().filter_map(|path| confined(&root, path).ok()).collect();
                 this.update(cx, |this, cx| {
-                    this.inside.touched.extend(changed);
+                    this.inside.touched.add(changed);
                     this.code_changed(whole.iter().map(PathBuf::as_path), cx);
                     this.compare_when_settled(cx);
                 })

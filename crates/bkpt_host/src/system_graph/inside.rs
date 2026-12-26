@@ -5,6 +5,7 @@
 
 mod catalogs;
 mod code;
+mod diagrams;
 mod look;
 mod text;
 
@@ -13,6 +14,7 @@ use super::{
 };
 use crate::code_impact::supports_code;
 pub(super) use bkpt_system_graph::inside::*;
+pub(super) use diagrams::{Proven, suggests};
 pub(super) use look::Shown;
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Subscription, Task};
 use language::{Buffer, BufferEvent};
@@ -28,6 +30,36 @@ use util::ResultExt as _;
 /// Files often change many at a time, so they are compared again only when
 /// none changed for this long.
 const SETTLED: Duration = Duration::from_millis(250);
+/// How many changed files are told apart. When more change, as with another
+/// branch, all are read again.
+const MOST_TOUCHED: usize = 256;
+
+/// The files that changed since they were last compared.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Touched {
+    paths: BTreeSet<String>,
+    more: bool,
+}
+
+impl Touched {
+    fn add(&mut self, paths: impl IntoIterator<Item = String>) {
+        self.paths.extend(paths);
+        if self.paths.len() > MOST_TOUCHED {
+            *self = Self { paths: BTreeSet::new(), more: true };
+        }
+    }
+
+    /// What was read of the files that did not change.
+    fn unchanged(self, mut digests: Digests) -> Digests {
+        if self.more {
+            return Digests::default();
+        }
+        for path in &self.paths {
+            digests.forget(path);
+        }
+        digests
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Opened {
@@ -40,8 +72,7 @@ pub(super) struct Opened {
     making: Option<Task<()>>,
     /// Counts the changes to linked files on disk.
     revision: u64,
-    /// The linked files that changed since they were last compared.
-    touched: BTreeSet<String>,
+    touched: Touched,
     /// What the atlas says about itself besides: how the index is doing, and
     /// the files with edits that are not on disk.
     marks: (Stage, BTreeSet<String>),
@@ -56,13 +87,14 @@ pub(super) struct Opened {
     index: code::Index,
     texts: text::Texts,
     catalogs: catalogs::Catalogs,
+    diagrams: diagrams::Diagrams,
 }
 
-/// The linked files, as a change on disk or an open editor names them.
+/// The linked files and those of the diagrams, as a change on disk or an open editor names them.
 #[derive(Default, PartialEq)]
 struct Watched {
     spelling: Spelling,
-    /// The path each has in the links file, by the key of its whole path.
+    /// The path each has where it is named, by the key of its whole path.
     paths: HashMap<String, String>,
 }
 
@@ -83,6 +115,7 @@ struct Made {
     stage: Stage,
     revision: u64,
     catalogs: u64,
+    diagrams: diagrams::Key,
 }
 
 /// What a layer says without an index depends on no more than this. With one
@@ -104,6 +137,7 @@ impl PartialEq for Made {
             && self.stage == other.stage
             && self.revision == other.revision
             && self.catalogs == other.catalogs
+            && self.diagrams == other.diagrams
     }
 }
 
@@ -197,6 +231,9 @@ struct Read {
     watched: Watched,
     seen: look::Seen,
     scope: code::Scope,
+    /// The files suggested diagrams name, and the batches checked with them.
+    files: bkpt_system_graph::diagram::Files,
+    proven: Vec<Proven>,
 }
 
 /// What it is made from.
@@ -208,13 +245,18 @@ struct Basis {
     stage: Stage,
     spelling: Spelling,
     chips: Vec<Chip>,
+    diagrams: diagrams::Basis,
 }
 
 fn read(root: &Path, known: &Basis, mut digests: Digests) -> Read {
     let links = files(&known.links, &known.assembly);
     // Before anything is read of them, so that no change is missed.
-    let seen = look::Seen::new(root, links.iter().map(|link| link.path.as_str()));
-    let found = digests.compare(root, &links);
+    let drawn_from = known.diagrams.files();
+    let named = || links.iter().map(|link| link.path.as_str()).chain(drawn_from.iter().copied());
+    let seen = look::Seen::new(root, named());
+    let kept: Vec<_> = known.diagrams.kept.iter().collect();
+    let checked = digests.check(root, &links, &kept, &known.diagrams.suggested_files());
+    let found = &checked.links;
     let of_code = OfCode {
         code: known.code.as_deref(),
         stage: &known.stage,
@@ -222,13 +264,15 @@ fn read(root: &Path, known: &Basis, mut digests: Digests) -> Read {
         name: &|module| known.topology.layer_label(module).to_owned(),
         spelling: known.spelling,
     };
-    let mut layers = layers(&links, &found, &known.assembly, of_code);
+    let mut layers = layers(&links, found, &known.assembly, of_code);
     layers.add_chips(&known.chips, &known.assembly);
-    let there = links.iter().zip(&found).filter(|(_, found)| !matches!(found, Found::Missing | Found::Unread));
+    let (drawn, proven) = known.diagrams.read(&checked, &links, known.spelling, &known.assembly);
+    layers.add_diagrams(&drawn, &known.assembly);
+    let there = links.iter().zip(found).filter(|(_, found)| !matches!(found, Found::Missing | Found::Unread));
     let scope = code::Scope::new(root, there.map(|(link, _)| link.path.as_str()), known.spelling);
-    let paths = links.iter().filter_map(|link| Some((path_key(&confined(root, &link.path).ok()?, known.spelling), link.path.clone())));
+    let paths = named().filter_map(|path| Some((path_key(&confined(root, path).ok()?, known.spelling), path.to_owned())));
     let watched = Watched { spelling: known.spelling, paths: paths.collect() };
-    Read { atlas: Atlas::of(layers, known.code.clone()), watched, seen, digests, scope }
+    Read { atlas: Atlas::of(layers, known.code.clone()), watched, seen, digests, scope, files: checked.files, proven }
 }
 
 impl SystemGraphView {
@@ -250,6 +294,7 @@ impl SystemGraphView {
         self.watch_linked_files(cx);
         self.refresh_unsaved(cx);
         let topology = self.topology(&assembly);
+        self.inside.note_diagrams(&self.document.view, &assembly, &self.edit);
         let (code, stage) = self.inside.index.known();
         let wanted = Made {
             links: Arc::downgrade(&links),
@@ -259,6 +304,7 @@ impl SystemGraphView {
             stage: without_code(code.as_ref(), &stage),
             revision: self.inside.revision,
             catalogs: self.inside.catalogs.revision(),
+            diagrams: self.inside.diagrams.key(),
         };
         // Until the layers are made from it, what the index found is still to
         // come.
@@ -269,16 +315,14 @@ impl SystemGraphView {
         if self.inside.making.is_some() || self.inside.made.as_ref() == Some(&wanted) {
             return;
         }
-        let mut digests = std::mem::take(&mut self.inside.digests);
-        for path in std::mem::take(&mut self.inside.touched) {
-            digests.forget(&path);
-        }
+        let digests = std::mem::take(&mut self.inside.touched).unchanged(std::mem::take(&mut self.inside.digests));
         let spelling = self.spelling(cx);
         let chips = self.inside.catalogs.listed();
+        let diagrams = self.inside.diagrams.basis(&self.document.view);
         self.inside.making = Some(cx.spawn(async move |this, cx| {
-            let known = Basis { links, assembly, topology, code, stage, spelling, chips };
+            let known = Basis { links, assembly, topology, code, stage, spelling, chips, diagrams };
             let work = cx.background_spawn(async move { read(&root, &known, digests) });
-            let Read { atlas, digests, watched, seen, scope } = work.await;
+            let Read { atlas, digests, watched, seen, scope, files, proven } = work.await;
             this.update(cx, |this, cx| {
                 this.inside.making = None;
                 this.inside.made = Some(wanted);
@@ -290,6 +334,10 @@ impl SystemGraphView {
                 }
                 this.set_atlas(atlas);
                 this.set_code_scope(scope, cx);
+                this.inside.diagrams.draw_from(&proven, &files);
+                this.install_proven(proven, &files);
+                // What changed meanwhile, also while no window shows the graph.
+                this.refresh_inside(cx);
                 cx.notify();
             })
             .log_err();
@@ -323,21 +371,18 @@ impl SystemGraphView {
             let Some(root) = project.read(cx).worktree_for_id(*id, cx).map(|tree| tree.read(cx).abs_path()) else {
                 return;
             };
-            let before = this.inside.touched.len();
+            let before = this.inside.touched.clone();
             let changes = changes.iter().map(|(path, _, change)| {
                 let path = path.as_unix_str().split('/').fold(root.to_path_buf(), |whole, part| whole.join(part));
                 (path, *change)
             });
             let changes: Vec<(PathBuf, PathChange)> = changes.collect();
-            for (path, _) in &changes {
-                if let Some(path) = this.inside.watched.path(path) {
-                    this.inside.touched.insert(path.clone());
-                }
-            }
+            let watched = this.inside.watched.clone();
+            this.inside.touched.add(changes.iter().filter_map(|(path, _)| watched.path(path).cloned()));
             // What is found when a folder is opened did not change.
             let changed = changes.iter().filter(|(_, change)| *change != PathChange::Loaded).map(|(path, _)| path.as_path());
             this.code_changed(changed, cx);
-            if this.inside.touched.len() > before {
+            if this.inside.touched != before {
                 this.compare_when_settled(cx);
             }
         });
@@ -358,7 +403,7 @@ impl SystemGraphView {
             this.update(cx, |this, cx| {
                 // A later change waits for its own turn, and one that was
                 // compared meanwhile is done.
-                if !touched.is_empty() && this.inside.touched == touched {
+                if touched != Touched::default() && this.inside.touched == touched {
                     this.inside.revision = this.inside.revision.wrapping_add(1);
                     cx.notify();
                 }

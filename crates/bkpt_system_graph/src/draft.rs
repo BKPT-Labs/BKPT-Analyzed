@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::declared::{self, Author, EditOp, Element, End, Graph, Kind, Section};
 use super::diagram::{self, Diagram, Edge, Files, Node, SourceFile};
-use super::inside::{FileLink, Spelling};
+use super::inside::{Drawn, FileLink, Spelling, Standing};
 use super::links_file::{self, LinksFile};
 use super::model::{Assembly, DraftReport, DraftStatus};
 use super::sidecar::is_digest;
@@ -959,6 +959,20 @@ impl Conversion {
             }
         }
         self
+    }
+
+    /// The diagrams of the batch as the layers show them. One that takes the
+    /// place of a kept diagram stands beside it until then.
+    pub fn drawn_diagrams(&self, batch: &Batch) -> Vec<Drawn> {
+        let drawn = self.items.iter().filter_map(|item| {
+            let (Outcome::Draws { diagram, .. } | Outcome::Changed { diagram, .. }) = &item.outcome else {
+                return None;
+            };
+            let replaces = matches!(batch.item(&item.reference), Some(Item::Diagram(item)) if item.replaces.is_some());
+            let id = if replaces { format!("{}/{}", batch.id, item.reference) } else { diagram.id.clone() };
+            Some(Drawn { id, diagram: diagram.clone(), standing: Standing::Suggested(item.outcome.refusal()) })
+        });
+        drawn.collect()
     }
 
     /// Whether Keep of `selection` writes in the links file. What it keeps in
@@ -2452,6 +2466,10 @@ mod tests {
         item
     }
 
+    fn reading(text: &str) -> std::result::Result<diagram::Reading, String> {
+        diagram::Reading::of(text.as_bytes()).map_err(|error| error.to_string())
+    }
+
     /// What the diagrams of a batch are checked against.
     struct Disk {
         files: Files,
@@ -2479,8 +2497,8 @@ mod tests {
                 file = links_file::apply(&file, op).map_err(|refusal| anyhow!("{refusal}"))?.file;
             }
             let files = HashMap::from([
-                ("src/charge.c".to_owned(), Ok(diagram::Reading::of("charge\n".repeat(10).as_bytes()))),
-                ("src/fault.c".to_owned(), Ok(diagram::Reading::of(b"enter\nleave\n"))),
+                ("src/charge.c".to_owned(), reading("charge\n".repeat(10).as_str())),
+                ("src/fault.c".to_owned(), reading("enter\nleave\n")),
             ]);
             Ok(Self { files, links: crate::inside::files(&file, &assembly), assembly, view: ViewFile::default() })
         }
@@ -2500,7 +2518,7 @@ mod tests {
         }
 
         fn write(&mut self, path: &str, text: &str) {
-            self.files.insert(path.to_owned(), Ok(diagram::Reading::of(text.as_bytes())));
+            self.files.insert(path.to_owned(), reading(text));
         }
 
         fn convert(&self, batch: &Batch) -> Result<Conversion> {

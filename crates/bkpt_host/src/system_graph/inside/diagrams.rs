@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The diagrams an agent drew: the ones kept in the view file, compared with
+//! the files they were drawn from, and the ones open suggestions hold, checked
+//! against the files they name.
+
+use super::super::view_file::{self, ViewFile};
+use super::{Assembly, Checked, Drawn, FileLink, Opened, Spelling, Standing};
+use bkpt_system_graph::{
+    diagram::{Diagram, Files},
+    draft::{Batch, Conversion, CurrentSources, Item, Store},
+};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::{Arc, Weak},
+};
+
+/// An open batch that suggests diagrams, with the conversion the picture was
+/// drawn from. None of its diagrams is checked in that.
+#[derive(Clone)]
+pub(in super::super) struct Suggested {
+    batch: Batch,
+    base: Arc<Conversion>,
+}
+
+/// The same after its diagrams were checked.
+pub(in super::super) struct Proven {
+    pub(in super::super) batch: String,
+    pub(in super::super) revision: u32,
+    pub(in super::super) base: Arc<Conversion>,
+    pub(in super::super) conversion: Arc<Conversion>,
+}
+
+/// What there is to draw.
+#[derive(Default)]
+pub(super) struct Diagrams {
+    /// What `kept` was read from.
+    of: (Weak<ViewFile>, Weak<Assembly>),
+    /// The same while the kept diagrams do not change.
+    kept: Arc<Vec<Diagram>>,
+    open: Vec<Suggested>,
+}
+
+/// The state of what there is to draw, to know when to read it again.
+#[derive(Clone)]
+pub(super) struct Key {
+    kept: Weak<Vec<Diagram>>,
+    open: Vec<(String, u32, usize, Weak<Conversion>)>,
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        let same = |((batch, revision, items, base), other): (&(String, u32, usize, Weak<Conversion>), &(String, u32, usize, Weak<Conversion>))| {
+            (batch, revision, items) == (&other.0, &other.1, &other.2) && base.ptr_eq(&other.3)
+        };
+        self.kept.ptr_eq(&other.kept) && self.open.len() == other.open.len() && self.open.iter().zip(&other.open).all(same)
+    }
+}
+
+fn key_of(batch: &Batch, base: &Arc<Conversion>) -> (String, u32, usize, Weak<Conversion>) {
+    (batch.id.clone(), batch.revision, batch.items.len(), Arc::downgrade(base))
+}
+
+/// Whether the batch suggests a diagram.
+pub(in super::super) fn suggests(batch: &Batch) -> bool {
+    batch.items.iter().any(|item| matches!(item, Item::Diagram(_)))
+}
+
+impl Diagrams {
+    fn keep(&mut self, view: &Arc<ViewFile>, assembly: &Arc<Assembly>) {
+        let of = (Arc::downgrade(view), Arc::downgrade(assembly));
+        if self.of.0.ptr_eq(&of.0) && self.of.1.ptr_eq(&of.1) {
+            return;
+        }
+        self.of = of;
+        let (kept, _) = view_file::diagrams(view, assembly);
+        if !kept.iter().copied().eq(self.kept.iter()) {
+            self.kept = Arc::new(kept.into_iter().cloned().collect());
+        }
+    }
+
+    /// The batches open now, or `None` while they are drawn again. Until then
+    /// the ones shown stay, without the items that are gone.
+    fn suggest(&mut self, open: Option<Vec<(&Batch, &Arc<Conversion>)>>, store: Option<&Store>) {
+        let Some(open) = open else {
+            self.open.retain_mut(|shown| {
+                let Some(open) = store.and_then(|store| store.get(&shown.batch.id)) else {
+                    return false;
+                };
+                shown.batch.items.retain(|item| open.item(item.reference()).is_some());
+                true
+            });
+            return;
+        };
+        let now = open.iter().map(|(batch, base)| key_of(batch, base)).collect();
+        if (Key { open: now, ..self.key() }) != self.key() {
+            self.open = open.into_iter().map(|(batch, base)| Suggested { batch: batch.clone(), base: base.clone() }).collect();
+        }
+    }
+
+    pub(super) fn key(&self) -> Key {
+        Key { kept: Arc::downgrade(&self.kept), open: self.open.iter().map(|open| key_of(&open.batch, &open.base)).collect() }
+    }
+
+    pub(super) fn basis(&self, view: &Arc<ViewFile>) -> Basis {
+        Basis { view: view.clone(), kept: self.kept.clone(), open: self.open.clone() }
+    }
+
+    /// Notes what the open ones were read from, as the store of them does.
+    pub(super) fn draw_from(&mut self, proven: &[Proven], files: &Files) {
+        for open in &mut self.open {
+            if proven.iter().any(|proven| proven.batch == open.batch.id && proven.revision == open.batch.revision) {
+                open.batch.draw_from(files);
+            }
+        }
+    }
+}
+
+impl Opened {
+    /// Takes up what there is to draw now.
+    pub(super) fn note_diagrams(&mut self, view: &Arc<ViewFile>, assembly: &Arc<Assembly>, edit: &super::super::edit_mode::State) {
+        self.diagrams.keep(view, assembly);
+        self.diagrams.suggest(edit.suggested(), edit.store());
+    }
+}
+
+/// What the diagrams are read from, off the UI thread.
+pub(super) struct Basis {
+    view: Arc<ViewFile>,
+    pub(super) kept: Arc<Vec<Diagram>>,
+    open: Vec<Suggested>,
+}
+
+impl Basis {
+    /// The files the suggested ones name.
+    pub(super) fn suggested_files(&self) -> BTreeSet<&str> {
+        self.open.iter().flat_map(|open| open.batch.diagram_files()).collect()
+    }
+
+    /// Every file a diagram was drawn from.
+    pub(super) fn files(&self) -> BTreeSet<&str> {
+        let kept = self.kept.iter().flat_map(|diagram| &diagram.sources).map(|source| source.path.as_str());
+        kept.chain(self.suggested_files()).collect()
+    }
+
+    /// The cards to add, and the open batches with their diagrams checked.
+    pub(super) fn read(&self, read: &Checked, links: &[FileLink], spelling: Spelling, assembly: &Assembly) -> (Vec<Drawn>, Vec<Proven>) {
+        let kept = self.kept.iter().zip(&read.diagrams);
+        let kept = kept.map(|(diagram, found)| Drawn { id: diagram.id.clone(), diagram: diagram.clone(), standing: Standing::Kept(found.clone()) });
+        let mut drawn: Vec<Drawn> = kept.collect();
+        let current = CurrentSources { files: &read.files, links, spelling, assembly, view: &self.view };
+        let mut taken = HashSet::new();
+        let mut proven = Vec::new();
+        for open in &self.open {
+            let mut batch = open.batch.clone();
+            batch.draw_from(&read.files);
+            let conversion = (*open.base).clone().with_diagrams(&batch, &current, &mut taken);
+            drawn.extend(conversion.drawn_diagrams(&batch));
+            proven.push(Proven { batch: batch.id, revision: batch.revision, base: open.base.clone(), conversion: Arc::new(conversion) });
+        }
+        (drawn, proven)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Digests, Read, Stage, State, Stop, below, read};
+    use super::*;
+    use crate::system_graph::{links_file::LinksFile, topology::Topology, view_file::tests::assembly};
+    use anyhow::{Context as _, Result};
+    use bkpt_system_graph::{declared::Graph, draft, sidecar};
+    use serde_json::{Value, json};
+    use std::path::Path;
+
+    const MCU: &str = "root/CH569_MCU";
+
+    fn drawing(reference: &str) -> Value {
+        json!({"kind": "diagram", "ref": reference, "why": "How it charges", "subject": {"occurrence": MCU}, "diagram_kind": "state", "label": "Charging",
+               "nodes": [{"id": "idle", "label": "Idle", "role": "initial", "at": {"path": "src/charge.c", "line": 2}}], "edges": []})
+    }
+
+    fn batch(revision: u32, items: Vec<Value>) -> Result<Batch> {
+        let value = json!({"id": "b-1", "revision": revision, "conversation": "thread-1", "summary": "Charging", "items": items,
+                           "base": {"document": "board.system.json", "design_sha256": "a".repeat(64), "links_sha256": null}});
+        Batch::from_value(value).map_err(anyhow::Error::msg)
+    }
+
+    fn converted(batch: &Batch, assembly: &Assembly) -> Result<Arc<Conversion>> {
+        let (file, graph, design) = (LinksFile::default(), Graph::of(assembly), "a".repeat(64));
+        let current = draft::Current { file: &file, graph: &graph, design_sha256: &design, links_sha256: None, design_name: "board.system.json" };
+        Ok(Arc::new(draft::convert(batch, &current).map_err(anyhow::Error::msg)?))
+    }
+
+    fn read_in(folder: &Path, diagrams: &Diagrams, view: &Arc<ViewFile>, assembly: &Arc<Assembly>, digests: Digests) -> Read {
+        let known = super::super::Basis {
+            links: Arc::default(),
+            assembly: assembly.clone(),
+            topology: Arc::new(Topology::new(assembly)),
+            code: None,
+            stage: Stage::Idle,
+            spelling: Spelling::default(),
+            chips: Vec::new(),
+            diagrams: diagrams.basis(view),
+        };
+        read(folder, &known, digests)
+    }
+
+    #[test]
+    fn a_suggestion_is_checked_against_the_files_as_they_were_read_first() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        std::fs::create_dir(folder.path().join("src"))?;
+        let write = |text: &str| std::fs::write(folder.path().join("src/charge.c"), text);
+        write("int state;\nstate = IDLE;\n")?;
+        let (assembly, view) = (Arc::new(assembly()?), Arc::new(ViewFile::default()));
+        let open = batch(1, vec![drawing("d")])?;
+        let base = converted(&open, &assembly)?;
+        let mut diagrams = Diagrams::default();
+        diagrams.suggest(Some(vec![(&open, &base)]), None);
+        let card = below(MCU, &Stop::Diagram { id: "charging".to_owned() });
+
+        let first = read_in(folder.path(), &diagrams, &view, &assembly, Digests::default());
+        assert!(first.atlas.card(&card).is_some_and(|card| card.ghost));
+        assert_eq!(first.watched.paths.values().collect::<Vec<_>>(), ["src/charge.c"], "a change of it is noticed");
+        let outcome = |read: &Read| read.proven.first().and_then(|proven| proven.conversion.outcome("d").and_then(draft::Outcome::refusal));
+        assert_eq!(outcome(&first).as_deref(), Some("src/charge.c is not linked to root/CH569_MCU, to a module in it or to one around it"));
+        assert!(first.proven.iter().all(|proven| Arc::ptr_eq(&proven.base, &base)));
+        diagrams.draw_from(&first.proven, &first.files);
+
+        write("int state;\n\nstate = IDLE;\n")?;
+        let second = read_in(folder.path(), &diagrams, &view, &assembly, first.digests);
+        assert_eq!(outcome(&second).as_deref(), Some("src/charge.c changed since the diagram was drawn from it"));
+        assert!(second.atlas.card(&card).is_some(), "and it is still there to look at");
+        Ok(())
+    }
+
+    #[test]
+    fn a_kept_diagram_is_stale_when_its_file_changed_and_not_after_it_was_put_back() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        std::fs::create_dir(folder.path().join("src"))?;
+        let write = |text: &str| std::fs::write(folder.path().join("src/charge.c"), text);
+        let text = "int state;\nstate = IDLE;\n";
+        write(text)?;
+        let assembly = Arc::new(assembly()?);
+        let mut diagram = drawing("d");
+        for (name, value) in [
+            ("id", json!("charging")),
+            ("kind", json!("state")),
+            ("subject", json!(MCU)),
+            ("sources", json!([{"path": "src/charge.c", "sha256": sidecar::digest(text.as_bytes())}])),
+        ] {
+            diagram[name] = value;
+        }
+        let view = |x: i32| -> Result<Arc<ViewFile>> {
+            let mut view = ViewFile::default();
+            view.diagrams.push(view_file::Entry::Known(serde_json::from_value(diagram.clone())?));
+            view.graph = Some(format!("board-{x}"));
+            Ok(Arc::new(view))
+        };
+        let (one, other) = (view(1)?, view(2)?);
+        let mut diagrams = Diagrams::default();
+        diagrams.keep(&one, &assembly);
+        let key = diagrams.key();
+        diagrams.keep(&other, &assembly);
+        assert!(diagrams.key() == key, "another edit of the view reads nothing again");
+
+        let card = below(MCU, &Stop::Diagram { id: "charging".to_owned() });
+        let state = |read: &Read| read.atlas.card(&card).map(|card| card.state).context("the card");
+        let fresh = read_in(folder.path(), &diagrams, &one, &assembly, Digests::default());
+        assert_eq!((state(&fresh)?, fresh.atlas.stale().len()), (State::Plain, 0));
+        write("int state;\n// more\nstate = IDLE;\n")?;
+        let stale = read_in(folder.path(), &diagrams, &one, &assembly, fresh.digests);
+        assert_eq!((state(&stale)?, stale.atlas.stale()), (State::Stale, [card.clone()].as_slice()));
+        write(text)?;
+        let back = read_in(folder.path(), &diagrams, &one, &assembly, stale.digests);
+        assert_eq!(state(&back)?, State::Plain);
+        std::fs::remove_file(folder.path().join("src/charge.c"))?;
+        let gone = read_in(folder.path(), &diagrams, &one, &assembly, back.digests);
+        assert_eq!(state(&gone)?, State::Stale);
+        let nowhere = read_in(&folder.path().join("none"), &diagrams, &one, &assembly, gone.digests);
+        assert_eq!((state(&nowhere)?, nowhere.atlas.stale().len()), (State::NotChecked, 0), "unknown is not fresh and not stale");
+
+        diagrams.keep(&Arc::default(), &assembly);
+        assert!(diagrams.key() != key && diagrams.kept.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn while_the_suggestions_are_drawn_again_the_ones_shown_stay_without_what_went() -> Result<()> {
+        let assembly = Arc::new(assembly()?);
+        let open = batch(1, vec![drawing("one"), drawing("two")])?;
+        let base = converted(&open, &assembly)?;
+        let mut store = Store::new("board.system.json");
+        store.put(open.clone(), &"a".repeat(64), None).map_err(anyhow::Error::msg)?;
+        let mut diagrams = Diagrams::default();
+        diagrams.suggest(Some(vec![(&open, &base)]), Some(&store));
+        let key = diagrams.key();
+        diagrams.suggest(Some(vec![(&open, &base)]), Some(&store));
+        diagrams.suggest(None, Some(&store));
+        assert!(diagrams.key() == key, "nothing to read again");
+        store.discard_items("b-1", &["one".to_owned()]).map_err(anyhow::Error::msg)?;
+        diagrams.suggest(None, Some(&store));
+        let shown: Vec<&str> = diagrams.open.iter().flat_map(|open| open.batch.items.iter().map(Item::reference)).collect();
+        assert_eq!(shown, ["two"]);
+        assert!(diagrams.key() != key);
+        store.remove("b-1");
+        diagrams.suggest(None, Some(&store));
+        assert!(diagrams.open.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn many_changed_files_are_read_again_without_a_list_of_them() {
+        let mut touched = super::super::Touched::default();
+        touched.add((0..super::super::MOST_TOUCHED).map(|at| at.to_string()));
+        assert!(!touched.more);
+        touched.add(["one more".to_owned()]);
+        assert!(touched.more && touched.paths.is_empty());
+    }
+}

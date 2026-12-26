@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::view_file::Entry;
+use super::{diagram::Reading, view_file::Entry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
@@ -835,6 +835,11 @@ pub(crate) const MAX_HASHED_BYTES: u64 = 16 * 1024 * 1024;
 /// regular file inside the project folder. `None` for a file too large to
 /// hash.
 pub fn target_file(root: &Path, relative: &str) -> anyhow::Result<Option<String>> {
+    Ok(target_reading(root, relative)?.map(|read| read.sha256))
+}
+
+/// The same with how many lines it has.
+pub(crate) fn target_reading(root: &Path, relative: &str) -> anyhow::Result<Option<Reading>> {
     use anyhow::Context as _;
     checked_path(relative).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
     let root = std::fs::canonicalize(root).context("Cannot read the project folder")?;
@@ -850,30 +855,17 @@ pub fn target_file(root: &Path, relative: &str) -> anyhow::Result<Option<String>
     if metadata.len() > MAX_HASHED_BYTES {
         return Ok(None);
     }
-    let hash = hash_reader(opened.take(MAX_HASHED_BYTES + 1)).with_context(|| format!("Cannot read {relative}"))?;
-    Ok(Some(hash))
-}
-
-fn hash_reader(mut reader: impl std::io::Read) -> std::io::Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(buffer.get(..read).unwrap_or_default());
-    }
-    Ok(format!("{:x}", hasher.finalize()))
+    let read = Reading::of(opened.take(MAX_HASHED_BYTES + 1)).with_context(|| format!("Cannot read {relative}"))?;
+    Ok(Some(read))
 }
 
 /// The design file still has the digest a link was planned against.
 pub fn design_unchanged(design: &Path, planned: &str) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let opened = std::fs::File::open(design).context("Cannot read the design file")?;
-    let current = hash_reader(opened).context("Cannot read the design file")?;
+    let current = Reading::of(opened).context("Cannot read the design file")?;
     anyhow::ensure!(
-        current == planned,
+        current.sha256 == planned,
         "The design file changed after the link was planned. Nothing was recorded. Query the design again."
     );
     Ok(())

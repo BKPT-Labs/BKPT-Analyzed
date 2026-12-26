@@ -948,13 +948,16 @@ fn inside_chip(module: &str, name: String, stops: &[inside::Stop]) -> ContextChi
     ContextChip::item(module.to_owned(), name, inside::words(stops))
 }
 
-/// The same with the part it is about, where it is of a chip's catalog. That
-/// tells apart the chips of two modules with one name.
+/// The same with the part it is about, where it is of a chip's catalog, or
+/// with the lines a diagram was drawn from. The first tells apart the chips of
+/// two modules with one name.
 fn with_part(chip: ContextChip, atlas: &Atlas) -> ContextChip {
     let Subject::Item { instance, item } = &chip.subject else { return chip };
     let card = atlas.called(instance, item);
-    match card.as_deref().and_then(|card| atlas.part(card)) {
-        Some(part) => ContextChip::item(instance.clone(), format!("{} (part {part})", chip.name), item.clone()),
+    let card = card.as_deref();
+    let of_part = card.and_then(|card| atlas.part(card)).map(|part| format!("part {part}"));
+    match of_part.or_else(|| atlas.drawn_from(card?)) {
+        Some(more) => ContextChip::item(instance.clone(), format!("{} ({more})", chip.name), item.clone()),
         None => chip,
     }
 }

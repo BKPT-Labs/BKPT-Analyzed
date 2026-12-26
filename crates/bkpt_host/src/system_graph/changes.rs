@@ -415,11 +415,12 @@ impl SystemGraphView {
         let topology = self.topology.latest();
         let atlas = self.atlas().clone();
         if self.changes.topology.as_ptr() != Arc::as_ptr(topology) || !self.changes.atlas.ptr_eq(&atlas.known()) {
+            let stale = atlas.stale();
             let mut marks = super::proposals::pending_marks(
-                self.changes.report.modules.keys().map(String::as_str),
+                self.changes.report.modules.keys().map(String::as_str).chain(stale.iter().map(|card| inside::owner(card))),
                 |id| topology.parent(id).map(str::to_owned),
             );
-            let cards = self.changes.report.files.keys().flat_map(|path| atlas.file(path));
+            let cards = self.changes.report.files.keys().flat_map(|path| atlas.file(path)).chain(stale);
             marks.extend(cards.flat_map(|card| inside::chain(card)).map(str::to_owned));
             self.changes.marks = Rc::new(marks);
             self.changes.topology = Arc::downgrade(topology);
@@ -435,8 +436,10 @@ impl SystemGraphView {
             self.changes.dirty = false;
             if !self.changes.report.modules.is_empty() || !self.changes.report.base.is_empty() {
                 self.changes.report = Arc::default();
-                self.changes.marks = Rc::default();
+                self.changes.topology = Default::default();
             }
+            // A diagram is stale outside of a repository too.
+            self.update_change_marks();
             self.changes.message =
                 Some("Git review requires a saved design in a local repository".into());
             return;
@@ -445,7 +448,7 @@ impl SystemGraphView {
             self.changes.task = None;
             self.changes.key = Some(key.clone());
             self.changes.report = Arc::default();
-            self.changes.marks = Rc::default();
+            self.changes.topology = Default::default();
             self.changes.message = Some("Reading Git changes".into());
             self.changes.dirty = true;
         }

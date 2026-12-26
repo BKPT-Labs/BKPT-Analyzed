@@ -75,6 +75,9 @@ pub(super) struct Drafts {
     /// Per batch, the conversion its ghosts were drawn from and the
     /// engine's verdict on each entry. A Keep uses that same conversion.
     previews: HashMap<String, Preview>,
+    /// The conversion each batch was drawn from, before its diagrams were
+    /// checked. The one of its preview has them once their files were read.
+    bases: HashMap<String, Arc<draft::Conversion>>,
     /// The ref each ghost has in the picture: its batch and its ref there.
     drawn: Arc<BTreeMap<String, (String, String)>>,
     /// The preview being drawn, and whether a newer request waits for it.
@@ -410,8 +413,16 @@ fn ghost_items(batch: &draft::Batch, preview: Option<&Preview>, design_sha256: &
                 match state {
                     draft::ItemState::Drawn => match conversion.outcome(&reference) {
                         Some(draft::Outcome::PreviewOnly(reason)) => (reference, GhostState::PreviewOnly(reason.clone()), false),
+                        Some(outcome @ draft::Outcome::Draws { .. }) => match outcome.refusal() {
+                            Some(reason) => (reference, GhostState::PreviewOnly(reason), false),
+                            None => (reference, GhostState::Drawn, keepable),
+                        },
                         _ => (reference, GhostState::Drawn, keepable),
                     },
+                    // The engine draws no diagram, so none is left out by it.
+                    draft::ItemState::Pending if conversion.outcome(&reference) == Some(&draft::Outcome::Unread) => {
+                        (reference, GhostState::Checking, false)
+                    }
                     draft::ItemState::Pending => match &preview.left_out {
                         Some(reason) => match conversion.outcome(&reference) {
                             Some(draft::Outcome::PreviewOnly(why)) => (reference, GhostState::PreviewOnly(why.clone()), false),
@@ -515,6 +526,27 @@ impl State {
     /// A preview or a Keep of the open batches is running.
     pub(super) fn draft_busy(&self) -> bool {
         self.drafts.as_ref().is_some_and(|drafts| drafts.task.is_some() || drafts.keeping.is_some())
+    }
+
+    pub(super) fn store(&self) -> Option<&draft::Store> {
+        self.drafts.as_ref().map(|drafts| &drafts.store)
+    }
+
+    /// The open batches that suggest diagrams, each with the conversion it
+    /// was drawn from. `None` while they are drawn again.
+    pub(super) fn suggested(&self) -> Option<Vec<(&draft::Batch, &Arc<draft::Conversion>)>> {
+        let Some(drafts) = &self.drafts else {
+            return Some(Vec::new());
+        };
+        if drafts.task.is_some() {
+            return None;
+        }
+        let batches = drafts.store.batches().iter().filter(|batch| inside::suggests(batch));
+        let drawn = batches.filter_map(|batch| {
+            let base = drafts.bases.get(&batch.id).filter(|base| base.revision == batch.revision)?;
+            Some((batch, base))
+        });
+        Some(drawn.collect())
     }
 
     /// The suggestion batch and item a ghost of the picture comes from.
@@ -1436,6 +1468,7 @@ impl SystemGraphView {
             design: design.clone(),
             store: draft::Store::new(document.clone()),
             previews: HashMap::new(),
+            bases: HashMap::new(),
             drawn: Arc::default(),
             task: None,
             waiting: false,
@@ -1564,6 +1597,7 @@ impl SystemGraphView {
         }
         if drafts.store.is_empty() && !ghosts_drawn {
             drafts.previews.clear();
+            drafts.bases.clear();
             drafts.drawn = Arc::default();
             return;
         }
@@ -1607,19 +1641,41 @@ impl SystemGraphView {
             return;
         }
         match drawing {
-            Ok(drawing) => self.install_ghosts(drawing),
+            Ok(drawing) => self.install_ghosts(drawing, cx),
             Err(error) if error.downcast_ref::<Superseded>().is_some() => {}
             Err(error) => self.error = Some(format!("The suggestions could not be drawn: {error:#}")),
         }
         cx.notify();
     }
 
-    fn install_ghosts(&mut self, drawing: Drawing) {
+    fn install_ghosts(&mut self, drawing: Drawing, cx: &mut Context<Self>) {
         if let Some(drafts) = self.edit.drafts.as_mut() {
+            let bases = drawing.previews.iter().filter_map(|(id, preview)| Some((id.clone(), preview.conversion.as_ref().ok()?.clone())));
+            drafts.bases = bases.collect();
             drafts.previews = drawing.previews;
             drafts.drawn = Arc::new(drawing.drawn);
         }
         self.install_reprojected(drawing.assembly);
+        self.note_refresh();
+        // An agent waits for its diagrams, whether or not a window shows them.
+        self.refresh_proposals(cx);
+        self.refresh_inside(cx);
+    }
+
+    /// The files the diagrams of open batches name were read: the batches
+    /// that are still drawn from the same conversion take what was found.
+    pub(super) fn install_proven(&mut self, proven: Vec<inside::Proven>, files: &bkpt_system_graph::diagram::Files) {
+        let Some(drafts) = self.edit.drafts.as_mut().filter(|_| !proven.is_empty()) else {
+            return;
+        };
+        for inside::Proven { batch, revision, base, conversion } in proven {
+            drafts.store.draw_from(&batch, revision, files);
+            if drafts.bases.get(&batch).is_some_and(|now| Arc::ptr_eq(now, &base))
+                && let Some(preview) = drafts.previews.get_mut(&batch).filter(|preview| preview.revision == revision)
+            {
+                preview.conversion = Ok(conversion);
+            }
+        }
         self.note_refresh();
     }
 
@@ -1628,7 +1684,7 @@ impl SystemGraphView {
     /// drawn again.
     pub(super) fn install_with_ghosts(&mut self, base: Assembly, drawing: Result<Drawing>, versions: &[(String, u32)], cx: &mut Context<Self>) {
         match drawing {
-            Ok(drawing) => self.install_ghosts(drawing),
+            Ok(drawing) => self.install_ghosts(drawing, cx),
             Err(error) => {
                 if error.downcast_ref::<Superseded>().is_none() {
                     self.error = Some(format!("The suggestions could not be drawn: {error:#}"));
@@ -1862,7 +1918,12 @@ impl SystemGraphView {
             .drafts
             .iter()
             .flat_map(|drafts| drafts.store.batches())
-            .filter(|batch| self.ghost_items_of(batch).iter().any(|item| matches!(item.state, GhostState::NeedsRefresh(_))))
+            .filter(|batch| {
+                // One still being checked is told of when that is done.
+                let before = self.edit.needs_refresh.contains(&batch.id);
+                let needs = |item: &GhostItem| matches!(item.state, GhostState::NeedsRefresh(_)) || (before && item.state == GhostState::Checking);
+                self.ghost_items_of(batch).iter().any(needs)
+            })
             .map(|batch| batch.id.clone())
             .collect();
         let newly: Vec<String> = now.difference(&self.edit.needs_refresh).cloned().collect();

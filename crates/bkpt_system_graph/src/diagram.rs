@@ -9,6 +9,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// The most one diagram holds, so that it can still be read as one picture.
@@ -115,10 +116,20 @@ pub struct Reading {
 }
 
 impl Reading {
-    pub fn of(bytes: &[u8]) -> Self {
-        let ended = bytes.iter().filter(|byte| **byte == b'\n').count();
-        let open = !bytes.is_empty() && !bytes.ends_with(b"\n");
-        Self { sha256: sidecar::digest(bytes), lines: u32::try_from(ended + usize::from(open)).unwrap_or(u32::MAX) }
+    pub fn of(mut file: impl std::io::Read) -> std::io::Result<Self> {
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        let (mut lines, mut open) = (0u32, false);
+        loop {
+            let read = file.read(&mut buffer)?;
+            let bytes = buffer.get(..read).unwrap_or_default();
+            let Some(last) = bytes.last() else { break };
+            hasher.update(bytes);
+            let ended = bytes.iter().filter(|byte| **byte == b'\n').count();
+            lines = lines.saturating_add(u32::try_from(ended).unwrap_or(u32::MAX));
+            open = *last != b'\n';
+        }
+        Ok(Self { sha256: format!("{:x}", hasher.finalize()), lines: lines.saturating_add(u32::from(open)) })
     }
 }
 
@@ -361,9 +372,12 @@ pub mod tests {
     }
 
     #[test]
-    fn the_lines_of_a_file_are_counted_with_and_without_a_last_line_break() {
-        let lines = |text: &str| Reading::of(text.as_bytes()).lines;
-        assert_eq!((lines(""), lines("a"), lines("a\n"), lines("a\nb"), lines("a\r\n\r\n")), (0, 1, 1, 2, 2));
-        assert_eq!(Reading::of(b"a\n").sha256, sidecar::digest(b"a\n"));
+    fn the_lines_of_a_file_are_counted_with_and_without_a_last_line_break() -> Result<()> {
+        let counts = ["", "a", "a\n", "a\nb", "a\r\n\r\n"].map(|text| Reading::of(text.as_bytes()).map(|read| read.lines).ok());
+        assert_eq!(counts, [0, 1, 1, 2, 2].map(Some));
+        let long = "line\n".repeat(50_000) + "last";
+        let read = Reading::of(long.as_bytes())?;
+        assert_eq!((read.lines, read.sha256), (50_001, sidecar::digest(long.as_bytes())), "read in more than one piece");
+        Ok(())
     }
 }

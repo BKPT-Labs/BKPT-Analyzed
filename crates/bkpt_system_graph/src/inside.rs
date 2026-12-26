@@ -6,17 +6,19 @@
 
 mod chips;
 mod code;
+mod diagrams;
 mod files;
 mod text;
 
 pub use chips::{Catalog, Chip, Reading, Record, RecordLink, Shaped};
 pub use code::{Code, Declaration, Kind, Relation, Stage, roots};
-pub use files::{Digests, FileLink, Found, Layers, OfCode, files, layers};
+pub use diagrams::{Drawn, Standing};
+pub use files::{Checked, Digests, FileLink, Found, Layers, OfCode, files, layers};
 pub use text::{Beside, Block, Excerpt, Extract, Header, Lines, MOST_BYTES, Row, Text, columns};
 
 use crate::topology::rank_terms;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     sync::{Arc, Weak},
@@ -247,7 +249,8 @@ pub fn words(stops: &[Stop]) -> String {
         [above @ .., Stop::Kind { kind, group }] => format!("{} of group {group}{}", kind.words().1, of_chip(above)),
         [above @ .., Stop::Record { kind, id }] => format!("{} {id}{}", kind.words().0, of_chip(above)),
         [.., Stop::Diagram { id }] => format!("diagram {id}"),
-        [.., Stop::Node { id }] => id.clone(),
+        [Stop::Node { id }] => id.clone(),
+        [above @ .., Stop::Node { id }] => format!("{id} in {}", words(above)),
     }
 }
 
@@ -287,6 +290,8 @@ pub enum State {
     Proposed,
     Planned,
     Missing,
+    /// A diagram of files that are not what it was drawn from any more.
+    Stale,
 }
 
 impl State {
@@ -298,6 +303,7 @@ impl State {
             Self::Proposed => Some("Proposed"),
             Self::Planned => Some("Planned"),
             Self::Missing => Some("Missing"),
+            Self::Stale => Some("Stale"),
         }
     }
 }
@@ -396,6 +402,7 @@ impl SheetCard {
             Stop::File { path } | Stop::Symbol { path, .. } => Some(path),
             // Some declarations of a file, beside a text.
             Stop::Part { .. } if self.leads.is_some() => self.place.as_ref().map(|place| place.path.as_str()),
+            Stop::Node { .. } => self.place.as_ref().map(|place| place.path.as_str()),
             _ => None,
         }
     }
@@ -439,6 +446,16 @@ pub struct SheetLink {
     pub line: Line,
 }
 
+/// One of what a link of a diagram stands for, with its own line.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Arrow {
+    /// The cards it joins, by position. Both can be one.
+    pub from: usize,
+    pub to: usize,
+    pub label: String,
+    pub place: Place,
+}
+
 /// One layer below a module, as values: what the picture is made from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Sheet {
@@ -450,6 +467,10 @@ pub struct Sheet {
     pub links: Vec<SheetLink>,
     /// Links from a card to itself, with their label.
     pub loops: Vec<(usize, String)>,
+    /// What the links and the loops of a diagram are, one by one, and what
+    /// they are called.
+    pub arrows: Vec<Arrow>,
+    pub arrow_words: &'static str,
     pub body: Option<Arc<Text>>,
     /// Where the editor opens for the text.
     pub place: Option<Place>,
@@ -544,6 +565,8 @@ pub struct Known {
     spelling: Spelling,
     without: HashMap<String, Vec<String>>,
     parts: HashMap<String, String>,
+    /// The ids of the diagrams whose files are not what they were.
+    stale: Vec<String>,
 }
 
 /// What is said on top of what is known. It changes more often than that, and
@@ -624,6 +647,7 @@ impl Declared {
         let last = title.rsplit("::").next().filter(|last| *last != title).map(str::to_owned);
         let (id, kind) = match &card.stop {
             Stop::Record { id, kind } => (Some(id.to_lowercase()), kind.words().0),
+            Stop::Diagram { id } | Stop::Node { id } => (Some(id.to_lowercase()), ""),
             _ => (None, ""),
         };
         let terms = last.into_iter().chain([title]).chain(id).collect();
@@ -639,14 +663,14 @@ impl Declared {
 
 /// Whether Find knows it by its name: a file is found by its path.
 fn is_named(card: &SheetCard) -> bool {
-    matches!(card.stop, Stop::Symbol { .. } | Stop::Record { .. })
+    matches!(card.stop, Stop::Symbol { .. } | Stop::Record { .. } | Stop::Diagram { .. } | Stop::Node { .. })
 }
 
 impl Known {
     fn new(Layers { cards, sheets, contents, indexed, spelling, without, parts }: Layers, code: Option<Arc<Code>>) -> Self {
         let mut files: HashMap<String, Vec<String>> = HashMap::new();
         let mut called: HashMap<String, HashMap<String, String>> = HashMap::new();
-        let mut declared = Vec::new();
+        let (mut declared, mut stale) = (Vec::new(), Vec::new());
         let layers = cards.iter().chain(sheets.iter().map(|(id, sheet)| (id, &sheet.cards)));
         for (layer, card) in layers.flat_map(|(layer, cards)| cards.iter().map(move |card| (layer, card))) {
             let id = below(layer, &card.stop);
@@ -658,8 +682,11 @@ impl Known {
             }
             if let Some(path) = card.file() {
                 files.entry(spelling.key(path)).or_default().push(id);
+            } else if card.state == State::Stale && matches!(card.stop, Stop::Diagram { .. }) {
+                stale.push(id);
             }
         }
+        stale.sort();
         let mut shown: HashMap<*const Below, (&Below, Vec<String>)> = HashMap::new();
         for (layer, Contents { shared, own }) in &contents {
             for all in [shared, own] {
@@ -690,6 +717,7 @@ impl Known {
             spelling,
             without,
             parts,
+            stale,
             cards: cards.into_iter().map(|(id, cards)| (id, (stamp(&cards), cards.into_iter().map(Arc::new).collect()))).collect(),
             sheets: sheets.into_iter().map(|(id, sheet)| (id, stamped(sheet))).collect(),
         }
@@ -758,7 +786,9 @@ impl Atlas {
             Some(path) => self.known.indexed.contains(path),
             None => !self.known.indexed.is_empty() && self.shows_files(id),
         };
-        let unsaved = path.is_some_and(|path| self.marks.unsaved.contains(&path));
+        let of_state = || self.card(id).filter(|card| matches!(card.stop, Stop::Node { .. }))?.of_file();
+        let shown = path.or_else(|| of_state().map(|path| self.known.spelling.key(path)));
+        let unsaved = shown.is_some_and(|path| self.marks.unsaved.contains(&path));
         let trouble = self.marks.trouble.clone().filter(|_| of_index);
         trouble.into_iter().chain(unsaved.then(|| "Unsaved edits are not shown".to_owned())).collect()
     }
@@ -806,15 +836,21 @@ impl Atlas {
     /// What to read for the text of the layer `key`.
     pub fn extract(&self, key: &str) -> Option<Extract> {
         let card = self.card(key).filter(|card| card.has_text)?;
-        let lines = match &card.stop {
+        let lines_of = |declared: &Declaration| ((declared.first_line, declared.last_line), declared.block.clone());
+        let (lines, around) = match &card.stop {
             Stop::Symbol { path, id } => {
                 let code = self.known.code.as_ref()?;
-                let declared = code.get(code.find(path, id)?)?;
-                Some(((declared.first_line, declared.last_line), declared.block.clone()))
+                (Some(lines_of(code.get(code.find(path, id)?)?)), None)
             }
-            _ => None,
+            Stop::Node { .. } => {
+                let place = card.place.as_ref()?;
+                let line = u32::try_from(place.line?).ok()?;
+                let declared = self.known.code.as_ref().and_then(|code| code.around(&place.path, line));
+                (declared.map(lines_of), Some(line))
+            }
+            _ => (None, None),
         };
-        Some(Extract { path: card.of_file()?.to_owned(), lines })
+        Some(Extract { path: card.of_file()?.to_owned(), lines, around })
     }
 
     /// The declaration that `place` has the line of, as the index read it.
@@ -851,12 +887,20 @@ impl Atlas {
         sheet.place = card.place.clone();
         let mut text = match read {
             Ok((excerpt, styles)) => {
-                let (text, left_out) = excerpt.drawn(&styles);
+                let (mut text, left_out) = excerpt.drawn(&styles);
                 let (first, lines) = (excerpt.first_line, u32::try_from(excerpt.count).unwrap_or(u32::MAX));
                 sheet.note = match &card.stop {
                     Stop::Symbol { path, .. } => {
                         let last = first.saturating_add(lines).saturating_sub(1);
                         format!("{} \u{b7} {} \u{b7} {path}", card.tag, code::lines(first, last))
+                    }
+                    Stop::Node { .. } => {
+                        text.marked = card.place.as_ref().and_then(|place| u32::try_from(place.line?).ok());
+                        if card.state == State::Stale {
+                            sheet.left_out.push("The file changed since the diagram was drawn from it".to_owned());
+                        }
+                        let line = text.marked.unwrap_or_default();
+                        format!("{} \u{b7} {}", code::lines(line, line), card.of_file().unwrap_or_default())
                     }
                     _ => format!("{} \u{b7} {}", text::lines(excerpt.count), card.of_file().unwrap_or_default()),
                 };
@@ -989,6 +1033,28 @@ impl Atlas {
     pub fn lacks_catalog(&self, module: &str) -> bool {
         let unbound = |card: &Arc<SheetCard>| matches!(card.stop, Stop::Part { .. }) && !card.apart.is_empty();
         !self.without_catalog(module).is_empty() || self.cards(module).iter().any(unbound)
+    }
+
+    /// The cards of the diagrams that are stale.
+    pub fn stale(&self) -> &[String] {
+        &self.known.stale
+    }
+
+    /// The lines and files that the card `key` of a diagram, or of something
+    /// in one, was drawn from.
+    pub fn drawn_from(&self, key: &str) -> Option<String> {
+        let place = |card: &SheetCard| card.place.as_ref().map(|place| (place.path.clone(), place.line));
+        match last(key)? {
+            Stop::Node { .. } => {
+                let (path, line) = place(self.card(key)?)?;
+                Some(line.map_or_else(|| path.clone(), |line| format!("{path} line {line}")))
+            }
+            Stop::Diagram { .. } => {
+                let paths: BTreeSet<String> = self.sheet(key)?.cards.iter().filter_map(place).map(|(path, _)| path).collect();
+                Some(paths.into_iter().collect::<Vec<_>>().join(", "))
+            }
+            _ => None,
+        }
     }
 
     /// Changes when what `layer` shows does. 0 where nothing is known.
