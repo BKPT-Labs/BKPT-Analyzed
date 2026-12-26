@@ -8,12 +8,14 @@ use super::super::super::{
     declared::Badge,
     explorer::Found,
     inside::{self, Atlas, Source},
+    look,
     topology::Topology,
 };
 use super::super::SystemGraphView;
 use super::{
     Card,
     blocks::{self, Overview, Rect},
+    diagram::Kind,
     nest::{self, Course, Lift, Nest, Place},
 };
 use gpui::{prelude::*, *};
@@ -647,6 +649,7 @@ pub(super) struct PaintedModule<'a> {
     pub(super) more: usize,
     /// As in `blocks::Face`.
     pub(super) inside: bool,
+    pub(super) diagram: Option<Kind>,
     pub(super) dashed: bool,
     pub(super) ghost: bool,
     pub(super) italic: bool,
@@ -669,23 +672,36 @@ impl PaintedModule<'_> {
         });
         let (p, bounds) = (brush.palette, brush.bounds(self.rect));
         if brush.zoom() < blocks::DOT_ZOOM {
-            brush.rect(bounds, brush.radius(4.), mark.unwrap_or(blocks::idle_edge(self.ghost, p)), None, window);
+            let dot = if self.diagram.is_some() { super::drawing_dot(p) } else { blocks::idle_edge(self.ghost, p) };
+            brush.rect(bounds, brush.radius(4.), mark.unwrap_or(dot), None, window);
             return;
         }
         let edge = mark.unwrap_or(blocks::idle_edge(self.ghost, p));
-        brush.rect(bounds, brush.radius(4.), p.bg, Some((edge, self.dashed)), window);
+        let fill = if self.diagram.is_some() { super::drawing_fill(p) } else { p.bg };
+        brush.rect(bounds, brush.radius(4.), fill, Some((edge, self.dashed)), window);
         let pad = brush.control(10.) + px(1.);
         let (left, width) = (bounds.origin.x + pad, bounds.size.width - pad * 2.);
         let mut top = bounds.origin.y + brush.control(7.) + px(1.);
         let mut named = width - brush.control(26.);
+        let mut name_at = left;
+        if let Some(kind) = self.diagram {
+            let side = sp(nest::text_size(blocks::DRAWING_ICON, brush.zoom()));
+            let at = point(left, top + (brush.text_height(12., window) - side) / 2.);
+            let ink = brush.color(look::drawing_ink(p));
+            window
+                .paint_svg(Bounds::new(at, size(side, side)), look::drawing_icon(kind).into(), None, TransformationMatrix::unit(), ink.into(), cx)
+                .log_err();
+            let taken = side + brush.control(4.);
+            (name_at, named) = (left + taken, named - taken);
+        }
         if let Some(badge) = self.badge {
             let mark = Line { text: badge.short(), size: 9., color: blocks::badge_ink(badge, p), strong: false, mono: false, italic: false };
             let across = brush.control(14.);
             named -= across;
-            brush.text(mark, point(left + named, top + brush.control(2.)), across, window, cx);
+            brush.text(mark, point(name_at + named, top + brush.control(2.)), across, window, cx);
         }
         let name = Line { text: self.title, size: 12., color: blocks::idle_name(p), strong: true, mono: false, italic: self.italic };
-        brush.text(name, point(left, top), named, window, cx);
+        brush.text(name, point(name_at, top), named, window, cx);
         top += brush.text_height(12., window) + brush.control(3.);
         let under = shown.summary.max(shown.note);
         if brush.zoom() < blocks::ROOMY || under <= 0. {

@@ -5,6 +5,7 @@ use super::super::{
     explorer::{self, Found},
     icon::{self, Icon},
     inside::{self, Atlas, Sheet, SheetCard, Source},
+    look,
     model::{Assembly, Display, Endpoint},
     topology::Topology,
     view_file,
@@ -28,7 +29,7 @@ use util::ResultExt as _;
 use va_gpui_kit::theme::{MONO_FONT, Palette, ThemeKind, current_palette, mix, sp};
 
 mod blocks;
-use bkpt_system_graph::{drill, nest};
+use bkpt_system_graph::{diagram, drill, nest};
 mod flow_details;
 use bkpt_system_graph::tiers;
 
@@ -71,6 +72,16 @@ mod route;
 
 fn changed_fill(p: Palette, selected: bool) -> Rgba {
     mix(p.warn, p.bg, if selected { 0.33 } else { 0.21 })
+}
+
+/// The card of a diagram among those of pins, files and chips.
+fn drawing_fill(p: Palette) -> Rgba {
+    mix(look::drawing_ink(p), p.bg, 0.12)
+}
+
+/// The same card where it is too small for words.
+fn drawing_dot(p: Palette) -> Rgba {
+    mix(look::drawing_ink(p), p.bg, 0.5)
 }
 
 fn idle_wire(p: Palette) -> Rgba {
@@ -3455,6 +3466,27 @@ fn render_layer(
 mod tests {
     use super::{Card, Topology};
     use anyhow::Result;
+
+    #[test]
+    fn the_card_of_a_diagram_looks_like_no_other_and_reads_in_every_theme() {
+        use super::{Palette, ThemeKind, changed_fill, diagram::Kind, drawing_fill, look::{contrast, drawing_icon, drawing_ink}};
+        for kind in [ThemeKind::Dark, ThemeKind::Graphite, ThemeKind::Light] {
+            let p = Palette::for_theme(kind);
+            let (fill, ink) = (drawing_fill(p), drawing_ink(p));
+            assert!(contrast(p.text, fill) >= 4.5 && contrast(p.text_dim, fill) >= 4.5, "{kind:?}: its words");
+            assert!(contrast(ink, fill) >= 3., "{kind:?}: its icon");
+            assert!(contrast(fill, p.bg) >= 1.1, "{kind:?}: it stands out from the cards beside it");
+            for taken in [p.accent, p.ok, p.warn, p.err, p.info] {
+                assert_ne!(ink, taken, "{kind:?}: a color that means something else");
+            }
+            assert!(fill != changed_fill(p, false) && fill != changed_fill(p, true));
+        }
+        assert_ne!(drawing_icon(Kind::Flow), drawing_icon(Kind::State));
+        for kind in [Kind::Flow, Kind::State] {
+            let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+            assert!(assets.join(drawing_icon(kind)).is_file(), "{kind:?} has its icon");
+        }
+    }
 
     #[test]
     fn placing_from_the_picture_keeps_its_selection_through_the_rebuild() {

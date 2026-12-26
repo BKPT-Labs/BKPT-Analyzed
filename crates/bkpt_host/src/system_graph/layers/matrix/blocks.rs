@@ -3,6 +3,7 @@ use super::super::super::{
     declared::{self, Badge},
     drawing,
     inside::{self, Sheet, SheetCard},
+    look,
     model::{Assembly, Endpoint},
     topology::Topology,
 };
@@ -14,7 +15,7 @@ use super::super::super::node_chat;
 use super::super::super::test_points::{Markers, MenuChoice, with_test_point_menu, with_test_point_menu_or};
 use super::{Card, Child, Edge, Entry, Split, enter, inside_chip, nest, nested, open_card, open_place, page::{self, Page}, raised, route, tiers};
 pub(super) use super::tiers::Rect;
-use super::{drill::ZOOM, tiers::{chain_end, depths, neighbours}};
+use super::{diagram::Kind, drill::ZOOM, tiers::{chain_end, depths, neighbours}};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, Sizable,
@@ -36,6 +37,8 @@ pub(super) const CARD: (f32, f32) = (172., 76.);
 pub(super) const GAP: (f32, f32) = (104., 44.);
 /// Between the cards under the modules of a layer, which no line runs to.
 const ROW_GAP: (f32, f32) = (28., 20.);
+/// The icon before the name of a diagram, as large as the text of the name.
+pub(super) const DRAWING_ICON: f32 = 12.;
 
 /// How many cards an area of this size can show open at once.
 pub(super) fn most_open(area: (f32, f32), unit: f32) -> usize {
@@ -1588,6 +1591,12 @@ fn arrows_toward(flows: Option<&Flows>, ends: [usize; 2], drawn: [usize; 2]) -> 
     [into(drawn[0]), into(drawn[1])]
 }
 
+impl Block {
+    fn diagram(&self) -> Option<Kind> {
+        self.inside.as_ref()?.diagram()
+    }
+}
+
 /// What cards of a module are that have no words of their own over them.
 fn kinds_of(cards: &[Child]) -> &'static str {
     let chip = |child: &&Child| {
@@ -2927,7 +2936,8 @@ impl Overview {
             underline: None,
             strikethrough: None,
         };
-        let controls = CARD_PAD.0 * 2. + if block.badge.is_some() { 66. } else { 44. };
+        let icon = if block.diagram().is_some() { DRAWING_ICON + 4. } else { 0. };
+        let controls = CARD_PAD.0 * 2. + icon + if block.badge.is_some() { 66. } else { 44. };
         let room = sp(block.rect.w * zoom) - sp(controls * nest::text_zoom(zoom));
         let title = window.text_system().shape_line(block.title.clone(), sp(nest::text_size(12., zoom)), &[run], None);
         if title.width > room { 2 } else { 1 }
@@ -2989,6 +2999,7 @@ impl Overview {
                 nets: &block.nets,
                 more: block.more,
                 inside: block.inside.is_some(),
+                diagram: block.diagram(),
                 dashed: block.group || block.planned || block.ghost,
                 ghost: block.ghost,
                 italic: block.renamed,
@@ -5028,6 +5039,8 @@ pub(super) struct Face<'a> {
     pub(super) more: usize,
     /// It is something inside a module, and `nets` is what it says of itself.
     pub(super) inside: bool,
+    /// The kind of the diagram it stands for.
+    pub(super) diagram: Option<Kind>,
     pub(super) tone: Tone,
     pub(super) dashed: bool,
     /// A ghost of the agent's unsaved suggestion: an accent outline, lighter.
@@ -5134,6 +5147,7 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
                 _ if changed && tone == Tone::Selected => p.warn,
                 _ if changed => super::mix(p.warn, p.bg, 0.66),
                 Tone::Selected | Tone::Related | Tone::Between | Tone::Chain => p.accent,
+                Tone::Idle | Tone::Dim if face.diagram.is_some() => super::drawing_dot(p),
                 Tone::Idle | Tone::Dim => idle_edge(false, p),
             })
             .when(changed && !matches!(tone, Tone::Idle | Tone::Dim), |el| el.border_1().border_color(p.accent))
@@ -5204,6 +5218,8 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
             super::changed_fill(p, tone == Tone::Selected)
         } else if tone == Tone::Selected {
             p.accent_soft
+        } else if face.diagram.is_some() {
+            super::drawing_fill(p)
         } else {
             p.bg
         })
@@ -5216,6 +5232,9 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
                 .flex()
                 .items_center()
                 .gap(c(4.))
+                .children(face.diagram.map(|kind| {
+                    svg().path(look::drawing_icon(kind)).size(t(DRAWING_ICON)).flex_none().text_color(look::drawing_ink(p))
+                }))
                 .child(
                     div()
                         .flex_1()
@@ -5740,6 +5759,7 @@ pub(super) fn render(
                 nets: &block.nets,
                 more: block.more,
                 inside: block.inside.is_some(),
+                diagram: block.diagram(),
                 tone,
                 shown: opened,
                 words: up.and_then(|(_, up)| up.words.clone()),

@@ -54,6 +54,14 @@ impl Kind {
     }
 }
 
+impl SheetCard {
+    /// The kind of the diagram it stands for.
+    pub fn diagram(&self) -> Option<Kind> {
+        let kinds = matches!(self.stop, Stop::Diagram { .. }).then_some([Kind::Flow, Kind::State]);
+        kinds.into_iter().flatten().find(|kind| kind.tag() == self.tag)
+    }
+}
+
 /// What the card of a file says of the diagrams drawn from it.
 fn drawings(drawn: &[&Drawn]) -> String {
     let suggested = drawn.iter().filter(|drawn| drawn.ghost()).count();
@@ -430,6 +438,8 @@ mod tests {
         let card = atlas.card(&key(MCU)).context("the card")?;
         assert_eq!((card.title.as_str(), card.meta.as_str(), card.tag.as_str()), ("Charging", "2 states, 4 transitions", "state diagram"));
         assert_eq!((card.state, card.ghost, card.has_inside, card.apart.as_str()), (State::Plain, false, true, "Diagrams"));
+        assert_eq!(card.diagram(), Some(Kind::State));
+        assert_eq!(atlas.card(&state(MCU, "idle")).context("a state")?.diagram(), None, "what is in one is none");
         assert_eq!(card.place, Some(Place { path: "src/charge.c".to_owned(), line: Some(3), symbol: None }), "where it starts");
 
         let sheet = atlas.sheet(&key(MCU)).context("the layer")?;

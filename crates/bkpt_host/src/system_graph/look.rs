@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use bkpt_system_graph::diagram::Kind;
 use gpui::{prelude::*, *};
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use va_gpui_kit::theme::{MONO_FONT, Palette, current_palette, sp};
@@ -54,7 +55,7 @@ fn luminance(color: Rgba) -> f32 {
     0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
 }
 
-fn contrast(first: Rgba, second: Rgba) -> f32 {
+pub(super) fn contrast(first: Rgba, second: Rgba) -> f32 {
     let (first, second) = (luminance(first), luminance(second));
     (first.max(second) + 0.05) / (first.min(second) + 0.05)
 }
@@ -87,6 +88,19 @@ pub(super) fn amber_outline(button: Button, radius: f32, cx: &App) -> Button {
     button
         .custom(variant(cx, p.warn_soft, p.warn, p.warn, p.warn_soft))
         .rounded(control_radius(radius))
+}
+
+/// The accent of the diagrams somebody drew, which nothing else in the graph
+/// has.
+pub(super) fn drawing_ink(p: Palette) -> Rgba {
+    p.syn_kw
+}
+
+pub(super) fn drawing_icon(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Flow => "icons/bkpt_flow_diagram.svg",
+        Kind::State => "icons/bkpt_state_diagram.svg",
+    }
 }
 
 /// One bordered group of toggles; the active segment is tinted. Each
