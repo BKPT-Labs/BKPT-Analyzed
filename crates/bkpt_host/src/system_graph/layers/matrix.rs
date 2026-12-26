@@ -5,7 +5,6 @@ use super::super::{
     explorer::{self, Found},
     icon::{self, Icon},
     inside::{self, Atlas, Sheet, SheetCard, Source},
-    links_file,
     model::{Assembly, Display, Endpoint},
     topology::Topology,
     view_file,
@@ -143,7 +142,8 @@ pub(super) struct State {
     shown_focus: Option<NodeId>,
     focus_wire: Option<usize>,
     proposed_flow: Option<flow_details::Target>,
-    detail: Option<(Vec<blocks::Pick>, Rc<blocks::Detail>)>,
+    // For these picks, with these notes on what they do not show.
+    detail: Option<(Vec<blocks::Pick>, Vec<String>, Rc<blocks::Detail>)>,
     detail_scroll: UniformListScrollHandle,
     // The layers whose inner layers the layer list shows under them. It is
     // kept from layer to layer: opening a layer folds nothing, so no row
@@ -208,6 +208,9 @@ pub(super) struct State {
     slip: Point<Pixels>,
     /// The layers inside the cards of the open one and around it.
     nested: nested::Cache,
+    /// A layer that opens as soon as it is laid out. Until then this one is
+    /// drawn.
+    awaited: Option<String>,
 }
 
 /// Another layer opened: how the two lie to each other, the layer that was
@@ -1244,11 +1247,6 @@ impl SystemGraphView {
             None => state.carried = Some(vec![id.to_owned()]),
         }
     }
-
-    pub(super) fn change_link(&mut self, op: links_file::LinkOp, cx: &mut Context<Self>) {
-        let seen = self.links_file().and_then(|(_, digest)| digest.map(str::to_owned));
-        self.write_links(op, seen, cx);
-    }
 }
 
 /// Opens layer `id`. Where it lies in the open layer, or the open layer in
@@ -1927,9 +1925,49 @@ pub(super) fn render(
     window: &mut Window,
     cx: &mut Context<SystemGraphView>,
 ) -> AnyElement {
+    let source = view.source(assembly);
+    let Some((route, stops)) = still_open(view, &source) else {
+        return render_layer(view, assembly, source, instance, window, cx);
+    };
+    view.layer_canvas.matrix.awaited = view.open_layer();
+    let instance = route.last().cloned().unwrap_or_default();
+    let opened = (std::mem::replace(&mut view.route, route), view.inside.go(stops));
+    let drawn = render_layer(view, assembly, source, &instance, window, cx);
+    view.route = opened.0;
+    view.inside.go(opened.1);
+    view.layer_canvas.matrix.awaited = None;
+    drawn
+}
+
+/// The way to the layer drawn last, as long as the one that is open now is
+/// still laid out or its text read. A layer below a module can hold more than
+/// one frame has time for.
+fn still_open(view: &SystemGraphView, source: &Source) -> Option<(Vec<String>, Vec<inside::Stop>)> {
+    let layer = view.open_layer().filter(|layer| inside::is_inside(layer))?;
+    let state = &view.layer_canvas.matrix;
+    let shown = matches!(state.mode, None | Some(Mode::Diagram)) && state.overview.is_some() && measured(state.viewport);
+    if !shown || state.instance == layer || state.nested.current(&layer, source, aspect(state.viewport)).is_some() {
+        return None;
+    }
+    let unread = source.atlas.sheet(&layer).is_none() && source.atlas.extract(&layer).is_some();
+    if state.nested.has_none(&layer) && !unread {
+        return None;
+    }
+    let (route, stops) = source.way(&state.instance)?;
+    let same = route.last().is_some_and(|module| inside::key(module, &stops) == state.instance);
+    same.then_some((route, stops))
+}
+
+fn render_layer(
+    view: &mut SystemGraphView,
+    assembly: &Arc<Assembly>,
+    source: Source,
+    instance: &str,
+    window: &mut Window,
+    cx: &mut Context<SystemGraphView>,
+) -> AnyElement {
     let p = current_palette(cx);
     let now = Instant::now();
-    let source = view.source(assembly);
     let topology = source.topology.clone();
     if matches!(view.layer_canvas.matrix.mode, Some(Mode::Route | Mode::Map)) {
         view.inside.leave();
@@ -1978,11 +2016,20 @@ pub(super) fn render(
         let left = nested::Laid::new(card.clone(), overview.clone(), state.revision.clone(), state.stamp);
         state.nested.keep(&state.instance.clone(), left);
     }
-    let revised = state.revision.as_ptr() != Arc::as_ptr(&topology);
+    // A layer below a module is laid out in the background, and shows as it
+    // was until then.
+    let sheet = inside::is_inside(layer);
+    let late = sheet
+        && state.instance == layer
+        && state.overview.is_some()
+        && state.outdated(&source)
+        && !state.nested.has_none(layer)
+        && state.nested.current(layer, &source, aspect(state.viewport)).is_none();
+    let revised = !late && state.revision.as_ptr() != Arc::as_ptr(&topology);
     let keep = state.keep_pick;
     // What is known below a module changes without the graph. The modules
     // of the layer keep their places then, and stay picked.
-    let restated = state.instance == layer && !revised && state.outdated(&source);
+    let restated = !late && state.instance == layer && !revised && state.outdated(&source);
     let modules_stay = restated && state.card.as_ref().is_some_and(|card| card.sheet.is_none());
     if restated {
         state.carry();
@@ -2145,13 +2192,17 @@ pub(super) fn render(
     // A large layer fills the picture area as a grid, laid out again when
     // the area changes shape.
     let aspect = aspect(viewport);
-    if state.overview.as_ref().is_some_and(|overview| !overview.suits(aspect)) {
-        state.overview = None;
-        state.detail = None;
+    if !late && state.overview.as_ref().is_none_or(|overview| !overview.suits(aspect)) {
+        let laid = state.nested.current(layer, &source, aspect).filter(|_| sheet).map(|laid| laid.overview.clone());
+        if !sheet || laid.is_some() {
+            state.overview = laid;
+            state.detail = None;
+        }
     }
     // The picture is only worked out for a layer that shows it.
     let diagram = if available && mode == Mode::Diagram {
-        if state.overview.is_none() {
+        // Of a text that is still to be read there is only a word to draw.
+        if state.overview.is_none() && (!sheet || source.atlas.sheet(layer).is_none()) {
             state.overview = nested::overview(&source, &plain, !generated, aspect).map(Rc::new);
         }
         state.overview.clone()
@@ -2193,14 +2244,21 @@ pub(super) fn render(
         None => state.picks.as_slice().into(),
     };
     let focus_wire = state.focus_wire;
+    let picked = match &*picks {
+        [] => Some(layer),
+        [blocks::Pick::Card(slot)] => plain.children.get(*slot).map(|child| child.id.as_str()),
+        _ => None,
+    };
+    let notes = picked.map(|id| source.atlas.notes(id)).unwrap_or_default();
     let detail = diagram.as_ref().map(|overview| {
-        if let Some((shown, detail)) = &state.detail
+        if let Some((shown, noted, detail)) = &state.detail
             && shown.as_slice() == &*picks
+            && *noted == notes
         {
             return detail.clone();
         }
-        let detail = Rc::new(blocks::Detail::new(&plain, overview, &picks));
-        state.detail = Some((picks.to_vec(), detail.clone()));
+        let detail = Rc::new(blocks::Detail::new(&plain, overview, &picks).with_notes(&notes));
+        state.detail = Some((picks.to_vec(), notes, detail.clone()));
         detail
     });
     let routed = route.as_ref().map(|route| match state.route_zoom {
@@ -2246,10 +2304,12 @@ pub(super) fn render(
         if let Some(around) = &around {
             wanted.extend(around.beside(area, unit).map(str::to_owned));
         }
-        let near: Vec<String> = state.pointed.iter().chain(state.raised.iter().map(|raised| &raised.module)).cloned().collect();
+        let near = state.awaited.iter().chain(&state.pointed).chain(state.raised.iter().map(|raised| &raised.module));
+        let near: Vec<String> = near.cloned().collect();
         // Of the texts the open layer comes first, then what the pointer is on.
         let texts = std::iter::once(layer.to_owned()).chain(near.iter().chain(&wanted).cloned()).collect();
         wanted.extend(near);
+        wanted.extend(sheet.then(|| layer.to_owned()));
         state.nested.request(&wanted, &source, !generated, aspect, cx);
         view.want_texts(texts, cx);
         (raised, behind) = raised::settle(view, &source, now, window, cx);
@@ -2263,6 +2323,10 @@ pub(super) fn render(
         if files(layer) || shown.into_iter().flatten().chain(drawn_out).any(files) {
             view.want_code(cx);
         }
+    } else if sheet && mode == Mode::Diagram {
+        let wanted = vec![layer.to_owned()];
+        state.nested.request(&wanted, &source, !generated, aspect, cx);
+        view.want_texts(wanted, cx);
     }
     let state = &mut view.layer_canvas.matrix;
     let mut side = state.side.unwrap_or(sp(250.)).clamp(sp(180.), sp(640.));
@@ -2625,6 +2689,8 @@ pub(super) fn render(
     } else {
         metadata
     };
+    let mut left_out = source.atlas.notes(layer);
+    left_out.extend(card.sheet.iter().flat_map(|sheet| sheet.left_out.iter().cloned()));
     // The open layer's name and counts are part of its picture and sit
     // inside its area, under the line that separates it from the controls.
     let caption = div()
@@ -2653,8 +2719,8 @@ pub(super) fn render(
                 .text_size(sp(12.))
                 .child(stats),
         )
-        .when_some(card.sheet.as_ref().filter(|sheet| !sheet.left_out.is_empty()), |row, sheet| {
-            let text = SharedString::from(sheet.left_out.join(" \u{b7} "));
+        .when(!left_out.is_empty(), |row| {
+            let text = SharedString::from(left_out.join(" \u{b7} "));
             row.child(
                 div()
                     .id("system-layer-left-out")
@@ -2893,7 +2959,8 @@ pub(super) fn render(
                     div()
                         .p(sp(12.))
                         .text_color(p.text_dim)
-                        .child("Nothing is inside this layer yet.")
+                        // One below a module has something, which is laid out first.
+                        .when(!sheet, |field| field.child("Nothing is inside this layer yet."))
                         .children(first_module),
                 ),
             })

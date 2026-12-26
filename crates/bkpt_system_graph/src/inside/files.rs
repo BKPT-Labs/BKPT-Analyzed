@@ -2,9 +2,9 @@
 //! The files linked to each module, as the layers below it show them.
 
 use super::{
-    Fact, FactLink, Line, Place, Sheet, SheetCard, SheetLink, State, Stop, below,
-    code::{Code, Count, Layering, Marked, Stage, declarations},
-    comparable, file_name, key, parse,
+    Below, Contents, Fact, FactLink, Line, Place, STEP, Sheet, SheetCard, SheetLink, State, Stop, below,
+    code::{Code, Count, Layering, Stage, declarations},
+    comparable, described, file_name, key, last, parent, parse, stamped, words,
 };
 use crate::{
     links_file::{self, DOCUMENT_ROLES, LinksFile},
@@ -14,6 +14,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::ErrorKind,
     path::Path,
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -23,6 +24,10 @@ const ON_A_LEAF: usize = 12;
 const MOST_BANDS: usize = 16;
 /// A band with more files than this shows their folders instead.
 const MOST_IN_A_BAND: usize = 24;
+/// More folders of a band, or files of a folder, than this stand in parts.
+const MOST_TOGETHER: usize = 64;
+/// How many names of its links a file shows that the index does not have.
+const MOST_NAMED: usize = 24;
 /// How much of a folder's path a card shows, from its end.
 const FOLDER_LENGTH: usize = 26;
 /// How many other modules the calls out of one are shown to.
@@ -51,6 +56,8 @@ pub struct FileLink {
     /// The occurrences it is linked to, every copy of a linked definition
     /// included.
     pub modules: Vec<String>,
+    /// What `LinksFile::stated` says of it.
+    pub stated: String,
 }
 
 /// The links to files in the order of the links file. One the engineer
@@ -90,6 +97,7 @@ pub fn files(file: &LinksFile, assembly: &Assembly) -> Vec<FileLink> {
                 contact: link.subject.contact.clone(),
                 sha256: link.target.sha256.clone(),
                 modules: modules.into_iter().map(str::to_owned).collect(),
+                stated: file.stated(link),
             })
         })
         .collect()
@@ -100,8 +108,10 @@ pub fn files(file: &LinksFile, assembly: &Assembly) -> Vec<FileLink> {
 pub enum Found {
     /// It is there, and the link does not say what it was.
     NoDigest,
-    /// It cannot be told: outside the project folder, unreadable or too large.
+    /// It cannot be told: outside the project folder, or unreadable.
     Unread,
+    /// It is there, and Studio makes no digest of so much.
+    TooLarge,
     Same,
     Differs,
     Missing,
@@ -110,7 +120,7 @@ pub enum Found {
 impl Found {
     fn words(self) -> &'static str {
         match self {
-            Self::NoDigest | Self::Unread => "not checked",
+            Self::NoDigest | Self::Unread | Self::TooLarge => "not checked",
             Self::Same => "unchanged",
             Self::Differs => "changed since",
             Self::Missing => "missing",
@@ -118,10 +128,11 @@ impl Found {
     }
 
     /// Why nothing says whether the file is still what was linked.
-    fn unchecked(self) -> Option<&'static str> {
+    fn unchecked(self) -> Option<String> {
         match self {
-            Self::NoDigest => Some("Not checked: the link has no digest"),
-            Self::Unread => Some("Not checked: the file cannot be read"),
+            Self::NoDigest => Some("Not checked: the link has no digest".to_owned()),
+            Self::Unread => Some("Not checked: the file cannot be read".to_owned()),
+            Self::TooLarge => Some(format!("Not checked: Studio compares files of up to {} MiB", links_file::MAX_HASHED_BYTES >> 20)),
             Self::Same | Self::Differs | Self::Missing => None,
         }
     }
@@ -165,6 +176,9 @@ impl Digests {
                     return Found::NoDigest;
                 };
                 let (modified, length) = (metadata.modified().ok(), metadata.len());
+                if length > links_file::MAX_HASHED_BYTES {
+                    return Found::TooLarge;
+                }
                 let kept = self.0.get(&link.path).filter(|(time, size, _)| time.is_some() && *time == modified && *size == length);
                 let digest = match kept {
                     Some((_, _, digest)) => digest.clone(),
@@ -196,16 +210,6 @@ pub struct OfCode<'a> {
 }
 
 impl OfCode<'_> {
-    /// What to know of the index wherever it would have said something.
-    fn trouble(&self) -> Option<String> {
-        match (self.stage, self.code) {
-            (Stage::Indexing, None) => Some("Indexing the linked files".to_owned()),
-            (Stage::Failed(reason), None) => Some(format!("Declarations unavailable: {reason}")),
-            (Stage::Failed(reason), Some(_)) => Some(format!("Declarations can be out of date: {reason}")),
-            (Stage::Idle | Stage::Indexing | Stage::Ready, _) => None,
-        }
-    }
-
     /// How many declarations `files` have, or why nobody knows.
     fn declared(&self, files: &[&Linked]) -> Option<String> {
         match (self.code, self.stage) {
@@ -218,16 +222,27 @@ impl OfCode<'_> {
     }
 }
 
-/// The mark of a file with edits that are not on disk.
-pub(super) const UNSAVED: &str = "Unsaved";
-
 /// What the files add to the layers of the modules, and the layers below.
 #[derive(Default)]
 pub struct Layers {
-    pub cards: HashMap<String, Vec<SheetCard>>,
-    pub sheets: HashMap<String, Sheet>,
-    /// What is wrong with the index, in words.
-    pub trouble: Option<String>,
+    pub(super) cards: HashMap<String, Vec<SheetCard>>,
+    pub(super) sheets: HashMap<String, Sheet>,
+    /// The layers of each file card from its own down.
+    pub(super) contents: HashMap<String, Contents>,
+    /// The files the index reads or would read.
+    pub(super) indexed: HashSet<String>,
+}
+
+/// The layers below file cards that are made already.
+#[derive(Default)]
+struct Made {
+    /// What a file declares, by its path and how deep its card lies.
+    shared: HashMap<(String, usize), Arc<Below>>,
+    /// The same with what these links say in it, for a module that is only
+    /// planned or not.
+    own: HashMap<(usize, bool, Vec<*const FileLink>), Arc<Below>>,
+    /// What the index says of a file.
+    of_index: HashMap<String, Arc<[Fact]>>,
 }
 
 /// A file with its links of one module, in the order of the links file.
@@ -260,9 +275,8 @@ impl Linked<'_> {
 }
 
 /// The cards and layers of the files in `links`. `found` says of each link
-/// what `Digests::compare` found, and `unsaved` are the paths with edits in
-/// an editor that are not on disk.
-pub fn layers(links: &[FileLink], found: &[Found], unsaved: &HashSet<String>, assembly: &Assembly, known: OfCode) -> Layers {
+/// what `Digests::compare` found.
+pub fn layers(links: &[FileLink], found: &[Found], assembly: &Assembly, known: OfCode) -> Layers {
     let parents: HashMap<&str, Option<&str>> =
         assembly.instances.iter().map(|instance| (instance.id.as_str(), instance.parent.as_deref())).collect();
     let not_built: HashSet<&str> =
@@ -313,14 +327,16 @@ pub fn layers(links: &[FileLink], found: &[Found], unsaved: &HashSet<String>, as
         .map(|(module, files)| (*module, if direct(module, files) { (*module).to_owned() } else { below(module, &Stop::Files) }))
         .collect();
 
-    let mut made = Layers { trouble: known.trouble(), ..Layers::default() };
+    let there = links.iter().zip(found).filter(|(link, found)| **found != Found::Missing && (known.indexes)(&link.path));
+    let mut made = Layers { indexed: there.map(|(link, _)| comparable(&link.path)).collect(), ..Layers::default() };
+    let mut already = Made::default();
     for (module, files) in &own {
         let planned = around(module).any(|module| not_built.contains(module));
-        let mut maker = Maker { planned, unsaved, known, owners: &owners, layer_of: &layer_of, made: &mut made };
+        let mut maker = Maker { planned, known, owners: &owners, layer_of: &layer_of, made: &mut made, already: &mut already };
         let module = *module;
         if direct(module, files) {
-            let mut cards: Vec<SheetCard> = files.iter().map(|file| maker.file(module, file, true)).collect();
-            maker.calls_of_a_leaf(module, files, &mut cards);
+            let cards = files.iter().map(|file| maker.file(module, file, true)).collect();
+            let cards = maker.calls_of_a_leaf(module, files, cards);
             made.cards.insert(module.to_owned(), cards);
         } else {
             let card = maker.all(module, files, &roles, within.get(module).map_or(0, HashSet::len));
@@ -372,6 +388,16 @@ fn overall(states: &[State]) -> (Vec<String>, State) {
     (counts, if of(State::NotChecked) > 0 { State::NotChecked } else { State::Plain })
 }
 
+/// The first and the last of `names`.
+fn ends(names: impl Iterator<Item = String>) -> String {
+    let names: Vec<String> = names.collect();
+    match names.as_slice() {
+        [first, .., last] => format!("{first} to {last}"),
+        [only] => only.clone(),
+        [] => String::new(),
+    }
+}
+
 fn line(text: impl Into<String>) -> Fact {
     Fact { text: text.into(), ..Fact::default() }
 }
@@ -385,13 +411,18 @@ fn link_facts(link: &FileLink, found: Found) -> Vec<Fact> {
         }
     }
     let note = format!("{}, {}", if link.accepted { "accepted" } else { "proposed" }, found.words());
-    let of = FactLink { id: link.id.clone(), role: link.role.clone(), accepted: link.accepted };
+    let of = FactLink { id: link.id.clone(), role: link.role.clone(), accepted: link.accepted, stated: link.stated.clone() };
     let mut facts = vec![Fact { text, note, link: Some(of), opens: None }];
     facts.extend(link.note.as_deref().map(line));
     if link.modules.len() > 1 {
         facts.push(line(format!("Linked to all {} modules of this kind", link.modules.len())));
     }
     facts
+}
+
+/// How many of `count` each card stands for, so that they fit together.
+fn share(count: usize) -> usize {
+    std::iter::successors(Some(1), |share| Some(share * MOST_TOGETHER)).find(|share| count.div_ceil(*share) <= MOST_TOGETHER).unwrap_or(count.max(1))
 }
 
 /// The calls out of one module to another, or to files of none.
@@ -415,13 +446,13 @@ struct Joined<'a> {
 struct Maker<'a> {
     /// The module does not exist yet, so neither need its files.
     planned: bool,
-    unsaved: &'a HashSet<String>,
     known: OfCode<'a>,
     /// The first module each file is linked to.
     owners: &'a HashMap<String, &'a str>,
     /// The layer that shows the files of a module.
     layer_of: &'a HashMap<&'a str, String>,
     made: &'a mut Layers,
+    already: &'a mut Made,
 }
 
 impl<'a> Maker<'a> {
@@ -453,8 +484,9 @@ impl<'a> Maker<'a> {
     }
 
     /// The files on a leaf stand under its points without lines, so each
-    /// card lists what joins it to the others.
-    fn calls_of_a_leaf(&self, module: &str, files: &[Linked], cards: &mut [SheetCard]) {
+    /// card lists what joins it to the others. The cards for other modules
+    /// stand after them.
+    fn calls_of_a_leaf(&self, module: &str, files: &[Linked], mut cards: Vec<SheetCard>) -> Vec<SheetCard> {
         let groups: Vec<Vec<&str>> = files.iter().map(|file| vec![file.path]).collect();
         let Joined { links, leaving } = self.joined(&groups);
         for ((from, to), count) in links {
@@ -463,11 +495,14 @@ impl<'a> Maker<'a> {
                 card.facts.push(Fact { text: format!("To {name}"), note: count.words(), opens: Some(below(module, &stop)), link: None });
             }
         }
-        for ((from, to), leaving) in leaving {
-            if let Some(card) = cards.get_mut(from) {
-                card.facts.push(self.leaving_fact(to, leaving.calls));
+        for ((from, to), leaving) in &leaving {
+            if let Some(card) = cards.get_mut(*from) {
+                card.facts.push(self.leaving_fact(*to, leaving.calls));
             }
         }
+        let mut all = Sheet { cards, ..Sheet::default() };
+        self.other_modules(leaving, None, &mut all);
+        all.cards
     }
 
     fn leaving_fact(&self, to: Option<&str>, calls: usize) -> Fact {
@@ -478,7 +513,7 @@ impl<'a> Maker<'a> {
 
     /// The cards for the modules that calls from `cards` lead to, the most
     /// called first, with the lines to them.
-    fn other_modules(&self, leaving: BTreeMap<(usize, Option<&'a str>), Leaving<'a>>, band: usize, sheet: &mut Sheet) {
+    fn other_modules(&self, leaving: BTreeMap<(usize, Option<&'a str>), Leaving<'a>>, band: Option<usize>, sheet: &mut Sheet) {
         let mut modules: BTreeMap<Option<&str>, (Leaving, BTreeMap<usize, usize>)> = BTreeMap::new();
         for ((slot, module), leaving) in leaving {
             let (all, slots) = modules.entry(module).or_default();
@@ -507,7 +542,7 @@ impl<'a> Maker<'a> {
             sheet.links.extend(slots.into_iter().map(|(slot, calls)| SheetLink { line: Line::Selected, ..Count::of_calls(calls).link(slot, card) }));
             sheet.cards.push(SheetCard {
                 meta: words(leaving.calls),
-                band: Some(band),
+                band,
                 about: match module {
                     Some(_) => format!("{} from {} of this module", words(leaving.calls), counted(files.len(), "file")),
                     None => format!("{} from {} to files no module links", words(leaving.calls), counted(files.len(), "file")),
@@ -521,7 +556,7 @@ impl<'a> Maker<'a> {
             let calls = past.iter().map(|(_, (leaving, _))| leaving.calls).sum();
             sheet.cards.push(SheetCard {
                 meta: words(calls),
-                band: Some(band),
+                band,
                 facts: past.iter().map(|(module, (leaving, _))| self.leaving_fact(*module, leaving.calls)).collect(),
                 ..SheetCard::named(Stop::Part { name: REST.to_owned() }, format!("to {} more", counted(past.len(), "module")))
             });
@@ -530,7 +565,7 @@ impl<'a> Maker<'a> {
 
     /// What a layer of `files` leaves out.
     fn left_out(&self, files: &[&Linked]) -> Vec<String> {
-        let mut left_out: Vec<String> = self.known.trouble().into_iter().collect();
+        let mut left_out = Vec::new();
         if let Some(code) = self.known.code {
             left_out.extend(code.notes().iter().cloned());
             left_out.extend(code.unknown(files.iter().flat_map(|file| code.of_file(file.path)).copied()));
@@ -542,8 +577,61 @@ impl<'a> Maker<'a> {
         left_out
     }
 
-    /// The card of one file in `layer`, and the layer below it when its
-    /// links name declarations.
+    /// The layers of `file` from `inside`, that of its card, down. `code` is
+    /// there where it declares something, `marked` are its links to what has
+    /// a card, and `named` are cards for what else its links name.
+    fn contents(&mut self, inside: &str, file: &Linked, code: Option<&Code>, marked: &BTreeMap<u32, Linked>, mut named: Vec<SheetCard>) -> Contents {
+        let depth = inside.matches(STEP).count();
+        let shared = code.map(|code| {
+            let make = || {
+                let mut made = HashMap::new();
+                Layering { code, made: &mut made }.file(inside, file.path);
+                Arc::new(Below::new(inside, made))
+            };
+            self.already.shared.entry((file.path.to_owned(), depth)).or_insert_with(make).clone()
+        });
+        let shared = shared.unwrap_or_default();
+        if marked.is_empty() && named.is_empty() {
+            return Contents { shared, own: Arc::default() };
+        }
+        let links = file.links.iter().map(|(link, _)| std::ptr::from_ref(*link)).collect();
+        let planned = self.planned;
+        let own = self.already.own.entry((depth, planned, links)).or_insert_with(|| {
+            let mut sheets: HashMap<&str, Sheet> = HashMap::new();
+            for (at, linked) in marked {
+                let Some(declared) = code.and_then(|code| code.get(*at)) else { continue };
+                let card = shared.called.get(&described(&declared.path, &declared.id));
+                let Some((layer, stop)) = card.and_then(|card| parent(card).zip(last(card))) else { continue };
+                let Some((_, sheet)) = shared.sheets.get(layer) else { continue };
+                let sheet = sheets.entry(layer).or_insert_with(|| Sheet::clone(sheet));
+                let Some(card) = sheet.cards.iter_mut().find(|card| card.stop == stop) else { continue };
+                card.state = linked.state(planned);
+                card.mark = "Linked".to_owned();
+                // After how it is written and where.
+                let at = card.facts.iter().position(|fact| fact.text == declared.path).map_or(0, |at| at + 1);
+                card.facts.splice(at..at, linked.links.iter().flat_map(|(link, found)| link_facts(link, *found)));
+            }
+            let called = named.iter().map(|card| (words(std::slice::from_ref(&card.stop)), below("", &card.stop))).collect();
+            if !named.is_empty() {
+                let sheet = sheets.entry("").or_insert_with(|| match shared.sheets.get("") {
+                    Some((_, sheet)) => Sheet::clone(sheet),
+                    None => Sheet { title: file_name(file.path).to_owned(), note: folder(file.path).to_owned(), ..Sheet::default() },
+                });
+                let more = named.len().saturating_sub(MOST_NAMED);
+                named.truncate(MOST_NAMED);
+                sheet.links.iter_mut().flat_map(|link| [&mut link.from, &mut link.to]).for_each(|slot| *slot += named.len());
+                sheet.loops.iter_mut().for_each(|(slot, _)| *slot += named.len());
+                sheet.cards.splice(0..0, std::mem::take(&mut named));
+                if more > 0 {
+                    sheet.left_out.insert(0, format!("Named by its links: {more} more"));
+                }
+            }
+            Arc::new(Below { sheets: sheets.into_iter().map(|(layer, sheet)| (layer.to_owned(), stamped(sheet))).collect(), called })
+        });
+        Contents { own: own.clone(), shared }
+    }
+
+    /// The card of one file in `layer`, and the layers below it.
     fn file(&mut self, layer: &str, file: &Linked, tagged: bool) -> SheetCard {
         let stop = Stop::File { path: file.path.to_owned() };
         let state = file.state(self.planned);
@@ -551,7 +639,6 @@ impl<'a> Maker<'a> {
         let place = |line: Option<u64>, symbol: Option<&String>| {
             (!gone).then(|| Place { path: file.path.to_owned(), line, symbol: symbol.cloned() })
         };
-        let unsaved = self.unsaved.contains(file.path);
         // The index can still have a file that is gone.
         let code = self.known.code.filter(|_| !gone);
         let declares = code.is_some_and(|code| !code.of_file(file.path).is_empty());
@@ -593,43 +680,26 @@ impl<'a> Maker<'a> {
         // Whether it declares anything is not known before there is an index.
         let waits = self.known.code.is_none() && !matches!(self.known.stage, Stage::Failed(_)) && (self.known.indexes)(file.path);
         let has_text = !gone && !declares && !waits && parse(&inside).is_some();
-        let mut placed = HashMap::new();
-        if let Some(code) = code.filter(|_| declares) {
-            let marked = marked.iter().map(|(at, linked)| {
-                let facts = linked.links.iter().flat_map(|(link, found)| link_facts(link, *found));
-                (*at, Marked { state: linked.state(self.planned), facts: facts.collect() })
-            });
-            let marked: HashMap<u32, Marked> = marked.collect();
-            let mut layering = Layering { code, marked: &marked, made: &mut self.made.sheets, placed: HashMap::new() };
-            layering.file(&inside, file.path, named);
-            placed = layering.placed;
-        } else if has_inside {
-            let sheet = Sheet { title: file_name(file.path).to_owned(), note: folder(file.path).to_owned(), cards: named, ..Sheet::default() };
-            self.made.sheets.insert(inside.clone(), sheet);
-        }
-        if let Some(sheet) = self.made.sheets.get_mut(&inside).filter(|_| has_inside) {
-            let more = std::mem::take(&mut sheet.left_out);
-            sheet.left_out = self.known.trouble().into_iter().chain(more).collect();
-        }
+        let contents = self.contents(&inside, file, code.filter(|_| declares), &marked, named);
 
         let mut facts = vec![line(file.path)];
         for (link, found) in &file.links {
             let mut of = link_facts(link, *found);
             let declared = marked.iter().find(|(_, linked)| linked.links.iter().any(|(own, _)| own.id == link.id));
-            if let Some((first, key)) = of.first_mut().zip(declared.and_then(|(at, _)| placed.get(at))) {
-                first.opens = Some(key.clone());
+            let declared = declared.and_then(|(at, _)| code?.get(*at));
+            let card = declared.and_then(|declared| contents.called(&described(&declared.path, &declared.id)));
+            if let Some((first, card)) = of.first_mut().zip(card) {
+                first.opens = Some(format!("{inside}{card}"));
             }
             facts.extend(of);
         }
-        let mut reasons: Vec<&str> = file.links.iter().filter_map(|(_, found)| found.unchecked()).collect();
+        let mut reasons: Vec<String> = file.links.iter().filter_map(|(_, found)| found.unchecked()).collect();
         reasons.dedup();
         facts.extend(reasons.into_iter().map(line));
-        if unsaved {
-            facts.push(line("Unsaved edits are not shown. This is the saved file"));
-        }
         let kinds = code.map(|code| code.kinds(file.path)).unwrap_or_default();
-        if !gone {
-            facts.extend(self.declared_facts(file.path));
+        let more = if gone { Arc::default() } else { self.of_index(file.path) };
+        if has_inside {
+            self.made.contents.insert(inside, contents);
         }
 
         let mut notes: Vec<&str> = file.links.iter().filter_map(|(link, _)| link.note.as_deref()).collect();
@@ -640,30 +710,35 @@ impl<'a> Maker<'a> {
         let first_line = marked.iter().find(|(_, linked)| linked.links.iter().any(|(own, _)| Some(&own.id) == first.map(|link| &link.id)));
         let first_line = first_line.and_then(|(at, _)| code?.get(*at)).map(|declared| u64::from(declared.first_line));
         SheetCard {
-            stop,
-            title: file_name(file.path).to_owned(),
             meta: folder_name(folder(file.path)),
             tag: if tagged { file.role().to_owned() } else { String::new() },
-            band: None,
             about: about.join(" \u{b7} "),
             state,
-            mark: if unsaved { UNSAVED.to_owned() } else { String::new() },
-            ghost: false,
             has_inside,
             has_text,
-            leads: None,
             place: place(first_line.or(first.and_then(|link| link.line)), first.and_then(|link| link.symbol.as_ref())),
             facts,
+            more,
+            ..SheetCard::named(stop, file_name(file.path).to_owned())
         }
     }
 
     /// What the index says of the file, or why it says nothing.
+    fn of_index(&mut self, path: &str) -> Arc<[Fact]> {
+        if let Some(facts) = self.already.of_index.get(path) {
+            return facts.clone();
+        }
+        let facts: Arc<[Fact]> = self.declared_facts(path).into();
+        self.already.of_index.insert(path.to_owned(), facts.clone());
+        facts
+    }
+
     fn declared_facts(&self, path: &str) -> Vec<Fact> {
         if !(self.known.indexes)(path) {
             let ending = file_name(path).rsplit_once('.').map(|(_, ending)| format!("No declarations: bkpt-code does not index .{ending} files"));
             return vec![line(ending.unwrap_or_else(|| "No declarations: bkpt-code does not index this file".to_owned()))];
         }
-        let mut facts: Vec<Fact> = self.known.trouble().map(line).into_iter().collect();
+        let mut facts = Vec::new();
         let Some(code) = self.known.code else { return facts };
         if let Some(reason) = code.omitted(path) {
             facts.push(line(format!("bkpt-code left this file out: {reason}")));
@@ -690,6 +765,78 @@ impl<'a> Maker<'a> {
             has_inside: true,
             ..SheetCard::named(stop, title)
         }
+    }
+
+    /// The cards in `layer` for the folders of one role, each with the paths
+    /// of its files. More than fit stand in parts.
+    fn folders<'f>(&mut self, layer: &str, role: &str, folders: &[(&'f str, Vec<&'f Linked<'f>>)], tagged: bool) -> Vec<(SheetCard, Vec<&'f str>)> {
+        let share = share(folders.len());
+        let mut cards = Vec::new();
+        for (index, part) in folders.chunks(share).enumerate() {
+            let files: Vec<&Linked> = part.iter().flat_map(|(_, files)| files.iter().copied()).collect();
+            let card = match part {
+                [(path, _)] if share == 1 => {
+                    let stop = Stop::Folder { band: role.to_owned(), path: (*path).to_owned() };
+                    self.of_a_folder(&below(layer, &stop), folder_name(path), role, &files, tagged);
+                    let card = self.group(stop, folder_name(path), &files);
+                    let about: Vec<&str> = [*path, &card.about].into_iter().filter(|part| !matches!(*part, "" | ".")).collect();
+                    SheetCard { about: about.join(": "), ..card }
+                }
+                _ => {
+                    let title = ends(part.iter().map(|(path, _)| folder_name(path)));
+                    // The parts of all roles stand together.
+                    let stop = Stop::Part { name: format!("{role} {}", index + 1) };
+                    let inner = below(layer, &stop);
+                    let cards = self.folders(&inner, role, part, tagged);
+                    self.together(inner, title.clone(), role, cards, &files);
+                    self.group(stop, title, &files)
+                }
+            };
+            cards.push((card, files.iter().map(|file| file.path).collect()));
+        }
+        cards
+    }
+
+    /// The layer `key` of files that share a folder, and those below it. More
+    /// than fit stand in parts.
+    fn of_a_folder(&mut self, key: &str, title: String, role: &str, files: &[&Linked], tagged: bool) {
+        let share = share(files.len());
+        let mut cards = Vec::new();
+        for (index, part) in files.chunks(share).enumerate() {
+            let card = match part {
+                [file] if share == 1 => self.file(key, file, tagged),
+                _ => {
+                    let title = ends(part.iter().map(|file| file_name(file.path).to_owned()));
+                    let stop = Stop::Part { name: (index + 1).to_string() };
+                    self.of_a_folder(&below(key, &stop), title.clone(), role, part, tagged);
+                    self.group(stop, title, part)
+                }
+            };
+            cards.push((card, part.iter().map(|file| file.path).collect()));
+        }
+        self.together(key.to_owned(), title, role, cards, files);
+    }
+
+    /// Makes the layer `key` of `cards`, each with the paths of its share of
+    /// `files`, with what joins them.
+    fn together(&mut self, key: String, title: String, role: &str, cards: Vec<(SheetCard, Vec<&str>)>, files: &[&Linked]) {
+        let (cards, paths): (Vec<SheetCard>, Vec<Vec<&str>>) = cards.into_iter().unzip();
+        let Joined { links, leaving } = self.joined(&paths);
+        let calls = leaving.values().map(|leaving| leaving.calls).sum();
+        let mut left_out = self.left_out(files);
+        if calls > 0 {
+            left_out.push(format!("{} to outside this layer", Count::of_calls(calls).words()));
+        }
+        let mut sheet = Sheet {
+            title,
+            note: format!("{}, {role}", counted(files.len(), "file")),
+            cards,
+            links: links.into_iter().map(|((from, to), count)| count.link(from, to)).collect(),
+            left_out,
+            ..Sheet::default()
+        };
+        sheet.thin();
+        self.made.sheets.insert(key, sheet);
     }
 
     /// The card for all files of `module` and the layers below it. `within`
@@ -723,30 +870,10 @@ impl<'a> Maker<'a> {
             }
             in_folders += files.len();
             folders += by_folder.len();
-            for (path, files) in by_folder {
-                let stop = Stop::Folder { band: (*role).to_owned(), path: path.to_owned() };
-                let inner = below(&layer, &stop);
-                let of_folder: Vec<&str> = files.iter().map(|file| file.path).collect();
-                let joined = self.joined(&of_folder.iter().map(|path| vec![*path]).collect::<Vec<_>>());
-                let calls = joined.leaving.values().map(|leaving| leaving.calls).sum();
-                let mut left_out = self.left_out(&files);
-                if calls > 0 {
-                    left_out.push(format!("{} to outside this folder", Count::of_calls(calls).words()));
-                }
-                let mut sheet = Sheet {
-                    title: folder_name(path),
-                    note: format!("{}, {role}", counted(files.len(), "file")),
-                    cards: files.iter().map(|file| self.file(&inner, file, tagged)).collect(),
-                    links: joined.links.into_iter().map(|((from, to), count)| count.link(from, to)).collect(),
-                    left_out,
-                    ..Sheet::default()
-                };
-                sheet.thin();
-                self.made.sheets.insert(inner, sheet);
-                paths.push(of_folder);
-                let card = self.group(stop, folder_name(path), &files);
-                let about: Vec<&str> = [path, &card.about].into_iter().filter(|part| !matches!(*part, "" | ".")).collect();
-                cards.push(SheetCard { band: Some(band), about: about.join(": "), ..card });
+            let by_folder: Vec<(&str, Vec<&Linked>)> = by_folder.into_iter().collect();
+            for (card, of_card) in self.folders(&layer, role, &by_folder, tagged) {
+                paths.push(of_card);
+                cards.push(SheetCard { band: Some(band), ..card });
             }
         }
         let mut note = counted(files.len(), "file");
@@ -767,8 +894,7 @@ impl<'a> Maker<'a> {
             about = format!("{about} · {declared}");
         }
         let of_roles = bands.iter().map(|(role, files)| Fact { text: (*role).to_owned(), note: counted(files.len(), "file"), ..Fact::default() });
-        let facts = of_roles.chain(self.known.trouble().map(line)).collect();
-        let card = SheetCard { about, facts, ..card };
+        let card = SheetCard { about, facts: of_roles.collect(), ..card };
         let Joined { links, leaving } = self.joined(&paths);
         let mut sheet = Sheet {
             title: "Files".to_owned(),
@@ -780,7 +906,7 @@ impl<'a> Maker<'a> {
             ..Sheet::default()
         };
         if !leaving.is_empty() {
-            self.other_modules(leaving, sheet.bands.len(), &mut sheet);
+            self.other_modules(leaving, Some(sheet.bands.len()), &mut sheet);
             sheet.bands.push(OTHER_MODULES.to_owned());
         }
         sheet.thin();
@@ -817,7 +943,7 @@ mod tests {
         let links = files(&links_file(links)?, assembly);
         let found: Vec<Found> = links.iter().map(found).collect();
         let known = OfCode { code: None, stage: &Stage::Idle, indexes: &|_| true, name: &str::to_owned };
-        Ok(Atlas::of(layers(&links, &found, &HashSet::new(), assembly, known), None))
+        Ok(Atlas::of(layers(&links, &found, assembly, known), None))
     }
 
     fn titles(atlas: &Atlas, module: &str) -> Vec<String> {
@@ -843,7 +969,7 @@ mod tests {
         let file = Stop::File { path: "docs/fiducial.md".to_owned() };
         assert_eq!(atlas.file("docs/fiducial.md").len(), 2);
         assert!(copies.iter().all(|copy| atlas.file("docs/fiducial.md").contains(&below(copy, &file))));
-        assert_eq!(atlas.called("root/FID1", "docs/fiducial.md"), Some(below("root/FID1", &file).as_str()), "as a chat calls it");
+        assert_eq!(atlas.called("root/FID1", "docs/fiducial.md"), Some(below("root/FID1", &file)), "as a chat calls it");
         assert_eq!(atlas.called(MCU, "docs/fiducial.md"), None);
         assert_eq!(atlas.file_named("C:\\work\\board\\docs\\fiducial.md").len(), 2, "as an agent names it");
         assert!(atlas.file_named("C:\\work\\board\\fiducial.md").is_empty());
@@ -887,7 +1013,7 @@ mod tests {
         assert_eq!(state(&assembly, MCU, Found::Missing)?, (State::Planned, false));
         assert_eq!(state(&assembly, "root/Service_IO/J6", Found::Missing)?, (State::Planned, false), "in a planned module");
         assert_eq!(state(&assembly, MCU, Found::Same)?, (State::Plain, true));
-        for unknown in [Found::NoDigest, Found::Unread] {
+        for unknown in [Found::NoDigest, Found::Unread, Found::TooLarge] {
             assert_eq!(state(&assembly, MCU, unknown)?.0, State::NotChecked);
         }
         assert_eq!(state(&assembly, MCU, Found::Differs)?, (State::Changed, true));
@@ -961,7 +1087,7 @@ mod tests {
         let made_of = |code: Option<&Code>, stage: Stage, missing: &str| {
             let known = OfCode { code, stage: &stage, indexes: &|path| path.ends_with(".c"), name: &|module| module.replace("root/", "") };
             let found: Vec<Found> = links.iter().map(|link| if link.path == missing { Found::Missing } else { Found::NoDigest }).collect();
-            Atlas::of(layers(&links, &found, &HashSet::new(), &assembly, known), None)
+            Atlas::of(layers(&links, &found, &assembly, known), None)
         };
         let made = |code: Option<&Code>, stage: Stage| made_of(code, stage, "");
         let ready = made(Some(&code), Stage::Ready);
@@ -986,7 +1112,7 @@ mod tests {
         assert_eq!(marks(&*inside(1)?), [(text("gone"), text("Not found")), (text("send"), text(""))]);
         let opens = card(0)?.facts.iter().find_map(|fact| fact.opens.clone()).context("a way to the declaration")?;
         assert_eq!(parse(&opens).and_then(|(_, stops)| stops.last().cloned()), Some(inside(0)?.cards.first().context("run")?.stop.clone()));
-        let says = |at: usize, words: &str| anyhow::Ok(card(at)?.facts.iter().any(|fact| fact.text.contains(words)));
+        let says = |at: usize, words: &str| anyhow::Ok(card(at)?.listed().any(|fact| fact.text.contains(words)));
         assert!(says(2, "Too large")? && says(13, "does not index .py files")?);
 
         let opens = |atlas: &Atlas| atlas.cards("root/Service_IO/J6").first().map(|card| (card.has_inside, card.has_text));
@@ -1003,8 +1129,119 @@ mod tests {
             assert!(files.meta.ends_with(words), "{}", files.meta);
             assert_eq!(without.sheet(&all_files(MCU)).context("the files")?.cards.len(), 14, "the links alone");
         }
-        let stale = made(Some(&code), Stage::Failed(text("it stopped")));
-        assert!(stale.sheet(&all_files(MCU)).context("the files")?.left_out.first().is_some_and(|text| text.ends_with("it stopped")));
+        let ready = Atlas::of(made_layers(&links, &assembly, &code), Some(Arc::new(Code::default())));
+        for (stage, words) in [(Stage::Failed(text("it stopped")), "Declarations can be out of date: it stopped"), (Stage::Indexing, "Updating the declarations")] {
+            let stale = ready.marked(&stage, []);
+            let first = below(&all_files(MCU), &card(0)?.stop);
+            for of_index in [all_files(MCU), inside_of(&stale, &first)?, first] {
+                assert_eq!(stale.notes(&of_index), [words], "{of_index:?}");
+            }
+            assert!(stale.notes(&below(&all_files(MCU), &card(13)?.stop)).is_empty(), "nothing is known of a file it does not read");
+            assert!(stale.notes("root").is_empty() && stale.known().ptr_eq(&ready.known()));
+        }
+        Ok(())
+    }
+
+    fn made_layers(links: &[FileLink], assembly: &Assembly, code: &Code) -> Layers {
+        let known = OfCode { code: Some(code), stage: &Stage::Ready, indexes: &|path| path.ends_with(".c"), name: &str::to_owned };
+        layers(links, &vec![Found::NoDigest; links.len()], assembly, known)
+    }
+
+    fn inside_of(atlas: &Atlas, layer: &str) -> Result<String> {
+        Ok(below(layer, &atlas.sheet(layer).context("a layer")?.cards.first().context("its card")?.stop))
+    }
+
+    #[test]
+    fn copies_of_a_module_share_what_a_file_declares_and_each_has_its_way_there() -> Result<()> {
+        use super::super::code::{Kind, tests::declared};
+        let assembly = assembly()?;
+        let mut shared = link("fid", MCU, "implements", "src/fid.c");
+        shared["subject"] = json!({"definition": {"id": "part.fid"}});
+        shared["target"]["symbol"] = json!("aim");
+        let links = files(&links_file(vec![shared, link("own", MCU, "implements", "src/fid.c")])?, &assembly);
+        let all = (0..30).map(|at| declared(Kind::Function, "src/fid.c", &if at == 7 { "aim".to_owned() } else { format!("f{at}") }, (at * 10 + 1, at * 10 + 9)));
+        let code = Code::new(all.collect(), Vec::new(), HashMap::new());
+        let atlas = Atlas::of(made_layers(&links, &assembly, &code), Some(Arc::new(code)));
+        let file = Stop::File { path: "src/fid.c".to_owned() };
+        let [first, second, alone] = ["root/FID1", "root/Service_IO/FID2", MCU].map(|module| below(module, &file));
+        let sheet = |layer: &str| atlas.sheet(layer).context("the declarations").cloned();
+        assert!(Arc::ptr_eq(&sheet(&first)?, &sheet(&second)?), "one for both copies");
+        let marks = |layer: &str| anyhow::Ok(sheet(layer)?.cards.iter().filter(|card| card.mark == "Linked").count());
+        assert_eq!((marks(&first)?, marks(&alone)?, sheet(&alone)?.cards.len()), (1, 0, 30), "a link says nothing about another module");
+        assert_eq!(atlas.stamp(&first), atlas.stamp(&second));
+
+        let found = atlas.declared("aim");
+        let [(_, aim)] = found.as_slice() else { anyhow::bail!("{} declarations", found.len()) };
+        let cards: Vec<String> = aim.cards().collect();
+        assert_eq!(cards.len(), 3);
+        assert!(cards.iter().all(|card| atlas.card(card).is_some_and(|card| card.title == "aim") && atlas.holds(card)));
+        let of_first = cards.iter().find(|card| card.starts_with(&first)).context("in the first copy")?;
+        let words = words(&parse(of_first).context("a key")?.1);
+        assert_eq!(atlas.called("root/FID1", &words).as_ref(), Some(of_first), "{words}");
+        assert_eq!(atlas.cards("root/FID1").first().and_then(|card| card.facts.iter().find_map(|fact| fact.opens.clone())).as_ref(), Some(of_first));
+        Ok(())
+    }
+
+    #[test]
+    fn edits_that_are_not_saved_change_only_the_layers_that_show_the_file() -> Result<()> {
+        let mut links: Vec<Value> = (0..30).map(|at| link(&format!("l{at}"), MCU, "implements", &format!("src/f{at:02}.c"))).collect();
+        links.push(link("j", "root/Service_IO/J6", "implements", "src/f03.c"));
+        links.push(link("s", "root/Service_IO/SW2", "implements", "src/f04.c"));
+        let atlas = atlas(links, &assembly()?, |_| Found::Same)?;
+        let edited = atlas.marked(&Stage::Idle, ["src/f03.c"]);
+        assert!(edited.known().ptr_eq(&atlas.known()), "Find need not look again");
+        let marked = |id: &String| edited.card(id).is_some_and(|card| card.mark == "Unsaved") && edited.notes(id) == ["Unsaved edits are not shown"];
+        assert_eq!(edited.file("src/f03.c").len(), 2);
+        assert!(edited.file("src/f03.c").iter().all(marked) && !edited.file("src/f04.c").iter().any(marked));
+        let moved = |layer: &str| edited.stamp(layer) != atlas.stamp(layer);
+        assert_eq!([all_files(MCU).as_str(), "root/Service_IO/J6", "root/Service_IO/SW2"].map(moved), [false, true, false]);
+        assert!(edited.file("src/f03.c").iter().filter_map(|id| parent(id)).all(moved));
+        let saved = edited.marked(&Stage::Idle, []);
+        assert!(saved.file("src/f03.c").iter().all(|id| saved.card(id).is_some_and(|card| card.mark.is_empty())));
+        Ok(())
+    }
+
+    #[test]
+    fn what_shares_a_folder_or_a_band_never_fills_one_layer_without_end() -> Result<()> {
+        let of = |paths: Vec<String>| {
+            let links = paths.iter().enumerate().map(|(at, path)| link(&format!("l{at}"), MCU, "implements", path));
+            atlas(links.collect(), &assembly()?, |_| Found::Same)
+        };
+        let opened = |atlas: &Atlas, layer: &str, at: usize| -> Result<(String, Arc<Sheet>)> {
+            let stop = &atlas.sheet(layer).context("the layer")?.cards.get(at).context("a card")?.stop;
+            let layer = below(layer, stop);
+            let sheet = atlas.sheet(&layer).context("what it opens")?.clone();
+            Ok((layer, sheet))
+        };
+        let one = of((0..200).map(|at| format!("src/f{at:03}.c")).collect())?;
+        let (folder, sheet) = opened(&one, &all_files(MCU), 0)?;
+        let titles: Vec<&str> = sheet.cards.iter().map(|card| card.title.as_str()).collect();
+        assert_eq!(titles, ["f000.c to f063.c", "f064.c to f127.c", "f128.c to f191.c", "f192.c to f199.c"]);
+        assert_eq!(opened(&one, &folder, 3)?.1.cards.len(), 8);
+        assert_eq!(one.file("src/f199.c").len(), 1);
+
+        let many = of((0..MOST_TOGETHER * 2 + 1).map(|at| format!("part{at:03}/a.c")).collect())?;
+        let (part, sheet) = opened(&many, &all_files(MCU), 1)?;
+        assert_eq!(many.sheet(&all_files(MCU)).context("the files")?.cards.len(), 3);
+        assert_eq!((sheet.cards.len(), sheet.title.as_str()), (MOST_TOGETHER, "part064 to part127"));
+        assert_eq!(opened(&many, &part, 0)?.1.cards.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_leaf_shows_the_modules_its_files_call_after_them() -> Result<()> {
+        use super::super::code::{Kind, tests::{call, declared}};
+        let assembly = assembly()?;
+        let links = vec![link("a", MCU, "implements", "src/a.c"), link("b", "root/Service_IO/J6", "implements", "src/pins.c")];
+        let links = files(&links_file(links)?, &assembly);
+        let all = ["src/a.c", "src/pins.c", "src/other.c"].map(|path| declared(Kind::Function, path, "run", (1, 9)));
+        let code = Code::new(all.to_vec(), vec![call(0, 1), call(0, 2)], HashMap::new());
+        let atlas = Atlas::of(made_layers(&links, &assembly, &code), Some(Arc::new(code)));
+        assert_eq!(titles(&atlas, MCU), ["a.c", "to root/Service_IO/J6", "Outside the graph"]);
+        let away = atlas.cards(MCU).get(1).context("the other module")?;
+        assert_eq!((away.leads.as_deref(), away.meta.as_str()), (Some("root/Service_IO/J6"), "1 possible call"));
+        assert!(atlas.cards(MCU).first().is_some_and(|card| card.facts.iter().any(|fact| fact.text == "To root/Service_IO/J6")));
+        assert_eq!(titles(&atlas, "root/Service_IO/J6"), ["pins.c"]);
         Ok(())
     }
 
@@ -1087,6 +1324,9 @@ mod tests {
         digests.forget("src/a.c");
         assert_eq!(digests.compare(folder.path(), &links).first(), Some(&Found::Differs));
         assert_eq!(digests.compare(&folder.path().join("none"), &links), vec![Found::Unread; links.len()]);
+        std::fs::File::create(folder.path().join("src/a.c"))?.set_len(links_file::MAX_HASHED_BYTES + 1)?;
+        assert_eq!(digests.compare(folder.path(), &links).get(..3), Some([Found::TooLarge, Found::TooLarge, Found::NoDigest].as_slice()));
+        assert!(Found::TooLarge.unchecked().is_some_and(|reason| reason.ends_with("16 MiB")));
         Ok(())
     }
 }

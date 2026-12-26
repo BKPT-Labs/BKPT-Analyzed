@@ -145,6 +145,13 @@ impl LinksFile {
         self.evidence.get(&link.evidence)?.get("review")?.as_str()
     }
 
+    /// What tells a link as it is now from the same id with something else
+    /// in it.
+    pub fn stated(&self, link: &Link) -> String {
+        let of = (&link.subject, &link.target, &link.role, &link.note, self.review(link));
+        digest(&serde_json::to_vec(&of).unwrap_or_default())
+    }
+
     /// Every entry of the file that cites `evidence`, known or not.
     pub fn evidence_users(&self, evidence: &str) -> usize {
         let cites = |value: &Value| value.get("evidence").and_then(Value::as_str) == Some(evidence);
@@ -680,7 +687,16 @@ pub fn apply(file: &LinksFile, op: LinkOp) -> Result<Applied, Refusal> {
         LinkOp::SetRole { id, role } => {
             checked_role(&role)?;
             let link = file.link(&id).ok_or_else(|| Refusal::Gone { id: id.clone() })?;
-            let again = |other: &Link| other.id != id && other.subject == link.subject && other.target == link.target && other.role == role;
+            // A dismissed link says nothing, and what the file was when it was
+            // linked makes no other link of it.
+            let again = |other: &Link| {
+                let (of, to) = (&other.target, &link.target);
+                other.id != id
+                    && other.role == role
+                    && other.subject == link.subject
+                    && (&of.path, &of.symbol) == (&to.path, &to.symbol)
+                    && file.review(other) != Some("disputed")
+            };
             if file.known_links().any(again) {
                 return Err(Refusal::SameRole);
             }
@@ -813,7 +829,7 @@ pub fn save_with(path: &Path, file: &LinksFile, expected: Option<&str>, conflict
 
 /// A linked file larger than this keeps no digest: hashing it would hold
 /// the write for too long, and the digest is a hint, not a requirement.
-const MAX_HASHED_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_HASHED_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The digest of a project file a link names, refused unless it is a
 /// regular file inside the project folder. `None` for a file too large to
@@ -979,6 +995,22 @@ pub fn role_for(path: &str) -> &'static str {
 /// since. The file is written only if it did not change since it was read
 /// here.
 pub fn edit_beside(design: &Path, root: &Path, op: LinkOp, seen: Option<&str>) -> anyhow::Result<String> {
+    let reviews = !matches!(op, LinkOp::Declare { .. });
+    edit(design, root, op, |loaded| if reviews { unchanged_since_seen(loaded.hash.as_deref(), seen) } else { Ok(()) })
+}
+
+/// The same for the link `id` as a card shows it: `stated` is what
+/// `LinksFile::stated` said of it. Other links may have changed since, but a
+/// link that took its id is never the one the engineer meant.
+pub fn edit_shown_beside(design: &Path, root: &Path, op: LinkOp, (id, stated): (&str, &str)) -> anyhow::Result<String> {
+    edit(design, root, op, |loaded| match loaded.file.link(id) {
+        Some(link) if loaded.file.stated(link) == stated => Ok(()),
+        Some(_) => Err(Refusal::Changed),
+        None => Err(Refusal::Gone { id: id.to_owned() }),
+    })
+}
+
+fn edit(design: &Path, root: &Path, op: LinkOp, expected: impl FnOnce(&Loaded) -> Result<(), Refusal>) -> anyhow::Result<String> {
     let op = match op {
         LinkOp::Declare { request, note } => LinkOp::Declare {
             request: planned_target(root, request)?,
@@ -993,9 +1025,7 @@ pub fn edit_beside(design: &Path, root: &Path, op: LinkOp, seen: Option<&str>) -
     if let Some(warning) = loaded.warning {
         anyhow::bail!(warning);
     }
-    if !matches!(op, LinkOp::Declare { .. }) {
-        unchanged_since_seen(loaded.hash.as_deref(), seen).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
-    }
+    expected(&loaded).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
     let applied = apply(&loaded.file, op).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
     if applied.created {
         let mut written = applied.file;
@@ -1676,6 +1706,63 @@ mod tests {
             "target": twice["links"][0]["target"], "evidence": "eng-1"});
         twice["links"].as_array_mut().context("links")?.push(again);
         assert_eq!(refused(&parsed(&twice)?, role("alarm-loop", "tests")), Refusal::SameRole);
+        Ok(())
+    }
+
+    #[test]
+    fn another_role_counts_as_said_only_by_a_link_that_is_not_dismissed() -> Result<()> {
+        use anyhow::Context as _;
+        let role = LinkOp::SetRole { id: "alarm-loop".into(), role: "tests".into() };
+        let with = |sha256: Option<&str>, review: &str| -> Result<LinksFile> {
+            let mut twice = sample();
+            let mut again = json!({"id": "again", "subject": twice["links"][0]["subject"], "role": "tests",
+                "target": twice["links"][0]["target"], "evidence": "again"});
+            if let Some(sha256) = sha256 {
+                again["target"]["sha256"] = json!(sha256);
+            }
+            let mut evidence = twice["evidence"]["eng-1"].clone();
+            evidence["review"] = json!(review);
+            twice["evidence"]["again"] = evidence;
+            twice["links"].as_array_mut().context("links")?.push(again);
+            parsed(&twice)
+        };
+        assert_eq!(refused(&with(None, "accepted")?, role.clone()), Refusal::SameRole);
+        assert_eq!(refused(&with(Some("another"), "accepted")?, role.clone()), Refusal::SameRole, "the file changed between the two");
+        let changed = applied(&with(None, "disputed")?, role)?;
+        assert_eq!(changed.file.link("alarm-loop").context("the link")?.role, "tests");
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_that_took_the_id_of_the_one_shown_is_left_alone() -> Result<()> {
+        use anyhow::Context as _;
+        let folder = tempfile::tempdir()?;
+        let design = folder.path().join("board.system.json");
+        std::fs::write(&design, "{}")?;
+        let path = links_path(&design);
+        let write = |value: &Value| std::fs::write(&path, serde_json::to_vec(value)?).map_err(anyhow::Error::from);
+        write(&sample())?;
+        let file = load(&path).file;
+        let shown = file.stated(file.link("alarm-loop").context("the link")?);
+        let id = || "alarm-loop".to_owned();
+        let edit = |op: LinkOp| edit_shown_beside(&design, folder.path(), op, ("alarm-loop", &shown));
+
+        let mut other = sample();
+        other["links"][0]["target"]["path"] = json!("firmware/other.c");
+        write(&other)?;
+        let before = std::fs::read(&path)?;
+        for op in [LinkOp::Accept { id: id() }, LinkOp::Dismiss { id: id() }, LinkOp::SetRole { id: id(), role: "tests".into() }] {
+            let error = edit(op).err().context("refused")?;
+            assert_eq!(error.to_string(), ENGINEER_CONFLICT);
+        }
+        assert_eq!(std::fs::read(&path)?, before, "nothing was written");
+
+        let mut more = sample();
+        more["links"].as_array_mut().context("links")?.push(json!({"id": "new", "subject": {"occurrence": "root/x"},
+            "role": "tests", "target": {"path": "a.c"}, "evidence": "eng-1"}));
+        write(&more)?;
+        edit(LinkOp::SetRole { id: id(), role: "tests".into() })?;
+        assert_eq!(load(&path).file.link("alarm-loop").context("the link")?.role, "tests", "another link says nothing about this one");
         Ok(())
     }
 

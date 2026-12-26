@@ -39,6 +39,9 @@ pub(super) struct Opened {
     revision: u64,
     /// The linked files that changed since they were last compared.
     touched: BTreeSet<String>,
+    /// What the atlas says about itself besides: how the index is doing, and
+    /// the files with edits that are not on disk.
+    marks: (Stage, BTreeSet<String>),
     digests: Digests,
     /// The path each linked file has in the links file, by the key a file
     /// change is matched with.
@@ -59,9 +62,19 @@ struct Made {
     assembly: Weak<Assembly>,
     topology: Weak<Topology>,
     code: Option<Weak<Code>>,
+    /// How the index is doing as long as it found nothing.
     stage: Stage,
-    unsaved: BTreeSet<String>,
     revision: u64,
+}
+
+/// What a layer says without an index depends on no more than this. With one
+/// the atlas is marked with how it is doing.
+fn without_code(code: Option<&Arc<Code>>, stage: &Stage) -> Stage {
+    match stage {
+        _ if code.is_some() => Stage::Ready,
+        Stage::Failed(_) => Stage::Failed(String::new()),
+        stage => stage.clone(),
+    }
 }
 
 impl PartialEq for Made {
@@ -69,10 +82,15 @@ impl PartialEq for Made {
         self.links.ptr_eq(&other.links)
             && self.assembly.ptr_eq(&other.assembly)
             && self.topology.ptr_eq(&other.topology)
-            && self.code.as_ref().map(Weak::as_ptr) == other.code.as_ref().map(Weak::as_ptr)
+            && self.same_code(other)
             && self.stage == other.stage
-            && self.unsaved == other.unsaved
             && self.revision == other.revision
+    }
+}
+
+impl Made {
+    fn same_code(&self, other: &Self) -> bool {
+        self.code.as_ref().map(Weak::as_ptr) == other.code.as_ref().map(Weak::as_ptr)
     }
 }
 
@@ -86,6 +104,11 @@ impl Opened {
         words(&self.stops)
     }
 
+    /// Goes to `stops`, and gives the ones that were open.
+    pub(super) fn go(&mut self, stops: Vec<Stop>) -> Vec<Stop> {
+        std::mem::replace(&mut self.stops, stops)
+    }
+
     /// Goes back up to the module's own layer.
     pub(super) fn leave(&mut self) {
         self.stops.clear();
@@ -94,8 +117,18 @@ impl Opened {
     /// Shows what is known now below `module`, the one of the route. A layer
     /// that is gone, as with a deleted file, gives way to the one above it.
     fn replace(&mut self, atlas: Atlas, module: Option<&str>) {
-        self.atlas = Arc::new(atlas.after(&self.atlas));
+        let (stage, unsaved) = &self.marks;
+        self.atlas = Arc::new(atlas.marked(stage, unsaved.iter().map(String::as_str)).after(&self.atlas));
         self.settle(module, true);
+    }
+
+    /// Says how the index is doing and which files have edits that are not on
+    /// disk. The layers stay as they are but for those that show such a file.
+    fn mark(&mut self, stage: Stage, unsaved: &BTreeSet<String>) {
+        if self.marks.0 != stage || self.marks.1 != *unsaved {
+            self.atlas = Arc::new(self.atlas.marked(&stage, unsaved.iter().map(String::as_str)));
+            self.marks = (stage, unsaved.clone());
+        }
     }
 
     /// The module of the route is `module` now, or `None` when there is no
@@ -153,20 +186,18 @@ struct Basis {
     topology: Arc<Topology>,
     code: Option<Arc<Code>>,
     stage: Stage,
-    unsaved: BTreeSet<String>,
 }
 
 fn read(root: &Path, known: &Basis, mut digests: Digests) -> Read {
     let links = files(&known.links, &known.assembly);
     let found = digests.compare(root, &links);
-    let unsaved: HashSet<String> = known.unsaved.iter().cloned().collect();
     let of_code = OfCode {
         code: known.code.as_deref(),
         stage: &known.stage,
         indexes: &|path| supports_code(Path::new(path)),
         name: &|module| known.topology.layer_label(module).to_owned(),
     };
-    let layers = layers(&links, &found, &unsaved, &known.assembly, of_code);
+    let layers = layers(&links, &found, &known.assembly, of_code);
     let there = links.iter().zip(&found).filter(|(_, found)| !matches!(found, Found::Missing | Found::Unread));
     let scope = code::Scope::new(root, there.map(|(link, _)| link.path.as_str()));
     let watched = links.iter().filter_map(|link| Some((watch_key(&confined(root, &link.path).ok()?), link.path.clone())));
@@ -198,10 +229,15 @@ impl SystemGraphView {
             assembly: Arc::downgrade(&assembly),
             topology: Arc::downgrade(&topology),
             code: code.as_ref().map(Arc::downgrade),
-            stage: stage.clone(),
-            unsaved: self.inside.unsaved.clone(),
+            stage: without_code(code.as_ref(), &stage),
             revision: self.inside.revision,
         };
+        // Until the layers are made from it, what the index found is still to
+        // come.
+        let ahead = stage == Stage::Ready && self.inside.made.as_ref().is_some_and(|made| !made.same_code(&wanted));
+        let unsaved = std::mem::take(&mut self.inside.unsaved);
+        self.inside.mark(if ahead { Stage::Indexing } else { stage.clone() }, &unsaved);
+        self.inside.unsaved = unsaved;
         if self.inside.making.is_some() || self.inside.made.as_ref() == Some(&wanted) {
             return;
         }
@@ -210,7 +246,7 @@ impl SystemGraphView {
             digests.forget(&path);
         }
         self.inside.making = Some(cx.spawn(async move |this, cx| {
-            let known = Basis { links, assembly, topology, code, stage, unsaved: wanted.unsaved.clone() };
+            let known = Basis { links, assembly, topology, code, stage };
             let work = cx.background_spawn(async move { read(&root, &known, digests) });
             let Read { atlas, digests, watched, scope } = work.await;
             this.update(cx, |this, cx| {
@@ -373,11 +409,13 @@ impl SystemGraphView {
 #[cfg(test)]
 mod tests {
     use super::super::{
+        links_file,
         topology::Topology,
         view_file::{self, Op, tests::assembly},
     };
     use super::*;
     use anyhow::{Context as _, Result};
+    use serde_json::json;
     use std::collections::HashMap;
 
     fn source(sheets: HashMap<String, Sheet>) -> Result<Source> {
@@ -417,6 +455,114 @@ mod tests {
         assert_eq!(opened.stops, [Stop::Files]);
         opened.replace(Atlas::default(), Some("root/a"));
         assert!(!opened.is_open());
+    }
+
+    const MODULE: &str = "root/CH569_MCU";
+
+    /// Links of the module to `count` files, the first of which declares
+    /// `declared`.
+    fn linked(count: usize, declared: &[&str]) -> Result<(LinksFile, Atlas)> {
+        let links: Vec<serde_json::Value> = (0..count)
+            .map(|at| {
+                json!({"id": format!("l{at}"), "subject": {"occurrence": MODULE}, "role": "implements",
+                       "target": {"path": format!("src/f{at:02}.c")}, "evidence": format!("e{at}")})
+            })
+            .collect();
+        let evidence = |at| (format!("e{at}"), json!({"origin": "declaration", "review": "accepted", "source": "engineer", "locator": "Studio"}));
+        let evidence: serde_json::Map<String, serde_json::Value> = (0..count).map(evidence).collect();
+        let file: LinksFile = serde_json::from_value(json!({"schema": links_file::SCHEMA, "links": links, "evidence": evidence}))?;
+        let atlas = known(&file, declared)?;
+        Ok((file, atlas))
+    }
+
+    fn known(file: &LinksFile, declared: &[&str]) -> Result<Atlas> {
+        let assembly = assembly()?;
+        let links = files(file, &assembly);
+        let of = |(name, at): (&&str, u32)| Declaration {
+            id: format!("src/f00.c#{name}"),
+            name: (*name).to_owned(),
+            kind: Kind::Function,
+            path: "src/f00.c".to_owned(),
+            first_line: at * 10 + 1,
+            last_line: at * 10 + 9,
+            signature: String::new(),
+            block: None,
+            unresolved: 0,
+            indirect: 0,
+        };
+        let code = Code::new(declared.iter().zip(0..).map(of).collect(), Vec::new(), HashMap::new());
+        let of_code = OfCode { code: Some(&code), stage: &Stage::Ready, indexes: &|_| true, name: &str::to_owned };
+        let layers = layers(&links, &vec![Found::Same; links.len()], &assembly, of_code);
+        Ok(Atlas::of(layers, Some(Arc::new(code))))
+    }
+
+    fn open(atlas: Atlas, stops: Vec<Stop>) -> Result<Opened> {
+        let mut opened = Opened { stops: stops.clone(), ..Opened::default() };
+        opened.replace(atlas, Some(MODULE));
+        anyhow::ensure!(opened.stops == stops, "not open to begin with: {}", opened.words());
+        Ok(opened)
+    }
+
+    fn first_file() -> Stop {
+        Stop::File { path: "src/f00.c".to_owned() }
+    }
+
+    #[test]
+    fn dismissing_a_link_that_ends_the_layer_of_all_files_opens_the_module() -> Result<()> {
+        let (file, atlas) = linked(13, &[])?;
+        let mut opened = open(atlas, vec![Stop::Files])?;
+        let dismissed = links_file::apply(&file, links_file::LinkOp::Dismiss { id: "l12".to_owned() });
+        let dismissed = dismissed.map_err(|refusal| anyhow::anyhow!("{refusal}"))?.file;
+        opened.replace(known(&dismissed, &[])?, Some(MODULE));
+        assert!(!opened.is_open());
+        assert_eq!(opened.atlas.cards(MODULE).len(), 12, "its own layer shows the files now");
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_the_open_declaration_opens_its_file() -> Result<()> {
+        let (file, atlas) = linked(13, &["run", "stop"])?;
+        let run = Stop::Symbol { path: "src/f00.c".to_owned(), id: "src/f00.c#run".to_owned() };
+        let mut opened = open(atlas, vec![Stop::Files, first_file(), run])?;
+        opened.replace(known(&file, &["stop"])?, Some(MODULE));
+        assert_eq!(opened.stops, [Stop::Files, first_file()]);
+        opened.replace(known(&file, &[])?, Some(MODULE));
+        assert_eq!(opened.stops, [Stop::Files, first_file()], "it declares nothing, so its text is the layer");
+        Ok(())
+    }
+
+    #[test]
+    fn switching_to_a_branch_without_the_open_layer_opens_one_that_is_there() -> Result<()> {
+        let (_, atlas) = linked(13, &["run"])?;
+        let last = Stop::File { path: "src/f14.c".to_owned() };
+        let (_, more) = linked(15, &["run"])?;
+        let mut opened = open(more, vec![Stop::Files, last])?;
+        opened.replace(atlas, Some(MODULE));
+        assert_eq!(opened.stops, [Stop::Files], "the module has other files there");
+        opened.replace(linked(2, &["run"])?.1, Some(MODULE));
+        assert!(!opened.is_open(), "it has too few for a layer of them");
+
+        let mut opened = open(linked(2, &["run"])?.1, vec![first_file()])?;
+        opened.replace(linked(13, &["run"])?.1, Some(MODULE));
+        assert!(!opened.is_open() && !opened.atlas.cards(MODULE).is_empty());
+        opened.settle(None, false);
+        assert!(!opened.is_open(), "a graph without the module");
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_atlas_says_at_once_how_the_index_is_doing() -> Result<()> {
+        let (file, atlas) = linked(13, &["run"])?;
+        let mut opened = open(atlas, vec![Stop::Files])?;
+        let files = below(MODULE, &Stop::Files);
+        assert!(opened.atlas.notes(&files).is_empty());
+        let before = opened.atlas.known();
+        opened.mark(Stage::Indexing, &BTreeSet::from(["src/f03.c".to_owned()]));
+        assert!(opened.atlas.known().ptr_eq(&before), "nothing else is made again");
+        opened.replace(known(&file, &["run"])?, Some(MODULE));
+        assert_eq!(opened.atlas.notes(&files), ["Updating the declarations"]);
+        assert_eq!(opened.atlas.sheet(&files).map(|sheet| sheet.cards.iter().filter(|card| card.mark == "Unsaved").count()), Some(1));
+        Ok(())
     }
 
     #[test]

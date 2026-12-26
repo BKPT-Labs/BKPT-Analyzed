@@ -2229,11 +2229,15 @@ pub(super) fn with_card_menu(
         })
 }
 
-/// Adds what the engineer can do with a link. `named` tells it from the
+/// Adds what the engineer can do with a link, as its card shows it now: a
+/// menu stays open while the links file changes. `named` tells it from the
 /// other links of the same card.
 fn with_link(menu: ContextMenu, link: FactLink, named: Option<String>, handle: &WeakEntity<SystemGraphView>) -> ContextMenu {
     let label = |action: &str| named.as_ref().map_or_else(|| action.to_owned(), |name| format!("{action}: {name}"));
-    let change = |op: LinkOp| -> MenuAction { Rc::new(move |view, _, cx| view.change_link(op.clone(), cx)) };
+    let change = |op: LinkOp| -> MenuAction {
+        let link = link.clone();
+        Rc::new(move |view, _, cx| view.change_link(op.clone(), link.clone(), cx))
+    };
     let mut items = Vec::new();
     if !link.accepted {
         items.push(("system-menu-accept-link", label("Accept link"), change(LinkOp::Accept { id: link.id.clone() })));
@@ -2243,10 +2247,10 @@ fn with_link(menu: ContextMenu, link: FactLink, named: Option<String>, handle: &
     let handle_of_roles = handle.clone();
     with_items(menu.separator(), items, handle).submenu(roles, move |menu, _, _| {
         ROLES.into_iter().filter(|role| *role != link.role).fold(menu, |menu, role| {
-            let (handle, id) = (handle_of_roles.clone(), link.id.clone());
+            let (handle, link) = (handle_of_roles.clone(), link.clone());
             menu.entry(role, None, move |_, cx| {
-                let op = LinkOp::SetRole { id: id.clone(), role: role.to_owned() };
-                handle.update(cx, |view, cx| view.change_link(op, cx)).log_err();
+                let op = LinkOp::SetRole { id: link.id.clone(), role: role.to_owned() };
+                handle.update(cx, |view, cx| view.change_link(op, link.clone(), cx)).log_err();
             })
         })
     })

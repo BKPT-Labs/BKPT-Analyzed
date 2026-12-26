@@ -14,7 +14,7 @@ pub use text::{Beside, Block, Excerpt, Extract, MOST_BYTES, Row, Text};
 
 use crate::topology::rank_terms;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     sync::{Arc, Weak},
@@ -181,6 +181,9 @@ pub fn is_inside(id: &str) -> bool {
     id.contains(STEP)
 }
 
+/// The mark of a file with edits that are not on disk.
+const UNSAVED: &str = "Unsaved";
+
 /// The module and the stops of a key. None for the id of a module, and for
 /// a key that `key` would not write.
 pub fn parse(key: &str) -> Option<(&str, Vec<Stop>)> {
@@ -200,11 +203,15 @@ pub fn chain(id: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(is_inside(id).then_some(id), |id| parent(id)).filter(|id| is_inside(id))
 }
 
+/// The stop a key ends in.
+fn last(key: &str) -> Option<Stop> {
+    key.rsplit_once(STEP).and_then(|(_, stop)| Stop::read(stop))
+}
+
 /// The layer `key`, and those around it as far as the file it shows a part
 /// of. What happens to the file happens to all of them.
 pub fn within_file(key: &str) -> Vec<&str> {
     let mut around: Vec<&str> = chain(key).collect();
-    let last = |key: &&str| key.rsplit_once(STEP).and_then(|(_, stop)| Stop::read(stop));
     let file = around.iter().position(|key| matches!(last(key), Some(Stop::File { .. })));
     around.truncate(file.map_or(1, |file| file + 1));
     around
@@ -281,6 +288,8 @@ pub struct FactLink {
     pub id: String,
     pub role: String,
     pub accepted: bool,
+    /// What `LinksFile::stated` said of it: another link can take its id.
+    pub stated: String,
 }
 
 /// One line the detail pane lists about a card.
@@ -318,6 +327,8 @@ pub struct SheetCard {
     pub leads: Option<String>,
     pub place: Option<Place>,
     pub facts: Vec<Fact>,
+    /// What the index says of its file, which is the same on every card of it.
+    pub more: Arc<[Fact]>,
 }
 
 impl SheetCard {
@@ -337,7 +348,13 @@ impl SheetCard {
             leads: None,
             place: None,
             facts: Vec::new(),
+            more: Arc::default(),
         }
+    }
+
+    /// Everything the detail pane lists of it.
+    pub fn listed(&self) -> impl Iterator<Item = &Fact> {
+        self.facts.iter().chain(&*self.more)
     }
 
     /// The path of the file it shows something of.
@@ -424,11 +441,13 @@ fn file_name(path: &str) -> &str {
 }
 
 fn comparable(path: &str) -> String {
-    if cfg!(windows) { path.to_lowercase() } else { path.to_owned() }
+    if cfg!(any(windows, target_os = "macos")) { path.to_lowercase() } else { path.to_owned() }
 }
 
 /// A sheet with what tells it from another, as `Atlas::stamp` does.
 pub type Stamped = (u64, Arc<Sheet>);
+/// The same for the cards of a module's own layer.
+type Cards = (u64, Vec<Arc<SheetCard>>);
 
 fn stamp(content: &impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -437,10 +456,15 @@ fn stamp(content: &impl Hash) -> u64 {
     hasher.finish().max(1)
 }
 
+fn stamped(sheet: Sheet) -> Stamped {
+    (stamp(&sheet), Arc::new(sheet))
+}
+
 /// Everything below the modules of a design that can be shown now.
 #[derive(Clone, Debug, Default)]
 pub struct Atlas {
     known: Arc<Known>,
+    marks: Arc<Marks>,
     /// The layers whose text is read, by key.
     texts: HashMap<String, Stamped>,
 }
@@ -450,76 +474,224 @@ pub struct Atlas {
 #[derive(Debug, Default)]
 pub struct Known {
     /// What a module's own layer shows besides the modules in it.
-    cards: HashMap<String, Vec<Arc<SheetCard>>>,
-    /// The layers that can be opened, by key.
-    sheets: HashMap<String, Arc<Sheet>>,
-    /// What tells one content of a layer from another, by the layer's id.
-    stamps: HashMap<String, u64>,
+    cards: HashMap<String, Cards>,
+    /// The layers that can be opened, by key, down to the files.
+    sheets: HashMap<String, Stamped>,
+    /// The layers of each file card from its own down, by the key of that one.
+    contents: HashMap<String, Contents>,
     /// The ids of the cards that show a file, by its path.
     files: HashMap<String, Vec<String>>,
     /// The id of each card by its module and what a chat calls it.
-    called: HashMap<(String, String), String>,
+    called: HashMap<String, HashMap<String, String>>,
     declared: Vec<Declared>,
+    /// The files that would have declarations.
+    indexed: HashSet<String>,
     code: Option<Arc<Code>>,
-    /// What is wrong with the index, in words.
-    trouble: Option<String>,
 }
 
-/// The card of a declaration, as Find knows it.
+/// What is said on top of what is known. It changes more often than that, and
+/// only the layers it is said in are made again for it.
+#[derive(Debug, Default)]
+struct Marks {
+    /// What is wrong with the index, in words.
+    trouble: Option<String>,
+    /// The files with edits that are not on disk.
+    unsaved: HashSet<String>,
+    cards: HashMap<String, Cards>,
+    sheets: HashMap<String, Stamped>,
+}
+
+/// Layers from that of a file down, each by its key after the key of the file.
+#[derive(Debug, Default)]
+struct Below {
+    sheets: HashMap<String, Stamped>,
+    /// The rest of the key of each card in them, by what a chat calls it. For
+    /// layers in place of others, only of the cards the others have not.
+    called: HashMap<String, String>,
+}
+
+impl Below {
+    /// `sheets` are the layers from `layer` down, by their whole keys.
+    fn new(layer: &str, sheets: HashMap<String, Sheet>) -> Self {
+        let mut all = Self::default();
+        for (key, sheet) in sheets {
+            let Some(rest) = key.get(layer.len()..) else { continue };
+            for card in &sheet.cards {
+                if let Some((_, stops)) = parse(&below(&key, &card.stop)) {
+                    all.called.insert(words(&stops), below(rest, &card.stop));
+                }
+            }
+            all.sheets.insert(rest.to_owned(), stamped(sheet));
+        }
+        all
+    }
+}
+
+/// What the layers below a file card show. Many modules can show one file, so
+/// what it declares is there once for all of them.
+#[derive(Clone, Debug, Default)]
+struct Contents {
+    shared: Arc<Below>,
+    /// The layers in which the links of the module say something, in place of
+    /// the shared ones.
+    own: Arc<Below>,
+}
+
+impl Contents {
+    fn sheet(&self, rest: &str) -> Option<&Stamped> {
+        self.own.sheets.get(rest).or_else(|| self.shared.sheets.get(rest))
+    }
+
+    fn called(&self, item: &str) -> Option<&str> {
+        self.shared.called.get(item).or_else(|| self.own.called.get(item)).map(String::as_str)
+    }
+}
+
+/// A declaration as Find knows it, however many cards it has.
 #[derive(Clone, Debug)]
 pub struct Declared {
-    pub card: String,
     pub title: String,
     pub tag: String,
     terms: Vec<String>,
+    /// The layers it is somewhere below of, and the rest of its cards' keys.
+    layers: Arc<Vec<String>>,
+    rest: String,
+}
+
+impl Declared {
+    fn new(card: &SheetCard, layers: Arc<Vec<String>>, rest: String) -> Self {
+        let title = card.title.to_lowercase();
+        let last = title.rsplit("::").next().filter(|last| *last != title).map(str::to_owned);
+        let terms = last.into_iter().chain([title]).collect();
+        Self { title: card.title.clone(), tag: card.tag.clone(), terms, layers, rest }
+    }
+
+    /// The ids of its cards.
+    pub fn cards(&self) -> impl ExactSizeIterator<Item = String> + '_ {
+        self.layers.iter().map(|layer| format!("{layer}{}", self.rest))
+    }
+}
+
+fn is_symbol(card: &SheetCard) -> bool {
+    matches!(card.stop, Stop::Symbol { .. })
 }
 
 impl Known {
-    fn new(Layers { cards, sheets, trouble }: Layers, code: Option<Arc<Code>>) -> Self {
-        let of_modules = cards.iter().map(|(id, cards)| (id.clone(), stamp(cards)));
-        let of_sheets = sheets.iter().map(|(id, sheet)| (id.clone(), stamp(sheet)));
+    fn new(Layers { cards, sheets, contents, indexed }: Layers, code: Option<Arc<Code>>) -> Self {
         let mut files: HashMap<String, Vec<String>> = HashMap::new();
-        let mut called = HashMap::new();
+        let mut called: HashMap<String, HashMap<String, String>> = HashMap::new();
         let mut declared = Vec::new();
         let layers = cards.iter().chain(sheets.iter().map(|(id, sheet)| (id, &sheet.cards)));
         for (layer, card) in layers.flat_map(|(layer, cards)| cards.iter().map(move |card| (layer, card))) {
             let id = below(layer, &card.stop);
             if let Some((module, stops)) = parse(&id) {
-                called.insert((module.to_owned(), words(&stops)), id.clone());
+                called.entry(module.to_owned()).or_default().insert(words(&stops), id.clone());
             }
-            if let Stop::Symbol { .. } = card.stop {
-                let title = card.title.to_lowercase();
-                let last = title.rsplit("::").next().filter(|last| *last != title).map(str::to_owned);
-                let terms = last.into_iter().chain([title]).collect();
-                declared.push(Declared { card: id.clone(), title: card.title.clone(), tag: card.tag.clone(), terms });
+            if is_symbol(card) {
+                declared.push(Declared::new(card, Arc::new(vec![id.clone()]), String::new()));
             }
             if let Some(path) = card.file() {
                 files.entry(comparable(path)).or_default().push(id);
             }
         }
-        declared.sort_by(|first, second| (&first.title, &first.card).cmp(&(&second.title, &second.card)));
+        let mut shown: HashMap<*const Below, (&Below, Vec<String>)> = HashMap::new();
+        for (layer, Contents { shared, own }) in &contents {
+            for all in [shared, own] {
+                shown.entry(Arc::as_ptr(all)).or_insert_with(|| (all, Vec::new())).1.push(layer.clone());
+            }
+        }
+        for (all, mut layers) in shown.into_values() {
+            layers.sort();
+            let layers = Arc::new(layers);
+            for rest in all.called.values() {
+                let card = parent(rest).zip(last(rest)).and_then(|(layer, stop)| {
+                    all.sheets.get(layer)?.1.cards.iter().find(|card| card.stop == stop)
+                });
+                if let Some(card) = card.filter(|card| is_symbol(card)) {
+                    declared.push(Declared::new(card, layers.clone(), rest.clone()));
+                }
+            }
+        }
+        declared.sort_by(|first, second| (&first.title, &first.layers, &first.rest).cmp(&(&second.title, &second.layers, &second.rest)));
         files.values_mut().for_each(|cards| cards.sort());
         Self {
             files,
             called,
             declared,
             code,
-            trouble,
-            stamps: of_modules.chain(of_sheets).collect(),
-            cards: cards.into_iter().map(|(id, cards)| (id, cards.into_iter().map(Arc::new).collect())).collect(),
-            sheets: sheets.into_iter().map(|(id, sheet)| (id, Arc::new(sheet))).collect(),
+            contents,
+            indexed,
+            cards: cards.into_iter().map(|(id, cards)| (id, (stamp(&cards), cards.into_iter().map(Arc::new).collect()))).collect(),
+            sheets: sheets.into_iter().map(|(id, sheet)| (id, stamped(sheet))).collect(),
         }
+    }
+
+    fn sheet(&self, key: &str) -> Option<&Stamped> {
+        self.sheets.get(key).or_else(|| {
+            let file = chain(key).find(|key| matches!(last(key), Some(Stop::File { .. })))?;
+            self.contents.get(file)?.sheet(key.get(file.len()..)?)
+        })
+    }
+}
+
+/// What to know of the index wherever it says something, or would.
+fn trouble(stage: &Stage, known: bool) -> Option<String> {
+    match (stage, known) {
+        (Stage::Indexing, false) => Some("Indexing the linked files".to_owned()),
+        (Stage::Indexing, true) => Some("Updating the declarations".to_owned()),
+        (Stage::Failed(reason), false) => Some(format!("Declarations unavailable: {reason}")),
+        (Stage::Failed(reason), true) => Some(format!("Declarations can be out of date: {reason}")),
+        (Stage::Idle | Stage::Ready, _) => None,
     }
 }
 
 impl Atlas {
     pub fn new(cards: HashMap<String, Vec<SheetCard>>, sheets: HashMap<String, Sheet>) -> Self {
-        Self::of(Layers { cards, sheets, trouble: None }, None)
+        Self::of(Layers { cards, sheets, ..Layers::default() }, None)
     }
 
     /// `code` is what the layers of declarations were made from.
     pub fn of(layers: Layers, code: Option<Arc<Code>>) -> Self {
-        Self { known: Arc::new(Known::new(layers, code)), texts: HashMap::new() }
+        Self { known: Arc::new(Known::new(layers, code)), ..Self::default() }
+    }
+
+    /// The same while the index is at `stage` and the files at the paths
+    /// `unsaved` have edits that are not on disk.
+    pub fn marked<'a>(&self, stage: &Stage, unsaved: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut marks = Marks { trouble: trouble(stage, self.known.code.is_some()), ..Marks::default() };
+        let mark = |card: &mut SheetCard| card.mark = UNSAVED.to_owned();
+        for path in unsaved.into_iter().map(comparable) {
+            for id in self.known.files.get(&path).into_iter().flatten() {
+                let Some((layer, stop)) = parent(id).zip(last(id)) else { continue };
+                if let Some((_, sheet)) = marks.sheets.get(layer).or_else(|| self.known.sheets.get(layer)) {
+                    let mut sheet = Sheet::clone(sheet);
+                    sheet.cards.iter_mut().filter(|card| card.stop == stop).for_each(mark);
+                    marks.sheets.insert(layer.to_owned(), stamped(sheet));
+                } else if let Some((_, cards)) = marks.cards.get(layer).or_else(|| self.known.cards.get(layer)) {
+                    let mut cards = cards.clone();
+                    cards.iter_mut().filter(|card| card.stop == stop).for_each(|card| mark(Arc::make_mut(card)));
+                    marks.cards.insert(layer.to_owned(), (stamp(&cards), cards));
+                }
+            }
+            marks.unsaved.insert(path);
+        }
+        Self { marks: Arc::new(marks), ..self.clone() }
+    }
+
+    /// What to know of the layer or the card `id` besides what it lists: how
+    /// the index is doing, and edits it does not show.
+    pub fn notes(&self, id: &str) -> Vec<String> {
+        let path = chain(id).find_map(|key| match last(key)? {
+            Stop::File { path } | Stop::Symbol { path, .. } => Some(comparable(&path)),
+            _ => None,
+        });
+        let of_index = match &path {
+            Some(path) => self.known.indexed.contains(path),
+            None => !self.known.indexed.is_empty() && self.shows_files(id),
+        };
+        let unsaved = path.is_some_and(|path| self.marks.unsaved.contains(&path));
+        let trouble = self.marks.trouble.clone().filter(|_| of_index);
+        trouble.into_iter().chain(unsaved.then(|| "Unsaved edits are not shown".to_owned())).collect()
     }
 
     /// What tells what is known now from what was, whatever texts are read.
@@ -529,12 +701,20 @@ impl Atlas {
 
     /// The cards the layer of `module` shows after the modules in it.
     pub fn cards(&self, module: &str) -> &[Arc<SheetCard>] {
-        self.known.cards.get(module).map_or(&[], Vec::as_slice)
+        self.own_cards(module).map_or(&[], |(_, cards)| cards)
+    }
+
+    fn own_cards(&self, module: &str) -> Option<&Cards> {
+        self.marks.cards.get(module).or_else(|| self.known.cards.get(module))
+    }
+
+    fn stamped(&self, key: &str) -> Option<&Stamped> {
+        self.texts.get(key).or_else(|| self.marks.sheets.get(key)).or_else(|| self.known.sheet(key))
     }
 
     /// The layer `key`, as far as it is known without its text.
     pub fn sheet(&self, key: &str) -> Option<&Arc<Sheet>> {
-        self.texts.get(key).map(|(_, sheet)| sheet).or_else(|| self.known.sheets.get(key))
+        self.stamped(key).map(|(_, sheet)| sheet)
     }
 
     /// The card `key` in the layer that holds it.
@@ -583,13 +763,11 @@ impl Atlas {
     /// the styles of its parts, or why there is no text to show.
     pub fn read(&self, key: &str, read: Result<(Excerpt, Vec<(Range<usize>, usize)>), String>) -> Option<Stamped> {
         let card = self.card(key).filter(|card| card.has_text)?;
-        let mut sheet = match self.known.sheets.get(key) {
-            Some(sheet) => Sheet::clone(sheet),
+        let mut sheet = match self.known.sheet(key) {
+            Some((_, sheet)) => Sheet::clone(sheet),
             None => Sheet { title: card.title.clone(), ..Sheet::default() },
         };
         sheet.place = card.place.clone();
-        let of_index = |trouble: &&String| matches!(card.stop, Stop::Symbol { .. }) || card.facts.iter().any(|fact| fact.text == **trouble);
-        sheet.left_out = self.known.trouble.iter().filter(of_index).cloned().collect();
         let mut text = match read {
             Ok((excerpt, styles)) => {
                 let (text, left_out) = excerpt.drawn(&styles);
@@ -618,10 +796,6 @@ impl Atlas {
                 Text::missing(reason)
             }
         };
-        let around = std::iter::successors(Some(key), |key| parent(key)).filter_map(|key| self.card(key));
-        if around.filter(|card| matches!(card.stop, Stop::File { .. })).any(|file| file.mark == files::UNSAVED) {
-            sheet.left_out.push("Unsaved edits are not shown".to_owned());
-        }
         match (&card.stop, &self.known.code) {
             (Stop::Symbol { path, id }, Some(code)) => {
                 if let Some(at) = code.find(path, id) {
@@ -638,7 +812,7 @@ impl Atlas {
             _ => {}
         }
         sheet.body = Some(Arc::new(text));
-        Some((stamp(&sheet), Arc::new(sheet)))
+        Some(stamped(sheet))
     }
 
     /// The card of a declaration, or of the file `path` without an `id`, in
@@ -646,7 +820,7 @@ impl Atlas {
     fn leads(&self, module: &str, path: &str, id: Option<&str>) -> Option<String> {
         let item = id.map_or_else(|| path.to_owned(), |id| described(path, id));
         let others = || self.file(path).iter().find_map(|file| self.called(owner(file), &item));
-        self.called(module, &item).or_else(others).map(str::to_owned)
+        self.called(module, &item).or_else(others)
     }
 
     /// The same with the texts of `texts` in place of those read before,
@@ -655,7 +829,7 @@ impl Atlas {
     pub fn with_texts(&self, texts: impl IntoIterator<Item = (String, Stamped)>, kept: impl Fn(&str) -> bool) -> Self {
         let mut all = self.texts.clone();
         all.extend(texts);
-        let mut atlas = Self { known: self.known.clone(), texts: HashMap::new() };
+        let mut atlas = Self { known: self.known.clone(), marks: self.marks.clone(), texts: HashMap::new() };
         all.retain(|key, _| kept(key) && atlas.has_text(key));
         atlas.texts = all;
         atlas
@@ -681,13 +855,12 @@ impl Atlas {
         from_each_folder.into_iter().find_map(|path| self.known.files.get(path)).map_or(&[], Vec::as_slice)
     }
 
-    /// The cards of the declarations a lowercased query matches, the best
-    /// first, each with how well it does.
-    pub fn declared(&self, query: &str, limit: usize) -> Vec<(u8, &Declared)> {
+    /// The declarations a lowercased query matches, the best first, each with
+    /// how well it does.
+    pub fn declared(&self, query: &str) -> Vec<(u8, &Declared)> {
         let mut ranked: Vec<(u8, &Declared)> =
             self.known.declared.iter().filter_map(|declared| Some((rank_terms(&declared.terms, query)?, declared))).collect();
         ranked.sort_by_key(|(rank, _)| *rank);
-        ranked.truncate(limit);
         ranked
     }
 
@@ -700,14 +873,22 @@ impl Atlas {
     }
 
     /// The card of `module` that a chat calls `item`, as `words` does.
-    pub fn called(&self, module: &str, item: &str) -> Option<&str> {
-        self.known.called.get(&(module.to_owned(), item.to_owned())).map(String::as_str)
+    pub fn called(&self, module: &str, item: &str) -> Option<String> {
+        let cards = self.known.called.get(module)?;
+        // What a file declares is called by the path of the file first.
+        let in_file = || {
+            item.match_indices([' ', ',']).find_map(|(end, _)| {
+                let file = cards.get(item.get(..end)?)?;
+                Some(file.to_owned() + self.known.contents.get(file)?.called(item)?)
+            })
+        };
+        cards.get(item).cloned().or_else(in_file)
     }
 
     /// Changes when what `layer` shows does. 0 where nothing is known.
     pub fn stamp(&self, layer: &str) -> u64 {
-        let known = || self.known.stamps.get(layer).copied().unwrap_or_default();
-        self.texts.get(layer).map_or_else(known, |(stamp, _)| *stamp)
+        let of_cards = || self.own_cards(layer).map(|(stamp, _)| *stamp);
+        self.stamped(layer).map(|(stamp, _)| *stamp).or_else(of_cards).unwrap_or_default()
     }
 
     /// Drops the end of `stops` that leads to no layer below `module`. A
@@ -715,7 +896,7 @@ impl Atlas {
     pub fn trim(&self, module: &str, stops: &mut Vec<Stop>) {
         if matches!(stops.last(), Some(Stop::Symbol { .. })) && !self.holds(&key(module, stops)) {
             let moved = self.called(module, &words(stops)).filter(|card| self.holds(card));
-            if let Some((_, there)) = moved.and_then(parse) {
+            if let Some((_, there)) = moved.as_deref().and_then(parse) {
                 *stops = there;
             }
         }

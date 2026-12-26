@@ -250,7 +250,8 @@ pub(super) fn render(
         )
 }
 const PAGE: usize = 6;
-/// How many declarations a query marks on the picture at most.
+/// How many cards of declarations a query lists and marks on the picture at
+/// most.
 const MARKED: usize = 512;
 
 struct Find {
@@ -264,12 +265,50 @@ struct Find {
     /// The linked files the hits were found among.
     hits_linked: Option<Rc<[LinkedFile]>>,
     hits_atlas: Weak<Known>,
+    declared: Option<Rc<Matched>>,
     open: bool,
     instances: Option<(usize, usize)>,
     // The occurrence mounted in each part's place, by parent and part. Only
     // built when a result is a part, once per query and assembly revision.
     mounted: HashMap<(String, String), String>,
     found: Option<FoundFor>,
+}
+
+/// The cards of the declarations a query matches, worked out once for the list
+/// and the picture.
+struct Matched {
+    query: String,
+    atlas: Weak<Known>,
+    /// The best first, with how well each matches and what it is.
+    cards: Vec<(u8, String, String)>,
+    /// How many there are, also where that is more than are kept.
+    all: usize,
+}
+
+impl Matched {
+    fn new(atlas: &Atlas, query: &str) -> Self {
+        let query = query.trim().to_lowercase();
+        let declared = if query.is_empty() { Vec::new() } else { atlas.declared(&query) };
+        let all = declared.iter().map(|(_, declared)| declared.cards().len()).sum();
+        let cards = declared.iter().flat_map(|(rank, declared)| {
+            declared.cards().map(|card| (*rank, format!("{} \u{b7} {}", declared.title, declared.tag), card))
+        });
+        Self { cards: cards.take(MARKED).collect(), all, atlas: atlas.known(), query }
+    }
+
+    fn of(kept: &mut Option<Rc<Self>>, atlas: &Atlas, query: &str) -> Rc<Self> {
+        let query = query.trim().to_lowercase();
+        match kept.as_ref().filter(|kept| kept.query == query && kept.atlas.ptr_eq(&atlas.known())) {
+            Some(kept) => kept.clone(),
+            None => kept.insert(Rc::new(Self::new(atlas, &query))).clone(),
+        }
+    }
+
+    /// What to know where not all are shown.
+    fn more(&self) -> Option<String> {
+        let shown = self.cards.len();
+        (self.all > shown).then(|| format!("{} declarations match. The first {shown} are listed here and marked in the graph.", self.all))
+    }
 }
 
 /// What Find lights in the drawing: the modules that match, with every
@@ -346,10 +385,14 @@ pub(super) fn found(view: &mut SystemGraphView, topology: &Arc<Topology>, cx: &A
         return cached.found.clone();
     }
     let files = linked.as_deref().unwrap_or_default();
-    let found = found_marks(topology, query, files).map(|mut found| {
-        found.modules.extend(found_files(&atlas, query, files));
-        Rc::new(found)
-    });
+    let declared = Matched::of(&mut find.declared, &atlas, query);
+    let below = found_files(&atlas, files, &declared);
+    let found = found_marks(topology, query, files)
+        .or_else(|| (!below.is_empty()).then(|| Found { modules: HashSet::new(), nets: HashSet::new(), flows: HashSet::new() }))
+        .map(|mut found| {
+            found.modules.extend(below);
+            Rc::new(found)
+        });
     find.found = Some(FoundFor {
         query: query.to_owned(),
         topology: Arc::downgrade(topology),
@@ -360,24 +403,19 @@ pub(super) fn found(view: &mut SystemGraphView, topology: &Arc<Topology>, cx: &A
     found
 }
 
-/// The cards of the linked files `query` matches, and the ones around them.
-fn found_files(atlas: &Atlas, query: &str, linked: &[LinkedFile]) -> HashSet<String> {
-    let query = query.trim().to_lowercase();
-    let matching = linked.iter().filter(|entry| entry.rank(&query).is_some());
+/// The cards of the linked files a query matches and of the declarations
+/// that `declared` has for it, and the ones around them.
+fn found_files(atlas: &Atlas, linked: &[LinkedFile], declared: &Matched) -> HashSet<String> {
+    let matching = linked.iter().filter(|entry| !declared.query.is_empty() && entry.rank(&declared.query).is_some());
     let files = matching.flat_map(|entry| atlas.file(&entry.path));
-    let declared = if query.is_empty() { Vec::new() } else { atlas.declared(&query, MARKED) };
-    files.chain(declared.into_iter().map(|(_, declared)| &declared.card)).flat_map(|card| inside::chain(card)).map(str::to_owned).collect()
+    files.chain(declared.cards.iter().map(|(_, _, card)| card)).flat_map(|card| inside::chain(card)).map(str::to_owned).collect()
 }
 
-/// The declarations `query` matches as results, best first.
-fn declared_hits(topology: &Topology, atlas: &Atlas, query: &str, limit: usize) -> Vec<SearchHit> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return Vec::new();
-    }
-    let hits = atlas.declared(&query, limit).into_iter().map(|(rank, declared)| {
-        let module = inside::owner(&declared.card);
-        let stops = inside::parse(&declared.card).map(|(_, stops)| stops).unwrap_or_default();
+/// The declarations a query matches as results, best first.
+fn declared_hits(topology: &Topology, declared: &Matched, limit: usize) -> Vec<SearchHit> {
+    let hits = declared.cards.iter().take(limit).map(|(rank, title, card)| {
+        let module = inside::owner(card);
+        let stops = inside::parse(card).map(|(_, stops)| stops).unwrap_or_default();
         let file = stops.iter().rev().find_map(|stop| match stop {
             inside::Stop::Symbol { path, .. } => path.rsplit('/').next(),
             _ => None,
@@ -385,9 +423,9 @@ fn declared_hits(topology: &Topology, atlas: &Atlas, query: &str, limit: usize) 
         SearchHit {
             instance: module.to_owned(),
             additional_instances: Vec::new(),
-            label: format!("{} · {} in {} · {}", declared.title, declared.tag, file.unwrap_or_default(), topology.layer_label(module)),
-            target: SearchTarget::Inside(declared.card.clone()),
-            rank,
+            label: format!("{title} in {} · {}", file.unwrap_or_default(), topology.layer_label(module)),
+            target: SearchTarget::Inside(card.clone()),
+            rank: *rank,
         }
     });
     hits.collect()
@@ -660,6 +698,7 @@ pub(super) fn find(
             hits: Vec::new(),
             hits_linked: None,
             hits_atlas: Weak::new(),
+            declared: None,
             open: false,
             instances: None,
             mounted: HashMap::new(),
@@ -718,7 +757,7 @@ pub(super) fn find(
     {
         let mut hits = topology.search(query, limit);
         hits.extend(linked_hits(&topology, linked.as_deref().unwrap_or_default(), query, limit));
-        hits.extend(declared_hits(&topology, &atlas, query, limit));
+        hits.extend(declared_hits(&topology, &Matched::of(&mut find.declared, &atlas, query), limit));
         // A stable sort: within a rank, linked files follow the layers,
         // parts and contacts, and what they declare follows them.
         hits.sort_by_key(|hit| hit.rank);
@@ -863,6 +902,17 @@ pub(super) fn find(
                 }
             }
         }
+    }
+    if let Some(more) = find.declared.as_ref().and_then(|declared| declared.more()) {
+        results = results.child(
+            div()
+                .debug_selector(|| "system-find-more".into())
+                .flex_none()
+                .p(sp(6.))
+                .text_size(sp(11.))
+                .text_color(palette.text_dim)
+                .child(more),
+        );
     }
     if find.offset > 0 || find.hits.len() > find.offset + PAGE {
         results = results.child(pager(
@@ -1516,9 +1566,9 @@ mod tests {
         }))?;
         let links = files(&file, &a);
         let known = OfCode { code: None, stage: &Stage::Idle, indexes: &|_| true, name: &str::to_owned };
-        let made = layers(&links, &vec![Found::NoDigest; links.len()], &HashSet::new(), &a, known);
-        let atlas = Atlas::new(made.cards, made.sheets);
-        let found = super::found_files(&atlas, " Part07 ", &linked_files(&file, &a));
+        let made = layers(&links, &vec![Found::NoDigest; links.len()], &a, known);
+        let atlas = Atlas::of(made, None);
+        let found = super::found_files(&atlas, &linked_files(&file, &a), &super::Matched::new(&atlas, " Part07 "));
         let all = below("root/CH569_MCU", &Stop::Files);
         let card = below(&all, &Stop::File { path: "firmware/part07.c".to_owned() });
         assert_eq!(found, HashSet::from([all, card]));

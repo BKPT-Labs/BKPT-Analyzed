@@ -88,6 +88,11 @@ impl Cache {
         self.layers.get(id).filter(|laid| laid.current(source, id, aspect))
     }
 
+    /// Whether there turned out to be nothing to lay out.
+    pub(super) fn has_none(&self, id: &str) -> bool {
+        self.empty.contains(id)
+    }
+
     pub(super) fn keep(&mut self, id: &str, laid: Laid) {
         Rc::make_mut(&mut self.layers).insert(id.to_owned(), Rc::new(laid));
     }
@@ -262,6 +267,12 @@ pub(super) struct Around {
 }
 
 impl Around {
+    /// How much of the open layer's name shows on its frame. The card it lies
+    /// in has the same name, and one inside the other reads as two things.
+    pub(super) fn named(&self) -> f32 {
+        1. - self.frame
+    }
+
     /// The modules in an area of this size that are large enough to show
     /// what is inside them soon, beside the open one.
     pub(super) fn beside(&self, area: (f32, f32), unit: f32) -> impl Iterator<Item = &str> {

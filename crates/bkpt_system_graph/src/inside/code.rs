@@ -5,7 +5,7 @@
 //! possible call and never more than that.
 
 use super::{
-    Beside, Block, Fact, Line, Place, Sheet, SheetCard, SheetLink, State, Stop, Text, below, comparable, file_name, parse,
+    Beside, Block, Fact, Line, Place, Sheet, SheetCard, SheetLink, Stop, Text, below, comparable, file_name, parse,
 };
 use std::{
     cmp::Reverse,
@@ -623,29 +623,19 @@ impl Group<'_> {
     }
 }
 
-/// What the links file says of a declaration.
-pub(super) struct Marked {
-    pub(super) state: State,
-    pub(super) facts: Vec<Fact>,
-}
-
 /// Makes the layers of declarations.
 pub(super) struct Layering<'a> {
     pub(super) code: &'a Code,
-    pub(super) marked: &'a HashMap<u32, Marked>,
     pub(super) made: &'a mut HashMap<String, Sheet>,
-    /// The card of each declaration that got one.
-    pub(super) placed: HashMap<u32, String>,
 }
 
 impl Layering<'_> {
-    /// The layer `key` of a file: `named` are cards for what its links name
-    /// and the index does not have.
-    pub(super) fn file(&mut self, key: &str, path: &str, named: Vec<SheetCard>) {
+    /// The layer `key` of a file, and those below it.
+    pub(super) fn file(&mut self, key: &str, path: &str) {
         let code = self.code;
         let outer: Vec<u32> = code.of_file(path).iter().copied().filter(|at| code.parent(*at).is_none()).collect();
         let (cards, loose): (Vec<u32>, Vec<u32>) = outer.into_iter().partition(|at| code.has_card(*at));
-        let mut sheet = Sheet { title: file_name(path).to_owned(), note: code.kinds(path), cards: named, ..Sheet::default() };
+        let mut sheet = Sheet { title: file_name(path).to_owned(), note: code.kinds(path), ..Sheet::default() };
         let mut slots = HashMap::new();
         if loose.len() > MOST_LOOSE {
             slots.extend(loose.iter().map(|at| (*at, sheet.cards.len())));
@@ -726,6 +716,9 @@ impl Layering<'_> {
         }
         sheet.thin();
         sheet.left_out.extend(self.code.unknown(slots.keys().copied()));
+        if !shown.is_empty() && parse(&below(key, &Stop::Files)).is_none() {
+            sheet.left_out.push("This is the last layer: its cards do not open".to_owned());
+        }
         self.made.insert(key.to_owned(), sheet);
     }
 
@@ -738,7 +731,6 @@ impl Layering<'_> {
         };
         let stop = Stop::Symbol { path: declared.path.clone(), id: declared.id.clone() };
         let below = below(layer, &stop);
-        self.placed.insert(at, below.clone());
         let held: Vec<u32> = code.inner(at).filter(|inner| code.has_card(*inner)).collect();
         let has_inside = !held.is_empty() && !declared.kind.callable() && parse(&below).is_some();
         if has_inside {
@@ -751,8 +743,6 @@ impl Layering<'_> {
             facts.push(line(declared.signature.clone()));
         }
         facts.push(Fact { text: declared.path.clone(), note: declared.lines(), ..Fact::default() });
-        let marked = self.marked.get(&at);
-        facts.extend(marked.into_iter().flat_map(|marked| marked.facts.iter().cloned()));
         if declared.kind.callable() {
             let (callers, calls) = (code.inward(at).filter(|relation| relation.call), code.outward(at).filter(|relation| relation.call));
             facts.push(Fact { text: "Possible callers".to_owned(), note: callers.count().to_string(), ..Fact::default() });
@@ -761,20 +751,14 @@ impl Layering<'_> {
         facts.extend(code.unknown(code.whole(at).into_iter()).map(line));
         facts.extend(code.listed(code.inner(at)));
         SheetCard {
-            stop,
-            title: code.title(at),
             meta: declared.lines(),
             tag: declared.kind.words().0.to_owned(),
-            band: None,
             about: code.about(at),
-            state: marked.map(|marked| marked.state).unwrap_or(State::Plain),
-            mark: if marked.is_some() { "Linked".to_owned() } else { String::new() },
-            ghost: false,
             has_inside,
             has_text: !has_inside && parse(&below).is_some(),
-            leads: None,
             place: Some(Place { path: declared.path.clone(), line: Some(declared.first_line.into()), symbol: Some(declared.name.clone()) }),
             facts,
+            ..SheetCard::named(stop, code.title(at))
         }
     }
 }
@@ -808,8 +792,7 @@ pub(super) mod tests {
     /// The layers of the one file `code` is of, from the file down.
     fn atlas(code: &Code, path: &str) -> Atlas {
         let mut made = HashMap::new();
-        let marked = HashMap::new();
-        Layering { code, marked: &marked, made: &mut made, placed: HashMap::new() }.file(&file(path), path, Vec::new());
+        Layering { code, made: &mut made }.file(&file(path), path);
         Atlas::new(HashMap::new(), made)
     }
 
@@ -898,8 +881,8 @@ pub(super) mod tests {
         let lines: Vec<&str> = file_text.lines().collect();
         all.iter_mut().filter(|of| of.path == path).for_each(|of| of.block = Block::of(&lines, (of.first_line, of.last_line)));
         let code = Code::new(all, relations, HashMap::new());
-        let (mut sheets, marked) = (HashMap::new(), HashMap::new());
-        Layering { code: &code, marked: &marked, made: &mut sheets, placed: HashMap::new() }.file(&file(path), path, Vec::new());
+        let mut sheets = HashMap::new();
+        Layering { code: &code, made: &mut sheets }.file(&file(path), path);
         let layers = super::super::Layers { sheets, ..Default::default() };
         (file_text, Atlas::of(layers, Some(Arc::new(code))))
     }
@@ -1014,6 +997,28 @@ pub(super) mod tests {
             atlas.trim("root/a", &mut stops);
             assert_eq!(stops.len(), open, "open until its card is gone, whether its text is read or not");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_layer_says_that_its_cards_do_not_open() -> Result<()> {
+        let deep = super::super::DEEPEST;
+        let all = (0..deep).map(|at| {
+            let name = (0..=at).map(|at| format!("n{at}")).collect::<Vec<_>>().join("::");
+            let at = u32::try_from(at).unwrap_or_default();
+            declared(Kind::Module, "a.rs", &name, (at + 1, 100 - at))
+        });
+        let code = Code::new(all.collect(), Vec::new(), HashMap::new());
+        let atlas = atlas(&code, "a.rs");
+        let mut layer = file("a.rs");
+        for _ in 1..deep {
+            let sheet = atlas.sheet(&layer).context("a layer")?;
+            assert!(!sheet.left_out.iter().any(|line| line.contains("last layer")));
+            layer = below(&layer, &sheet.cards.first().context("its card")?.stop);
+        }
+        let last = atlas.sheet(&layer).context("the last layer")?;
+        assert!(last.cards.iter().all(|card| !card.has_inside && !card.has_text) && !last.cards.is_empty());
+        assert_eq!(last.left_out, ["This is the last layer: its cards do not open"]);
         Ok(())
     }
 

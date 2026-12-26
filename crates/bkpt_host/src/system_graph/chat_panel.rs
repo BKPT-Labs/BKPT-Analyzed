@@ -202,10 +202,10 @@ pub(crate) fn chat_scope(last: &[ContextChip], first: &[ContextChip]) -> Vec<(St
 /// What the moving border is for while a chat about `chips` works: a card
 /// inside a module in place of its module. `called` finds the card by its
 /// module and what the chat calls it.
-fn working_on<'a>(
+fn working_on(
     chips: &[ContextChip],
     first: &[ContextChip],
-    called: impl Fn(&str, &str) -> Option<&'a str>,
+    called: impl Fn(&str, &str) -> Option<String>,
 ) -> Vec<(String, Option<String>)> {
     let about = if named_modules(chips).is_empty() { first } else { chips };
     let mut scope = chat_scope(chips, first);
@@ -214,7 +214,7 @@ fn working_on<'a>(
             && let Some(card) = called(instance, item)
             && let Some(named) = scope.iter_mut().find(|(module, peer)| module == instance && peer.is_none())
         {
-            named.0 = card.to_owned();
+            named.0 = card;
         }
     }
     scope
@@ -2309,7 +2309,7 @@ mod tests {
     #[test]
     fn a_chat_about_a_file_is_marked_on_its_card_or_else_on_the_module() {
         use super::working_on;
-        let called = |module: &str, item: &str| (module == "pump" && item == "src/main.c").then_some("the card");
+        let called = |module: &str, item: &str| (module == "pump" && item == "src/main.c").then(|| "the card".to_owned());
         let chip = |item: &str| ContextChip::item("pump".into(), "Pump driver".into(), item.into());
         let card = ("the card".to_owned(), None);
         assert_eq!(working_on(&[chip("src/main.c")], &[], called), [card.clone()]);

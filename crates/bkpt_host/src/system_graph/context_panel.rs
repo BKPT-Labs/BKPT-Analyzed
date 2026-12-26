@@ -894,7 +894,7 @@ fn evidence_documents(reply: &Value, design: &Value, root: &Path, design_folder:
 /// prefix; a mismatch would leave the pane stale until the next selection.
 pub(crate) fn watch_key(path: &Path) -> String {
     let text = plain_path(path).to_string_lossy().replace('\\', "/");
-    if cfg!(windows) { text.to_lowercase() } else { text }
+    if cfg!(any(windows, target_os = "macos")) { text.to_lowercase() } else { text }
 }
 
 /// The files a reply names, so a change to one of them refreshes it: link
@@ -1361,6 +1361,15 @@ impl SystemGraphView {
     }
 
     pub(super) fn write_links(&mut self, op: links_file::LinkOp, seen: Option<String>, cx: &mut Context<Self>) {
+        self.write_to_links(move |design, root| links_file::edit_beside(design, root, op, seen.as_deref()), cx);
+    }
+
+    /// Changes the link `shown` as a card shows it, off the UI thread.
+    pub(super) fn change_link(&mut self, op: links_file::LinkOp, shown: super::inside::FactLink, cx: &mut Context<Self>) {
+        self.write_to_links(move |design, root| links_file::edit_shown_beside(design, root, op, (&shown.id, &shown.stated)), cx);
+    }
+
+    fn write_to_links(&mut self, write: impl FnOnce(&Path, &Path) -> anyhow::Result<String> + Send + 'static, cx: &mut Context<Self>) {
         if let Some(blocker) = self.links_blocker(cx) {
             self.error = Some(blocker.into());
             cx.notify();
@@ -1369,7 +1378,7 @@ impl SystemGraphView {
         let (Some((design, _)), Some(root)) = (self.design_identity(), self.design_root(cx)) else {
             return;
         };
-        let write = cx.background_spawn(async move { links_file::edit_beside(&design, &root, op, seen.as_deref()) });
+        let write = cx.background_spawn(async move { write(&design, &root) });
         cx.spawn(async move |this, cx| {
             let result = write.await;
             this.update(cx, |this, cx| {

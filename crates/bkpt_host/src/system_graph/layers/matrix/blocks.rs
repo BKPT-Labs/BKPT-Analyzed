@@ -3853,6 +3853,17 @@ impl Detail {
         detail
     }
 
+    /// The same with what is not as the files are now, at the end: these come
+    /// and go, and nothing above them may move.
+    pub(super) fn with_notes(mut self, notes: &[String]) -> Self {
+        let row = |head: bool, name: &str| Row { head, name: name.to_owned().into(), note: SharedString::default(), go: None };
+        if !notes.is_empty() {
+            self.rows.push(row(true, "Not up to date"));
+            self.rows.extend(notes.iter().map(|note| row(false, note)));
+        }
+        self
+    }
+
     /// A layer below a module, or what is picked on one; also anything
     /// inside a module that is picked on the module's own layer.
     fn inside(card: &Card, overview: &Overview, pick: Option<Pick>) -> Self {
@@ -3880,7 +3891,7 @@ impl Detail {
         let mut open = None;
         let (kicker, name, sub) = if let Some((slot, child, shown)) = picked {
             open = (shown.has_inside || shown.leads.is_some() || shown.place.is_some()).then_some(slot);
-            rows.extend(shown.facts.iter().enumerate().map(|(line, fact)| {
+            rows.extend(shown.listed().enumerate().map(|(line, fact)| {
                 let go = fact.opens.is_some().then_some(Go::Fact(slot, line));
                 row(false, fact.text.clone(), fact.note.clone(), go)
             }));
@@ -4619,7 +4630,7 @@ fn follow(view: &mut SystemGraphView, card: &Card, go: Go, cx: &mut Context<Syst
         Go::Pick(pick) => set(view, vec![pick], cx),
         Go::Fact(slot, line) => {
             let shown = card.children.get(slot).and_then(|child| child.inside.as_ref());
-            let Some(opens) = shown.and_then(|shown| shown.facts.get(line)?.opens.as_deref()) else { return };
+            let Some(opens) = shown.and_then(|shown| shown.listed().nth(line)?.opens.as_deref()) else { return };
             match card.pick(opens) {
                 Some(pick) => set(view, vec![pick], cx),
                 None => {
@@ -5127,6 +5138,7 @@ pub(super) fn render(
     let t = move |value: f32| sp(nest::text_size(value, zoom));
     let roomy = zoom >= ROOMY;
     let dots = zoom < DOT_ZOOM;
+    let named = around.as_ref().map_or(1., nested::Around::named);
     let plan = &overview.plan;
     // Only what is in view and a margin round it is drawn: a layer of
     // hundreds of modules would otherwise build every box every frame.
@@ -5369,6 +5381,7 @@ pub(super) fn render(
                 .left(z(frame.x) + c(12.))
                 .top(z(frame.y) - c(9.))
                 .max_w(z(frame.w - 24.))
+                .opacity(named)
                 .map(|name| {
                     let title = div()
                         .id("system-block-layer-title")
@@ -8952,6 +8965,7 @@ mod tests {
             leads: None,
             place: None,
             facts: Vec::new(),
+            more: Default::default(),
         }
     }
 

@@ -3,7 +3,7 @@
 //! view, from the first layer that shows files until the view goes away. It
 //! reads the files as they are saved, and writes and publishes nothing.
 
-use super::super::SystemGraphView;
+use super::super::{SystemGraphView, context_panel::watch_key, plain_path};
 use super::{Block, Code, Declaration, Kind, Relation, Stage, roots};
 use crate::{code_impact::supports_code, preferences};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -36,43 +36,75 @@ const MOST_RELATIONS: usize = 600_000;
 const SIGNATURE_LINES: usize = 6;
 const SIGNATURE_LENGTH: usize = 160;
 
+/// A path from the project folder as it is matched with another spelling of
+/// it, the way changes on disk are.
+fn key(path: &str) -> String {
+    watch_key(Path::new(path))
+}
+
 /// The folders to index, and the files that layers show.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Scope {
     root: PathBuf,
     folders: BTreeSet<String>,
+    /// The keys of the folders.
+    within: BTreeSet<String>,
     /// There were too many folders, so they are ones further up.
     widened: bool,
-    files: BTreeSet<String>,
+    /// By their keys.
+    files: BTreeMap<String, String>,
 }
 
 impl Scope {
-    /// `files` are paths from `root` of files that are there.
+    /// `files` are paths from `root` of files that are there. Reads the disk.
     pub(super) fn new<'a>(root: &Path, files: impl Iterator<Item = &'a str>) -> Self {
-        let files: BTreeSet<String> = files.filter(|path| supports_code(Path::new(path))).map(str::to_owned).collect();
-        let (folders, widened) = roots(files.iter().map(String::as_str), MOST_ROOTS);
-        Self { root: root.to_owned(), folders, widened, files }
+        let folder = std::fs::canonicalize(root).ok();
+        // bkpt-code and the changes on disk name a file as the disk does,
+        // which need not be how the links file spells it.
+        let on_disk = |path: &str| -> Option<String> {
+            let (folder, path) = (folder.as_ref()?, Path::new(path));
+            let there = std::fs::canonicalize(folder.join(path)).ok()?;
+            let there = there.strip_prefix(folder).ok()?.to_str()?.replace('\\', "/");
+            (key(&there) == watch_key(path)).then_some(there)
+        };
+        let files = files.filter(|path| supports_code(Path::new(path)));
+        let files: BTreeMap<String, String> = files.map(|path| (key(path), on_disk(path).unwrap_or_else(|| path.to_owned()))).collect();
+        let (folders, widened) = roots(files.values().map(String::as_str), MOST_ROOTS);
+        Self { root: root.to_owned(), within: folders.iter().map(|folder| key(folder)).collect(), folders, widened, files }
     }
 
     /// The path of an indexed file from the root, with `/`.
     fn relative(&self, path: &Path) -> Option<String> {
-        let relative = path.strip_prefix(&self.root).ok()?.to_str()?.replace('\\', "/");
-        let mut around = relative.match_indices('/').filter_map(|(at, _)| relative.get(..at));
-        let within = self.folders.contains(".") || around.any(|folder| self.folders.contains(folder));
-        (within && supports_code(path)).then_some(relative)
+        let (root, path) = (plain_path(&self.root), plain_path(path));
+        if !watch_key(&path).strip_prefix(watch_key(&root).trim_end_matches('/'))?.starts_with('/') {
+            return None;
+        }
+        let relative: PathBuf = path.components().skip(root.components().count()).collect();
+        let relative = relative.to_str()?.replace('\\', "/");
+        let own = key(&relative);
+        let mut around = own.match_indices('/').filter_map(|(at, _)| own.get(..at));
+        let within = self.within.contains(".") || around.any(|folder| self.within.contains(folder));
+        (within && supports_code(&path)).then_some(relative)
+    }
+
+    /// The path a layer shows the file `path` by.
+    fn shown(&self, path: &str) -> Option<&String> {
+        self.files.get(&key(path))
     }
 }
 
 #[derive(Default)]
 pub(in super::super) struct Index {
     code: Option<Arc<Code>>,
-    stage: Stage,
+    /// Why the last run failed. It holds until one does not.
+    trouble: Option<String>,
+    running: bool,
     /// A layer that shows files was open or drawn.
     wanted: bool,
     scope: Arc<Scope>,
     /// What the last run was for.
     asked: Option<Arc<Scope>>,
-    /// The indexed files that changed since then.
+    /// The indexed files that changed since then, unless all are read again.
     changed: BTreeSet<String>,
     again: bool,
     settling: Option<Task<()>>,
@@ -81,35 +113,70 @@ pub(in super::super) struct Index {
 }
 
 impl Index {
+    /// What the last run that did not fail found, and whether that is how the
+    /// files are now.
     pub(super) fn known(&self) -> (Option<Arc<Code>>, Stage) {
-        (self.code.clone(), self.stage.clone())
+        let stage = match &self.trouble {
+            Some(reason) if self.running => Stage::Failed(format!("{reason}. Trying again")),
+            Some(reason) => Stage::Failed(reason.clone()),
+            None if self.scope.folders.is_empty() || (self.code.is_none() && !self.wanted) => Stage::Idle,
+            None if self.running || self.settling.is_some() || self.due() => Stage::Indexing,
+            None => Stage::Ready,
+        };
+        (self.code.clone(), stage)
     }
 
-    pub(in super::super) fn failed(&self) -> bool {
-        matches!(self.stage, Stage::Failed(_))
+    fn failed(&self) -> bool {
+        self.trouble.is_some() && !self.running
+    }
+
+    fn moved(&self) -> bool {
+        self.asked.as_ref() != Some(&self.scope)
+    }
+
+    fn due(&self) -> bool {
+        self.moved() || self.again || !self.changed.is_empty()
     }
 
     /// Ends the process and forgets what was to do. What it found stays, and
     /// the next layer that shows files has all of it read again.
     fn stop(&mut self) {
-        let stage = if self.code.is_some() { std::mem::take(&mut self.stage) } else { Stage::default() };
-        *self = Self { code: self.code.take(), stage, scope: self.scope.clone(), ..Self::default() };
+        *self = Self { code: self.code.take(), trouble: self.trouble.take(), scope: self.scope.clone(), ..Self::default() };
     }
 
-    /// The next run, when there is something to do and the files settled.
+    /// Remembers which files changed. All are read again where that is less
+    /// work.
+    fn change(&mut self, paths: impl IntoIterator<Item = String>) {
+        if !self.again {
+            self.changed.extend(paths);
+            self.again = self.changed.len() > MOST_RELOADED;
+        }
+        if self.again {
+            self.changed.clear();
+        }
+    }
+
+    /// The next run, when there is something to do and the files settled. A
+    /// run that failed can have left anything out, so all is read again.
     fn next_run(&mut self) -> Option<Run> {
-        let moved = self.asked.as_ref() != Some(&self.scope);
-        let due = moved || self.again || !self.changed.is_empty();
-        if !self.wanted || !due || self.settling.is_some() || self.scope.folders.is_empty() {
+        if !self.wanted || !self.due() || self.settling.is_some() || self.scope.folders.is_empty() {
             return None;
         }
+        let whole = self.again || self.moved() || self.trouble.is_some();
         self.asked = Some(self.scope.clone());
-        let changed = std::mem::take(&mut self.changed);
-        let whole = std::mem::take(&mut self.again) || moved || changed.len() > MOST_RELOADED;
-        if self.code.is_none() {
-            self.stage = Stage::Indexing;
+        (self.again, self.running) = (false, true);
+        Some(Run { scope: self.scope.clone(), changed: std::mem::take(&mut self.changed), whole })
+    }
+
+    fn ran(&mut self, made: Result<Code>) {
+        self.running = false;
+        match made {
+            Ok(code) => (self.code, self.trouble) = (Some(Arc::new(code)), None),
+            Err(error) => {
+                log::warn!("The code index of the System Graph failed: {error:#}");
+                self.trouble = Some(reason(&error));
+            }
         }
-        Some(Run { scope: self.scope.clone(), changed, whole })
     }
 }
 
@@ -155,16 +222,16 @@ impl Worker {
             whole = true;
         }
         if whole {
-            self.indexed = run.scope.files.iter().filter_map(|path| Some((path.clone(), stat(&run.scope.root.join(path))?))).collect();
+            self.indexed = run.scope.files.values().filter_map(|path| Some((path.clone(), stat(&run.scope.root.join(path))?))).collect();
             self.index(&run.scope).await?;
         } else {
-            for path in run.changed.intersection(&run.scope.files) {
+            for path in run.changed.iter().filter_map(|path| run.scope.shown(path)) {
                 match stat(&run.scope.root.join(path)) {
                     Some(stat) => self.indexed.insert(path.clone(), stat),
                     None => self.indexed.remove(path),
                 };
             }
-            self.reload(&run.changed).await?;
+            self.reload(&run.scope, &run.changed).await?;
         }
         let (nodes, edges) = self.graph().await?;
         Ok(self.code(&run.scope, nodes, edges))
@@ -189,27 +256,28 @@ impl Worker {
             };
             // An ignored folder or a link fails the whole index, and must not
             // cost the others theirs.
-            let mut words = error.split_whitespace().map(|word| word.trim_end_matches([':', ',', '.']));
-            let refused = words.find(|word| folders.contains(*word)).map(str::to_owned).filter(|_| folders.len() > 1);
+            let refused = refused_folder(&error, &folders).filter(|_| folders.len() > 1);
             let Some(refused) = refused else { bail!(error) };
             folders.remove(&refused);
             self.refused.insert(refused, error);
         }
     }
 
-    async fn reload(&mut self, changed: &BTreeSet<String>) -> Result<()> {
+    async fn reload(&mut self, scope: &Scope, changed: &BTreeSet<String>) -> Result<()> {
         for path in changed {
             self.version += 1;
             let command = Command::Reload { path: path.clone(), version: self.version };
             let response = self.client()?.request(command).await?;
-            self.refused.remove(path);
+            let shown = scope.shown(path);
+            if let Some(shown) = shown {
+                self.refused.remove(shown);
+            }
             match (response.result, response.error) {
                 (Some(Output::Status { coverage }), _) => self.coverage = coverage,
                 // The index left it out for a reason that still holds.
                 (_, Some(error)) if error.starts_with("Document is outside") || error.starts_with("Document is ignored") => {}
-                (_, Some(error)) => {
-                    self.refused.insert(path.clone(), error);
-                }
+                // Of a file no layer shows, nobody would read why.
+                (_, Some(error)) => self.refused.extend(shown.map(|shown| (shown.clone(), error))),
                 _ => {}
             }
         }
@@ -269,7 +337,7 @@ impl Worker {
         let mut omitted: HashMap<String, String> =
             self.coverage.omitted_files.iter().map(|file| (file.path.clone(), file.reason.clone())).collect();
         for (refused, reason) in &self.refused {
-            let files = scope.files.iter().filter(|path| *path == refused || within(path, refused));
+            let files = scope.files.values().filter(|path| *path == refused || within(path, refused));
             omitted.extend(files.map(|path| (path.clone(), reason.clone())));
         }
         let mut notes: Vec<String> = Vec::new();
@@ -285,7 +353,7 @@ impl Worker {
     fn sign(&mut self, scope: &Scope, declarations: &mut [Declaration]) {
         let mut of_file: HashMap<&str, Vec<&mut Declaration>> = HashMap::new();
         for declared in declarations {
-            if let Some(path) = scope.files.get(&declared.path) {
+            if let Some(path) = scope.shown(&declared.path) {
                 of_file.entry(path).or_default().push(declared);
             }
         }
@@ -318,6 +386,16 @@ impl Worker {
             }
         }
     }
+}
+
+/// The folder an error of bkpt-code is about: it stands at the end of the
+/// text or before what went wrong. A name can have spaces.
+fn refused_folder(error: &str, folders: &BTreeSet<String>) -> Option<String> {
+    let is = |folder: &&String| {
+        let (before, after) = (error.strip_suffix(folder.as_str()), error.strip_prefix(folder.as_str()));
+        before.is_some_and(|before| before.ends_with(": ")) || after.is_some_and(|after| after.starts_with(": "))
+    };
+    folders.iter().filter(is).max_by_key(|folder| folder.len()).cloned()
 }
 
 fn stat(file: &Path) -> Option<Stat> {
@@ -427,9 +505,7 @@ impl SystemGraphView {
         if changed.is_empty() {
             return;
         }
-        // With more than this all of them are read again anyway.
-        let room = (MOST_RELOADED + 1).saturating_sub(index.changed.len());
-        index.changed.extend(changed.into_iter().take(room));
+        index.change(changed);
         index.settling = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLED).await;
             this.update(cx, |this, cx| {
@@ -438,6 +514,7 @@ impl SystemGraphView {
             })
             .log_err();
         }));
+        cx.notify();
     }
 
     /// Wakes the task that runs the index, or starts it.
@@ -456,17 +533,7 @@ impl SystemGraphView {
     }
 
     fn set_code(&mut self, made: Result<Code>, cx: &mut Context<Self>) {
-        let index = &mut self.inside.index;
-        match made {
-            Ok(code) => {
-                index.code = Some(Arc::new(code));
-                index.stage = Stage::Ready;
-            }
-            Err(error) => {
-                log::warn!("The code index of the System Graph failed: {error:#}");
-                index.stage = Stage::Failed(reason(&error));
-            }
-        }
+        self.inside.index.ran(made);
         cx.notify();
     }
 }
@@ -533,27 +600,131 @@ mod tests {
     }
 
     #[test]
+    fn a_change_is_matched_with_an_indexed_file_however_its_path_is_spelled() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        std::fs::create_dir(folder.path().join("Src"))?;
+        std::fs::write(folder.path().join("Src/Main.c"), "int a;")?;
+        let scope = Scope::new(folder.path(), ["Src/Main.c"].into_iter());
+        let written = |path: &str| scope.relative(&folder.path().join(path));
+        assert_eq!(written("Src/Main.c").as_deref(), Some("Src/Main.c"));
+        if cfg!(any(windows, target_os = "macos")) {
+            assert_eq!(Scope::new(folder.path(), ["src/main.c"].into_iter()), scope, "a link spells it another way than the disk");
+            assert_eq!(written("src/main.c").and_then(|path| scope.shown(&path).cloned()).as_deref(), Some("Src/Main.c"));
+        } else {
+            assert_eq!(written("src/main.c"), None);
+        }
+        Ok(())
+    }
+
+    fn index() -> Index {
+        Index { scope: Arc::new(Scope::new(Path::new("p"), ["src/a.c"].into_iter())), wanted: true, ..Index::default() }
+    }
+
+    fn of(paths: std::ops::Range<usize>) -> impl Iterator<Item = String> {
+        paths.map(|at| format!("src/{at}.c"))
+    }
+
+    #[test]
     fn a_run_takes_what_changed_and_the_next_one_what_changed_since() {
-        let mut index = Index { scope: Arc::new(Scope::new(Path::new("p"), ["src/a.c"].into_iter())), ..Index::default() };
+        let mut index = Index { wanted: false, ..index() };
         assert!(index.next_run().is_none(), "nothing asked for it");
         index.wanted = true;
         assert!(index.next_run().is_some_and(|run| run.whole));
-        assert_eq!(index.stage, Stage::Indexing);
+        assert_eq!(index.known().1, Stage::Indexing);
         assert!(index.next_run().is_none());
-        index.changed.insert("src/a.c".to_owned());
+        index.ran(Ok(Code::default()));
+        index.change(["src/a.c".to_owned()]);
         assert!(index.next_run().is_some_and(|run| !run.whole && run.changed.len() == 1));
-        index.changed.extend((0..=MOST_RELOADED).map(|at| format!("src/{at}.c")));
-        assert!(index.next_run().is_some_and(|run| run.whole));
+        index.ran(Ok(Code::default()));
         index.again = true;
         assert!(index.next_run().is_some_and(|run| run.whole));
         assert!(index.next_run().is_none());
-        index.code = Some(Arc::new(Code::default()));
-        index.changed.insert("src/a.c".to_owned());
+        index.ran(Ok(Code::default()));
+        index.change(["src/a.c".to_owned()]);
         index.stop();
         assert!(index.next_run().is_none(), "no window shows the graph");
         assert!(index.code.is_some());
         index.wanted = true;
         assert!(index.next_run().is_some_and(|run| run.whole), "nothing followed the files meanwhile");
+    }
+
+    #[test]
+    fn no_change_of_a_burst_is_dropped() {
+        let mut index = index();
+        index.next_run();
+        index.ran(Ok(Code::default()));
+        for _ in 0..3 {
+            index.change(of(0..MOST_RELOADED));
+        }
+        assert!(index.next_run().is_some_and(|run| !run.whole && run.changed.len() == MOST_RELOADED), "each file counts once");
+        index.change(of(0..MOST_RELOADED).chain(of(0..MOST_RELOADED + 1)));
+        index.change(["src/late.c".to_owned()]);
+        assert!(index.changed.is_empty(), "it keeps no list of them");
+        assert!(index.next_run().is_some_and(|run| run.whole), "more than that are all read again");
+        assert!(index.next_run().is_none());
+    }
+
+    #[test]
+    fn declarations_are_called_current_only_when_the_last_change_is_in_them() {
+        let mut index = index();
+        let stage = |index: &Index| index.known().1;
+        index.next_run();
+        index.ran(Ok(Code::default()));
+        assert_eq!(stage(&index), Stage::Ready);
+        index.settling = Some(Task::ready(()));
+        assert_eq!(stage(&index), Stage::Indexing, "a file changed a moment ago");
+        index.change(["src/a.c".to_owned()]);
+        index.settling = None;
+        assert_eq!(stage(&index), Stage::Indexing);
+        assert!(index.next_run().is_some());
+        assert_eq!(stage(&index), Stage::Indexing);
+        index.change(["src/a.c".to_owned()]);
+        index.ran(Ok(Code::default()));
+        assert_eq!(stage(&index), Stage::Indexing, "it changed again during the run");
+        assert!(index.next_run().is_some());
+        index.ran(Ok(Code::default()));
+        assert_eq!(stage(&index), Stage::Ready);
+        index.stop();
+        index.wanted = true;
+        assert_eq!((stage(&index), index.code.is_some()), (Stage::Indexing, true), "nothing followed the files while the view was closed");
+        index.next_run();
+        index.ran(Ok(Code::default()));
+        index.scope = Arc::new(Scope::new(Path::new("p"), ["src/a.c", "lib/b.c"].into_iter()));
+        assert_eq!(stage(&index), Stage::Indexing, "another folder");
+    }
+
+    #[test]
+    fn a_failed_index_is_made_again_as_a_whole_and_says_so_until_one_succeeds() {
+        let mut index = index();
+        index.next_run();
+        index.ran(Err(anyhow!("No room")));
+        let failed = |text: &str| Stage::Failed(text.to_owned());
+        assert_eq!((index.known().1, index.failed()), (failed("No room"), true));
+        assert!(index.next_run().is_none(), "nothing changed, so it would fail again");
+        index.change(["src/a.c".to_owned()]);
+        assert!(index.next_run().is_some_and(|run| run.whole), "one file is not the index that failed");
+        assert_eq!((index.known().1, index.failed()), (failed("No room. Trying again"), false));
+        index.ran(Err(anyhow!("No room")));
+        index.stop();
+        assert_eq!(index.known().1, failed("No room"));
+        index.wanted = true;
+        assert!(index.next_run().is_some_and(|run| run.whole));
+        index.ran(Ok(Code::default()));
+        assert_eq!(index.known().1, Stage::Ready);
+        index.change(["src/a.c".to_owned()]);
+        assert!(index.next_run().is_some_and(|run| !run.whole));
+    }
+
+    #[test]
+    fn the_folder_that_was_refused_is_found_by_its_whole_name() {
+        let folders: BTreeSet<String> = ["src", "drivers", "third party/My Drivers", "My Drivers", "Scope"].map(str::to_owned).into();
+        let of = |error: &str| refused_folder(error, &folders);
+        assert_eq!(of("Scope directory is ignored or symbolic: My Drivers").as_deref(), Some("My Drivers"));
+        assert_eq!(of("Scope directory is ignored or symbolic: third party/My Drivers").as_deref(), Some("third party/My Drivers"));
+        assert_eq!(of("drivers: The system cannot find the path").as_deref(), Some("drivers"));
+        assert_eq!(of("Scope directory is ignored or symbolic: old_src"), None);
+        assert_eq!(of("Too many files in src and drivers"), None);
+        assert_eq!(of("Out of memory"), None);
     }
 
     #[test]
