@@ -473,6 +473,21 @@ impl Course {
     pub fn speaks(&self, zoom: f32, pictured: bool) -> f32 {
         1. - step(if pictured { (0., 0.35) } else { (0.7, 1.) }, self.out(zoom))
     }
+
+    /// How much of its tint the card keeps in a picture at `picture` while the
+    /// layer in it is drawn at `zoom`, also once that is the open one: nothing
+    /// is read on a tint, and none goes or comes at the change of layer.
+    pub fn tint(&self, picture: f32, zoom: f32, pictured: bool) -> f32 {
+        let (raised, (from, to)) = (self.raised.zoom, INSIDE);
+        let way = if pictured {
+            // To where the layer in it is half there.
+            1. - step((raised, raised * (from + 3. * to) / (4. * from)), zoom)
+        } else {
+            // What has no picture is read from where its layer closes on.
+            1. - step((0., self.out(self.closing.zoom).clamp(0.2, 0.7)), self.out(zoom))
+        };
+        drawn_out(picture, picture * zoom / self.seat.zoom.max(f32::EPSILON), pictured).tint().min(way)
+    }
 }
 
 /// How much of what lies around the open layer shows while it is drawn at
@@ -491,6 +506,14 @@ pub struct Disclosure {
     pub inside: f32,
     /// The line under its name, again, in the header above that layer.
     pub note: f32,
+}
+
+impl Disclosure {
+    /// How much of its tint a card keeps. It gives way to the layer inside it
+    /// before that can be read.
+    pub fn tint(self) -> f32 {
+        1. - step((0., 0.5), self.inside)
+    }
 }
 
 /// What a card drawn at `zoom` shows. A card whose layer is not laid out, or
@@ -1064,6 +1087,52 @@ mod tests {
         for step in 0..200 {
             let shown = disclosure(step as f32 / 50., true);
             assert!(shown.summary == 0. || shown.inside == 0., "drawn through each other: {shown:?}");
+        }
+    }
+
+    #[test]
+    fn a_card_loses_its_tint_steadily_before_the_layer_inside_it_can_be_read() {
+        assert_eq!((disclosure(1.4, true).tint(), disclosure(1.6, true).tint()), (1., 0.));
+        assert_eq!(disclosure(6., false).tint(), 1., "with nothing in it, it stays as it is");
+        let mut before = 1.;
+        for zoom in (0..=100).map(|at| 1. + at as f32 / 100.) {
+            let shown = disclosure(zoom, true);
+            let tint = shown.tint();
+            assert!(tint <= before && (tint < before || tint == 1. || tint == 0.), "at {zoom}: {tint} after {before}");
+            assert!(shown.inside < 0.5 || tint == 0., "at {zoom}: {shown:?}");
+            assert!(shown.inside > 0. || tint == 1., "at {zoom}: {shown:?}");
+            before = tint;
+        }
+    }
+
+    #[test]
+    fn a_card_drawn_out_loses_its_tint_on_the_way_and_has_none_as_the_open_layer() {
+        for case in cases() {
+            let (_, lift, course) = case.course();
+            let picture = case.outer.zoom;
+            for pictured in [true, false] {
+                let tint = |zoom: f32| course.tint(picture, zoom, pictured);
+                assert_eq!(tint(course.seat.zoom), disclosure(picture, pictured).tint(), "in its seat as the cards beside it: {case:?}");
+                let seated = drawn_out(picture, lift.raised.zoom, pictured).tint();
+                assert!((tint(course.raised.zoom) - seated).abs() < 1e-3, "raised as in its seat: {case:?}");
+                let end = course.rest.zoom.max(course.raised.zoom * 1.5);
+                let mut before = 1.;
+                for at in 0..=60 {
+                    let zoom = course.raised.zoom + (end - course.raised.zoom) * at as f32 / 60.;
+                    let now = tint(zoom);
+                    assert!(now <= before, "{now} after {before} at {zoom}: {case:?}");
+                    let shown = drawn_out(picture, picture * zoom / course.seat.zoom, pictured);
+                    assert!(shown.inside < 0.6 || now < 1e-3, "{now} under {shown:?} at {zoom}: {case:?}");
+                    before = now;
+                }
+                assert_eq!(before, 0., "{case:?}");
+                // The open layer goes by the same way, so in a small area,
+                // where it opens and closes earlier, there is no step either.
+                for turn in [course.opens.zoom, course.closing.zoom] {
+                    let early = if pictured { turn < course.raised.zoom * 1.25 } else { course.out(turn) < 0.2 };
+                    assert!(early || tint(turn) < 1e-3, "at the change of layer: {case:?}");
+                }
+            }
         }
     }
 

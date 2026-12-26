@@ -79,6 +79,34 @@ fn drawing_fill(p: Palette) -> Rgba {
     mix(look::drawing_ink(p), p.bg, 0.12)
 }
 
+/// What a card is filled with that stands out from the plain ones.
+fn fill_of(changed: bool, selected: bool, diagram: bool, p: Palette) -> Option<Rgba> {
+    if changed {
+        Some(changed_fill(p, selected))
+    } else if selected {
+        Some(p.accent_soft)
+    } else {
+        diagram.then(|| drawing_fill(p))
+    }
+}
+
+/// `fill` with `tint` of it left, on its way to the `plain` color of a card.
+/// What shows through a clear fill gives way in step with it.
+fn tinted(fill: Rgba, plain: Rgba, tint: f32) -> Rgba {
+    if tint >= 1. {
+        return fill;
+    }
+    let (of_fill, of_plain) = (fill.a * tint, plain.a * (1. - tint));
+    let a = of_fill + of_plain;
+    let part = |fill: f32, plain: f32| (fill * of_fill + plain * of_plain) / a.max(f32::EPSILON);
+    Rgba { r: part(fill.r, plain.r), g: part(fill.g, plain.g), b: part(fill.b, plain.b), a }
+}
+
+/// `color` as it looks on `ground`.
+fn over(color: Rgba, ground: Rgba) -> Rgba {
+    mix(Rgba { a: 1., ..color }, ground, color.a)
+}
+
 /// The same card where it is too small for words.
 fn drawing_dot(p: Palette) -> Rgba {
     mix(look::drawing_ink(p), p.bg, 0.5)
@@ -218,6 +246,8 @@ pub(super) struct State {
     /// How many pixels taller than it has grown its card was drawn then in the
     /// layer around it.
     framed: f32,
+    /// Its card was selected in the layer around it when it opened.
+    entered_selected: bool,
     /// How the open layer lay in its card when the layer around it was last
     /// seen.
     fitting: Option<nest::Fitting>,
@@ -2121,6 +2151,9 @@ fn render_layer(
     if restated {
         state.carry();
     }
+    let entered_selected = state.card.as_ref().is_some_and(|card| {
+        state.picks.iter().filter_map(|pick| card.picked(*pick)).any(|child| child.id == layer)
+    });
     let kept_picks = kept_picks(
         keep || modules_stay,
         state.instance == layer,
@@ -2159,6 +2192,7 @@ fn render_layer(
                 review: state.review.take(),
                 proposed_flow: state.proposed_flow.take(),
                 arrival,
+                entered_selected,
                 ..State::default()
             };
         }
@@ -2401,8 +2435,9 @@ fn render_layer(
             });
         }
         state.fitting = around.as_ref().and_then(|_| state.fitting(&source));
-        if let Some(around) = &around {
+        if let Some(around) = &mut around {
             fade *= around.shows;
+            around.selected = state.entered_selected;
         }
         // The layers around this one are laid out before a zoom out reaches
         // them, and the ones inside its cards before a card can show one.
@@ -3485,6 +3520,31 @@ mod tests {
         for kind in [Kind::Flow, Kind::State] {
             let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
             assert!(assets.join(drawing_icon(kind)).is_file(), "{kind:?} has its icon");
+        }
+    }
+
+    #[test]
+    fn every_fill_of_a_card_fades_to_the_plain_color_as_the_card_opens() {
+        use super::{Palette, ThemeKind, changed_fill, drawing_fill, fill_of, nest, over, tinted};
+        let apart = |one: gpui::Rgba, other: gpui::Rgba| (one.r - other.r).abs() + (one.g - other.g).abs() + (one.b - other.b).abs();
+        for kind in [ThemeKind::Dark, ThemeKind::Graphite, ThemeKind::Light] {
+            let p = Palette::for_theme(kind);
+            assert_eq!(fill_of(false, false, false, p), None);
+            assert_eq!(fill_of(false, false, true, p), Some(drawing_fill(p)));
+            assert_eq!(fill_of(false, true, true, p), Some(p.accent_soft), "the selection stands before the kind");
+            assert_eq!(fill_of(true, true, true, p), Some(changed_fill(p, true)), "and a change before both");
+            for fill in [(true, false, false), (true, true, false), (false, true, false), (false, false, true)] {
+                let fill = fill_of(fill.0, fill.1, fill.2, p).expect("a fill");
+                // A raised card lies on the plain color, one in its picture on
+                // that of the layer.
+                for ground in [p.bg, p.surface] {
+                    let seen = |zoom: f32| over(tinted(fill, p.bg, nest::disclosure(zoom, true).tint()), ground);
+                    assert_eq!(seen(1.2), over(fill, ground), "closed it is as it was");
+                    let ways: Vec<f32> = [1.2, 1.44, 1.46, 1.48, 1.5, 1.52].map(|zoom| apart(seen(zoom), p.bg)).to_vec();
+                    assert!(ways.windows(2).all(|pair| pair[1] < pair[0]), "{kind:?}: {ways:?}");
+                    assert!(apart(seen(1.55), p.bg) < 1e-5, "{kind:?}: plain before its inside is fully there");
+                }
+            }
         }
     }
 

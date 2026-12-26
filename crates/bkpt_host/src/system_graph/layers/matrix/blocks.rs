@@ -5041,6 +5041,8 @@ pub(super) struct Face<'a> {
     pub(super) inside: bool,
     /// The kind of the diagram it stands for.
     pub(super) diagram: Option<Kind>,
+    /// How much of its fill is left, from 0 to 1.
+    pub(super) tint: f32,
     pub(super) tone: Tone,
     pub(super) dashed: bool,
     /// A ghost of the agent's unsaved suggestion: an accent outline, lighter.
@@ -5214,15 +5216,8 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
         .when(face.dashed || tone == Tone::Chain, |el| el.border_dashed())
         .when(tone == Tone::Between || (changed && tone == Tone::Selected), |el| el.border_2())
         .border_color(edge)
-        .bg(if changed {
-            super::changed_fill(p, tone == Tone::Selected)
-        } else if tone == Tone::Selected {
-            p.accent_soft
-        } else if face.diagram.is_some() {
-            super::drawing_fill(p)
-        } else {
-            p.bg
-        })
+        .bg(super::fill_of(changed, tone == Tone::Selected, face.diagram.is_some(), p)
+            .map_or(p.bg, |fill| super::tinted(fill, p.bg, face.tint)))
         .when(tone == Tone::Dim || face.dim, |el| el.opacity(0.45))
         .when(face.ghost && tone != Tone::Dim && !face.dim, |el| el.opacity(0.72))
         .cursor_pointer()
@@ -5737,6 +5732,7 @@ pub(super) fn render(
             || is_lit(pick);
         let inside = painter.inner(slot, &block.id).cloned();
         let opened = up.map_or_else(|| nest::disclosure(drawn_zoom, inside.is_some()), |(_, up)| up.disclosure);
+        let tint = up.map_or_else(|| opened.tint(), |(_, up)| up.tint);
         let tone = searched(
             detail.between.shade(overview.tone(&picks, pick), pick),
             searching,
@@ -5760,6 +5756,7 @@ pub(super) fn render(
                 more: block.more,
                 inside: block.inside.is_some(),
                 diagram: block.diagram(),
+                tint,
                 tone,
                 shown: opened,
                 words: up.and_then(|(_, up)| up.words.clone()),
@@ -5822,7 +5819,7 @@ pub(super) fn render(
                     .left(corner.x)
                     .top(corner.y)
                     .child(recorder(&shapes, ShapeKey::Module(home.to_owned()), c(4.)))
-                    .children(of_file.map(|path| recorder(&shapes, ShapeKey::File(path.to_owned()), c(4.))))
+                    .children(of_file.map(|path| recorder_at(Level::Layer, &shapes, ShapeKey::File(path.to_owned()), c(4.), tint)))
                     .child(node_chat::focused(
                         asked,
                         // The picture under the node never sees this press,
@@ -5896,8 +5893,8 @@ pub(super) fn render(
             .into_any_element(),
         };
         let placed = placed
-            .child(recorder_at(level, &shapes, ShapeKey::Module(home.to_owned()), c(4.)))
-            .children(of_file.map(|path| recorder_at(level, &shapes, ShapeKey::File(path.to_owned()), c(4.))))
+            .child(recorder_at(level, &shapes, ShapeKey::Module(home.to_owned()), c(4.), tint))
+            .children(of_file.map(|path| recorder_at(level, &shapes, ShapeKey::File(path.to_owned()), c(4.), tint)))
             .child(module)
             .children(inside)
             .into_any_element();

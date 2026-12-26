@@ -77,6 +77,8 @@ pub(super) struct Shown {
     pub(super) bounds: Bounds<Pixels>,
     pub(super) words: Option<Words>,
     pub(super) disclosure: nest::Disclosure,
+    /// How much of its fill is left, from 0 to 1.
+    pub(super) tint: f32,
 }
 
 /// What a raised card says about its module.
@@ -475,7 +477,8 @@ pub(super) fn settle(
             point(px(place.at.0 + rect.x * scale), px(place.at.1 + rect.y * scale)),
             size(px(rect.w * scale), px(height)),
         );
-        shown.push(Shown { slot, place, bounds: raised.bounds, words, disclosure });
+        let tint = layer.map_or(disclosure.tint(), |(course, zoom)| course.tint(base.zoom, zoom, pictured));
+        shown.push(Shown { slot, place, bounds: raised.bounds, words, disclosure, tint });
         true
     });
     state.raised = all;

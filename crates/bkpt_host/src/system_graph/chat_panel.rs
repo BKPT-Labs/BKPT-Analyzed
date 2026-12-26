@@ -443,6 +443,8 @@ struct Shape {
     kind: ShapeKind,
     clip: Bounds<Pixels>,
     level: Level,
+    /// How much is left of a fill, from 0 to 1.
+    tint: f32,
 }
 
 #[derive(Default)]
@@ -463,9 +465,14 @@ impl Shapes {
     }
 
     pub(crate) fn record_at(&self, level: Level, key: ShapeKey, kind: ShapeKind, clip: Bounds<Pixels>) {
+        self.record_tinted(level, key, kind, clip, 1.);
+    }
+
+    /// The same for a card that opens, whose fill gives way to its inside.
+    pub(crate) fn record_tinted(&self, level: Level, key: ShapeKey, kind: ShapeKind, clip: Bounds<Pixels>, tint: f32) {
         let mut drawn = self.drawn.borrow_mut();
         if drawn.len() < MAX_SHAPES {
-            drawn.push(Shape { key, kind, clip, level });
+            drawn.push(Shape { key, kind, clip, level, tint });
         }
     }
 
@@ -514,19 +521,19 @@ fn marked_modules<'a>(
 
 /// An empty element over its parent that records the parent's place.
 pub(crate) fn recorder(shapes: &Rc<Shapes>, key: ShapeKey, radius: Pixels) -> impl IntoElement + use<> {
-    recorder_at(Level::Layer, shapes, key, radius)
+    recorder_at(Level::Layer, shapes, key, radius, 1.)
 }
 
-/// The same for an element that lies at `level`. A raised one covers what is
-/// under it.
-pub(crate) fn recorder_at(level: Level, shapes: &Rc<Shapes>, key: ShapeKey, radius: Pixels) -> impl IntoElement + use<> {
+/// The same for an element that lies at `level` and has `tint` of its fill
+/// left. A raised one covers what is under it.
+pub(crate) fn recorder_at(level: Level, shapes: &Rc<Shapes>, key: ShapeKey, radius: Pixels, tint: f32) -> impl IntoElement + use<> {
     let shapes = shapes.clone();
     canvas(
         move |bounds, window, _| {
             if level == Level::Raised {
                 shapes.cover(level, bounds);
             }
-            shapes.record_at(level, key, ShapeKind::Rect { bounds, radius }, window.content_mask().bounds);
+            shapes.record_tinted(level, key, ShapeKind::Rect { bounds, radius }, window.content_mask().bounds, tint);
         },
         |_, _, _, _| {},
     )
@@ -1894,7 +1901,7 @@ impl ChatPanel {
         let still = cx.reduce_motion();
         let phase = running_border::phase(self.epoch.elapsed());
         let calm = p.accent;
-        let lit = alpha(p.ok, 0.25);
+        let lit = move |tint: f32| alpha(p.ok, 0.25 * tint);
         canvas(
             |_, _, _| (),
             move |_, _, window, _| {
@@ -1937,7 +1944,7 @@ impl ChatPanel {
                         window.with_content_mask(Some(ContentMask { bounds: part }), |window| match &shape.kind {
                             ShapeKind::Rect { bounds, radius } => {
                                 if read {
-                                    window.paint_quad(fill(*bounds, lit));
+                                    window.paint_quad(fill(*bounds, lit(shape.tint)));
                                 }
                                 if moving {
                                     let around = bounds.dilate(px(6.));

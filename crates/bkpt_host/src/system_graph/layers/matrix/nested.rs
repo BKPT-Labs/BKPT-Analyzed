@@ -264,7 +264,8 @@ impl Outside {
         }
         let card = nest::disclosure(self.nest.outward(place, unit).zoom, !leaf);
         let (behind, shows) = (self.course.behind(place.zoom), card.inside.max(1. - frame));
-        Some(Around { outside: self, behind, frame, taller, shows })
+        let tint = self.course.tint(self.place.zoom, place.zoom, !leaf);
+        Some(Around { outside: self, behind, frame, taller, shows, tint, selected: false })
     }
 }
 
@@ -278,6 +279,10 @@ pub(super) struct Around {
     taller: f32,
     /// How much of the open layer itself shows.
     pub(super) shows: f32,
+    /// How much is left of the fill that card had.
+    tint: f32,
+    /// It was selected.
+    pub(super) selected: bool,
 }
 
 impl Around {
@@ -333,6 +338,13 @@ impl Painter {
         }
     }
 
+    /// The color of the card `block`, with `tint` of what fills it left.
+    fn fill(&self, block: &PaintedModule, selected: bool, tint: f32) -> Rgba {
+        let p = self.palette;
+        super::fill_of(self.changed.contains(block.id), selected, block.diagram.is_some(), p)
+            .map_or(p.bg, |fill| super::over(super::tinted(fill, p.bg, tint), p.bg))
+    }
+
     /// The layer inside the card at `card`, for an element that lies exactly
     /// over that card.
     pub(super) fn inside(&self, laid: Rc<Laid>, card: Rect, zoom: f32, fade: f32) -> Option<impl IntoElement + use<>> {
@@ -368,7 +380,7 @@ impl Painter {
         canvas(
             |_, _, _| (),
             move |bounds, _, window, cx| {
-                let Around { outside, behind, frame, taller, shows } = &around;
+                let Around { outside, behind, frame, taller, shows, tint, selected } = &around;
                 let moved = |place: Place| Place {
                     at: (place.at.0 + f32::from(bounds.origin.x), place.at.1 + f32::from(bounds.origin.y)),
                     ..place
@@ -385,10 +397,11 @@ impl Painter {
                     if let Some((_, mut block)) = outside.laid.overview.painted_modules(&seen).find(|(at, _)| at.is_some() && *at == slot) {
                         block.rect.h += taller / brush.scale;
                         let open = nest::disclosure(card.zoom, true);
-                        block.paint(&brush, nest::Disclosure { summary: 1. - shows, ..open }, painter.mark(block.id), window, cx);
+                        let fill = painter.fill(&block, *selected, *tint);
+                        block.paint(&brush, nest::Disclosure { summary: 1. - shows, ..open }, (fill, painter.mark(block.id)), window, cx);
                         let card = brush.bounds(block.rect);
                         painter.shapes.cover(Level::Layer, card);
-                        painter.record(Level::Layer, (&outside.laid, slot, block.id), (card, brush.radius(4.)), bounds);
+                        painter.record(Level::Layer, (&outside.laid, slot, block.id), (card, brush.radius(4.)), *tint, bounds);
                     }
                 });
             },
@@ -405,12 +418,13 @@ impl Painter {
         level: Level,
         (laid, slot, id): (&Laid, Option<usize>, &str),
         (bounds, radius): (Bounds<Pixels>, Pixels),
+        tint: f32,
         clip: Bounds<Pixels>,
     ) {
         let kind = ShapeKind::Rect { bounds, radius };
         let inside = slot.and_then(|slot| laid.card.children.get(slot)?.inside.as_ref());
         if let Some(path) = inside.and_then(|card| card.of_file()) {
-            self.shapes.record_at(level, ShapeKey::File(path.to_owned()), kind.clone(), clip);
+            self.shapes.record_tinted(level, ShapeKey::File(path.to_owned()), kind.clone(), clip, tint);
         }
         let home = inside.map_or(id, |card| card.home(id));
         self.shapes.record_at(level, ShapeKey::Module(home.to_owned()), kind, clip);
@@ -449,9 +463,10 @@ impl Painter {
             }
             let inside = self.inner(slot, block.id);
             let shown = nest::disclosure(place.zoom, inside.is_some());
-            block.paint(&brush, shown, self.mark(block.id), window, cx);
+            let fill = self.fill(&block, false, shown.tint());
+            block.paint(&brush, shown, (fill, self.mark(block.id)), window, cx);
             let bounds = brush.bounds(block.rect);
-            self.record(self.level, (laid, slot, block.id), (bounds, brush.radius(4.)), window.content_mask().bounds);
+            self.record(self.level, (laid, slot, block.id), (bounds, brush.radius(4.)), shown.tint(), window.content_mask().bounds);
             if let Some(inside) = inside.filter(|_| depth < DEPTH && shown.inside > 0.)
                 && let Some(nest) = Nest::new(block.rect, inside.overview.front())
             {
@@ -662,7 +677,7 @@ pub(super) struct PaintedModule<'a> {
 impl PaintedModule<'_> {
     /// The card as `blocks::face` draws one that nothing is selected on,
     /// without the controls only the open layer has.
-    fn paint(&self, brush: &Brush, shown: nest::Disclosure, mark: Option<Rgba>, window: &mut Window, cx: &mut App) {
+    fn paint(&self, brush: &Brush, shown: nest::Disclosure, (fill, mark): (Rgba, Option<Rgba>), window: &mut Window, cx: &mut App) {
         let brush = brush.faded(if self.dim {
             0.45
         } else if self.ghost {
@@ -677,7 +692,6 @@ impl PaintedModule<'_> {
             return;
         }
         let edge = mark.unwrap_or(blocks::idle_edge(self.ghost, p));
-        let fill = if self.diagram.is_some() { super::drawing_fill(p) } else { p.bg };
         brush.rect(bounds, brush.radius(4.), fill, Some((edge, self.dashed)), window);
         let pad = brush.control(10.) + px(1.);
         let (left, width) = (bounds.origin.x + pad, bounds.size.width - pad * 2.);

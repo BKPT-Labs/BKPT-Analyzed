@@ -2622,6 +2622,7 @@ pub(super) fn render(
                 more: item.more,
                 inside: false,
                 diagram: None,
+                tint: 1.,
                 tone: route.tone(&picks, Pick::Card(card)),
                 dashed: item.stop.is_none(),
                 ghost: false,
