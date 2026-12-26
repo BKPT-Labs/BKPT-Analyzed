@@ -63,15 +63,26 @@ use std::sync::Arc;
 /// it became), Discard, Undo, and batches that now need refresh. Each is sent when it changed. To
 /// suggest what should exist, use draft_put with draft: one ghost batch {id, revision, summary,
 /// items}; Studio fills conversation and, when you leave it out, base. Every item has a kind:
-/// module, point, connection or intent. Items: module (ref, why,
+/// module, point, connection, intent or diagram. Items: module (ref, why,
 /// parent, label, optional intent, points [{ref, label, optional intent and probe}]), point (ref,
 /// why, on, label, optional intent and probe), connection (ref, why, from, to, meaning wire or flow,
 /// optional intent) and intent (ref, why, subject {occurrence, optional contact or relation},
-/// intent). A place is {"occurrence": path} or {"ref": r}, a point end {"occurrence", "contact"} or
+/// intent) and diagram (ref, why, subject {occurrence}, diagram_kind state or flow, label,
+/// nodes [{id, label, optional role, at}], edges [{id, from, to, optional label, at}], optional
+/// replaces). A diagram shows the states or the steps of code that exists. Suggest one only when
+/// the engineer asks for it, such as "draw the state machine in this file", and only after you
+/// read the file: at is {path, line, optional symbol}, the file relative to the project folder and
+/// the line, counted from 1, that holds the state or makes the transition. Give every state and
+/// transition its own line, and leave out what you did not find in the code. from and to are node
+/// ids. role is initial, final or choice in a state diagram and start, end or decision in a flow.
+/// subject is the module that the file is linked to. At most 64 nodes and 128 edges; for more,
+/// draw a part of it and say what is left out. To draw a kept diagram again, give its id as
+/// replaces. Studio reads the files and says per item what is wrong: fix it and put the batch again.
+/// A diagram whose file is not linked is preview_only until the engineer links that file. A place is {"occurrence": path} or {"ref": r}, a point end {"occurrence", "contact"} or
 /// {"ref": r}; a ref is unique in its batch and names only items of that batch. At most 64 items
 /// (each module point counts), 256 KiB and 4 open batches per graph; why is one line. Nothing is
-/// saved: the engineer keeps or discards items, kept items become planned hand edits, and only the
-/// engineer marks anything built. Revise with the same id and a higher revision. draft_read with
+/// saved: the engineer keeps or discards items, a kept diagram goes in the view file and the other
+/// kept items become planned hand edits, and only the engineer marks anything built. Revise with the same id and a higher revision. draft_read with
 /// batch returns it with each item's state, draft_list the open batches, and draft_clear with batch
 /// and optional items removes suggestions. You may change or clear only your own conversation's
 /// batches. An intent item for an element recorded in the design file is previewed but cannot be
@@ -134,7 +145,12 @@ pub struct SystemInput {
     /// Only for draft_put: the ghost batch {id, revision, summary, items, optional base}. An item:
     /// {"kind":"module","ref":"m1","why":"one line","parent":{"occurrence":"root"},"label":"Driver",
     /// "points":[{"ref":"p1","label":"In"}]} or {"kind":"connection","ref":"c1","why":"one line",
-    /// "from":{"ref":"p1"},"to":{"occurrence":"root/a","contact":"out"},"meaning":"wire"}.
+    /// "from":{"ref":"p1"},"to":{"occurrence":"root/a","contact":"out"},"meaning":"wire"} or
+    /// {"kind":"diagram","ref":"d1","why":"one line","subject":{"occurrence":"root/a"},
+    /// "diagram_kind":"state","label":"Charging","nodes":[{"id":"idle","label":"Idle","role":"initial",
+    /// "at":{"path":"src/charge.c","line":12}},{"id":"fault","label":"Fault","at":{"path":"src/charge.c",
+    /// "line":31}}],"edges":[{"id":"trip","from":"idle","to":"fault","label":"over current",
+    /// "at":{"path":"src/charge.c","line":20}}]}.
     pub draft: Option<serde_json::Map<String, serde_json::Value>>,
     /// Only for draft_read and draft_clear: the batch id.
     pub batch: Option<String>,

@@ -2205,12 +2205,24 @@ pub(super) fn with_card_menu(
             Rc::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(place.path.clone()))),
         ));
     }
+    let draws = match &card.stop {
+        CardStop::Diagram { id } if !card.ghost => Some(("system-menu-redraw", "Draw again with agent", inside::draw_again(id))),
+        _ => inside::source_code(card).map(|path| ("system-menu-draw-states", inside::DRAW_STATES, inside::draw_states(path))),
+    };
     if let Some((chip, place)) = chat {
+        let asked = chip.clone();
         items.push((
             "system-menu-ask",
             "Ask about this".to_owned(),
-            Rc::new(move |view, window, cx| view.open_node_chat(chip.clone(), place, window, cx)),
+            Rc::new(move |view, window, cx| view.open_node_chat(asked.clone(), place, window, cx)),
         ));
+        if let Some((selector, label, words)) = draws {
+            items.push((
+                selector,
+                label.to_owned(),
+                Rc::new(move |view, window, cx| view.open_node_chat_with(chip.clone(), place, &words, window, cx)),
+            ));
+        }
     }
     if let CardStop::Diagram { id: diagram } = &card.stop {
         let (keep, discard, check, remove) = (id.to_owned(), id.to_owned(), diagram.clone(), diagram.clone());

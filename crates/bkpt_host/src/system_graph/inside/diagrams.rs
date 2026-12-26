@@ -9,7 +9,7 @@ use super::super::{
     layers::matrix::reveal,
     view_file::{self, DiagramOp, ViewFile},
 };
-use super::{Assembly, Checked, Digests, Drawn, FileLink, Opened, Spelling, Standing};
+use super::{Assembly, Checked, Digests, Drawn, FileLink, Opened, SheetCard, Spelling, Standing, supports_code};
 use bkpt_system_graph::{
     diagram::{self, Diagram, Files, SourceFile},
     draft::{Batch, Conversion, CurrentSources, Item, Selection, Store},
@@ -175,6 +175,25 @@ impl Basis {
         }
         (drawn, proven)
     }
+}
+
+/// Asks the agent to draw what the engineer has open. Nothing is sent before
+/// the engineer sends it.
+pub(in super::super) const DRAW_STATES: &str = "Draw the state machine with agent";
+
+/// The file of a file card, when it is source code.
+pub(in super::super) fn source_code(card: &SheetCard) -> Option<&str> {
+    card.file().filter(|path| supports_code(Path::new(path)))
+}
+
+/// What the engineer sends to have the states of a file drawn.
+pub(in super::super) fn draw_states(path: &str) -> String {
+    format!("Draw the state machine in {path} as a diagram on the System Graph.")
+}
+
+/// The same for a diagram that is there already.
+pub(in super::super) fn draw_again(id: &str) -> String {
+    format!("Draw the diagram {id} again from its files as they are now, to replace it.")
 }
 
 /// Each file of `diagram` as it is now, unless one is gone or something in

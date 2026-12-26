@@ -14,7 +14,7 @@ use super::{
 };
 use crate::code_impact::supports_code;
 pub(super) use bkpt_system_graph::inside::*;
-pub(super) use diagrams::{Proven, suggests};
+pub(super) use diagrams::{DRAW_STATES, Proven, draw_again, draw_states, source_code, suggests};
 pub(super) use look::Shown;
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Subscription, Task};
 use language::{Buffer, BufferEvent};

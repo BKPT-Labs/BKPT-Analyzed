@@ -33,6 +33,27 @@ A small batch:
    "from": {"occurrence": "root/controller", "contact": "out"}, "to": {"ref": "driver-in"}, "meaning": "wire"}]}
 ```
 
+## Draw a diagram when asked
+
+A `diagram` item shows a state machine or a flow of code that exists. It is the one item that is about what is there already.
+
+- Suggest one only when the engineer asks, such as "draw the state machine in this file". Never add one on your own.
+- Read the file first. Every state and every transition gets `at`: the file relative to the project folder and the line you read it at. Leave out what the code does not have.
+- `subject` is the module that the file is linked to. A diagram of a file that is not linked is `preview_only`: say which file the engineer has to link to keep it.
+- When a state is `invalid`, its reason names the state or transition and what is wrong with it. Fix that and put the batch again with a higher revision.
+- To draw a kept diagram again after its file changed, give its id as `replaces`.
+- A diagram holds at most 64 states or steps and 128 transitions. For more, draw one part and say what you left out.
+
+```json
+{"id": "charging-1", "revision": 1, "summary": "The states of charging.",
+ "items": [
+  {"kind": "diagram", "ref": "states", "why": "How charging starts and stops", "subject": {"occurrence": "root/charger"},
+   "diagram_kind": "state", "label": "Charging",
+   "nodes": [{"id": "idle", "label": "Idle", "role": "initial", "at": {"path": "src/charge.c", "line": 12}},
+             {"id": "fault", "label": "Fault", "at": {"path": "src/charge.c", "line": 31}}],
+   "edges": [{"id": "trip", "from": "idle", "to": "fault", "label": "over current", "at": {"path": "src/charge.c", "line": 20}}]}]}
+```
+
 ## What is saved
 
 7. Nothing you put is saved. Never say an element is saved, kept or planned until the edits line says the engineer kept it.
@@ -48,4 +69,5 @@ A small batch:
 ## Limits of this version
 
 - Intent is kept only on elements added by hand. An intent item for an element recorded in the design file is drawn as a preview and cannot be kept; say so when you suggest one.
+- A kept diagram is part of the picture in Studio, saved in the view file. `bkpt-system` and the design queries do not see it.
 - Queries leave planned elements out unless you pass `planned: true`. Suggestions are never in query answers; read them with `draft_read`.

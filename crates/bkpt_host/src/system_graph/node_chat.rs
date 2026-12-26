@@ -164,7 +164,23 @@ impl SystemGraphView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.node_chat.in_window(window).is_some_and(|chat| chat.chip.key == chip.key) {
+        self.open_node_chat_with(chip, place, "", window, cx);
+    }
+
+    /// The same with `words` in it, ready to send. Words the engineer typed
+    /// there before stay instead.
+    pub(super) fn open_node_chat_with(
+        &mut self,
+        chip: ContextChip,
+        place: usize,
+        words: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chat) = self.node_chat.in_window(window).filter(|chat| chat.chip.key == chip.key) {
+            if chat.input.read(cx).value().trim().is_empty() && !words.is_empty() {
+                chat.input.clone().update(cx, |input, cx| input.set_value(words.to_owned(), window, cx));
+            }
             return;
         }
         if let Some(previous) = self.node_chat.open.take_if(|chat| chat.window != window.window_handle()) {
@@ -172,7 +188,7 @@ impl SystemGraphView {
         }
         let (text, error) = match take(&mut self.node_chat.unsent, &chip.key) {
             Some(unsent) => (unsent.text, unsent.error),
-            None => (String::new(), None),
+            None => (words.to_owned(), None),
         };
         self.show_node_chat(chip, Some(place), &text, error, true, window, cx);
     }

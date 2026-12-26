@@ -6196,6 +6196,8 @@ pub(super) fn render(
         let opens = child.opens() || leads.is_some();
         let id = leads.unwrap_or_else(|| child.id.clone());
         let place = child.inside.as_ref().and_then(|card| Some((card.stop.clone(), card.place.clone()?)));
+        let source = child.inside.as_ref().and_then(|card| inside::source_code(card));
+        let draws = source.zip(ask.as_ref()).zip(detail.open).map(|((path, ask), slot)| (ask(&child.id), slot, inside::draw_states(path)));
         heading = heading.child(
             div()
                 .pt(sp(4.))
@@ -6217,6 +6219,16 @@ pub(super) fn render(
                             .map(|button| super::super::super::look::quiet(button, radius, cx))
                             .label("Open in editor")
                             .on_click(cx.listener(move |this, _, window, cx| this.open_place_of(stop.clone(), place.clone(), window, cx))),
+                    )
+                })
+                .when_some(draws, |row, (chip, slot, words)| {
+                    row.child(
+                        Button::new("system-block-draw-states")
+                            .small()
+                            .map(|button| super::super::super::look::quiet(button, radius, cx))
+                            .debug_selector(|| "system-block-draw-states".into())
+                            .label(inside::DRAW_STATES)
+                            .on_click(cx.listener(move |this, _, window, cx| this.open_node_chat_with(chip.clone(), slot, &words, window, cx))),
                     )
                 }),
         );
