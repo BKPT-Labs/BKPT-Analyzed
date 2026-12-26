@@ -1887,7 +1887,8 @@ impl Plan {
             }
             for listed in cards.chunks(across) {
                 let width = listed.len() as f32 * (CARD.0 + gap) - gap;
-                let indent = if overview.is_leaf() { 0. } else { (room - width) / 2. };
+                // Right under their words, where they have some.
+                let indent = if overview.is_leaf() || above { 0. } else { (room - width) / 2. };
                 let left = self.frame.x + gutter + PAD + indent;
                 for (column, child) in listed.iter().enumerate() {
                     let rect = Rect { x: left + column as f32 * (CARD.0 + gap), y: bottom, w: CARD.0, h: CARD.1 };
@@ -1912,8 +1913,13 @@ impl Plan {
             self.blocks.iter_mut().for_each(|block| lower(&mut block.rect));
             self.chips.iter_mut().for_each(|chip| lower(&mut chip.rect));
             self.traces.iter_mut().flat_map(|trace| &mut trace.points).for_each(|(_, y)| *y += grown);
-            let first = self.bands.first().map(|band| Rect { h: grown, ..band.rect });
+            // The line between them goes halfway.
+            let half = ROW_GAP.1 / 2.;
+            let first = self.bands.first().map(|band| Rect { h: grown - half, ..band.rect });
             self.bands.iter_mut().for_each(|band| lower(&mut band.rect));
+            if let Some(band) = self.bands.first_mut() {
+                (band.rect.y, band.rect.h) = (band.rect.y - half, band.rect.h + half);
+            }
             self.bands.splice(0..0, first.map(Band::of_cards));
         }
         self.frame.h += grown;
@@ -9271,6 +9277,13 @@ mod tests {
             assert_eq!(drawn.plan.headings.iter().map(|(words, _)| words.as_ref()).collect::<Vec<_>>(), ["Diagrams"]);
             let bands: Vec<Rect> = drawn.plan.bands.iter().map(|band| band.rect).collect();
             assert!(bands.iter().zip(bands.iter().skip(1)).all(|(one, next)| (one.y + one.h - next.y).abs() < 0.01), "no gap between the bands");
+            let (_, words) = drawn.plan.headings.first().ok_or_else(|| anyhow::anyhow!("no heading"))?;
+            let under = rect(&drawn, functions)?;
+            assert!(under.x == words.x && under.y == words.y + words.h, "the first one stands right under the words");
+            if let Some(line) = bands.get(1).map(|band| band.y) {
+                let first = (0..functions).filter_map(|slot| drawn.card_rect(slot)).fold(f32::MAX, |first, rect| first.min(rect.y));
+                assert!(line >= lowest + 8. && line <= first - 8., "the line at {line} touches a card: {lowest} to {first}");
+            }
 
             let detail = Detail::inside(&card, &drawn, None);
             let heads: Vec<_> = detail.rows.iter().filter(|row| row.head).map(|row| row.name.to_string()).collect();
