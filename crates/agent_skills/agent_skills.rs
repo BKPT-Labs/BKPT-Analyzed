@@ -1293,6 +1293,7 @@ mod tests {
             "Before you draw, say in one line what the diagram will be called and on which module it goes",
             "After `draft_put`, the reply lists `diagrams`, each with the `label`, `module` and `layer` that the graph shows.",
             "it is in the **Diagrams** list",
+            "One with `not_drawn` is not in the graph",
         ];
         let order = steps.map(|step| content.find(step).expect(step));
         assert!(order.windows(2).all(|pair| pair[0] < pair[1]));

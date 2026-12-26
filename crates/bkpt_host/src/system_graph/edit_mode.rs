@@ -920,19 +920,25 @@ pub(super) fn suggested(assembly: &Assembly, instance: &str, contact: Option<&st
 }
 
 /// Where the picture shows each diagram of `batch`, in the words it uses, so
-/// that the agent can tell the engineer.
-fn diagram_places(batch: &draft::Batch, topology: &super::topology::Topology) -> Vec<Value> {
+/// that the agent can tell the engineer. `drawn` has the refs of those it
+/// shows, and `items` says of the others why it does not.
+fn diagram_places(batch: &draft::Batch, topology: &super::topology::Topology, drawn: &HashSet<String>, items: &[GhostItem]) -> Vec<Value> {
     let place = |item: &draft::Item| {
         let draft::Item::Diagram(diagram) = item else { return None };
         let module = diagram.subject.occurrence.as_str();
-        let route = topology.path(module)?;
-        let names = route.iter().map(|id| topology.layer_label(id)).chain([diagram.label.as_str()]);
-        Some(json!({
-            "ref": diagram.reference,
-            "label": diagram.label,
-            "module": topology.layer_label(module),
-            "layer": names.collect::<Vec<_>>().join(" \u{203a} "),
-        }))
+        let mut place = json!({"ref": diagram.reference, "label": diagram.label});
+        match topology.path(module).filter(|_| drawn.contains(&diagram.reference)) {
+            Some(route) => {
+                let names = route.iter().map(|id| topology.layer_label(id)).chain([diagram.label.as_str()]);
+                place["module"] = json!(topology.layer_label(module));
+                place["layer"] = json!(names.collect::<Vec<_>>().join(" \u{203a} "));
+            }
+            None => {
+                let item = items.iter().find(|item| item.reference == diagram.reference);
+                place["not_drawn"] = json!(item.and_then(|item| item.state.reason()).unwrap_or("Studio has not checked it yet"));
+            }
+        }
+        Some(place)
     };
     batch.items.iter().filter_map(place).collect()
 }
@@ -1615,7 +1621,6 @@ impl SystemGraphView {
             return Err("The graph is being drawn again after a change. Read it again and put the batch then.".to_owned());
         }
         let links_sha256 = self.projected_links();
-        let topology = self.assembly.clone().map(|assembly| self.topology(&assembly));
         let drafts = self.edit.drafts.get_or_insert_with(|| Drafts {
             design: design.clone(),
             store: draft::Store::new(document.clone()),
@@ -1630,7 +1635,6 @@ impl SystemGraphView {
             return Err("The open batches belong to another design. Reopen it, or have the engineer discard them.".to_owned());
         }
         let (id, revision) = (batch.id.clone(), batch.revision);
-        let diagrams = topology.map(|topology| diagram_places(&batch, &topology)).unwrap_or_default();
         let stored = drafts.store.put(batch, &design_sha256, links_sha256.as_deref())?;
         if stored != draft::Stored::Unchanged {
             if self.edit.confirm.as_ref().is_some_and(|confirm| confirm.batch == id) {
@@ -1643,11 +1647,7 @@ impl SystemGraphView {
             draft::Stored::Replaced => "replaced",
             draft::Stored::Unchanged => "unchanged",
         };
-        let mut reply = json!({"batch": id, "revision": revision, "stored": stored});
-        if !diagrams.is_empty() {
-            reply["diagrams"] = json!(diagrams);
-        }
-        Ok(reply)
+        Ok(json!({"batch": id, "revision": revision, "stored": stored}))
     }
 
     /// Reads the files the diagrams of `batch` name, off the UI thread.
@@ -1675,8 +1675,20 @@ impl SystemGraphView {
         let drafts = self.edit.drafts.as_ref().ok_or_else(|| format!("No batch {id} is open."))?;
         let batch = drafts.store.get(id).ok_or_else(|| format!("No batch {id} is open."))?;
         let mut value = serde_json::to_value(batch).map_err(|error| error.to_string())?;
-        value["states"] = json!(self.ghost_items_of(batch).iter().map(item_report).collect::<Vec<_>>());
+        self.report_states(batch, &mut value);
         Ok(value)
+    }
+
+    /// Adds to `reply` the state of each item of `batch`, and where its
+    /// diagrams are drawn.
+    fn report_states(&self, batch: &draft::Batch, reply: &mut Value) {
+        let items = self.ghost_items_of(batch);
+        reply["states"] = json!(items.iter().map(item_report).collect::<Vec<_>>());
+        let drawn = self.edit.suggested_diagrams().into_iter().filter(|of| of.batch == batch.id).map(|of| of.reference).collect();
+        let diagrams = diagram_places(batch, self.topology.latest(), &drawn, &items);
+        if !diagrams.is_empty() {
+            reply["diagrams"] = json!(diagrams);
+        }
     }
 
     /// Every open batch: id, revision, summary and items with their states.
@@ -2447,15 +2459,14 @@ impl SystemGraphView {
         Some((batch.conversation.clone(), cards.collect()))
     }
 
-    /// The item states of batch `id` at `revision`, once the picture has
-    /// checked that revision; `None` while it is still being checked.
-    pub(crate) fn drawn_states(&self, id: &str, revision: u32) -> Option<Value> {
-        let batch = self.edit.drafts.as_ref()?.store.get(id).filter(|batch| batch.revision == revision)?;
-        let items = self.ghost_items_of(batch);
-        if items.iter().any(|item| item.state == GhostState::Checking) {
-            return None;
-        }
-        Some(json!(items.iter().map(item_report).collect::<Vec<_>>()))
+    /// Adds to `reply` what became of batch `id` at `revision`, once the
+    /// picture has checked that revision. Says whether it has.
+    pub(crate) fn report_drawn(&self, id: &str, revision: u32, reply: &mut Value) -> bool {
+        let batch = self.edit.store().and_then(|store| store.get(id)).filter(|batch| batch.revision == revision);
+        let checked = batch.filter(|batch| self.ghost_items_of(batch).iter().all(|item| item.state != GhostState::Checking));
+        let Some(batch) = checked else { return false };
+        self.report_states(batch, reply);
+        true
     }
 }
 
@@ -2947,7 +2958,13 @@ mod tests {
         let (board, module) = (topology.layer_label("root"), topology.layer_label("root/CH569_MCU"));
         assert_ne!(module, "root/CH569_MCU", "a name and no path");
         let place = |label: &str| json!({"ref": label, "label": label, "module": module, "layer": format!("{board} \u{203a} {module} \u{203a} {label}")});
-        assert_eq!(super::diagram_places(&batch, &topology), [place("charge"), place("fault")], "the module of the batch is no diagram");
+        let told = |drawn: &[&str], items: &[super::GhostItem]| super::diagram_places(&batch, &topology, &drawn.iter().map(|of| (*of).to_owned()).collect(), items);
+        assert_eq!(told(&["charge", "fault"], &[]), [place("charge"), place("fault")], "the module of the batch is no diagram");
+
+        let state = super::GhostState::Invalid("src/fault.c has 1 line, and this is on line 9".to_owned());
+        let refused = super::GhostItem { reference: "fault".to_owned(), kind: "diagram", label: "fault".to_owned(), why: String::new(), state, keepable: false, unlinked: None };
+        let without = json!({"ref": "fault", "label": "fault", "not_drawn": "src/fault.c has 1 line, and this is on line 9"});
+        assert_eq!(told(&["charge"], &[refused]), [place("charge"), without], "nobody is sent to what is not there");
         Ok(())
     }
 

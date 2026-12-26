@@ -1608,14 +1608,12 @@ pub fn agent_apply_system_draft(
     Ok(cx.spawn(async move |cx| {
         let started = std::time::Instant::now();
         loop {
-            let states = document.read_with(cx, |view, _| view.drawn_states(&id, revision));
-            if let Some(states) = states {
-                reply["states"] = states;
+            if document.read_with(cx, |view, _| view.report_drawn(&id, revision, &mut reply)) {
                 cx.update(|cx| touch_drawn_diagrams(project, &document, &id, cx));
                 return Ok(reply);
             }
             if started.elapsed() >= system_graph::edit_mode::PREVIEW_WAIT {
-                reply["preview"] = serde_json::json!("Studio is still drawing this batch. Read it with draft_read to see each item's state.");
+                reply["preview"] = serde_json::json!("Studio is still drawing this batch. Read it with draft_read to see each item's state and where its diagrams are.");
                 return Ok(reply);
             }
             cx.background_executor().timer(std::time::Duration::from_millis(80)).await;

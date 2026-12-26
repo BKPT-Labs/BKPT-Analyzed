@@ -80,7 +80,8 @@ use std::sync::Arc;
 /// replaces. Studio reads the files and says per item what is wrong: fix it and put the batch again.
 /// Before you draw, say in one line what the diagram will be called and on which module it goes. The
 /// reply has diagrams [{ref, label, module, layer}] as the graph shows them: tell the engineer the
-/// name and the place in those words, and that it is in the Diagrams list of the System Graph.
+/// name and the place in those words, and that it is in the Diagrams list of the System Graph. One
+/// with not_drawn is not in the graph, for the reason said there: fix it and put the batch again.
 /// A diagram whose file is not linked is preview_only until the engineer links that file. A place is {"occurrence": path} or {"ref": r}, a point end {"occurrence", "contact"} or
 /// {"ref": r}; a ref is unique in its batch and names only items of that batch. At most 64 items
 /// (each module point counts), 256 KiB and 4 open batches per graph; why is one line. Nothing is

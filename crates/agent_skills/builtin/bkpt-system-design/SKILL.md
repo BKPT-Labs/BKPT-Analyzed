@@ -41,7 +41,7 @@ A `diagram` item shows a state machine or a flow of code that exists. It is the 
 - Read the file first. Every state and every transition gets `at`: the file relative to the project folder and the line you read it at. Leave out what the code does not have.
 - `subject` is the module that the file is linked to. A diagram of a file that is not linked is `preview_only`: say which file the engineer has to link to keep it.
 - Before you draw, say in one line what the diagram will be called and on which module it goes, such as: I will draw "Charging" on the Charger module.
-- After `draft_put`, the reply lists `diagrams`, each with the `label`, `module` and `layer` that the graph shows. Tell the engineer the name and the place in those words, and that it is in the **Diagrams** list at the top of the System Graph.
+- After `draft_put`, the reply lists `diagrams`, each with the `label`, `module` and `layer` that the graph shows. Tell the engineer the name and the place in those words, and that it is in the **Diagrams** list at the top of the System Graph. One with `not_drawn` is not in the graph, for the reason given there. Fix it and put the batch again before you tell the engineer about it.
 - When a state is `invalid`, its reason names the state or transition and what is wrong with it. Fix that and put the batch again with a higher revision.
 - When a file of an open diagram changed, read it again. The same diagram sent again still counts as drawn from the file before: correct what changed, or say in `why` that you read it again.
 - To draw a kept diagram again after its file changed, give its id as `replaces`.
