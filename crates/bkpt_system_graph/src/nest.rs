@@ -282,6 +282,37 @@ impl Nest {
     }
 }
 
+/// How a card and the layer in it were laid out when they were last drawn.
+/// Either can be laid out again while the card is out of its seat, because a
+/// file changed or its index is there now. What is drawn stays then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fitting {
+    pub card: Rect,
+    pub nest: Option<Nest>,
+}
+
+impl Fitting {
+    /// The place that draws the card of `now` where `place` drew this one.
+    pub fn moved(&self, now: &Self, place: Place, unit: f32) -> Place {
+        let zoom = place.zoom * self.card.w / now.card.w;
+        let along = |at: f32, before: f32, now: f32| at + (before * place.zoom - now * zoom) * unit;
+        Place { zoom, at: (along(place.at.0, self.card.x, now.card.x), along(place.at.1, self.card.y, now.card.y)) }
+    }
+
+    /// The zoom of the layer in the card of `now` that makes the card as wide
+    /// as `zoom` of this one did.
+    pub fn rescaled(&self, now: &Self, zoom: f32) -> f32 {
+        let (Some(before), Some(nest)) = (self.nest, now.nest) else { return zoom };
+        zoom * (self.card.w * nest.scale) / (now.card.w * before.scale)
+    }
+
+    /// The place that draws the layer of `now` in the card where `place` drew
+    /// the one of this card.
+    pub fn moved_inside(&self, now: &Self, place: Place, unit: f32) -> Option<Place> {
+        Some(now.nest?.inward(self.moved(now, self.nest?.outward(place, unit), unit), unit))
+    }
+}
+
 /// The zoom the card under the pointer is raised to in a picture at `zoom`.
 pub fn raised(zoom: f32) -> f32 {
     (zoom * RAISED).max(READS)
@@ -318,6 +349,13 @@ pub struct Course {
 /// wheel by `factor`.
 pub fn paced(zoom: f32, factor: f32) -> f32 {
     zoom * factor.powf(PACE)
+}
+
+/// The zoom a turn of the wheel by `factor` goes on from while a glide is at
+/// `drawn` on its way to `going`: quick turns one way add up, and a turn the
+/// other way starts from what is seen.
+pub fn onward(drawn: f32, going: f32, factor: f32) -> f32 {
+    if factor > 1. { going.max(drawn) } else { going.min(drawn) }
 }
 
 /// What a turn of the wheel makes of a card.
@@ -744,7 +782,7 @@ mod tests {
                 match self.course.turned(zoom, 1.1) {
                     Turned::Out(next) => {
                         zoom = next;
-                        self.drawn_out(zoom, if last { part } else { [1., 0.5][turn % 2] });
+                        self.drawn_out(zoom, if last { part } else { [1., 0.5, 0.2][turn % 3] });
                     }
                     _ => {
                         self.glide(self.course.rest, 0., if last { part } else { 1. });
@@ -771,7 +809,7 @@ mod tests {
                     self.glide(from, self.course.framed(next), 1.);
                 }
             });
-            while let Turned::Out(next) = self.course.turned(zoom, 1. / 1.1) {
+            while let Turned::Out(next) = self.course.turned(onward(self.now.0.zoom, zoom, 1. / 1.1), 1. / 1.1) {
                 zoom = next;
                 self.drawn_out(zoom, 1.);
             }
@@ -832,6 +870,40 @@ mod tests {
         assert!((first - 597.2).abs() < 0.1 && (last - 622.2).abs() < 0.1, "{first} to {last}");
         let furthest = bottoms.into_iter().fold(0., f32::max);
         assert!(furthest <= last + 0.1, "it goes down to {furthest} and up again to {last}");
+    }
+
+    #[test]
+    fn a_card_stays_as_it_is_drawn_when_it_or_its_layer_is_laid_out_again() {
+        let sizes = [(900., 500.), (120., 60.), (300., 2400.)];
+        for (index, case) in cases().enumerate() {
+            let (nest, lift, course) = case.course();
+            let before = Fitting { card: case.card, nest: Some(nest) };
+            let moved = Rect { x: case.card.x + 240., y: case.card.y - 90., w: case.card.w * [1., 1.5][index % 2], ..case.card };
+            for card in [case.card, moved] {
+                let now = Fitting { card, nest: Nest::new(card, sizes[index % sizes.len()]) };
+                let new_nest = now.nest.expect("a card has room");
+                for zoom in [course.raised.zoom, (course.raised.zoom + course.rest.zoom) / 2., course.rest.zoom] {
+                    let inner = course.at(zoom);
+                    let place = nest.outward(inner, case.unit);
+                    let corner = |card: Rect, place: Place| {
+                        let scale = place.zoom * case.unit;
+                        [place.at.0 + card.x * scale, place.at.1 + card.y * scale, card.w * scale]
+                    };
+                    let apart = |place: Place, now: Place| {
+                        let (then, now) = (corner(case.card, place), corner(card, now));
+                        then.iter().zip(now).map(|(then, now)| (then - now).abs()).fold(0., f32::max)
+                    };
+                    let stays = before.moved(&now, place, case.unit);
+                    assert!(apart(place, stays) < 0.1, "{case:?}: {place:?} becomes {stays:?}");
+                    let wide = new_nest.outward(Place { zoom: before.rescaled(&now, inner.zoom), at: (0., 0.) }, case.unit).zoom;
+                    assert!((wide / stays.zoom - 1.).abs() < 1e-3, "{case:?}: as wide as it was");
+                    let inside = before.moved_inside(&now, inner, case.unit).expect("both have a layer");
+                    assert!(apart(place, new_nest.outward(inside, case.unit)) < 0.2, "{case:?}: the open layer in it");
+                }
+            }
+            let empty = Fitting { card: case.card, nest: None };
+            assert_eq!((before.rescaled(&empty, 2.), before.moved_inside(&empty, lift.seat, 1.)), (2., None));
+        }
     }
 
     #[test]

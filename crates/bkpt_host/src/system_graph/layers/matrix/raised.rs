@@ -12,7 +12,7 @@ use super::super::super::{
 use super::super::SystemGraphView;
 use super::{
     Child, Motion, Moving, State, area_of, blocks, fitted, motion, nested,
-    nest::{self, Course, Lift, Nest, Place},
+    nest::{self, Course, Fitting, Lift, Nest, Place},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -56,6 +56,8 @@ pub(super) struct Raised {
     /// How many pixels taller than it has grown its words made it then.
     pub(super) taller: f32,
     motion: Option<Motion>,
+    /// How it was laid out then.
+    fitting: Option<Fitting>,
     /// What it covered last, from the corner of the picture's area.
     bounds: Bounds<Pixels>,
     about: OnceCell<Option<String>>,
@@ -64,7 +66,7 @@ pub(super) struct Raised {
 impl Raised {
     pub(super) fn new(module: String, reach: Reach, place: Place, motion: Option<Motion>) -> Self {
         let taller = motion.as_ref().map_or(0., |motion| motion.taller);
-        Self { module, reach, place, taller, motion, bounds: Bounds::default(), about: OnceCell::new() }
+        Self { module, reach, place, taller, motion, fitting: None, bounds: Bounds::default(), about: OnceCell::new() }
     }
 }
 
@@ -103,6 +105,14 @@ impl State {
     fn lift(&self, module: &str, needed: f32) -> Option<Lift> {
         let card = self.overview.as_ref()?.card_rect(self.slot(module)?)?;
         Some(Lift::new(card, self.drawn?, needed, area_of(self.viewport), f32::from(sp(1.))))
+    }
+
+    /// How the open layer lies in its card of the layer around it.
+    pub(super) fn fitting(&self, source: &Source) -> Option<Fitting> {
+        let around = self.nested.layers().get(source.parent(&self.instance)?)?;
+        let slot = around.card.children.iter().position(|child| child.id == self.instance)?;
+        let card = around.overview.card_rect(slot)?;
+        Some(Fitting { card, nest: Some(Nest::new(card, self.overview.as_ref()?.front())?) })
     }
 
     /// How the layer of `module` lies in its card, and its way from there to
@@ -408,11 +418,23 @@ pub(super) fn settle(
         let about = raised.about.get_or_init(|| about_card(source, child, &raised.module));
         let said = about.as_ref().and_then(|text| said(&overview, slot, child, text, pictured, base.zoom, window));
         let needed = said.as_ref().map_or(0., |(_, needed)| *needed);
+        let course = state.course(&raised.module, needed);
+        let now_laid = overview.card_rect(slot).map(|card| Fitting { card, nest: course.map(|(nest, _)| nest) });
+        if let (Some(before), Some(fitting)) = (std::mem::replace(&mut raised.fitting, now_laid), now_laid)
+            && before != fitting
+        {
+            // The card stays as it is, and goes on from there.
+            raised.place = before.moved(&fitting, raised.place, unit);
+            if let Reach::Layer(zoom) = raised.reach {
+                raised.reach = Reach::Layer(before.rescaled(&fitting, zoom));
+            }
+            let glide = (!still).then(|| motion(Moving::Glide, raised.place, None, nest::GLIDE, cx));
+            raised.motion = glide.map(|glide| Motion { taller: raised.taller, ..glide });
+        }
         let to = state.reached(&raised.module, raised.reach, needed);
         let Some(((to, rect), lift)) = to.zip(overview.card_rect(slot)).zip(state.lift(&raised.module, needed)) else {
             return false;
         };
-        let course = state.course(&raised.module, needed);
         let mut taller = match (raised.reach, &course) {
             (Reach::Seat, _) => 0.,
             (Reach::Layer(zoom), Some((_, course))) => course.taller(zoom),

@@ -207,6 +207,9 @@ pub(super) struct State {
     /// How many pixels taller than it has grown its card was drawn then in the
     /// layer around it.
     framed: f32,
+    /// How the open layer lay in its card when the layer around it was last
+    /// seen.
+    fitting: Option<nest::Fitting>,
     /// How tall its card is in the layer around it, once raised with its
     /// words, in pixels, as the last frame measured it.
     needed_around: f32,
@@ -1443,6 +1446,18 @@ fn settle(
         return (nest::Place { zoom, at: (0., 0.) }, 1.);
     };
     let (viewport, size, unit) = (state.viewport, overview.size(), f32::from(sp(1.)));
+    if arrival.is_none()
+        && let (Some(before), Some(now), Some(drawn)) = (state.fitting.take(), state.fitting(source), state.drawn)
+        && before != now
+        && let Some(place) = before.moved_inside(&now, drawn, unit)
+    {
+        // It was laid out again on its way between its card and its rest. Its
+        // card stays as it is, and it goes on from there.
+        let to = state.motion.take().map_or(state.zoom.map(|_| drawn), |motion| motion.to);
+        state.drawn = Some(place);
+        let to = to.and_then(|to| before.moved_inside(&now, to, unit)).filter(|to| to.zoom < rest.zoom);
+        state.send(Moving::Glide, to, cx);
+    }
     if let Some(arrival) = arrival {
         let before = state.nested.layers().get(&arrival.from).cloned();
         match arrival.change {
@@ -1630,9 +1645,7 @@ pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: 
             return;
         };
         let inner = nest.inward(place, unit);
-        // A turn during a glide goes on from where the glide was going, so
-        // quick turns add up.
-        let zoom = if let raised::Reach::Layer(zoom) = reach { zoom } else { inner.zoom };
+        let zoom = if let raised::Reach::Layer(zoom) = reach { nest::onward(inner.zoom, zoom, factor) } else { inner.zoom };
         match course.turned(zoom, factor) {
             nest::Turned::Out(zoom) => state.raise(&module, raised::Reach::Layer(zoom), Moving::Glide, cx),
             nest::Turned::Back => {
@@ -1662,6 +1675,7 @@ pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: 
         .as_ref()
         .filter(|motion| motion.kind == Moving::Glide)
         .and_then(|motion| motion.to)
+        .filter(|to| nest::onward(drawn.zoom, to.zoom, factor) == to.zoom)
         .unwrap_or(drawn);
     let (wanted, paced) = (from.zoom * factor, nest::paced(from.zoom, factor));
     let needed = state.needed_around;
@@ -2348,6 +2362,7 @@ fn render_layer(
                 outside.around(place, state.framed, !pictured, unit)
             });
         }
+        state.fitting = around.as_ref().and_then(|_| state.fitting(&source));
         if let Some(around) = &around {
             fade *= around.shows;
         }
