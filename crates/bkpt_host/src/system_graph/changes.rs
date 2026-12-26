@@ -271,7 +271,7 @@ pub(super) struct State {
     pub(super) report: Arc<Report>,
     pub(super) marks: Rc<HashSet<String>>,
     topology: std::sync::Weak<super::topology::Topology>,
-    atlas: std::sync::Weak<inside::Atlas>,
+    atlas: std::sync::Weak<inside::Known>,
     rows: Option<(
         String,
         std::rc::Weak<[Row]>,
@@ -414,7 +414,7 @@ impl SystemGraphView {
     pub(super) fn update_change_marks(&mut self) {
         let topology = self.topology.latest();
         let atlas = self.atlas().clone();
-        if self.changes.topology.as_ptr() != Arc::as_ptr(topology) || self.changes.atlas.as_ptr() != Arc::as_ptr(&atlas) {
+        if self.changes.topology.as_ptr() != Arc::as_ptr(topology) || !self.changes.atlas.ptr_eq(&atlas.known()) {
             let mut marks = super::proposals::pending_marks(
                 self.changes.report.modules.keys().map(String::as_str),
                 |id| topology.parent(id).map(str::to_owned),
@@ -423,7 +423,7 @@ impl SystemGraphView {
             marks.extend(cards.flat_map(|card| inside::chain(card)).map(str::to_owned));
             self.changes.marks = Rc::new(marks);
             self.changes.topology = Arc::downgrade(topology);
-            self.changes.atlas = Arc::downgrade(&atlas);
+            self.changes.atlas = atlas.known();
         }
     }
 

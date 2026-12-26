@@ -102,7 +102,7 @@ impl State {
     /// where it rests; None while that layer is not laid out.
     pub(super) fn course(&self, module: &str) -> Option<(Nest, Course)> {
         let overview = self.overview.as_ref()?;
-        let inner = self.nested.layers().get(module)?.overview.size();
+        let inner = self.nested.layers().get(module)?.overview.front();
         let card = overview.card_rect(self.slot(module)?)?;
         let nest = Nest::new(card, inner)?;
         let unit = f32::from(sp(1.));

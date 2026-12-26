@@ -66,6 +66,7 @@ pub(in crate::system_graph) fn review_flow_ranks(
 
 mod map;
 mod nested;
+mod page;
 mod raised;
 mod route;
 
@@ -576,6 +577,11 @@ impl Child {
 
     /// Whether a layer opens from its card.
     fn opens(&self) -> bool {
+        self.inside.as_ref().is_none_or(|card| card.has_inside || card.has_text)
+    }
+
+    /// Whether that layer shows more than text, which the editor shows too.
+    fn holds_cards(&self) -> bool {
         self.inside.as_ref().is_none_or(|card| card.has_inside)
     }
 }
@@ -750,7 +756,8 @@ impl Card {
     /// The layer `id` with everything it shows.
     fn of(source: &Source, id: &str) -> Option<Self> {
         if inside::is_inside(id) {
-            return Some(Self::from_sheet(id, source.atlas.sheet(id)?));
+            let sheet = source.atlas.sheet(id).cloned().or_else(|| Some(Arc::new(source.atlas.unread(id)?)))?;
+            return Some(Self::from_sheet(id, &sheet));
         }
         Some(Self::from_assembly(&source.assembly, id, &source.topology)?.with_cards(&source.atlas))
     }
@@ -1252,10 +1259,10 @@ fn enter(view: &mut SystemGraphView, id: &str, cx: &mut Context<SystemGraphView>
 }
 
 /// Opens the card `id` of the open layer: the layer inside it, or where there
-/// is none the one it leads to or its place in the editor.
+/// is none, or only text, the one it leads to or its place in the editor.
 fn open_card(view: &mut SystemGraphView, id: &str, window: &mut Window, cx: &mut Context<SystemGraphView>) {
     let card = view.layer_canvas.matrix.card.as_ref();
-    let closed = card.and_then(|card| card.children.iter().find(|child| child.id == id && !child.opens()));
+    let closed = card.and_then(|card| card.children.iter().find(|child| child.id == id && !child.holds_cards()));
     let Some(closed) = closed.map(|child| child.inside.clone()) else {
         enter(view, id, cx);
         return;
@@ -1344,7 +1351,7 @@ fn motion(
 impl State {
     /// Where the open layer rests fitted, once its area is measured.
     fn at_rest(&self) -> Option<nest::Place> {
-        let size = self.overview.as_ref().filter(|_| measured(self.viewport))?.size();
+        let size = self.overview.as_ref().filter(|_| measured(self.viewport))?.front();
         let zoom = fitted(self.viewport, size);
         Some(nest::Place::centred(area_of(self.viewport), size, f32::from(sp(1.)), zoom))
     }
@@ -1417,7 +1424,7 @@ fn settle(
         let before = state.nested.layers().get(&arrival.from).cloned();
         match arrival.change {
             drill::Change::Child => {
-                let from = arrival.place.zip(before).and_then(|(place, before)| Some(before.nest(&state.instance, size)?.inward(place, unit)));
+                let from = arrival.place.zip(before).and_then(|(place, before)| Some(before.nest(&state.instance, overview.front())?.inward(place, unit)));
                 let to = match landing {
                     Some(Landing::Inside(to)) => to.map(|to| state.put(to)),
                     _ => None,
@@ -1438,7 +1445,7 @@ fn settle(
                 let nest = slot
                     .and_then(|slot| overview.card_rect(slot))
                     .zip(before)
-                    .and_then(|(card, before)| nest::Nest::new(card, before.overview.size()));
+                    .and_then(|(card, before)| nest::Nest::new(card, before.overview.front()));
                 if let Some((place, nest)) = arrival.place.zip(nest) {
                     let from = nest.outward(place, unit);
                     let (reach, moving) = match landing {
@@ -1630,7 +1637,7 @@ pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: 
         .and_then(|motion| motion.to)
         .unwrap_or(drawn);
     let (wanted, paced) = (from.zoom * factor, nest::paced(from.zoom, factor));
-    let around = nested::outside(state.nested.layers(), &source, &state.instance, overview.size(), rest, &state.bases, state.viewport);
+    let around = nested::outside(state.nested.layers(), &source, &state.instance, overview.front(), rest, &state.bases, state.viewport);
     let around = around.filter(|around| state.nested.current(&around.parent, &source, aspect).is_some());
     let to = match around {
         Some(around) if !closer && wanted < rest.zoom => {
@@ -2223,7 +2230,7 @@ pub(super) fn render(
     if let Some(overview) = diagram.as_ref().filter(|_| measured(viewport)) {
         let (unit, area) = (f32::from(sp(1.)), area_of(viewport));
         if let Some(rest) = state.at_rest() {
-            around = nested::outside(state.nested.layers(), &source, layer, overview.size(), rest, &state.bases, viewport)
+            around = nested::outside(state.nested.layers(), &source, layer, overview.front(), rest, &state.bases, viewport)
                 .and_then(|outside| outside.around(place, !overview.shows_inside(), unit));
         }
         if let Some(around) = &around {
@@ -2239,8 +2246,12 @@ pub(super) fn render(
         if let Some(around) = &around {
             wanted.extend(around.beside(area, unit).map(str::to_owned));
         }
-        wanted.extend(state.pointed.iter().chain(state.raised.iter().map(|raised| &raised.module)).cloned());
+        let near: Vec<String> = state.pointed.iter().chain(state.raised.iter().map(|raised| &raised.module)).cloned().collect();
+        // Of the texts the open layer comes first, then what the pointer is on.
+        let texts = std::iter::once(layer.to_owned()).chain(near.iter().chain(&wanted).cloned()).collect();
+        wanted.extend(near);
         state.nested.request(&wanted, &source, !generated, aspect, cx);
+        view.want_texts(texts, cx);
         (raised, behind) = raised::settle(view, &source, now, window, cx);
         // The index starts with the first layer that shows files, open or
         // drawn in its card, and not with a look at the modules.
@@ -2657,10 +2668,22 @@ pub(super) fn render(
                     .child(text),
             )
         })
+        .when_some(card.sheet.as_ref().filter(|sheet| sheet.body.is_some()).and_then(|sheet| sheet.place.clone()), |row, place| {
+            row.child(
+                Button::new("system-layer-open-editor")
+                    .small()
+                    .self_center()
+                    .map(|button| super::super::look::quiet(button, view.view_radius, cx))
+                    .label("Open in editor")
+                    .debug_selector(|| "system-layer-open-editor".into())
+                    .on_click(cx.listener(move |view, _, window, cx| open_place(view, &place, window, cx))),
+            )
+        })
         .when(view.code_failed() && source.atlas.shows_files(layer), |row| {
             row.child(
                 Button::new("system-code-retry")
                     .small()
+                    .self_center()
                     .map(|button| super::super::look::quiet(button, view.view_radius, cx))
                     .label("Try again")
                     .debug_selector(|| "system-code-retry".into())
@@ -2911,9 +2934,10 @@ pub(super) fn render(
                 .child("Every recorded wire that reaches two or more stops, once per hop"),
         );
     } else if diagram.is_some() {
+        let text = plain.sheet.as_ref().and_then(|sheet| sheet.body.as_ref());
         main = main.child(
             legend("system-block-legend")
-                .child(if plain.sheet.is_some() { "point at a card for more, zoom into one that opens" } else if leaf { "dashed: what its points reach" } else if labels_hidden { "line: recorded connection" } else { "line: recorded wires, with the count" })
+                .child(if let Some(text) = text { if text.rows.is_empty() { "drag to move" } else { "drag to move, double click a line to edit it" } } else if plain.sheet.is_some() { "point at a card for more, zoom into one that opens" } else if leaf { "dashed: what its points reach" } else if labels_hidden { "line: recorded connection" } else { "line: recorded wires, with the count" })
                 .when(diagram.as_ref().is_some_and(|overview| overview.has_flows()), |row| row.child("→ one-way flow"))
                 .when(diagram.as_ref().is_some_and(|overview| overview.has_planned()), |row| row.child(
                     if plain.sheet.is_some() { "dashed: proposed or planned" } else { "dashed: planned, not built" }

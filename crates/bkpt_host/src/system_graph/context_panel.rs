@@ -858,7 +858,7 @@ pub(crate) fn confined(root: &Path, relative: &str) -> Result<PathBuf> {
 /// A regular file inside the project folder, as found on disk, after any
 /// links in its path are resolved. That resolved path is the one opened,
 /// so nothing can swap the file for another between the check and the open.
-fn inside_on_disk(root: &Path, relative: &str) -> Result<PathBuf> {
+pub(super) fn inside_on_disk(root: &Path, relative: &str) -> Result<PathBuf> {
     let joined = confined(root, relative)?;
     let root = std::fs::canonicalize(root).context("Cannot read the project folder")?;
     let resolved = std::fs::canonicalize(&joined).with_context(|| format!("{relative} is not in the project folder"))?;

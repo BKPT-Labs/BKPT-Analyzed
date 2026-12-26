@@ -4,7 +4,7 @@
 use super::{
     Fact, FactLink, Line, Place, Sheet, SheetCard, SheetLink, State, Stop, below,
     code::{Code, Count, Layering, Marked, Stage, declarations},
-    comparable, file_name, key,
+    comparable, file_name, key, parse,
 };
 use crate::{
     links_file::{self, DOCUMENT_ROLES, LinksFile},
@@ -33,7 +33,6 @@ const OTHER_MODULES: &str = "Other modules";
 /// to the modules past the most.
 const OUTSIDE: &str = "outside";
 const REST: &str = "rest";
-const NOT_SHOWN: &str = "The text of a declaration is not shown yet";
 
 /// One link of the links file to a project file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,11 +218,16 @@ impl OfCode<'_> {
     }
 }
 
+/// The mark of a file with edits that are not on disk.
+pub(super) const UNSAVED: &str = "Unsaved";
+
 /// What the files add to the layers of the modules, and the layers below.
 #[derive(Default)]
 pub struct Layers {
     pub cards: HashMap<String, Vec<SheetCard>>,
     pub sheets: HashMap<String, Sheet>,
+    /// What is wrong with the index, in words.
+    pub trouble: Option<String>,
 }
 
 /// A file with its links of one module, in the order of the links file.
@@ -309,7 +313,7 @@ pub fn layers(links: &[FileLink], found: &[Found], unsaved: &HashSet<String>, as
         .map(|(module, files)| (*module, if direct(module, files) { (*module).to_owned() } else { below(module, &Stop::Files) }))
         .collect();
 
-    let mut made = Layers::default();
+    let mut made = Layers { trouble: known.trouble(), ..Layers::default() };
     for (module, files) in &own {
         let planned = around(module).any(|module| not_built.contains(module));
         let mut maker = Maker { planned, unsaved, known, owners: &owners, layer_of: &layer_of, made: &mut made };
@@ -586,6 +590,9 @@ impl<'a> Maker<'a> {
         }
         let inside = below(layer, &stop);
         let has_inside = declares || !named.is_empty();
+        // Whether it declares anything is not known before there is an index.
+        let waits = self.known.code.is_none() && !matches!(self.known.stage, Stage::Failed(_)) && (self.known.indexes)(file.path);
+        let has_text = !gone && !declares && !waits && parse(&inside).is_some();
         let mut placed = HashMap::new();
         if let Some(code) = code.filter(|_| declares) {
             let marked = marked.iter().map(|(at, linked)| {
@@ -602,7 +609,7 @@ impl<'a> Maker<'a> {
         }
         if let Some(sheet) = self.made.sheets.get_mut(&inside).filter(|_| has_inside) {
             let more = std::mem::take(&mut sheet.left_out);
-            sheet.left_out = self.known.trouble().into_iter().chain(more).chain([NOT_SHOWN.to_owned()]).collect();
+            sheet.left_out = self.known.trouble().into_iter().chain(more).collect();
         }
 
         let mut facts = vec![line(file.path)];
@@ -640,9 +647,10 @@ impl<'a> Maker<'a> {
             band: None,
             about: about.join(" \u{b7} "),
             state,
-            mark: if unsaved { "Unsaved".to_owned() } else { String::new() },
+            mark: if unsaved { UNSAVED.to_owned() } else { String::new() },
             ghost: false,
             has_inside,
+            has_text,
             leads: None,
             place: place(first_line.or(first.and_then(|link| link.line)), first.and_then(|link| link.symbol.as_ref())),
             facts,
@@ -809,8 +817,7 @@ mod tests {
         let links = files(&links_file(links)?, assembly);
         let found: Vec<Found> = links.iter().map(found).collect();
         let known = OfCode { code: None, stage: &Stage::Idle, indexes: &|_| true, name: &str::to_owned };
-        let Layers { cards, sheets } = layers(&links, &found, &HashSet::new(), assembly, known);
-        Ok(Atlas::new(cards, sheets))
+        Ok(Atlas::of(layers(&links, &found, &HashSet::new(), assembly, known), None))
     }
 
     fn titles(atlas: &Atlas, module: &str) -> Vec<String> {
@@ -954,8 +961,7 @@ mod tests {
         let made_of = |code: Option<&Code>, stage: Stage, missing: &str| {
             let known = OfCode { code, stage: &stage, indexes: &|path| path.ends_with(".c"), name: &|module| module.replace("root/", "") };
             let found: Vec<Found> = links.iter().map(|link| if link.path == missing { Found::Missing } else { Found::NoDigest }).collect();
-            let Layers { cards, sheets } = layers(&links, &found, &HashSet::new(), &assembly, known);
-            Atlas::new(cards, sheets)
+            Atlas::of(layers(&links, &found, &HashSet::new(), &assembly, known), None)
         };
         let made = |code: Option<&Code>, stage: Stage| made_of(code, stage, "");
         let ready = made(Some(&code), Stage::Ready);
@@ -983,9 +989,13 @@ mod tests {
         let says = |at: usize, words: &str| anyhow::Ok(card(at)?.facts.iter().any(|fact| fact.text.contains(words)));
         assert!(says(2, "Too large")? && says(13, "does not index .py files")?);
 
-        let opens = |atlas: &Atlas| atlas.cards("root/Service_IO/J6").first().map(|card| card.has_inside);
-        assert_eq!(opens(&ready), Some(true));
-        assert_eq!(opens(&made_of(Some(&code), Stage::Ready, "src/pins.c")), Some(false), "the index still has a file that is gone");
+        let opens = |atlas: &Atlas| atlas.cards("root/Service_IO/J6").first().map(|card| (card.has_inside, card.has_text));
+        assert_eq!(opens(&ready), Some((true, false)));
+        assert_eq!(opens(&made_of(Some(&code), Stage::Ready, "src/pins.c")), Some((false, false)), "the index still has a file that is gone");
+        let texts = |atlas: &Atlas| -> Vec<bool> { [2, 13].iter().filter_map(|at| Some(atlas.sheet(&all_files(MCU))?.cards.get(*at)?.has_text)).collect() };
+        assert_eq!(texts(&ready), [true, true], "a file without declarations shows its text");
+        assert_eq!(texts(&made(None, Stage::Indexing)), [false, true], "it may declare something");
+        assert_eq!(texts(&made(None, Stage::Failed(text("No bkpt-code")))), [true, true]);
 
         for (stage, words) in [(Stage::Indexing, "indexing"), (Stage::Failed(text("No bkpt-code")), "declarations unavailable")] {
             let without = made(None, stage);

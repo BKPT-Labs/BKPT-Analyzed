@@ -645,6 +645,7 @@ impl BkptHost {
                     {
                         return Err("Control is outside the viewport".into());
                     }
+                    let click_count = if request["double"].as_bool().unwrap_or(false) { 2 } else { 1 };
                     // `secondary` holds Ctrl, or Cmd on macOS, for the click.
                     let modifiers = if request["secondary"].as_bool().unwrap_or(false) {
                         Modifiers::secondary_key(cx)
@@ -657,7 +658,7 @@ impl BkptHost {
                             PlatformInput::MouseDown(MouseDownEvent {
                                 position,
                                 button,
-                                click_count: 1,
+                                click_count,
                                 modifiers,
                                 ..Default::default()
                             }),
@@ -667,7 +668,7 @@ impl BkptHost {
                             PlatformInput::MouseUp(MouseUpEvent {
                                 position,
                                 button,
-                                click_count: 1,
+                                click_count,
                                 modifiers,
                             }),
                             cx,

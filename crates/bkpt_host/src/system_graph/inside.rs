@@ -4,6 +4,7 @@
 //! the design keeps acting on that one.
 
 mod code;
+mod text;
 
 use super::{
     SystemGraphView, context_panel::{confined, watch_key}, links_file::LinksFile, model::Assembly, topology::Topology,
@@ -48,6 +49,7 @@ pub(super) struct Opened {
     buffers_changed: bool,
     unsaved: BTreeSet<String>,
     index: code::Index,
+    texts: text::Texts,
 }
 
 /// The state of everything the atlas is made from.
@@ -89,6 +91,13 @@ impl Opened {
         self.stops.clear();
     }
 
+    /// Shows what is known now below `module`, the one of the route. A layer
+    /// that is gone, as with a deleted file, gives way to the one above it.
+    fn replace(&mut self, atlas: Atlas, module: Option<&str>) {
+        self.atlas = Arc::new(atlas.after(&self.atlas));
+        self.settle(module, true);
+    }
+
     /// The module of the route is `module` now, or `None` when there is no
     /// graph. A layer below another module is not one below this one.
     pub(super) fn settle(&mut self, module: Option<&str>, same: bool) {
@@ -115,7 +124,7 @@ impl Source {
 
     /// Whether there still is such a layer.
     pub(super) fn holds(&self, layer: &str) -> bool {
-        self.topology.path(layer).is_some() || self.atlas.sheet(layer).is_some()
+        self.topology.path(layer).is_some() || self.atlas.holds(layer)
     }
 
     /// The route and the stops that open `id`, a module, a group or a layer
@@ -138,7 +147,7 @@ struct Read {
 }
 
 /// What it is made from.
-struct Known {
+struct Basis {
     links: Arc<LinksFile>,
     assembly: Arc<Assembly>,
     topology: Arc<Topology>,
@@ -147,7 +156,7 @@ struct Known {
     unsaved: BTreeSet<String>,
 }
 
-fn read(root: &Path, known: &Known, mut digests: Digests) -> Read {
+fn read(root: &Path, known: &Basis, mut digests: Digests) -> Read {
     let links = files(&known.links, &known.assembly);
     let found = digests.compare(root, &links);
     let unsaved: HashSet<String> = known.unsaved.iter().cloned().collect();
@@ -157,11 +166,11 @@ fn read(root: &Path, known: &Known, mut digests: Digests) -> Read {
         indexes: &|path| supports_code(Path::new(path)),
         name: &|module| known.topology.layer_label(module).to_owned(),
     };
-    let Layers { cards, sheets } = layers(&links, &found, &unsaved, &known.assembly, of_code);
+    let layers = layers(&links, &found, &unsaved, &known.assembly, of_code);
     let there = links.iter().zip(&found).filter(|(_, found)| !matches!(found, Found::Missing | Found::Unread));
     let scope = code::Scope::new(root, there.map(|(link, _)| link.path.as_str()));
     let watched = links.iter().filter_map(|link| Some((watch_key(&confined(root, &link.path).ok()?), link.path.clone())));
-    Read { atlas: Atlas::new(cards, sheets), watched: watched.collect(), digests, scope }
+    Read { atlas: Atlas::of(layers, known.code.clone()), watched: watched.collect(), digests, scope }
 }
 
 impl SystemGraphView {
@@ -175,7 +184,7 @@ impl SystemGraphView {
         let (Some((links, _)), Some(assembly), Some(root)) = (self.links_file(), &self.assembly, self.design_root(cx)) else {
             if self.inside.made.is_some() {
                 self.inside.made = None;
-                self.set_atlas(Arc::default());
+                self.set_atlas(Atlas::default());
             }
             return;
         };
@@ -201,7 +210,7 @@ impl SystemGraphView {
             digests.forget(&path);
         }
         self.inside.making = Some(cx.spawn(async move |this, cx| {
-            let known = Known { links, assembly, topology, code, stage, unsaved: wanted.unsaved.clone() };
+            let known = Basis { links, assembly, topology, code, stage, unsaved: wanted.unsaved.clone() };
             let work = cx.background_spawn(async move { read(&root, &known, digests) });
             let Read { atlas, digests, watched, scope } = work.await;
             this.update(cx, |this, cx| {
@@ -212,7 +221,7 @@ impl SystemGraphView {
                     this.inside.watched = Arc::new(watched);
                     this.inside.buffers_changed = true;
                 }
-                this.set_atlas(Arc::new(atlas));
+                this.set_atlas(atlas);
                 this.set_code_scope(scope, cx);
                 cx.notify();
             })
@@ -220,8 +229,8 @@ impl SystemGraphView {
         }));
     }
 
-    fn set_atlas(&mut self, atlas: Arc<Atlas>) {
-        self.inside.atlas = atlas;
+    fn set_atlas(&mut self, atlas: Atlas) {
+        self.inside.replace(atlas, self.route.last().map(String::as_str));
         self.update_change_marks();
     }
 
@@ -394,6 +403,20 @@ mod tests {
         assert_eq!((known.parent(&files), known.parent(&module)), (Some(module.as_str()), Some(root.as_str())));
         assert!(known.holds(&files) && known.holds(&module) && !known.holds(&below(&files, &file)));
         Ok(())
+    }
+
+    #[test]
+    fn a_layer_that_goes_gives_way_to_the_one_above_it() {
+        let file = Stop::File { path: "src/main.c".to_owned() };
+        let files = below("root/a", &Stop::Files);
+        let atlas = |keys: &[&String]| Atlas::new(HashMap::new(), keys.iter().map(|key| ((*key).clone(), Sheet::default())).collect());
+        let mut opened = Opened { stops: vec![Stop::Files, file.clone()], ..Opened::default() };
+        opened.replace(atlas(&[&files, &below(&files, &file)]), Some("root/a"));
+        assert_eq!(opened.stops.len(), 2, "still there");
+        opened.replace(atlas(&[&files]), Some("root/a"));
+        assert_eq!(opened.stops, [Stop::Files]);
+        opened.replace(Atlas::default(), Some("root/a"));
+        assert!(!opened.is_open());
     }
 
     #[test]

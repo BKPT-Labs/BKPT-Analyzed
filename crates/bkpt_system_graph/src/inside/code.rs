@@ -4,7 +4,9 @@
 //! index follows no pointer and expands no macro, so a call it found is a
 //! possible call and never more than that.
 
-use super::{Fact, Line, Place, Sheet, SheetCard, SheetLink, State, Stop, below, comparable, file_name, parse};
+use super::{
+    Beside, Block, Fact, Line, Place, Sheet, SheetCard, SheetLink, State, Stop, Text, below, comparable, file_name, parse,
+};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -20,6 +22,10 @@ const MOST_LOOSE: usize = 8;
 const MOST_LISTED: usize = 40;
 /// The part of a file that holds its constants and macros.
 const CONSTANTS: &str = "constants";
+/// More cards than this on one side of a text stand for the files they are in.
+const MOST_BESIDE: usize = 8;
+/// The parts of a text layer for the files past the most, on either side.
+const MORE: [&str; 2] = ["more callers", "more calls"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
@@ -113,6 +119,9 @@ pub struct Declaration {
     pub last_line: u32,
     /// Its first line in the file, or empty where that could not be read.
     pub signature: String,
+    /// What tells its lines from others, where the file is still the one that
+    /// was indexed.
+    pub block: Option<Block>,
     /// Calls in it whose target the index does not know.
     pub unresolved: u32,
     /// Calls in it through a value.
@@ -137,7 +146,7 @@ impl Declaration {
     }
 }
 
-fn lines(first: u32, last: u32) -> String {
+pub(super) fn lines(first: u32, last: u32) -> String {
     if first == last { format!("line {first}") } else { format!("lines {first} to {last}") }
 }
 
@@ -302,6 +311,11 @@ impl Code {
         self.declarations.get(at as usize)
     }
 
+    /// The declaration of `path` with this id.
+    pub(super) fn find(&self, path: &str, id: &str) -> Option<u32> {
+        self.of_file(path).iter().copied().find(|at| self.get(*at).is_some_and(|declared| declared.id == id))
+    }
+
     /// What `path` declares, from its first line down.
     pub(super) fn of_file(&self, path: &str) -> &[u32] {
         self.files.get(&comparable(path)).map_or(&[], Vec::as_slice)
@@ -425,6 +439,152 @@ impl Code {
         [declared.signature.as_str(), &counts.join(", ")].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" \u{b7} ")
     }
 
+    /// Puts what may call the declaration `at`, or uses that type, on the left
+    /// of its `text` and what it may call on the right, each a card that
+    /// opens what `leads` finds for its path and id. Without `room` below the
+    /// layer there are no cards.
+    pub(super) fn beside(&self, at: u32, room: bool, leads: &dyn Fn(&str, Option<&str>) -> Option<String>, sheet: &mut Sheet, text: &mut Text) {
+        let Some(declared) = self.get(at) else { return };
+        let callable = declared.kind.callable();
+        let own: BTreeSet<u32> = self.whole(at).into_iter().collect();
+        // What lies in a function is part of its text and stands for it.
+        let shown = |other: u32| std::iter::successors(Some(other), |at| self.parent(*at)).find(|at| self.has_card(*at)).unwrap_or(other);
+        let into = own.iter().flat_map(|at| self.inward(*at)).filter(|relation| !own.contains(&relation.from));
+        let (drawn, others): (Vec<Relation>, Vec<Relation>) = into.partition(|relation| relation.call == callable);
+        let callers: BTreeSet<u32> = drawn.into_iter().map(|relation| shown(relation.from)).collect();
+        let out = own.iter().flat_map(|at| self.outward(*at)).filter(|relation| !own.contains(&relation.to));
+        let (calls, uses): (Vec<Relation>, Vec<Relation>) = out.partition(|relation| relation.call);
+        let calls: BTreeSet<u32> = calls.into_iter().map(|relation| shown(relation.to)).collect();
+
+        let words = if callable { ["Possible callers", "Possible calls"] } else { ["Used by", "Possible calls"] };
+        if room {
+            sheet.bands = words.map(str::to_owned).to_vec();
+            let (sides, both) = self.sides(&callers, &calls);
+            for (right, groups) in sides.into_iter().enumerate() {
+                for group in groups {
+                    let twice = right == 0 && both.contains(&group.stop());
+                    text.beside.push(Beside { card: sheet.cards.len(), right: right == 1, inward: right == 0, outward: right == 1 || twice });
+                    let said = if twice { "Possible caller, and possibly called".to_owned() } else { words.get(right).copied().unwrap_or_default().to_owned() };
+                    sheet.cards.push(SheetCard { band: Some(right), ..self.group_card(group, said, leads) });
+                }
+            }
+        } else if callers.len() + calls.len() > 0 {
+            sheet.left_out.push(format!("{}: {}, {}: {}. This is the last layer", words[0], callers.len(), words[1], calls.len()));
+        }
+        if self.outward(at).any(|relation| relation.call && relation.to == at) {
+            sheet.left_out.push("May call itself".to_owned());
+        }
+        for (count, of) in [(others.len(), "of it elsewhere"), (uses.len(), "of other declarations")] {
+            let count = Count { calls: 0, uses: count }.words();
+            if !count.is_empty() {
+                sheet.left_out.push(format!("{count} {of}"));
+            }
+        }
+        sheet.left_out.extend(self.unknown(own.iter().copied()));
+    }
+
+    /// The cards for `callers` and for `calls`, and the ones that both have.
+    /// Those stand on the left only.
+    fn sides(&self, callers: &BTreeSet<u32>, calls: &BTreeSet<u32>) -> ([Vec<Group<'_>>; 2], Vec<Stop>) {
+        let [left, mut right] = [(callers, MORE[0]), (calls, MORE[1])].map(|(side, more)| self.groups(side, more));
+        let stops: Vec<Stop> = left.iter().map(Group::stop).collect();
+        let mut both = Vec::new();
+        right.retain(|group| {
+            let twice = stops.contains(&group.stop());
+            both.extend(twice.then(|| group.stop()));
+            !twice
+        });
+        ([left, right], both)
+    }
+
+    fn groups(&self, side: &BTreeSet<u32>, more: &'static str) -> Vec<Group<'_>> {
+        let mut files: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+        for at in side {
+            if let Some(declared) = self.get(*at) {
+                files.entry(&declared.path).or_default().push(*at);
+            }
+        }
+        files.values_mut().for_each(|listed| listed.sort_by_key(|at| self.get(*at).map(|declared| declared.first_line)));
+        if side.len() <= MOST_BESIDE {
+            return files.into_values().flatten().filter_map(|at| Some(Group::One(at, self.get(at)?))).collect();
+        }
+        let mut files: Vec<(&str, Vec<u32>)> = files.into_iter().collect();
+        files.sort_by_key(|(_, listed)| Reverse(listed.len()));
+        let rest = if files.len() > MOST_BESIDE { files.split_off(MOST_BESIDE - 1) } else { Vec::new() };
+        let groups = files.into_iter().map(|(path, listed)| Group::File(path, listed));
+        groups.chain((!rest.is_empty()).then_some(Group::Rest(more, rest))).collect()
+    }
+
+    /// The card of what stands beside a text. `said` is what it is to it.
+    fn group_card(&self, group: Group, said: String, leads: &dyn Fn(&str, Option<&str>) -> Option<String>) -> SheetCard {
+        let stop = group.stop();
+        let place = |declared: &Declaration| Place { path: declared.path.clone(), line: Some(declared.first_line.into()), symbol: Some(declared.name.clone()) };
+        match group {
+            Group::One(at, declared) => {
+                let leads = leads(&declared.path, Some(&declared.id));
+                let mut facts = vec![
+                    Fact { text: said, ..Fact::default() },
+                    Fact { text: declared.signature.clone(), ..Fact::default() },
+                    Fact { text: declared.path.clone(), note: declared.lines(), ..Fact::default() },
+                ];
+                facts.retain(|fact| !fact.text.is_empty());
+                if leads.is_none() {
+                    facts.push(Fact { text: "It has no card in this graph".to_owned(), ..Fact::default() });
+                }
+                SheetCard {
+                    meta: format!("{}, line {}", file_name(&declared.path), declared.first_line),
+                    tag: declared.kind.words().0.to_owned(),
+                    about: self.about(at),
+                    leads,
+                    place: Some(place(declared)),
+                    facts,
+                    ..SheetCard::named(stop, self.whole_title(declared))
+                }
+            }
+            Group::File(path, listed) => {
+                let listed = listed.iter().filter_map(|at| self.get(*at));
+                let mut facts = vec![Fact { text: said, note: path.to_owned(), ..Fact::default() }];
+                facts.extend(listed.map(|declared| Fact {
+                    text: self.whole_title(declared),
+                    note: declared.lines(),
+                    opens: leads(path, Some(&declared.id)),
+                    link: None,
+                }));
+                SheetCard {
+                    meta: declarations(facts.len() - 1),
+                    about: format!("{} in {path}", declarations(facts.len() - 1)),
+                    leads: leads(path, None),
+                    place: Some(Place { path: path.to_owned(), line: None, symbol: None }),
+                    facts,
+                    ..SheetCard::named(stop, file_name(path).to_owned())
+                }
+            }
+            Group::Rest(_, files) => {
+                let count = files.iter().map(|(_, listed)| listed.len()).sum();
+                let of_file = files.iter().map(|(path, listed)| Fact {
+                    text: (*path).to_owned(),
+                    note: declarations(listed.len()),
+                    opens: leads(path, None),
+                    link: None,
+                });
+                SheetCard {
+                    meta: declarations(count),
+                    facts: std::iter::once(Fact { text: said, ..Fact::default() }).chain(of_file).collect(),
+                    ..SheetCard::named(stop, format!("{} more files", files.len()))
+                }
+            }
+        }
+    }
+
+    /// The name of a declaration away from what holds it: that is named too.
+    fn whole_title(&self, declared: &Declaration) -> String {
+        let (before, last) = declared.name.rsplit_once("::").unwrap_or(("", &declared.name));
+        match before.rsplit("::").next().filter(|owner| !owner.is_empty()) {
+            Some(owner) => format!("{owner}::{last}"),
+            None => last.to_owned(),
+        }
+    }
+
     /// The fields, constants and the like among `listed`, one a line.
     fn listed(&self, listed: impl Iterator<Item = u32>) -> Vec<Fact> {
         let parts: Vec<(u32, &Declaration)> =
@@ -443,6 +603,23 @@ impl Code {
             facts.push(Fact { text: format!("and {more} more"), ..Fact::default() });
         }
         facts
+    }
+}
+
+/// What one card beside a text stands for.
+enum Group<'a> {
+    One(u32, &'a Declaration),
+    File(&'a str, Vec<u32>),
+    Rest(&'static str, Vec<(&'a str, Vec<u32>)>),
+}
+
+impl Group<'_> {
+    fn stop(&self) -> Stop {
+        match self {
+            Self::One(_, declared) => Stop::Symbol { path: declared.path.clone(), id: declared.id.clone() },
+            Self::File(path, _) => Stop::File { path: (*path).to_owned() },
+            Self::Rest(name, _) => Stop::Part { name: (*name).to_owned() },
+        }
     }
 }
 
@@ -594,6 +771,7 @@ impl Layering<'_> {
             mark: if marked.is_some() { "Linked".to_owned() } else { String::new() },
             ghost: false,
             has_inside,
+            has_text: !has_inside && parse(&below).is_some(),
             leads: None,
             place: Some(Place { path: declared.path.clone(), line: Some(declared.first_line.into()), symbol: Some(declared.name.clone()) }),
             facts,
@@ -606,6 +784,7 @@ pub(super) mod tests {
     use super::super::{Atlas, key};
     use super::*;
     use anyhow::{Context as _, Result};
+    use std::sync::Arc;
 
     pub(in super::super) fn declared(kind: Kind, path: &str, name: &str, (first_line, last_line): (u32, u32)) -> Declaration {
         Declaration {
@@ -616,6 +795,7 @@ pub(super) mod tests {
             first_line,
             last_line,
             signature: format!("{name} {{"),
+            block: None,
             unresolved: 0,
             indirect: 0,
         }
@@ -708,6 +888,132 @@ pub(super) mod tests {
         assert_eq!(joined(sheet), [("run", "stop", "1 possible call")]);
         assert_eq!(sheet.loops, [(2, "may call itself".to_owned())]);
         assert_eq!(sheet.left_out, ["2 possible calls to outside this layer"]);
+        Ok(())
+    }
+
+    /// The saved file `path`, the atlas of its layers, and the key of the card
+    /// of its declaration `name`.
+    fn written(path: &str, mut all: Vec<Declaration>, relations: Vec<Relation>) -> (String, Atlas) {
+        let file_text: String = (1..=600).map(|line| format!("{path} {line}\n")).collect();
+        let lines: Vec<&str> = file_text.lines().collect();
+        all.iter_mut().filter(|of| of.path == path).for_each(|of| of.block = Block::of(&lines, (of.first_line, of.last_line)));
+        let code = Code::new(all, relations, HashMap::new());
+        let (mut sheets, marked) = (HashMap::new(), HashMap::new());
+        Layering { code: &code, marked: &marked, made: &mut sheets, placed: HashMap::new() }.file(&file(path), path, Vec::new());
+        let layers = super::super::Layers { sheets, ..Default::default() };
+        (file_text, Atlas::of(layers, Some(Arc::new(code))))
+    }
+
+    fn read(atlas: &Atlas, key: &str, file_text: &str) -> Result<Arc<Sheet>> {
+        let found = atlas.extract(key).context("something to read")?.find(file_text.as_bytes());
+        Ok(atlas.read(key, found.map(|excerpt| (excerpt, Vec::new()))).context("a layer")?.1)
+    }
+
+    fn inside(atlas: &Atlas, layer: &str, title: &str) -> Result<String> {
+        let sheet = atlas.sheet(layer).context("the layer")?;
+        Ok(below(layer, &sheet.cards.iter().find(|card| card.title == title).context("its card")?.stop))
+    }
+
+    #[test]
+    fn the_text_of_a_function_stands_between_what_may_call_it_and_what_it_may_call() -> Result<()> {
+        let of = |kind, path, name, lines| declared(kind, path, name, lines);
+        let all = vec![
+            of(Kind::Function, "a.c", "run", (11, 19)),
+            of(Kind::Function, "a.c", "stop", (31, 39)),
+            of(Kind::Struct, "b.rs", "Port", (1, 90)),
+            of(Kind::Method, "b.rs", "Port::aim", (2, 9)),
+            of(Kind::Function, "a.c", "again", (51, 59)),
+            of(Kind::Function, "a.c", "inner", (33, 34)),
+            of(Kind::Struct, "a.c", "Pins", (61, 62)),
+        ];
+        let uses = |from, to| Relation { from, to, call: false };
+        let relations = vec![call(0, 1), call(3, 1), call(3, 1), call(1, 1), call(1, 3), call(1, 4), call(5, 6), uses(1, 6), uses(4, 1)];
+        let (text, atlas) = written("a.c", all, relations);
+        let stop = inside(&atlas, &file("a.c"), "stop")?;
+        assert!(atlas.holds(&stop) && atlas.sheet(&stop).is_none());
+        let sheet = read(&atlas, &stop, &text)?;
+        let body = sheet.body.as_ref().context("the text")?;
+        assert_eq!((body.first_line, body.last_line(), sheet.note.as_str()), (31, 39, "function \u{b7} lines 31 to 39 \u{b7} a.c"));
+        assert_eq!(body.rows.first().map(|row| row.text.as_str()), Some("a.c 31"));
+        assert_eq!(sheet.place.as_ref().map(|place| (place.path.as_str(), place.line)), Some(("a.c", Some(31))));
+        let sides: Vec<(&str, bool, bool, bool)> = body
+            .beside
+            .iter()
+            .filter_map(|beside| Some((sheet.cards.get(beside.card)?.title.as_str(), beside.right, beside.inward, beside.outward)))
+            .collect();
+        assert_eq!(
+            sides,
+            [("run", false, true, false), ("Port::aim", false, true, true), ("again", true, false, true), ("Pins", true, false, true)],
+            "one that both calls it and is called stands on the left alone"
+        );
+        let said = ["May call itself", "1 use of it elsewhere", "1 use of other declarations"];
+        assert_eq!(sheet.left_out, said);
+        let aim = sheet.cards.get(1).context("the method")?;
+        assert_eq!((aim.leads.is_some(), aim.meta.as_str()), (false, "b.rs, line 2"), "its file is no card of a module here");
+        assert_eq!(aim.place.as_ref().and_then(|place| place.line), Some(2));
+        let run = sheet.cards.first().context("the function")?;
+        assert_eq!((run.home("beside"), aim.home("beside")), (inside(&atlas, &file("a.c"), "run")?.as_str(), "beside"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_text_layer_follows_its_declaration_and_never_shows_other_lines() -> Result<()> {
+        let all = vec![declared(Kind::Function, "a.c", "run", (11, 19)), declared(Kind::Function, "a.c", "stop", (31, 39))];
+        let (text, atlas) = written("a.c", all, vec![call(0, 1)]);
+        let stop = inside(&atlas, &file("a.c"), "stop")?;
+        let moved = read(&atlas, &stop, &format!("one\ntwo\n{text}"))?;
+        assert_eq!(moved.body.as_ref().map(|body| (body.first_line, body.rows.len())), Some((33, 9)));
+        assert_eq!(moved.place.as_ref().and_then(|place| place.line), Some(33));
+        assert!(moved.note.contains("lines 33 to 41"), "{}", moved.note);
+        let changed = read(&atlas, &stop, &text.replace("a.c 35", "other"))?;
+        let body = changed.body.as_ref().context("a word on it")?;
+        assert!(body.rows.is_empty() && body.instead.contains("moved or changed"), "{}", body.instead);
+        assert_eq!(changed.place.as_ref().map(|place| place.line), Some(None), "the editor opens the file, not a wrong line");
+        assert_eq!(body.beside.len(), 1, "who may call it is still known from the index");
+        Ok(())
+    }
+
+    #[test]
+    fn many_callers_stand_for_their_files() -> Result<()> {
+        let mut all = vec![declared(Kind::Function, "a.c", "stop", (31, 39))];
+        for file in 0..12 {
+            all.extend((0..=file % 3).map(|at| declared(Kind::Function, &format!("f{file:02}.c"), &format!("g{at}"), (at * 10 + 1, at * 10 + 9))));
+        }
+        let relations = (1..u32::try_from(all.len())?).map(|from| call(from, 0)).collect();
+        let (text, atlas) = written("a.c", all, relations);
+        let sheet = read(&atlas, &inside(&atlas, &file("a.c"), "stop")?, &text)?;
+        assert_eq!(sheet.cards.len(), MOST_BESIDE);
+        assert_eq!(sheet.cards.first().map(|card| (card.title.as_str(), card.meta.as_str())), Some(("f02.c", "3 declarations")));
+        let rest = sheet.cards.last().context("the rest")?;
+        assert_eq!((rest.title.as_str(), rest.meta.as_str(), rest.facts.len()), ("5 more files", "6 declarations", 6));
+        let counted = |card: &SheetCard| card.meta.split(' ').next().and_then(|count| count.parse::<usize>().ok()).unwrap_or_default();
+        assert_eq!(sheet.cards.iter().map(counted).sum::<usize>(), 24, "nobody is dropped");
+        Ok(())
+    }
+
+    #[test]
+    fn texts_stay_until_they_are_read_again_and_go_with_their_card() -> Result<()> {
+        let of = |name: &str, first| declared(Kind::Function, "a.c", name, (first, first + 8));
+        let (text, atlas) = written("a.c", vec![of("run", 11), of("stop", 31)], Vec::new());
+        let (run, stop) = (inside(&atlas, &file("a.c"), "run")?, inside(&atlas, &file("a.c"), "stop")?);
+        let made = |atlas: &Atlas, key: &str| -> Result<(String, super::super::Stamped)> {
+            let found = atlas.extract(key).context("a text")?.find(text.as_bytes()).map(|excerpt| (excerpt, Vec::new()));
+            Ok((key.to_owned(), atlas.read(key, found).context("a layer")?))
+        };
+        assert_eq!(atlas.stamp(&run), 0, "not read yet");
+        let both = atlas.with_texts([made(&atlas, &run)?, made(&atlas, &stop)?], |_| true);
+        assert!(both.sheet(&run).is_some() && both.stamp(&run) != 0 && both.known().ptr_eq(&atlas.known()));
+        let one = both.with_texts([], |key| key == run);
+        assert!(one.sheet(&run).is_some() && one.sheet(&stop).is_none() && one.holds(&stop));
+        let (_, without_run) = written("a.c", vec![of("stop", 31)], Vec::new());
+        let next = without_run.after(&both);
+        assert!(next.sheet(&run).is_none() && !next.holds(&run) && next.sheet(&stop).is_some());
+        assert_eq!(next.stamp(&stop), both.stamp(&stop));
+        for (atlas, open) in [(&atlas, 2), (&both, 2), (&next, 1)] {
+            let mut stops = parse(&run).context("a key")?.1;
+            atlas.trim("root/a", &mut stops);
+            assert_eq!(stops.len(), open, "open until its card is gone, whether its text is read or not");
+        }
         Ok(())
     }
 

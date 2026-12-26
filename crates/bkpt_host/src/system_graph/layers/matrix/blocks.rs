@@ -12,7 +12,7 @@ use super::super::super::context_panel;
 use super::super::super::explorer::Found;
 use super::super::super::node_chat;
 use super::super::super::test_points::{Markers, MenuChoice, with_test_point_menu, with_test_point_menu_or};
-use super::{Card, Child, Edge, Entry, Split, enter, inside_chip, nest, nested, open_card, open_place, raised, route, tiers};
+use super::{Card, Child, Edge, Entry, Split, enter, inside_chip, nest, nested, open_card, open_place, page::{self, Page}, raised, route, tiers};
 pub(super) use super::tiers::Rect;
 use super::{drill::ZOOM, tiers::{chain_end, depths, neighbours}};
 use gpui::{prelude::*, *};
@@ -42,6 +42,10 @@ const FOOT: f32 = 58.;
 const STUB: (f32, f32) = (120., 40.);
 const REACH: f32 = 52.;
 pub(super) const EDGE: f32 = 16.;
+/// The room for what stands over the cards beside a text.
+const HEADING: f32 = 22.;
+/// Of a longer text at least this much shows at rest.
+const LEAST_SHOWN: f32 = 640.;
 const DOCK: f32 = 22.;
 pub(super) const CHIP: f32 = 20.;
 pub(super) const LANE: f32 = 16.;
@@ -1222,6 +1226,9 @@ struct Chip {
 #[derive(Default)]
 struct Plan {
     size: (f32, f32),
+    /// The part of it that shows at rest, from its top left corner, where all
+    /// of it would be too small to read.
+    front: Option<(f32, f32)>,
     frame: Rect,
     /// The modules, or on a leaf the places its points reach.
     blocks: Vec<Block>,
@@ -1231,6 +1238,8 @@ struct Plan {
     chips: Vec<Chip>,
     /// Top to bottom; none on a grid or a leaf.
     bands: Vec<Band>,
+    /// The text in the frame of a layer that shows one.
+    page: Option<Page>,
 }
 
 /// What one layer looks like as modules and the recorded conductors between
@@ -2087,6 +2096,68 @@ impl Plan {
     }
 }
 
+impl Plan {
+    /// A layer that shows text: the text is in the frame, and the cards that
+    /// stand beside it are outside on the left and on the right. Also says
+    /// whether the shape of the area decided how much shows at rest.
+    fn text(overview: &Overview, card: &Card, text: &Arc<inside::Text>, aspect: f32) -> (Self, bool) {
+        let (width, height) = page::size_of(text);
+        let side = |right: bool| text.beside.iter().filter(move |beside| beside.right == right);
+        let column = |right: bool| (side(right).count() as f32 * (CARD.1 + ROW_GAP.1) - ROW_GAP.1).max(0.);
+        let margin = |right: bool| if column(right) > 0. { CARD.0 + REACH } else { 0. };
+        let tallest = column(false).max(column(true));
+        let whole = height.max(tallest);
+        let top = EDGE + 10. + if tallest > 0. { HEADING } else { 0. };
+        let across = 2. * EDGE + margin(false) + width + margin(true);
+        let limit = (across / aspect.max(0.1) - top - EDGE).max(LEAST_SHOWN).max(tallest);
+        let shown = whole.min(limit);
+        let frame = Rect { x: EDGE + margin(false), y: top + (whole - height) / 2., w: width, h: height };
+        let (mut placed, mut traces, mut headings) = (Vec::new(), Vec::new(), Vec::new());
+        for right in [false, true].into_iter().filter(|right| column(*right) > 0.) {
+            let x = if right { frame.right() + REACH } else { EDGE };
+            let first = top + (shown - column(right)) / 2.;
+            if let Some(heading) = card.stages.get(usize::from(right)) {
+                headings.push((heading.clone().into(), Rect { x, y: first - HEADING, w: CARD.0, h: HEADING }));
+            }
+            for (row, beside) in side(right).enumerate() {
+                let rect = Rect { x, y: first + row as f32 * (CARD.1 + ROW_GAP.1), w: CARD.0, h: CARD.1 };
+                placed.push((beside.card, rect));
+                if !(beside.inward || beside.outward) {
+                    continue;
+                }
+                let (from, to) = if right { (rect.x, frame.right()) } else { (rect.right(), frame.x) };
+                let (level, middle) = (rect.middle(), (from + to) / 2.);
+                let at = level.clamp(frame.y + BEND, frame.y + frame.h - BEND);
+                let points = if (at - level).abs() < 0.5 {
+                    vec![(from, level), (to, level)]
+                } else {
+                    vec![(from, level), (middle, level), (middle, at), (to, at)]
+                };
+                traces.push(Trace {
+                    pick: Pick::Card(beside.card),
+                    dashed: false,
+                    ghost: false,
+                    for_selected: false,
+                    points,
+                    arrows: [beside.outward, beside.inward],
+                });
+            }
+        }
+        placed.sort_by_key(|(slot, _)| *slot);
+        let blocks = placed.into_iter().filter_map(|(slot, rect)| Some(module_block(overview, slot, card.children.get(slot)?, rect)));
+        let plan = Self {
+            size: (across, top + whole + EDGE),
+            front: (whole > shown).then_some((across, top + shown + EDGE)),
+            frame,
+            blocks: blocks.collect(),
+            traces,
+            page: Some(Page::new(text.clone(), frame, headings)),
+            ..Self::default()
+        };
+        (plan, whole > LEAST_SHOWN.max(tallest))
+    }
+}
+
 /// The line under a module's name: what is inside it, or for a group how
 /// many modules it holds, and whether the view hides it.
 fn block_meta(child: &Child) -> String {
@@ -2444,7 +2515,13 @@ impl Overview {
             links: links.into_iter().map(|((ends, _), flows)| Link { ends, bundle: Bundle::flow(flows) }).collect(),
             ..Self::default()
         };
-        overview.arrange(card, aspect);
+        if let Some(text) = &sheet.body {
+            let (plan, shaped) = Plan::text(&overview, card, text, aspect);
+            overview.aspect = shaped.then_some(aspect);
+            overview.plan = plan;
+        } else {
+            overview.arrange(card, aspect);
+        }
         overview
     }
 
@@ -2614,6 +2691,12 @@ impl Overview {
         self.plan.size
     }
 
+    /// The part of the picture that is fitted to its area, or to its card,
+    /// from its top left corner: all of it, or the start of a long text.
+    pub(super) fn front(&self) -> (f32, f32) {
+        self.plan.front.unwrap_or(self.plan.size)
+    }
+
     /// How many modules, links and disputed wires of the layer were
     /// declared, proposed, or differ from a source: the one count the layer
     /// header and the automation report both show.
@@ -2691,7 +2774,7 @@ impl Overview {
                 report
             })
             .collect();
-        serde_json::json!({
+        let mut report = serde_json::json!({
             "grid": self.leaf.is_none() && self.plan.bands.is_empty() && !self.plan.blocks.is_empty(),
             "bands": bands,
             "tangle": {
@@ -2699,7 +2782,20 @@ impl Overview {
                 "skipping": self.tangle.skipping,
                 "cycles": self.tangle.cycles,
             },
-        })
+        });
+        // Only a layer that shows text says so, so a report of another one
+        // reads as before.
+        if let Some(text) = self.plan.page.as_ref().map(Page::text) {
+            report["text"] = serde_json::json!({
+                "first_line": text.first_line,
+                "lines": text.rows.len(),
+                "first": text.rows.first().map(|row| row.text.as_str()),
+                "colours": text.rows.iter().flat_map(|row| &row.parts).filter(|(_, style)| style.is_some()).count(),
+                "instead": text.instead,
+                "cards": self.boxes().map(|(_, block)| inside::shown(&block.id)).collect::<Vec<_>>(),
+            });
+        }
+        report
     }
 
     /// Whether the layer is drawn from its own side, as a module with
@@ -2873,6 +2969,9 @@ impl Overview {
         // bands could leave for it once the picture is small.
         let clear = Rgba { a: 0., ..p.surface };
         brush.rect(brush.bounds(plan.frame), brush.radius(6.), clear, Some((p.border_strong, false)), window);
+        if let Some(page) = &plan.page {
+            page.paint(brush, seen, window, cx);
+        }
         for trace in plan.traces.iter().filter(|trace| !trace.for_selected) {
             let reach = bounds_of(&trace.points);
             // A line shorter than a few pixels says nothing at this size.
@@ -5045,6 +5144,7 @@ pub(super) fn render(
     let wire_shapes = shapes.clone();
     let selected = !picks.is_empty();
     let wire_origin = Rc::new(Cell::new(Point::default()));
+    let text_origin = wire_origin.clone();
     let hit_wire = {
         let origin = wire_origin.clone();
         let (overview, hit_picks) = (overview.clone(), picks.clone());
@@ -5305,6 +5405,46 @@ pub(super) fn render(
         found: found.as_ref().map(|(found, _)| found.clone()),
         changed: changed.clone(),
     };
+    if plan.page.is_some() {
+        let (shown, painter) = (overview.clone(), painter.clone());
+        sheet = sheet.child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    let brush = painter.brush(nest::Place { zoom, at: (f32::from(bounds.origin.x), f32::from(bounds.origin.y)) }, 1.);
+                    let seen = brush.seen(window);
+                    if let Some(page) = &shown.plan.page {
+                        page.paint(&brush, &seen, window, cx);
+                    }
+                },
+            )
+            .absolute()
+            .size_full(),
+        );
+    }
+    if let Some(place) = card.sheet.as_ref().filter(|_| plan.page.is_some()).and_then(|sheet| sheet.place.clone()) {
+        let shown = overview.clone();
+        sheet = sheet.child(
+            div()
+                .id("system-block-text")
+                .debug_selector(|| "system-block-text".into())
+                .absolute()
+                .left(z(frame.x))
+                .top(z(frame.y))
+                .w(z(frame.w))
+                .h(z(frame.h))
+                .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                    if event.click_count() < 2 {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let y = f32::from(event.position().y - text_origin.get().y) / f32::from(z(1.));
+                    let line = shown.plan.page.as_ref().and_then(|page| page.line_at(y));
+                    let place = inside::Place { line: line.map(u64::from).or(place.line), ..place.clone() };
+                    open_place(view, &place, window, cx);
+                })),
+        );
+    }
     // Drawn after everything else of the picture, which they cover.
     let mut over = Vec::with_capacity(raised.len());
     for (place, (slot, block)) in overview.boxes().enumerate() {
@@ -5320,7 +5460,8 @@ pub(super) fn render(
         let of_file = block.inside.as_ref().and_then(|card| card.of_file());
         // Named as a selection of this card names it: in a leaf the card's
         // own title is a bundle of points, not the module they reach.
-        let chip = ask.as_ref().filter(|_| !dots).map(|chip| chip(&block.id));
+        let home = block.inside.as_ref().map_or(&*block.id, |card| card.home(&block.id));
+        let chip = ask.as_ref().filter(|_| !dots).map(|chip| chip(home));
         let asked = chat.as_ref().filter(|chat| chip.as_ref().is_some_and(|chip| chat.is_on(&chip.key, place)));
         let drawn_zoom = match (up, asked) {
             (Some((_, up)), _) => up.place.zoom,
@@ -5415,7 +5556,7 @@ pub(super) fn render(
                     .absolute()
                     .left(corner.x)
                     .top(corner.y)
-                    .child(recorder(&shapes, ShapeKey::Module(block.id.to_string()), c(4.)))
+                    .child(recorder(&shapes, ShapeKey::Module(home.to_owned()), c(4.)))
                     .children(of_file.map(|path| recorder(&shapes, ShapeKey::File(path.to_owned()), c(4.))))
                     .child(node_chat::focused(
                         asked,
@@ -5490,7 +5631,7 @@ pub(super) fn render(
             .into_any_element(),
         };
         let placed = placed
-            .child(recorder_at(level, &shapes, ShapeKey::Module(block.id.to_string()), c(4.)))
+            .child(recorder_at(level, &shapes, ShapeKey::Module(home.to_owned()), c(4.)))
             .children(of_file.map(|path| recorder_at(level, &shapes, ShapeKey::File(path.to_owned()), c(4.))))
             .child(module)
             .children(inside)
@@ -6321,7 +6462,8 @@ pub(super) fn selection(
         }
     };
     let inside = |slot: usize| {
-        let (module, stops) = inside::parse(&card.children.get(slot)?.id)?;
+        let child = card.children.get(slot)?;
+        let (module, stops) = inside::parse(child.inside.as_ref().map_or(&child.id, |card| card.home(&child.id)))?;
         Some(inside_chip(module, name(module), &stops))
     };
     for pick in picks {
@@ -8806,6 +8948,7 @@ mod tests {
             mark: String::new(),
             ghost: false,
             has_inside: false,
+            has_text: false,
             leads: None,
             place: None,
             facts: Vec::new(),
@@ -8850,6 +8993,43 @@ mod tests {
             assert!(drawn.plan.bands.iter().all(|band| band.number().is_none() && !band.nameable()));
             assert!(!drawn.is_leaf() && drawn.plan.chips.is_empty());
         }
+    }
+
+    #[test]
+    fn a_text_stands_between_the_cards_beside_it_and_a_long_one_shows_its_start() {
+        let laid = |lines: usize, left: usize, right: usize| {
+            let row = inside::Row { text: "int speed;".to_owned(), parts: Vec::new() };
+            let beside = (0..left + right).map(|card| inside::Beside { card, right: card >= left, inward: card < left, outward: card >= left });
+            let text = inside::Text { first_line: 7, rows: vec![row; lines], beside: beside.collect(), ..inside::Text::default() };
+            laid_out(inside::Sheet {
+                bands: vec!["Possible callers".to_owned(), "Possible calls".to_owned()],
+                cards: (0..left + right).map(|card| sheet_card(&format!("f{card}"), Some(usize::from(card >= left)))).collect(),
+                body: Some(Arc::new(text)),
+                ..inside::Sheet::default()
+            })
+        };
+        for (lines, left, right) in [(0, 0, 0), (1, 8, 3), (30, 2, 0), (400, 8, 8)] {
+            let (card, drawn) = laid(lines, left, right);
+            let (frame, front) = (drawn.plan.frame, drawn.front());
+            assert_eq!(drawn.plan.blocks.len(), left + right);
+            for (slot, block) in drawn.plan.blocks.iter().enumerate() {
+                assert_eq!(Some(block.title.as_ref()), card.children.get(slot).map(|child| child.title.as_str()));
+                assert!(if slot < left { block.rect.right() < frame.x } else { block.rect.x > frame.right() });
+                assert!(block.rect.y > super::EDGE && block.rect.y + block.rect.h < front.1, "in view with the start of the text");
+                assert!(drawn.plan.blocks.iter().skip(slot + 1).all(|other| !block.rect.overlaps(&other.rect, 0.)));
+            }
+            assert_eq!(drawn.plan.traces.len(), left + right);
+            for (trace, slot) in drawn.plan.traces.iter().zip(0..) {
+                let end = trace.points.last().copied().unwrap_or_default();
+                assert_eq!(end.0, if slot < left { frame.x } else { frame.right() });
+                assert!(end.1 > frame.y && end.1 < frame.y + frame.h);
+                assert_eq!(trace.arrows, [slot >= left, slot < left], "from the caller, and to what is called");
+            }
+            let whole = drawn.size();
+            assert!(front.0 == whole.0 && if lines == 400 { front.1 < whole.1 / 4. } else { front.1 == whole.1 });
+            assert!(frame.y + frame.h < whole.1 && frame.right() < whole.0);
+        }
+        assert!(laid(30, 2, 2).1.suits(0.5) && !laid(400, 2, 2).1.suits(0.5), "how much of a long text shows follows the area");
     }
 
     #[test]
@@ -8975,6 +9155,13 @@ mod tests {
         assert!(candidates(&card, &drawn, &topology, &assembly, pick).is_empty());
         let chips = selection(&card, &drawn, &[pick], &|id| format!("<{id}>"));
         assert_eq!(chips, [ContextChip::item("board".to_owned(), "<board>".to_owned(), "src/0.c".to_owned())]);
+
+        // One that stands for a card elsewhere is asked about as that one.
+        let there = inside::key("other", &[inside::Stop::Files, inside::Stop::File { path: "src/0.c".to_owned() }]);
+        let beside = inside::SheetCard { leads: Some(there), ..sheet_card("0.c", None) };
+        let card = plain.with_cards(&inside::Atlas::new(HashMap::from([("board".to_owned(), vec![beside])]), HashMap::new()));
+        let chips = selection(&card, &Overview::new(&card, &topology, None, 1.6), &[pick], &|id| format!("<{id}>"));
+        assert_eq!(chips, [ContextChip::item("other".to_owned(), "<other>".to_owned(), "src/0.c".to_owned())]);
         Ok(())
     }
 }

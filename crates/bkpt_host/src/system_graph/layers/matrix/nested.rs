@@ -169,6 +169,10 @@ impl Cache {
 /// The picture the Diagram draws of layer `id`, or None when it has none.
 /// `reviewed` designs leave out connections nobody reviewed and say so.
 pub(super) fn lay_out(source: &Source, id: &str, reviewed: bool, aspect: f32) -> Option<(Card, Overview)> {
+    // A card says more than a layer whose text is still to be read.
+    if inside::is_inside(id) && source.atlas.sheet(id).is_none() {
+        return None;
+    }
     let card = Card::of(source, id)?;
     let overview = overview(source, &card, reviewed, aspect)?;
     Some((card, overview))
@@ -208,7 +212,8 @@ pub(super) struct Outside {
     inner: String,
 }
 
-/// The layer around `instance`, which is `size` large and rests at `rest`.
+/// The layer around `instance`, which shows a part of `size` at rest, at
+/// `rest`.
 /// `bases` tells where the layers around it were left lying.
 pub(super) fn outside(
     layers: &Layers,
@@ -306,7 +311,7 @@ impl Painter {
     /// The layer inside the card at `card`, for an element that lies exactly
     /// over that card.
     pub(super) fn inside(&self, laid: Rc<Laid>, card: Rect, zoom: f32, fade: f32) -> Option<impl IntoElement + use<>> {
-        let nest = Nest::new(card, laid.overview.size())?;
+        let nest = Nest::new(card, laid.overview.front())?;
         let painter = self.clone();
         Some(
             canvas(
@@ -381,10 +386,11 @@ impl Painter {
         if let Some(path) = inside.and_then(|card| card.of_file()) {
             self.shapes.record_at(level, ShapeKey::File(path.to_owned()), kind.clone(), clip);
         }
-        self.shapes.record_at(level, ShapeKey::Module(id.to_owned()), kind, clip);
+        let home = inside.map_or(id, |card| card.home(id));
+        self.shapes.record_at(level, ShapeKey::Module(home.to_owned()), kind, clip);
     }
 
-    fn brush(&self, place: Place, fade: f32) -> Brush {
+    pub(super) fn brush(&self, place: Place, fade: f32) -> Brush {
         Brush { place, scale: f32::from(sp(place.zoom)), fade, palette: self.palette }
     }
 
@@ -421,7 +427,7 @@ impl Painter {
             let bounds = brush.bounds(block.rect);
             self.record(self.level, (laid, slot, block.id), (bounds, brush.radius(4.)), window.content_mask().bounds);
             if let Some(inside) = inside.filter(|_| depth < DEPTH && shown.inside > 0.)
-                && let Some(nest) = Nest::new(block.rect, inside.overview.size())
+                && let Some(nest) = Nest::new(block.rect, inside.overview.front())
             {
                 let inner = nest.inward(place, f32::from(sp(1.)));
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -488,7 +494,7 @@ impl Brush {
     }
 
     /// The part of the picture in view, in picture units.
-    fn seen(&self, window: &Window) -> Rect {
+    pub(super) fn seen(&self, window: &Window) -> Rect {
         let shown = window.content_mask().bounds;
         let scale = self.scale.max(f32::EPSILON);
         Rect {

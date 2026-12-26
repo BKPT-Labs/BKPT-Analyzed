@@ -4,7 +4,7 @@
 //! reads the files as they are saved, and writes and publishes nothing.
 
 use super::super::SystemGraphView;
-use super::{Code, Declaration, Kind, Relation, Stage, roots};
+use super::{Block, Code, Declaration, Kind, Relation, Stage, roots};
 use crate::{code_impact::supports_code, preferences};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use bkpt_protocol::code::{self, Command, Coverage, IndexConfig, Output, RelationKind, SymbolKind};
@@ -132,8 +132,17 @@ struct Worker {
     coverage: Coverage,
     /// The folders and the files bkpt-code did not take, and why.
     refused: BTreeMap<String, String>,
-    /// How the declarations of each file are written, by their first line.
-    signatures: HashMap<String, (Stat, HashMap<u32, String>)>,
+    /// What each file that layers show was just before bkpt-code read it.
+    indexed: HashMap<String, Stat>,
+    /// How the declarations of each file are written, by their ids, as long
+    /// as the file is the one that was indexed.
+    written: HashMap<String, (Stat, HashMap<String, Written>)>,
+}
+
+#[derive(Clone, Default)]
+struct Written {
+    signature: String,
+    block: Option<Block>,
 }
 
 impl Worker {
@@ -146,8 +155,15 @@ impl Worker {
             whole = true;
         }
         if whole {
+            self.indexed = run.scope.files.iter().filter_map(|path| Some((path.clone(), stat(&run.scope.root.join(path))?))).collect();
             self.index(&run.scope).await?;
         } else {
+            for path in run.changed.intersection(&run.scope.files) {
+                match stat(&run.scope.root.join(path)) {
+                    Some(stat) => self.indexed.insert(path.clone(), stat),
+                    None => self.indexed.remove(path),
+                };
+            }
             self.reload(&run.changed).await?;
         }
         let (nodes, edges) = self.graph().await?;
@@ -238,6 +254,7 @@ impl Worker {
                 first_line: symbol.start_line,
                 last_line: symbol.end_line,
                 signature: String::new(),
+                block: None,
                 unresolved: boundary.unresolved_calls,
                 indirect: boundary.indirect_calls,
             });
@@ -263,7 +280,8 @@ impl Worker {
         Code::new(declarations, relations, omitted).with_notes(notes)
     }
 
-    /// Reads how the declarations of the files that layers show are written.
+    /// Reads how the declarations of the files that layers show are written,
+    /// and which lines they have.
     fn sign(&mut self, scope: &Scope, declarations: &mut [Declaration]) {
         let mut of_file: HashMap<&str, Vec<&mut Declaration>> = HashMap::new();
         for declared in declarations {
@@ -271,21 +289,32 @@ impl Worker {
                 of_file.entry(path).or_default().push(declared);
             }
         }
-        self.signatures.retain(|path, _| of_file.contains_key(path.as_str()));
+        self.written.retain(|path, _| of_file.contains_key(path.as_str()));
         for (path, declared) in of_file {
             let file = scope.root.join(path);
-            let Some(stat) = stat(&file) else { continue };
-            let kept = self.signatures.get(path).filter(|(of, _)| *of == stat && of.0.is_some());
-            if kept.is_none() {
-                let Some(text) = std::fs::read(&file).log_err() else { continue };
-                let text = String::from_utf8_lossy(&text);
-                let lines: Vec<&str> = text.lines().collect();
-                let signatures = declared.iter().map(|declared| (declared.first_line, signature(&lines, declared)));
-                self.signatures.insert(path.to_owned(), (stat, signatures.collect()));
+            let Some(before) = stat(&file) else { continue };
+            let kept = self.written.get(path).filter(|(of, _)| *of == before);
+            if let Some((_, written)) = kept {
+                for declared in declared {
+                    let written = written.get(&declared.id).cloned().unwrap_or_default();
+                    (declared.signature, declared.block) = (written.signature, written.block);
+                }
+                continue;
             }
-            let Some((_, signatures)) = self.signatures.get(path) else { continue };
+            let Some(text) = std::fs::read(&file).log_err() else { continue };
+            // Lines of another version of the file would stand for the wrong
+            // declaration.
+            let same = before.0.is_some() && self.indexed.get(path) == Some(&before) && stat(&file) == Some(before);
+            let text = String::from_utf8_lossy(&text);
+            let lines: Vec<&str> = text.lines().collect();
+            let mut written = HashMap::new();
             for declared in declared {
-                declared.signature = signatures.get(&declared.first_line).cloned().unwrap_or_default();
+                declared.signature = signature(&lines, declared);
+                declared.block = Block::of(&lines, (declared.first_line, declared.last_line)).filter(|_| same);
+                written.insert(declared.id.clone(), Written { signature: declared.signature.clone(), block: declared.block });
+            }
+            if same {
+                self.written.insert(path.to_owned(), (before, written));
             }
         }
     }
@@ -539,6 +568,7 @@ mod tests {
                 first_line,
                 last_line,
                 signature: String::new(),
+                block: None,
                 unresolved: 0,
                 indirect: 0,
             };
@@ -548,6 +578,43 @@ mod tests {
         assert_eq!(signed("MOST", 8, 8), "#define MOST 3");
         assert_eq!(signed("gone", 2, 7), "", "the file is another one now");
         assert_eq!(signed("aim", 40, 41), "");
+    }
+
+    #[test]
+    fn the_lines_of_a_declaration_are_kept_only_from_the_file_that_was_indexed() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("a.c");
+        std::fs::write(&file, "int a;\nint b(void)\n{\n}\n")?;
+        let scope = Scope::new(folder.path(), ["a.c"].into_iter());
+        let declared = || Declaration {
+            id: "b".to_owned(),
+            name: "b".to_owned(),
+            kind: Kind::Function,
+            path: "a.c".to_owned(),
+            first_line: 2,
+            last_line: 4,
+            signature: String::new(),
+            block: None,
+            unresolved: 0,
+            indirect: 0,
+        };
+        let mut worker = Worker::default();
+        let mut signed = |indexed: Option<Stat>| {
+            worker.indexed = indexed.map(|stat| ("a.c".to_owned(), stat)).into_iter().collect();
+            let mut declarations = [declared()];
+            worker.sign(&scope, &mut declarations);
+            let [declared] = declarations;
+            (declared.signature, declared.block)
+        };
+        let first = stat(&file);
+        let block = Block::of(&["int a;", "int b(void)", "{", "}"], (2, 4));
+        assert_eq!(signed(first), ("int b(void)".to_owned(), block));
+        assert_eq!(signed(first), ("int b(void)".to_owned(), block), "as it was kept");
+        std::fs::write(&file, "int a;\nint b(void) { return 1;\n}\nint c;\n")?;
+        assert_eq!(signed(first), ("int b(void)".to_owned(), None), "it changed after it was indexed");
+        assert_ne!(signed(stat(&file)).1, block);
+        assert!(signed(stat(&file)).1.is_some(), "indexed again");
+        Ok(())
     }
 
     #[test]

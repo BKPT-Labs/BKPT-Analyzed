@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::inside::{self, Atlas};
+use super::inside::{self, Atlas, Known};
 use super::proposals::LinkedFile;
 use super::topology::{SearchHit, SearchTarget, Topology};
 use super::*;
@@ -263,7 +263,7 @@ struct Find {
     limit: usize,
     /// The linked files the hits were found among.
     hits_linked: Option<Rc<[LinkedFile]>>,
-    hits_atlas: Weak<Atlas>,
+    hits_atlas: Weak<Known>,
     open: bool,
     instances: Option<(usize, usize)>,
     // The occurrence mounted in each part's place, by parent and part. Only
@@ -286,7 +286,7 @@ struct FoundFor {
     query: String,
     topology: Weak<Topology>,
     linked: Option<Rc<[LinkedFile]>>,
-    atlas: Weak<Atlas>,
+    atlas: Weak<Known>,
     found: Option<Rc<Found>>,
 }
 
@@ -341,7 +341,7 @@ pub(super) fn found(view: &mut SystemGraphView, topology: &Arc<Topology>, cx: &A
         && cached.query == query
         && cached.topology.as_ptr() == Arc::as_ptr(topology)
         && same_read(&cached.linked, &linked)
-        && cached.atlas.as_ptr() == Arc::as_ptr(&atlas)
+        && cached.atlas.ptr_eq(&atlas.known())
     {
         return cached.found.clone();
     }
@@ -354,7 +354,7 @@ pub(super) fn found(view: &mut SystemGraphView, topology: &Arc<Topology>, cx: &A
         query: query.to_owned(),
         topology: Arc::downgrade(topology),
         linked,
-        atlas: Arc::downgrade(&atlas),
+        atlas: atlas.known(),
         found: found.clone(),
     });
     found
@@ -714,7 +714,7 @@ pub(super) fn find(
         || limit != find.limit
         || find.revision.as_ptr() != Arc::as_ptr(&topology)
         || !same_read(&find.hits_linked, &linked)
-        || find.hits_atlas.as_ptr() != Arc::as_ptr(&atlas)
+        || !find.hits_atlas.ptr_eq(&atlas.known())
     {
         let mut hits = topology.search(query, limit);
         hits.extend(linked_hits(&topology, linked.as_deref().unwrap_or_default(), query, limit));
@@ -725,7 +725,7 @@ pub(super) fn find(
         hits.truncate(limit);
         find.hits = hits;
         find.hits_linked = linked;
-        find.hits_atlas = Arc::downgrade(&atlas);
+        find.hits_atlas = atlas.known();
         find.query = query.to_owned();
         find.limit = limit;
         find.revision = Arc::downgrade(&topology);
