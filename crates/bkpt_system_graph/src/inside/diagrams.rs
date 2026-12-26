@@ -498,6 +498,26 @@ mod tests {
     }
 
     #[test]
+    fn find_knows_a_diagram_by_what_an_engineer_calls_its_kind() -> Result<()> {
+        let mut flow = kept(IO)?;
+        flow.id = "boot".to_owned();
+        flow.diagram.label = "Boot".to_owned();
+        flow.diagram.kind = Kind::Flow;
+        let atlas = atlas(&[link("src/charge.c", &[MCU, IO])], &[kept(MCU)?, flow], None)?;
+        let found = |query: &str| {
+            let hits = atlas.declared(query);
+            hits.iter().flat_map(|(rank, declared)| declared.cards().map(|card| (*rank, card))).collect::<Vec<_>>()
+        };
+        let boot = below(IO, &Stop::Diagram { id: "boot".to_owned() });
+        for query in ["state machine", "state diagram"] {
+            assert_eq!(found(query), [(0, key(MCU))], "{query} is the diagram, once, and none of its states");
+        }
+        assert_eq!(found("flow"), [(1, boot.clone())]);
+        assert_eq!(found("diagram"), [(2, boot), (2, key(MCU))], "both kinds");
+        Ok(())
+    }
+
+    #[test]
     fn a_diagram_was_also_drawn_from_the_file_only_a_transition_names() -> Result<()> {
         let mut one = kept(MCU)?;
         if let Some(edge) = one.diagram.edges.first_mut() {

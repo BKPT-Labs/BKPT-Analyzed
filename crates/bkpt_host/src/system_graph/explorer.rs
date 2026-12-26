@@ -423,19 +423,27 @@ fn found_files(atlas: &Atlas, linked: &[LinkedFile], declared: &Matched) -> Hash
 }
 
 /// The declarations a query matches as results, best first.
-fn declared_hits(topology: &Topology, declared: &Matched, limit: usize) -> Vec<SearchHit> {
+fn declared_hits(topology: &Topology, atlas: &Atlas, declared: &Matched, limit: usize) -> Vec<SearchHit> {
     let hits = declared.cards.iter().take(limit).map(|(rank, title, card)| {
         let module = inside::owner(card);
         let stops = inside::parse(card).map(|(_, stops)| stops).unwrap_or_default();
-        let within = stops.iter().rev().find_map(|stop| match stop {
-            inside::Stop::Symbol { path, .. } => path.rsplit('/').next(),
-            inside::Stop::Chip { target, .. } => Some(target.as_str()),
-            _ => None,
-        });
+        let of = match stops.last() {
+            Some(inside::Stop::Node { .. }) => {
+                inside::parent(card).and_then(|diagram| atlas.card(diagram)).map(|diagram| format!(" in {}", diagram.title))
+            }
+            _ => {
+                let within = stops.iter().rev().find_map(|stop| match stop {
+                    inside::Stop::Symbol { path, .. } => path.rsplit('/').next(),
+                    inside::Stop::Chip { target, .. } => Some(target.as_str()),
+                    _ => None,
+                });
+                within.map(|within| format!(" in {within}"))
+            }
+        };
         SearchHit {
             instance: module.to_owned(),
             additional_instances: Vec::new(),
-            label: format!("{title} in {} · {}", within.unwrap_or_default(), topology.layer_label(module)),
+            label: format!("{title}{} · {}", of.unwrap_or_default(), topology.layer_label(module)),
             target: SearchTarget::Inside(card.clone()),
             rank: *rank,
         }
@@ -770,7 +778,7 @@ pub(super) fn find(
     {
         let mut hits = topology.search(query, limit);
         hits.extend(linked_hits(&topology, linked.as_deref().unwrap_or_default(), query, limit));
-        hits.extend(declared_hits(&topology, &Matched::of(&mut find.declared, &atlas, query), limit));
+        hits.extend(declared_hits(&topology, &atlas, &Matched::of(&mut find.declared, &atlas, query), limit));
         // A stable sort: within a rank, linked files follow the layers,
         // parts and contacts, and what they declare follows them.
         hits.sort_by_key(|hit| hit.rank);
@@ -1563,6 +1571,27 @@ mod tests {
 
     fn endpoint(instance: &str, contact: &str) -> Endpoint {
         Endpoint { instance: instance.into(), contact: contact.into() }
+    }
+
+    #[test]
+    fn a_diagram_is_found_by_its_kind_and_named_with_its_module() -> Result<()> {
+        use super::{Matched, SearchTarget, declared_hits, inside};
+        use super::super::diagram_list::tests::{MCU, charging, drawn};
+        let (assembly, atlas) = drawn(&[charging("Charging", None)?])?;
+        let topology = Topology::new(&assembly);
+        let card = inside::below(MCU, &inside::Stop::Diagram { id: "charging".to_owned() });
+        let labels = |query: &str| {
+            let hits = declared_hits(&topology, &atlas, &Matched::new(&atlas, query), 10);
+            hits.into_iter().map(|hit| (hit.label, hit.target)).collect::<Vec<_>>()
+        };
+        let module = topology.layer_label(MCU);
+        for query in ["state machine", "State diagram", "charging"] {
+            assert_eq!(labels(query).first(), Some(&(format!("Charging · state diagram · {module}"), SearchTarget::Inside(card.clone()))), "{query}");
+        }
+        assert!(labels("flow").is_empty());
+        let state = inside::below(&card, &inside::Stop::Node { id: "idle".to_owned() });
+        assert_eq!(labels("idle"), [(format!("Idle · initial state in Charging · {module}"), SearchTarget::Inside(state))]);
+        Ok(())
     }
 
     #[test]

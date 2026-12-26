@@ -659,7 +659,8 @@ impl Declared {
             Stop::Diagram { id } | Stop::Node { id } => (Some(id.to_lowercase()), ""),
             _ => (None, ""),
         };
-        let terms = last.into_iter().chain([title]).chain(id).collect();
+        let kinds = card.diagram().into_iter().flat_map(|kind| [kind.tag().to_owned(), kind.name().to_lowercase()]);
+        let terms = last.into_iter().chain([title]).chain(id).chain(kinds).collect();
         let tag = if card.tag.is_empty() { kind.to_owned() } else { card.tag.clone() };
         Self { title: card.title.clone(), tag, terms, layers, rest }
     }
