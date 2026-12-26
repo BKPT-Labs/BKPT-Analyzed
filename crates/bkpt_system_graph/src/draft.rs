@@ -2557,6 +2557,20 @@ mod tests {
     }
 
     #[test]
+    fn the_batches_the_design_skill_shows_are_batches() -> Result<()> {
+        let skill = include_str!("../../agent_skills/builtin/bkpt-system-design/SKILL.md");
+        let shown: Vec<&str> = skill.split("```json").skip(1).filter_map(|rest| rest.split("```").next()).collect();
+        assert_eq!(shown.len(), 2);
+        for text in shown {
+            let mut batch: Value = serde_json::from_str(text)?;
+            batch["conversation"] = json!("thread-1");
+            batch["base"] = json!({"document": "board.system.json", "design_sha256": "a".repeat(64), "links_sha256": null});
+            Batch::from_value(batch).map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn the_form_of_a_diagram_item_is_refused_with_the_batch() {
         let refused = |change: &dyn Fn(&mut Value)| batch_with(vec![changed(change)]).err().unwrap_or_default();
         assert_eq!(refused(&|_| {}), "");

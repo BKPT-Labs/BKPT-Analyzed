@@ -401,6 +401,29 @@ mod tests {
     }
 
     #[test]
+    fn marking_a_diagram_as_checked_takes_its_files_as_they_are_now() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        std::fs::create_dir(folder.path().join("src"))?;
+        let file = folder.path().join("src/charge.c");
+        let mut diagram = drawing("d");
+        for (name, value) in [("id", json!("charging")), ("kind", json!("state")), ("subject", json!(MCU)), ("sources", json!([{"path": "src/charge.c", "sha256": "0".repeat(64)}]))] {
+            diagram[name] = value;
+        }
+        let diagram: Diagram = serde_json::from_value(diagram)?;
+        let text = "int state;\n// more\nstate = IDLE;\n";
+        std::fs::write(&file, text)?;
+        let now = sources_now(folder.path(), &diagram).map_err(anyhow::Error::msg)?;
+        assert_eq!(now, [SourceFile { path: "src/charge.c".to_owned(), sha256: sidecar::digest(text.as_bytes()) }]);
+        // Its state is said to be in line 2.
+        std::fs::write(&file, "int state;\n")?;
+        let refused = sources_now(folder.path(), &diagram).err().context("a line that is gone")?;
+        assert!(refused.contains("that file ends at line 1"), "{refused}");
+        std::fs::remove_file(&file)?;
+        assert!(sources_now(folder.path(), &diagram).is_err_and(|refused| refused.contains("is not a file in the project folder")));
+        Ok(())
+    }
+
+    #[test]
     fn while_the_suggestions_are_drawn_again_the_ones_shown_stay_without_what_went() -> Result<()> {
         let assembly = Arc::new(assembly()?);
         let open = batch(1, vec![drawing("one"), drawing("two")])?;
