@@ -220,6 +220,16 @@ impl BkptHost {
                             Err(e) => Err(e.to_string()),
                         }
                     }
+                    Ok(request) if request["action"] == "system-graph-edit" && request["op"] == "draft_put" => {
+                        let started = this.update(cx, |host, cx| {
+                            let graph = host.owners.system_graph.get().ok_or("Open System Graph first")?;
+                            Ok::<_, String>(graph.update(cx, |graph, cx| graph.automate_draft_put(&request, cx)))
+                        });
+                        match started.map_err(|error| error.to_string()).and_then(|started| started) {
+                            Ok(put) => Ok(put.await),
+                            Err(error) => Err(error),
+                        }
+                    }
                     Ok(request) if request["action"] == "bench-agent" => {
                         let conversation = request["conversation"].as_str().unwrap_or_default().to_owned();
                         if request["bench"] == "end" {

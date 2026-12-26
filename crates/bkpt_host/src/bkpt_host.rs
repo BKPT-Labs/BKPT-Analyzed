@@ -1562,7 +1562,7 @@ pub fn agent_plan_system_draft(
         cx,
     );
     let planned = document.read(cx).plan_agent_draft(conversation, write, cx).map_err(anyhow::Error::msg)?;
-    Ok(Task::ready(Ok(PlannedSystemDraft(planned))))
+    Ok(cx.spawn(async move |_| Ok(PlannedSystemDraft(planned.await))))
 }
 
 /// Shows or clears the agent's suggestions the engineer allowed. Nothing is

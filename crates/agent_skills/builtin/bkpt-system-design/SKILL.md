@@ -41,6 +41,7 @@ A `diagram` item shows a state machine or a flow of code that exists. It is the 
 - Read the file first. Every state and every transition gets `at`: the file relative to the project folder and the line you read it at. Leave out what the code does not have.
 - `subject` is the module that the file is linked to. A diagram of a file that is not linked is `preview_only`: say which file the engineer has to link to keep it.
 - When a state is `invalid`, its reason names the state or transition and what is wrong with it. Fix that and put the batch again with a higher revision.
+- When a file of an open diagram changed, read it again. The same diagram sent again still counts as drawn from the file before: correct what changed, or say in `why` that you read it again.
 - To draw a kept diagram again after its file changed, give its id as `replaces`.
 - A diagram holds at most 64 states or steps and 128 transitions. For more, draw one part and say what you left out.
 

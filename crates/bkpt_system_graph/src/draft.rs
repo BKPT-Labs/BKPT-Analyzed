@@ -138,8 +138,8 @@ pub struct DiagramItem {
     /// The id of the kept diagram that this one takes the place of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
-    /// Its files as they were when Studio first read them for the batch. The
-    /// agent neither sends them nor is told of them.
+    /// Its files as they were when the agent sent it. The agent neither sends
+    /// them nor is told of them.
     #[serde(skip)]
     pub sources: Vec<SourceFile>,
 }
@@ -370,7 +370,7 @@ impl Batch {
         Ok(self)
     }
 
-    /// The files its diagrams name, for `draw_from` and `with_diagrams`.
+    /// The files its diagrams name, for `drawn_from` and `with_diagrams`.
     pub fn diagram_files(&self) -> BTreeSet<&str> {
         let named = self.items.iter().flat_map(|item| match item {
             Item::Diagram(item) => diagram::files(&item.nodes, &item.edges),
@@ -379,17 +379,26 @@ impl Batch {
         named.collect()
     }
 
-    /// Notes what its diagrams were read from, of each file the first reading
-    /// alone. A file that changes after it makes its diagrams need refresh.
-    pub fn draw_from(&mut self, files: &Files) {
+    /// Notes the files of its diagrams as they were read when it came in. One
+    /// that changes after that makes its diagrams need refresh.
+    pub fn drawn_from(mut self, files: &Files) -> Self {
         for item in &mut self.items {
             let Item::Diagram(item) = item else { continue };
-            for path in diagram::files(&item.nodes, &item.edges) {
-                if let Some(Ok(read)) = files.get(path)
-                    && !item.sources.iter().any(|source| source.path == path)
-                {
-                    item.sources.push(SourceFile { path: path.to_owned(), sha256: read.sha256.clone() });
-                }
+            let read = |path: &str| Some(SourceFile { path: path.to_owned(), sha256: files.get(path)?.as_ref().ok()?.sha256.clone() });
+            item.sources = diagram::files(&item.nodes, &item.edges).into_iter().filter_map(read).collect();
+        }
+        self
+    }
+
+    /// A diagram that `before` has just the same was drawn from the files as
+    /// they were then, however often it is sent.
+    fn drawn_as_in(&mut self, before: &Self) {
+        for item in &mut self.items {
+            let Item::Diagram(item) = item else { continue };
+            let Some(Item::Diagram(sent)) = before.item(&item.reference) else { continue };
+            if (DiagramItem { sources: sent.sources.clone(), ..item.clone() }) == *sent {
+                item.sources.retain(|source| !sent.sources.iter().any(|known| known.path == source.path));
+                item.sources.extend(sent.sources.iter().cloned());
             }
         }
     }
@@ -733,7 +742,7 @@ impl Store {
     /// only with a higher revision; the same revision with the same content
     /// is a retry and changes nothing. It must be for this graph's design
     /// and planned against the design and links file as they are now.
-    pub fn put(&mut self, batch: Batch, design_sha256: &str, links_sha256: Option<&str>) -> Result<Stored, String> {
+    pub fn put(&mut self, mut batch: Batch, design_sha256: &str, links_sha256: Option<&str>) -> Result<Stored, String> {
         batch.validate()?;
         if batch.base.document != self.document {
             return Err(format!(
@@ -758,6 +767,7 @@ impl Store {
         }
         match position.and_then(|index| self.batches.get_mut(index)) {
             Some(open) => {
+                batch.drawn_as_in(open);
                 *open = batch;
                 Ok(Stored::Replaced)
             }
@@ -770,14 +780,6 @@ impl Store {
                 self.batches.push(batch);
                 Ok(Stored::New)
             }
-        }
-    }
-
-    /// Notes what the diagrams of a batch were read from, unless another
-    /// revision of it is open by now.
-    pub fn draw_from(&mut self, id: &str, revision: u32, files: &Files) {
-        if let Some(open) = self.batches.iter_mut().find(|open| open.id == id && open.revision == revision) {
-            open.draw_from(files);
         }
     }
 
@@ -1041,11 +1043,12 @@ fn drawing(batch: &Batch, item: &DiagramItem, current: &CurrentSources, parents:
         let (reason, source) = match (current.files.get(path), before) {
             (None, _) => return Ok(Outcome::Unread),
             (Some(Err(reason)), None) => return Err(reason.clone()),
+            (Some(Ok(_)), None) => return Err(format!("{path} could not be read when the diagram was sent, and now it can. Send the diagram again")),
             (Some(Err(reason)), Some(before)) => (Some(format!("{reason}. It could be read when the diagram was drawn")), before.clone()),
             (Some(Ok(now)), Some(before)) if !now.sha256.eq_ignore_ascii_case(&before.sha256) => {
                 (Some(format!("{path} changed since the diagram was drawn from it")), before.clone())
             }
-            (Some(Ok(now)), _) => {
+            (Some(Ok(now)), Some(_)) => {
                 lines.insert(path, now.lines);
                 (None, SourceFile { path: path.to_owned(), sha256: now.sha256.clone() })
             }
@@ -2515,6 +2518,11 @@ mod tests {
             self.files.insert(path.to_owned(), reading(text));
         }
 
+        /// The batch as it is when it comes in now.
+        fn sent(&self, items: Vec<Value>) -> Result<Batch> {
+            Ok(batch_with(items).map_err(anyhow::Error::msg)?.drawn_from(&self.files))
+        }
+
         fn convert(&self, batch: &Batch) -> Result<Conversion> {
             Ok(convert_error(batch, &Scene::new()?.current())?.with_diagrams(batch, &self.current(), &mut HashSet::new()))
         }
@@ -2526,7 +2534,8 @@ mod tests {
 
     #[test]
     fn a_diagram_is_checked_by_studio_and_never_reaches_the_engine() -> Result<()> {
-        let batch = batch_with(vec![charging()]).map_err(anyhow::Error::msg)?;
+        let disk = Disk::linked()?;
+        let batch = disk.sent(vec![charging()])?;
         assert_eq!(batch.diagram_files().into_iter().collect::<Vec<_>>(), ["src/charge.c", "src/fault.c"]);
         let state = |conversion: &Conversion, reference: &str| {
             let states = item_states(&batch, conversion, None, &DESIGN, None);
@@ -2537,7 +2546,6 @@ mod tests {
         assert_eq!(state(&unread, "charge"), Some(ItemState::Pending));
         assert!(unread.keepable("charge").is_err_and(|reason| reason.contains("not read yet")));
 
-        let disk = Disk::linked()?;
         let conversion = unread.with_diagrams(&batch, &disk.current(), &mut HashSet::new());
         let Some(Outcome::Draws { diagram, unlinked, .. }) = conversion.outcome("charge") else {
             return Err(anyhow!("{:?}", conversion.outcome("charge")));
@@ -2615,7 +2623,7 @@ mod tests {
             (&|item| item["replaces"] = json!("gone"), "there is no kept diagram gone to replace"),
         ];
         for (change, expected) in cases {
-            let batch = batch_with(vec![changed(change)]).map_err(anyhow::Error::msg)?;
+            let batch = disk.sent(vec![changed(change)])?;
             let conversion = disk.convert(&batch)?;
             assert_eq!(conversion.outcome("charge"), Some(&Outcome::Failed(expected.to_owned())));
             assert!(matches!(conversion.outcome("horn"), Some(Outcome::Adds(_))), "the other items hold");
@@ -2624,14 +2632,23 @@ mod tests {
         }
         let mut disk = disk;
         disk.files.insert("src/fault.c".to_owned(), Err("src/fault.c is not a file in the project folder".to_owned()));
-        let batch = batch_with(vec![charging()]).map_err(anyhow::Error::msg)?;
+        let batch = disk.sent(vec![charging()])?;
         assert_eq!(disk.convert(&batch)?.outcome("charge"), Some(&Outcome::Failed("src/fault.c is not a file in the project folder".to_owned())));
+        // Nobody knows whether the agent read this one.
+        disk.write("src/fault.c", "enter\nleave\n");
+        let reason = "src/fault.c could not be read when the diagram was sent, and now it can. Send the diagram again";
+        assert_eq!(disk.convert(&batch)?.outcome("charge"), Some(&Outcome::Failed(reason.to_owned())));
+        let mut store = Store::new("tankguard.system.json");
+        store.put(batch.clone(), &DESIGN, None).map_err(anyhow::Error::msg)?;
+        store.put(Batch { revision: batch.revision + 1, ..disk.sent(vec![charging()])? }, &DESIGN, None).map_err(anyhow::Error::msg)?;
+        let again = store.get("b-1").ok_or_else(|| anyhow!("no batch"))?;
+        assert!(disk.convert(again)?.keepable("charge").is_ok(), "sent again");
         Ok(())
     }
 
     #[test]
     fn a_diagram_is_kept_once_its_files_are_linked_to_its_module() -> Result<()> {
-        let batch = batch_with(vec![charging()]).map_err(anyhow::Error::msg)?;
+        let batch = Disk::linked()?.sent(vec![charging()])?;
         let refusal = |disk: &Disk| disk.convert(&batch).map(|conversion| conversion.keepable("charge").err());
         let one = |module: &str| Disk::new(&[("src/charge.c", module), ("src/fault.c", "root/controller")]);
         for module in ["root/controller", "root/controller/mcu", "root"] {
@@ -2655,7 +2672,7 @@ mod tests {
     #[test]
     fn a_keep_of_a_batch_with_a_diagram_writes_each_item_in_its_own_file() -> Result<()> {
         let disk = Disk::linked()?;
-        let batch = batch_with(vec![charging()]).map_err(anyhow::Error::msg)?;
+        let batch = disk.sent(vec![charging()])?;
         let conversion = disk.convert(&batch)?;
         let report = all_drawn(&conversion);
         let in_view = |selection: &Selection| keep_diagrams(&batch, &conversion, selection, &disk.view).map_err(anyhow::Error::msg);
@@ -2697,10 +2714,8 @@ mod tests {
     #[test]
     fn a_diagram_whose_file_changed_since_the_batch_came_in_needs_refresh() -> Result<()> {
         let mut disk = Disk::linked()?;
-        let sent = batch_with(vec![charging()]).map_err(anyhow::Error::msg)?;
         let mut store = Store::new("tankguard.system.json");
-        store.put(sent.clone(), &DESIGN, None).map_err(anyhow::Error::msg)?;
-        store.draw_from("b-1", sent.revision, &disk.files);
+        store.put(disk.sent(vec![charging()])?, &DESIGN, None).map_err(anyhow::Error::msg)?;
         let open = |store: &Store| store.get("b-1").cloned().ok_or_else(|| anyhow!("no batch"));
         let batch = open(&store)?;
         assert!(!serde_json::to_string(&batch)?.contains("sources"), "the agent is not told of them");
@@ -2712,25 +2727,32 @@ mod tests {
         disk.write("src/charge.c", &"charge\n".repeat(2));
         let after = first.clone().with_diagrams(&batch, &disk.current(), &mut HashSet::new());
         let reason = "src/charge.c changed since the diagram was drawn from it";
-        let changed = Outcome::Changed { diagram: diagram.clone(), reason: reason.to_owned() };
-        assert_eq!(after.outcome("charge"), Some(&changed), "it stays drawn as it was, whatever lines the file has now");
+        let expected = Outcome::Changed { diagram: diagram.clone(), reason: reason.to_owned() };
+        assert_eq!(after.outcome("charge"), Some(&expected), "it stays drawn as it was, whatever lines the file has now");
         let states = item_states(&batch, &after, Some(&all_drawn(&after)), &DESIGN, None);
         assert!(states.contains(&("charge".to_owned(), ItemState::NeedsRefresh(reason.to_owned()))));
         assert!(states.contains(&("horn".to_owned(), ItemState::Drawn)), "the rest of the batch holds");
         assert_eq!(keep_diagrams(&batch, &after, &chosen(&["charge"]), &disk.view), Err(format!("charge cannot be kept: {reason}")));
         assert_eq!(keep_diagrams(&batch, &after, &Selection::All, &disk.view), Ok(None));
 
-        // Neither a later reading nor a retry of the agent makes it current.
-        store.draw_from("b-1", batch.revision, &disk.files);
-        assert_eq!(store.put(sent.clone(), &DESIGN, None), Ok(Stored::Unchanged));
+        // Neither a retry of the agent nor the same diagram in a later
+        // revision makes it current.
+        assert_eq!(store.put(disk.sent(vec![charging()])?, &DESIGN, None), Ok(Stored::Unchanged));
         assert_eq!(open(&store)?, batch);
         disk.write("src/charge.c", &"charge\n".repeat(11));
-        store.put(Batch { revision: batch.revision + 1, ..sent }, &DESIGN, None).map_err(anyhow::Error::msg)?;
-        store.draw_from("b-1", batch.revision, &disk.files);
-        assert_eq!(open(&store)?.items.last().and_then(|item| if let Item::Diagram(item) = item { item.sources.first() } else { None }), None, "the reading was of the revision before");
-        store.draw_from("b-1", batch.revision + 1, &disk.files);
+        let mut other = charging();
+        other["ref"] = json!("other");
+        let next = Batch { revision: batch.revision + 1, ..disk.sent(vec![charging(), other])? };
+        store.put(next, &DESIGN, None).map_err(anyhow::Error::msg)?;
+        let both = disk.convert(&open(&store)?)?;
+        assert!(matches!(both.outcome("charge"), Some(Outcome::Changed { reason: said, .. }) if said == reason), "its lines are those of the file before");
+        assert!(both.keepable("other").is_ok(), "the one that is new was drawn from the file as it is now");
+
+        let read_again = changed(|item| item["why"] = json!("Read again, it still stops the same way"));
+        let next = Batch { revision: batch.revision + 2, ..disk.sent(vec![read_again])? };
+        store.put(next, &DESIGN, None).map_err(anyhow::Error::msg)?;
         let again = open(&store)?;
-        assert!(disk.convert(&again)?.keepable("charge").is_ok(), "sent again, it is read from the file as it is now");
+        assert!(disk.convert(&again)?.keepable("charge").is_ok());
         disk.files.insert("src/charge.c".to_owned(), Err("src/charge.c is not a file in the project folder".to_owned()));
         assert!(matches!(disk.convert(&again)?.outcome("charge"), Some(Outcome::Changed { reason, .. }) if reason.contains("not a file")));
         disk.write("src/charge.c", &"charge\n".repeat(10));
@@ -2745,7 +2767,7 @@ mod tests {
             item["ref"] = json!("other");
             item["label"] = json!("Charging!");
         });
-        let both = batch_with(vec![charging(), other]).map_err(anyhow::Error::msg)?;
+        let both = disk.sent(vec![charging(), other])?;
         let kept = keep_diagrams(&both, &disk.convert(&both)?, &Selection::All, &disk.view).map_err(anyhow::Error::msg)?;
         let kept = kept.ok_or_else(|| anyhow!("two diagrams"))?;
         let ids: Vec<&str> = kept.kept.iter().map(|(_, id)| id.as_str()).collect();
@@ -2760,6 +2782,7 @@ mod tests {
         assert_eq!(late.map(|kept| kept.kept), Some(vec![("charge".to_owned(), "charging-3".to_owned())]));
         disk.view = kept.view;
 
+        let files = disk.files.clone();
         let replacing = |id: &str, subject: &str| {
             let item = changed(|item| {
                 item["label"] = json!("Charging, shorter");
@@ -2767,7 +2790,7 @@ mod tests {
                 item["replaces"] = json!(id);
                 item["subject"]["occurrence"] = json!(subject);
             });
-            batch_with(vec![item]).map_err(anyhow::Error::msg)
+            anyhow::Ok(batch_with(vec![item]).map_err(anyhow::Error::msg)?.drawn_from(&files))
         };
         let batch = replacing("charging", "root/controller")?;
         let checked = disk.convert(&batch)?;

@@ -824,7 +824,7 @@ impl SystemGraphView {
                 report["lines"] = self.edit_lines_report(request["conversation"].as_str(), cx);
                 return Ok(report);
             }
-            "draft_put" | "draft_read" | "draft_list" | "draft_keep" | "draft_discard" => return Ok(self.automate_draft(request, cx)),
+            "draft_read" | "draft_list" | "draft_keep" | "draft_discard" => return Ok(self.automate_draft(request, cx)),
             "start_design" => {
                 let refused = self.start_design(field("name")?, window, cx).err();
                 return Ok(serde_json::json!({"queued": refused.is_none(), "error": refused}));

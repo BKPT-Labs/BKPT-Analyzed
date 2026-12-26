@@ -14,7 +14,7 @@ use super::{
 };
 use crate::code_impact::supports_code;
 pub(super) use bkpt_system_graph::inside::*;
-pub(super) use diagrams::{DRAW_STATES, Proven, draw_again, draw_states, source_code, suggests};
+pub(super) use diagrams::{DRAW_STATES, Proven, draw_again, draw_states, files_of, source_code, suggests};
 pub(super) use look::Shown;
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Subscription, Task};
 use language::{Buffer, BufferEvent};
@@ -231,8 +231,7 @@ struct Read {
     watched: Watched,
     seen: look::Seen,
     scope: code::Scope,
-    /// The files suggested diagrams name, and the batches checked with them.
-    files: bkpt_system_graph::diagram::Files,
+    /// The open batches with their diagrams checked.
     proven: Vec<Proven>,
 }
 
@@ -272,7 +271,7 @@ fn read(root: &Path, known: &Basis, mut digests: Digests) -> Read {
     let scope = code::Scope::new(root, there.map(|(link, _)| link.path.as_str()), known.spelling);
     let paths = named().filter_map(|path| Some((path_key(&confined(root, path).ok()?, known.spelling), path.to_owned())));
     let watched = Watched { spelling: known.spelling, paths: paths.collect() };
-    Read { atlas: Atlas::of(layers, known.code.clone()), watched, seen, digests, scope, files: checked.files, proven }
+    Read { atlas: Atlas::of(layers, known.code.clone()), watched, seen, digests, scope, proven }
 }
 
 impl SystemGraphView {
@@ -322,7 +321,7 @@ impl SystemGraphView {
         self.inside.making = Some(cx.spawn(async move |this, cx| {
             let known = Basis { links, assembly, topology, code, stage, spelling, chips, diagrams };
             let work = cx.background_spawn(async move { read(&root, &known, digests) });
-            let Read { atlas, digests, watched, seen, scope, files, proven } = work.await;
+            let Read { atlas, digests, watched, seen, scope, proven } = work.await;
             this.update(cx, |this, cx| {
                 this.inside.making = None;
                 this.inside.made = Some(wanted);
@@ -334,8 +333,7 @@ impl SystemGraphView {
                 }
                 this.set_atlas(atlas);
                 this.set_code_scope(scope, cx);
-                this.inside.diagrams.draw_from(&proven, &files);
-                this.install_proven(proven, &files);
+                this.install_proven(proven);
                 // What changed meanwhile, also while no window shows the graph.
                 this.refresh_inside(cx);
                 cx.notify();

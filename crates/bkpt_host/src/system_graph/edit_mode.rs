@@ -3,7 +3,7 @@
 //! toggle, starting a design in a blank project, and the realization and
 //! intent of the picked element in the detail pane.
 use super::*;
-use bkpt_system_graph::{draft, journal};
+use bkpt_system_graph::{diagram::Files, draft, journal};
 use bkpt_toolkit_client::system::Capabilities;
 use serde_json::{Value, json};
 use std::{
@@ -329,7 +329,7 @@ impl DiagramCheck {
     /// Reads the files of the chosen diagrams again. Refused when one of them
     /// cannot be kept in the view file.
     fn check(mut self, root: &Path, batch: &draft::Batch, conversion: &draft::Conversion, selection: &draft::Selection) -> Result<draft::Conversion, String> {
-        let files = inside::Digests::default().check(root, &[], &[], &batch.diagram_files()).files;
+        let files = inside::files_of(root, batch);
         let links = inside::files(&self.links, &self.assembly);
         let current = draft::CurrentSources { files: &files, links: &links, spelling: self.spelling, assembly: &self.assembly, view: &self.view };
         let conversion = conversion.clone().with_diagrams(batch, &current, &mut self.taken);
@@ -1567,12 +1567,13 @@ impl SystemGraphView {
     /// Puts a suggestion batch on the open graph, in memory only: nothing
     /// is written in the project. It is checked against the design and the
     /// links file as the picture shows them, then drawn as ghosts in the
-    /// background. Answers how the batch was taken; a refusal says why.
-    pub(crate) fn draft_put(&mut self, batch: Value, cx: &mut Context<Self>) -> std::result::Result<Value, String> {
+    /// background. `files` are the ones its diagrams name, as they were when
+    /// it came in. Answers how the batch was taken; a refusal says why.
+    pub(crate) fn draft_put(&mut self, batch: Value, files: &Files, cx: &mut Context<Self>) -> std::result::Result<Value, String> {
         if let Some(blocker) = self.draft_blocker(cx) {
             return Err(blocker);
         }
-        let batch = draft::Batch::from_value(batch)?;
+        let batch = draft::Batch::from_value(batch)?.drawn_from(files);
         if let Some(refusal) = self.keeping_refusal(&batch.id) {
             return Err(refusal);
         }
@@ -1609,6 +1610,17 @@ impl SystemGraphView {
             draft::Stored::Unchanged => "unchanged",
         };
         Ok(json!({"batch": id, "revision": revision, "stored": stored}))
+    }
+
+    /// Reads the files the diagrams of `batch` name, off the UI thread.
+    fn read_files_of(&self, batch: &draft::Batch, cx: &App) -> Task<Files> {
+        match self.design_root(cx).filter(|_| inside::suggests(batch)) {
+            Some(root) => {
+                let batch = batch.clone();
+                cx.background_spawn(async move { inside::files_of(&root, &batch) })
+            }
+            None => Task::ready(Files::new()),
+        }
     }
 
     /// Why batch `id` cannot be replaced or cleared now: the engineer's Keep
@@ -1782,12 +1794,11 @@ impl SystemGraphView {
 
     /// The files the diagrams of open batches name were read: the batches
     /// that are still drawn from the same conversion take what was found.
-    pub(super) fn install_proven(&mut self, proven: Vec<inside::Proven>, files: &bkpt_system_graph::diagram::Files) {
+    pub(super) fn install_proven(&mut self, proven: Vec<inside::Proven>) {
         let Some(drafts) = self.edit.drafts.as_mut().filter(|_| !proven.is_empty()) else {
             return;
         };
         for inside::Proven { batch, revision, base, conversion } in proven {
-            drafts.store.draw_from(&batch, revision, files);
             if drafts.bases.get(&batch).is_some_and(|now| Arc::ptr_eq(now, &base))
                 && let Some(preview) = drafts.previews.get_mut(&batch).filter(|preview| preview.revision == revision)
             {
@@ -2269,6 +2280,8 @@ pub(crate) struct AgentDraft {
     pub(crate) document: String,
     pub(crate) question: String,
     pub(crate) details: String,
+    /// The files its diagrams name.
+    files: Files,
 }
 
 /// How long the agent's `draft_put` waits for the picture to draw a batch
@@ -2280,8 +2293,10 @@ impl SystemGraphView {
     /// graph can take it, the batch is well formed, and a batch it replaces
     /// or clears is this conversation's. The tool fills `conversation`, and
     /// `base` when the agent left it out; a `base` it sent is kept, so a
-    /// batch planned against an older graph is refused.
-    pub(crate) fn plan_agent_draft(&self, conversation: &str, write: DraftWrite, cx: &App) -> std::result::Result<AgentDraft, String> {
+    /// batch planned against an older graph is refused. The files its
+    /// diagrams name are read at once, so that one that changes while the
+    /// engineer decides is noticed.
+    pub(crate) fn plan_agent_draft(&self, conversation: &str, write: DraftWrite, cx: &App) -> std::result::Result<Task<AgentDraft>, String> {
         if let Some(blocker) = self.draft_blocker(cx) {
             return Err(blocker);
         }
@@ -2294,6 +2309,7 @@ impl SystemGraphView {
         }
         let store = self.edit.drafts.as_ref().map(|drafts| &drafts.store);
         let writable = |id: &str| store.map_or(Ok(()), |store| store.writable_by(id, conversation));
+        let mut reading = Task::ready(Files::new());
         let (write, question, details) = match write {
             DraftWrite::Put(mut value) => {
                 if !value.is_object() {
@@ -2309,6 +2325,7 @@ impl SystemGraphView {
                 if let Some(refusal) = self.keeping_refusal(&batch.id) {
                     return Err(refusal);
                 }
+                reading = self.read_files_of(&batch, cx);
                 let mut details = vec![format!("Batch {} revision {}: {}", batch.id, batch.revision, draft::one_line(&batch.summary))];
                 details.extend(batch.items.iter().map(|item| {
                     format!("- {} {}: {}", item_kind(item), draft::one_line(&item_label(&batch, item)), draft::one_line(item.why()))
@@ -2332,7 +2349,11 @@ impl SystemGraphView {
                 (DraftWrite::Clear { id, items }, "Clear the agent's suggestions from the graph? Nothing in the project changes.".to_owned(), details)
             }
         };
-        Ok(AgentDraft { write, conversation: conversation.to_owned(), design, document, question, details })
+        let conversation = conversation.to_owned();
+        Ok(cx.spawn(async move |_| {
+            let files = reading.await;
+            AgentDraft { write, conversation, design, document, question, details, files }
+        }))
     }
 
     /// Applies a write the engineer allowed, checked again against the
@@ -2348,7 +2369,7 @@ impl SystemGraphView {
             DraftWrite::Put(value) => {
                 let id = value.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
                 writable(self, &id)?;
-                let mut reply = self.draft_put(value, cx)?;
+                let mut reply = self.draft_put(value, &planned.files, cx)?;
                 reply["base"] = self.draft_base(cx)?;
                 Ok(reply)
             }
@@ -2410,8 +2431,29 @@ fn item_report(item: &GhostItem) -> Value {
 }
 
 impl SystemGraphView {
-    /// The `draft_*` operations of the `system-graph-edit` automation hook.
+    /// The `draft_put` operation of the `system-graph-edit` automation hook.
     /// A refusal is the reply's `error`.
+    #[cfg(feature = "automation")]
+    pub(crate) fn automate_draft_put(&mut self, request: &Value, cx: &mut Context<Self>) -> Task<Value> {
+        let batch = (|| {
+            let mut batch = request.get("batch").cloned().filter(Value::is_object).ok_or("draft_put needs batch: the batch object")?;
+            if batch.get("base").is_none_or(Value::is_null) {
+                batch["base"] = self.draft_base(cx)?;
+            }
+            Ok::<_, String>((draft::Batch::from_value(batch.clone())?, batch))
+        })();
+        let (reading, batch) = match batch {
+            Ok((read, batch)) => (self.read_files_of(&read, cx), batch),
+            Err(refusal) => return Task::ready(json!({"error": refusal})),
+        };
+        cx.spawn(async move |this, cx| {
+            let files = reading.await;
+            let put = this.update(cx, |this, cx| this.draft_put(batch, &files, cx));
+            put.map_err(|error| error.to_string()).and_then(|put| put).unwrap_or_else(|refusal| json!({"error": refusal}))
+        })
+    }
+
+    /// The other `draft_*` operations of the hook.
     #[cfg(feature = "automation")]
     pub(crate) fn automate_draft(&mut self, request: &Value, cx: &mut Context<Self>) -> Value {
         let id = || request["batch"].as_str().map(str::to_owned).ok_or_else(|| "this operation needs batch: the batch id".to_owned());
@@ -2424,13 +2466,6 @@ impl SystemGraphView {
                 .collect()
         };
         let result: std::result::Result<Value, String> = match request["op"].as_str().unwrap_or_default() {
-            "draft_put" => (|| {
-                let mut batch = request.get("batch").cloned().filter(Value::is_object).ok_or("draft_put needs batch: the batch object")?;
-                if batch.get("base").is_none_or(Value::is_null) {
-                    batch["base"] = self.draft_base(cx)?;
-                }
-                self.draft_put(batch, cx)
-            })(),
             "draft_read" => id().and_then(|id| self.draft_read(&id)),
             "draft_list" => Ok(json!({"batches": self.draft_list(), "base": self.draft_base(cx).ok()})),
             "draft_keep" => (|| {
@@ -2890,12 +2925,12 @@ mod tests {
         let design = "a".repeat(64);
         let batch = json!({"id": "b-1", "revision": 1, "conversation": "thread-1", "summary": "Charging", "items": items,
                            "base": {"document": "board.system.json", "design_sha256": design, "links_sha256": null}});
-        let mut batch = draft::Batch::from_value(batch).map_err(anyhow::Error::msg)?;
+        let batch = draft::Batch::from_value(batch).map_err(anyhow::Error::msg)?;
+        let batch = batch.clone().drawn_from(&inside::files_of(folder.path(), &batch));
         let file = links_file::LinksFile::default();
         let graph = declared::Graph::of(&assembly);
         let current = draft::Current { file: &file, graph: &graph, design_sha256: &design, links_sha256: None, design_name: "board.system.json" };
         let conversion = draft::convert(&batch, &current).map_err(anyhow::Error::msg)?;
-        batch.draw_from(&inside::Digests::default().check(folder.path(), &[], &[], &batch.diagram_files()).files);
         let mut store = draft::Store::new("board.system.json");
         store.put(batch.clone(), &design, None).map_err(anyhow::Error::msg)?;
         let links = serde_json::from_value(json!({

@@ -115,15 +115,6 @@ impl Diagrams {
     pub(super) fn basis(&self, view: &Arc<ViewFile>) -> Basis {
         Basis { view: view.clone(), kept: self.kept.clone(), open: self.open.clone() }
     }
-
-    /// Notes what the open ones were read from, as the store of them does.
-    pub(super) fn draw_from(&mut self, proven: &[Proven], files: &Files) {
-        for open in &mut self.open {
-            if proven.iter().any(|proven| proven.batch == open.batch.id && proven.revision == open.batch.revision) {
-                open.batch.draw_from(files);
-            }
-        }
-    }
 }
 
 impl Opened {
@@ -167,11 +158,10 @@ impl Basis {
         let mut taken = HashSet::new();
         let mut proven = Vec::new();
         for open in &self.open {
-            let mut batch = open.batch.clone();
-            batch.draw_from(&read.files);
-            let conversion = (*open.base).clone().with_diagrams(&batch, &current, &mut taken);
-            drawn.extend(conversion.drawn_diagrams(&batch).into_iter().map(|(_, drawn)| drawn));
-            proven.push(Proven { batch: batch.id, revision: batch.revision, base: open.base.clone(), conversion: Arc::new(conversion) });
+            let batch = &open.batch;
+            let conversion = (*open.base).clone().with_diagrams(batch, &current, &mut taken);
+            drawn.extend(conversion.drawn_diagrams(batch).into_iter().map(|(_, drawn)| drawn));
+            proven.push(Proven { batch: batch.id.clone(), revision: batch.revision, base: open.base.clone(), conversion: Arc::new(conversion) });
         }
         (drawn, proven)
     }
@@ -196,6 +186,12 @@ pub(in super::super) fn draw_states(path: &str) -> String {
 /// The same for a diagram that is there already.
 pub(in super::super) fn draw_again(id: &str) -> String {
     format!("Draw the diagram {id} again from its files as they are now, to replace it.")
+}
+
+/// The files that the diagrams of `batch` name, as they are now. Reads the
+/// disk.
+pub(in super::super) fn files_of(root: &Path, batch: &Batch) -> Files {
+    Digests::default().check(root, &[], &[], &batch.diagram_files()).files
 }
 
 /// Each file of `diagram` as it is now, unless one is gone or something in
@@ -338,13 +334,14 @@ mod tests {
     }
 
     #[test]
-    fn a_suggestion_is_checked_against_the_files_as_they_were_read_first() -> Result<()> {
+    fn a_suggestion_is_checked_against_the_files_as_they_were_when_it_came_in() -> Result<()> {
         let folder = tempfile::tempdir()?;
         std::fs::create_dir(folder.path().join("src"))?;
         let write = |text: &str| std::fs::write(folder.path().join("src/charge.c"), text);
         write("int state;\nstate = IDLE;\n")?;
         let (assembly, view) = (Arc::new(assembly()?), Arc::new(ViewFile::default()));
-        let open = batch(1, vec![drawing("d")])?;
+        let sent = batch(1, vec![drawing("d")])?;
+        let open = sent.clone().drawn_from(&files_of(folder.path(), &sent));
         let base = converted(&open, &assembly)?;
         let mut diagrams = Diagrams::default();
         diagrams.suggest(Some(vec![(&open, &base)]), None);
@@ -356,12 +353,14 @@ mod tests {
         let outcome = |read: &Read| read.proven.first().and_then(|proven| proven.conversion.outcome("d").and_then(draft::Outcome::refusal));
         assert_eq!(outcome(&first).as_deref(), Some("src/charge.c is not linked to root/CH569_MCU, to a module in it or to one around it"));
         assert!(first.proven.iter().all(|proven| Arc::ptr_eq(&proven.base, &base)));
-        diagrams.draw_from(&first.proven, &first.files);
 
         write("int state;\n\nstate = IDLE;\n")?;
+        let changed = Some("src/charge.c changed since the diagram was drawn from it");
         let second = read_in(folder.path(), &diagrams, &view, &assembly, first.digests);
-        assert_eq!(outcome(&second).as_deref(), Some("src/charge.c changed since the diagram was drawn from it"));
+        assert_eq!(outcome(&second).as_deref(), changed);
         assert!(second.atlas.card(&card).is_some(), "and it is still there to look at");
+        let never_drawn = read_in(folder.path(), &diagrams, &view, &assembly, Digests::default());
+        assert_eq!(outcome(&never_drawn).as_deref(), changed, "also when it changed before the first picture");
         Ok(())
     }
 
