@@ -534,9 +534,11 @@ impl Brush {
         window.text_style().line_height.to_pixels(size.into(), window.rem_size())
     }
 
-    /// How wide `line` is as it is painted, cut nowhere.
+    /// How wide `line` is where it is cut nowhere. It grows with the picture
+    /// and not with the steps of its letters, as the room of a cut does.
     pub(super) fn width(&self, line: &Line, window: &Window) -> Pixels {
-        self.shape(line, SharedString::from(line.text.to_owned()), window).width()
+        let step = nest::text_size(line.size, self.place.zoom) / nest::exact_size(line.size, self.place.zoom);
+        self.shape(line, SharedString::from(line.text.to_owned()), window).width() / step
     }
 
     fn shape(&self, line: &Line, text: SharedString, window: &Window) -> ShapedLine {
@@ -694,7 +696,7 @@ impl PaintedModule<'_> {
             let label = Line { text: label, size: 10., color, strong: false, mono: false, italic: false };
             let took = summary.width(&label, window).min(width);
             room = width - took - brush.control(4.);
-            summary.text(label, point(left + width - took, top), took, window, cx);
+            summary.text(label, point(left + width - took, top), took + px(1.), window, cx);
         }
         let meta = Line { text: self.meta, size: 10., color: p.text_dim, strong: false, mono: false, italic: false };
         summary.text(meta, point(left, top), room, window, cx);
