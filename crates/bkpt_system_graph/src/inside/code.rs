@@ -499,7 +499,7 @@ impl Code {
             for (right, groups) in sides.into_iter().enumerate() {
                 for group in groups {
                     let twice = right == 0 && both.contains(&group.stop());
-                    text.beside.push(Beside { card: sheet.cards.len(), right: right == 1, inward: right == 0, outward: right == 1 || twice });
+                    text.beside.push(Beside { card: sheet.cards.len(), right: right == 1, inward: right == 0, outward: right == 1 || twice, dashed: false });
                     let said = if twice { "Possible caller, and possibly called".to_owned() } else { words.get(right).copied().unwrap_or_default().to_owned() };
                     sheet.cards.push(SheetCard { band: Some(right), ..self.group_card(group, said, leads) });
                 }

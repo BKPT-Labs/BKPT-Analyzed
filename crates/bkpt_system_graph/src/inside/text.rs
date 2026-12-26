@@ -62,7 +62,7 @@ pub struct Row {
 }
 
 /// A card beside the text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Beside {
     /// By position in its sheet.
     pub card: usize,
@@ -70,12 +70,13 @@ pub struct Beside {
     /// It leads to the text, and the text leads to it.
     pub inward: bool,
     pub outward: bool,
+    pub dashed: bool,
 }
 
 /// Text a layer shows, and the cards beside it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Text {
-    /// The number of the first line in its file.
+    /// The number of the first line in its file. 0 for text of no file.
     pub first_line: u32,
     pub rows: Vec<Row>,
     /// Why there are no lines.
@@ -86,6 +87,22 @@ pub struct Text {
 impl Text {
     pub(super) fn missing(reason: impl Into<String>) -> Self {
         Self { instead: reason.into(), ..Self::default() }
+    }
+
+    /// Text that is in no file, and what is left out of it.
+    pub(super) fn of_lines(mut lines: Vec<String>) -> (Self, Vec<String>) {
+        let more = lines.len().saturating_sub(MOST_LINES);
+        lines.truncate(MOST_LINES);
+        let row = |line: String| {
+            let mut row = Row::default();
+            let line: String = line.trim_end().chars().map(|character| if character.is_control() { ' ' } else { character }).collect();
+            if !line.is_empty() {
+                row.push(&line, None);
+            }
+            row
+        };
+        let left_out = (more > 0).then(|| format!("{} more", self::lines(more)));
+        (Self { rows: lines.into_iter().map(row).collect(), ..Self::default() }, left_out.into_iter().collect())
     }
 
     /// The number of the last line shown.
@@ -242,6 +259,32 @@ impl Extract {
             lossy: matches!(text, Cow::Owned(_)),
         })
     }
+}
+
+/// `text` in lines of up to `room` letters, broken between its words where
+/// that can be.
+pub(super) fn wrapped(text: &str, room: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in text.trim().lines() {
+        let mut line = String::new();
+        for mut word in paragraph.split_whitespace() {
+            if !line.is_empty() && columns(&line) + 1 + columns(word) > room {
+                lines.push(std::mem::take(&mut line));
+            }
+            while columns(word) > room {
+                let end = word.char_indices().skip(1).find(|(at, _)| columns(word.get(..*at).unwrap_or_default()) >= room);
+                let Some((first, rest)) = end.and_then(|(at, _)| word.split_at_checked(at)) else { break };
+                lines.push(first.to_owned());
+                word = rest;
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        lines.push(line);
+    }
+    lines
 }
 
 /// 1280 as "1,280".

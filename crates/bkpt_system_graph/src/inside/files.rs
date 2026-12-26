@@ -233,6 +233,10 @@ pub struct Layers {
     /// The files the index reads or would read.
     pub(super) indexed: HashSet<String>,
     pub(super) spelling: Spelling,
+    /// What to say of the modules that are a chip without a catalog.
+    pub(super) without: HashMap<String, Vec<String>>,
+    /// The part each card of a chip is about, by its key.
+    pub(super) parts: HashMap<String, String>,
 }
 
 /// The layers below file cards that are made already.
@@ -392,7 +396,7 @@ fn overall(states: &[State]) -> (Vec<String>, State) {
 }
 
 /// The first and the last of `names`.
-fn ends(names: impl Iterator<Item = String>) -> String {
+pub(super) fn ends(names: impl Iterator<Item = String>) -> String {
     let names: Vec<String> = names.collect();
     match names.as_slice() {
         [first, .., last] => format!("{first} to {last}"),
@@ -401,7 +405,7 @@ fn ends(names: impl Iterator<Item = String>) -> String {
     }
 }
 
-fn line(text: impl Into<String>) -> Fact {
+pub(super) fn line(text: impl Into<String>) -> Fact {
     Fact { text: text.into(), ..Fact::default() }
 }
 
@@ -424,7 +428,7 @@ fn link_facts(link: &FileLink, found: Found) -> Vec<Fact> {
 }
 
 /// How many of `count` each card stands for, so that they fit together.
-fn share(count: usize) -> usize {
+pub(super) fn share(count: usize) -> usize {
     std::iter::successors(Some(1), |share| Some(share * MOST_TOGETHER)).find(|share| count.div_ceil(*share) <= MOST_TOGETHER).unwrap_or(count.max(1))
 }
 

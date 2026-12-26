@@ -9057,6 +9057,7 @@ mod tests {
             place: None,
             facts: Vec::new(),
             more: Default::default(),
+            apart: String::new(),
         }
     }
 
@@ -9104,7 +9105,7 @@ mod tests {
     fn a_text_stands_between_the_cards_beside_it_and_a_long_one_shows_its_start() {
         let laid = |lines: usize, left: usize, right: usize| {
             let row = inside::Row { text: "int speed;".to_owned(), parts: Vec::new() };
-            let beside = (0..left + right).map(|card| inside::Beside { card, right: card >= left, inward: card < left, outward: card >= left });
+            let beside = (0..left + right).map(|card| inside::Beside { card, right: card >= left, inward: card < left, outward: card >= left, dashed: false });
             let text = inside::Text { first_line: 7, rows: vec![row; lines], beside: beside.collect(), ..inside::Text::default() };
             laid_out(inside::Sheet {
                 bands: vec!["Possible callers".to_owned(), "Possible calls".to_owned()],

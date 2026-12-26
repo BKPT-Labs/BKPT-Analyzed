@@ -4,10 +4,12 @@
 //! them, so they never enter the topology. Each is described as a plain
 //! `Sheet`, and the way down to it from its module as a list of `Stop`s.
 
+mod chips;
 mod code;
 mod files;
 mod text;
 
+pub use chips::{Catalog, Chip, Reading, Record, RecordLink, Shaped};
 pub use code::{Code, Declaration, Kind, Relation, Stage, roots};
 pub use files::{Digests, FileLink, Found, Layers, OfCode, files, layers};
 pub use text::{Beside, Block, Excerpt, Extract, Header, Lines, MOST_BYTES, Row, Text, columns};
@@ -240,12 +242,37 @@ pub fn words(stops: &[Stop]) -> String {
         [.., Stop::Symbol { path, id }] => described(path, id),
         [above @ .., Stop::Part { name }] => format!("{}, part {name}", words(above)),
         [.., Stop::Module { id }] => format!("calls to {id}"),
-        [.., Stop::Chip { target, .. }] => format!("capabilities of {target}"),
-        [.., Stop::Kind { group, .. }] => group.clone(),
-        [.., Stop::Record { id, .. }] => id.clone(),
+        [.., Stop::Chip { route, target }] => format!("capabilities of target {target} in catalog {route}"),
+        [above @ .., Stop::Kind { kind, group }] => format!("{} of group {group}{}", kind.words().1, of_chip(above)),
+        [above @ .., Stop::Record { kind, id }] => format!("{} {id}{}", kind.words().0, of_chip(above)),
         [.., Stop::Diagram { id }] => format!("diagram {id}"),
         [.., Stop::Node { id }] => id.clone(),
     }
+}
+
+/// Where the records of the chip that `stops` lead through are found.
+fn of_chip(stops: &[Stop]) -> String {
+    let chip = stops.iter().rev().find_map(|stop| match stop {
+        Stop::Chip { route, target } => Some(format!(" of target {target} in catalog {route}")),
+        _ => None,
+    });
+    chip.unwrap_or_default()
+}
+
+/// The chip whose catalog the layer or the card `key` shows something of.
+pub fn chip(key: &str) -> Option<Stop> {
+    chain(key).filter_map(last).find(|stop| matches!(stop, Stop::Chip { .. }))
+}
+
+/// The id that `leads`, of a card or a fact on `layer`, stands for. The layers
+/// below a chip are the same for every module that has it, so that they name
+/// each other from the card of the chip on.
+pub fn led(layer: &str, leads: &str) -> Option<String> {
+    if !leads.starts_with(STEP) {
+        return Some(leads.to_owned());
+    }
+    let chip = chain(layer).find(|key| matches!(last(key), Some(Stop::Chip { .. })))?;
+    Some(format!("{chip}{leads}"))
 }
 
 /// What a card has to say about itself, beside its title.
@@ -298,7 +325,7 @@ pub struct Fact {
     pub text: String,
     pub note: String,
     pub link: Option<FactLink>,
-    /// The id of the card or the layer it is about.
+    /// The id of the card or the layer it is about, as `led` reads it.
     pub opens: Option<String>,
 }
 
@@ -323,12 +350,16 @@ pub struct SheetCard {
     /// That layer shows text, which is read when it is wanted. Without
     /// `has_inside` it shows nothing else.
     pub has_text: bool,
-    /// The layer it opens instead where that lies somewhere else.
+    /// The layer it opens instead where that lies somewhere else, as `led`
+    /// reads it.
     pub leads: Option<String>,
     pub place: Option<Place>,
     pub facts: Vec<Fact>,
     /// What the index says of its file, which is the same on every card of it.
     pub more: Arc<[Fact]>,
+    /// The words over the row it stands in, apart from what else its module
+    /// shows.
+    pub apart: String,
 }
 
 impl SheetCard {
@@ -349,6 +380,7 @@ impl SheetCard {
             place: None,
             facts: Vec::new(),
             more: Arc::default(),
+            apart: String::new(),
         }
     }
 
@@ -375,11 +407,12 @@ impl SheetCard {
         }
     }
 
-    /// The card of the same file or declaration where that lies, for the one
-    /// called `id`: itself unless it stands beside a text. A chat is about
-    /// that card, and an agent's work is marked by it.
+    /// The card of the same file, declaration or record where that lies, for
+    /// the one called `id`: itself unless it stands beside a text. A chat is
+    /// about that card, and an agent's work is marked by it.
     pub fn home<'a>(&'a self, id: &'a str) -> &'a str {
-        self.leads.as_deref().filter(|_| self.of_file().is_some()).unwrap_or(id)
+        let same = self.of_file().is_some() || matches!(self.stop, Stop::Record { .. });
+        self.leads.as_deref().filter(|_| same).unwrap_or(id)
     }
 }
 
@@ -496,7 +529,8 @@ pub struct Known {
     cards: HashMap<String, Cards>,
     /// The layers that can be opened, by key, down to the files.
     sheets: HashMap<String, Stamped>,
-    /// The layers of each file card from its own down, by the key of that one.
+    /// The layers of each card of a file or a chip from its own down, by the
+    /// key of that one.
     contents: HashMap<String, Contents>,
     /// The ids of the cards that show a file, by its path.
     files: HashMap<String, Vec<String>>,
@@ -507,6 +541,8 @@ pub struct Known {
     indexed: HashSet<String>,
     code: Option<Arc<Code>>,
     spelling: Spelling,
+    without: HashMap<String, Vec<String>>,
+    parts: HashMap<String, String>,
 }
 
 /// What is said on top of what is known. It changes more often than that, and
@@ -521,7 +557,8 @@ struct Marks {
     sheets: HashMap<String, Stamped>,
 }
 
-/// Layers from that of a file down, each by its key after the key of the file.
+/// Layers from that of a file or a chip down, each by its key after the key of
+/// that one.
 #[derive(Debug, Default)]
 struct Below {
     sheets: HashMap<String, Stamped>,
@@ -536,7 +573,9 @@ impl Below {
         let mut all = Self::default();
         for (key, sheet) in sheets {
             let Some(rest) = key.get(layer.len()..) else { continue };
-            for card in &sheet.cards {
+            // Beside another a record stands for the card it leads to.
+            let own = |card: &&SheetCard| !matches!(card.stop, Stop::Record { .. }) || card.leads.is_none();
+            for card in sheet.cards.iter().filter(own) {
                 if let Some((_, stops)) = parse(&below(&key, &card.stop)) {
                     all.called.insert(words(&stops), below(rest, &card.stop));
                 }
@@ -547,8 +586,8 @@ impl Below {
     }
 }
 
-/// What the layers below a file card show. Many modules can show one file, so
-/// what it declares is there once for all of them.
+/// What the layers below the card of a file or a chip show. Many modules can
+/// show one, so it is there once for all of them.
 #[derive(Clone, Debug, Default)]
 struct Contents {
     shared: Arc<Below>,
@@ -567,7 +606,7 @@ impl Contents {
     }
 }
 
-/// A declaration as Find knows it, however many cards it has.
+/// A declaration or a record as Find knows it, however many cards it has.
 #[derive(Clone, Debug)]
 pub struct Declared {
     pub title: String,
@@ -582,8 +621,13 @@ impl Declared {
     fn new(card: &SheetCard, layers: Arc<Vec<String>>, rest: String) -> Self {
         let title = card.title.to_lowercase();
         let last = title.rsplit("::").next().filter(|last| *last != title).map(str::to_owned);
-        let terms = last.into_iter().chain([title]).collect();
-        Self { title: card.title.clone(), tag: card.tag.clone(), terms, layers, rest }
+        let (id, kind) = match &card.stop {
+            Stop::Record { id, kind } => (Some(id.to_lowercase()), kind.words().0),
+            _ => (None, ""),
+        };
+        let terms = last.into_iter().chain([title]).chain(id).collect();
+        let tag = if card.tag.is_empty() { kind.to_owned() } else { card.tag.clone() };
+        Self { title: card.title.clone(), tag, terms, layers, rest }
     }
 
     /// The ids of its cards.
@@ -592,12 +636,13 @@ impl Declared {
     }
 }
 
-fn is_symbol(card: &SheetCard) -> bool {
-    matches!(card.stop, Stop::Symbol { .. })
+/// Whether Find knows it by its name: a file is found by its path.
+fn is_named(card: &SheetCard) -> bool {
+    matches!(card.stop, Stop::Symbol { .. } | Stop::Record { .. })
 }
 
 impl Known {
-    fn new(Layers { cards, sheets, contents, indexed, spelling }: Layers, code: Option<Arc<Code>>) -> Self {
+    fn new(Layers { cards, sheets, contents, indexed, spelling, without, parts }: Layers, code: Option<Arc<Code>>) -> Self {
         let mut files: HashMap<String, Vec<String>> = HashMap::new();
         let mut called: HashMap<String, HashMap<String, String>> = HashMap::new();
         let mut declared = Vec::new();
@@ -607,7 +652,7 @@ impl Known {
             if let Some((module, stops)) = parse(&id) {
                 called.entry(module.to_owned()).or_default().insert(words(&stops), id.clone());
             }
-            if is_symbol(card) {
+            if is_named(card) {
                 declared.push(Declared::new(card, Arc::new(vec![id.clone()]), String::new()));
             }
             if let Some(path) = card.file() {
@@ -627,7 +672,7 @@ impl Known {
                 let card = parent(rest).zip(last(rest)).and_then(|(layer, stop)| {
                     all.sheets.get(layer)?.1.cards.iter().find(|card| card.stop == stop)
                 });
-                if let Some(card) = card.filter(|card| is_symbol(card)) {
+                if let Some(card) = card.filter(|card| is_named(card)) {
                     declared.push(Declared::new(card, layers.clone(), rest.clone()));
                 }
             }
@@ -642,6 +687,8 @@ impl Known {
             contents,
             indexed,
             spelling,
+            without,
+            parts,
             cards: cards.into_iter().map(|(id, cards)| (id, (stamp(&cards), cards.into_iter().map(Arc::new).collect()))).collect(),
             sheets: sheets.into_iter().map(|(id, sheet)| (id, stamped(sheet))).collect(),
         }
@@ -649,8 +696,8 @@ impl Known {
 
     fn sheet(&self, key: &str) -> Option<&Stamped> {
         self.sheets.get(key).or_else(|| {
-            let file = chain(key).find(|key| matches!(last(key), Some(Stop::File { .. })))?;
-            self.contents.get(file)?.sheet(key.get(file.len()..)?)
+            let (card, contents) = chain(key).find_map(|card| Some((card, self.contents.get(card)?)))?;
+            contents.sheet(key.get(card.len()..)?)
         })
     }
 }
@@ -840,7 +887,7 @@ impl Atlas {
             _ if !sheet.cards.is_empty() => {
                 sheet.bands = vec!["Named by its links".to_owned()];
                 sheet.cards.iter_mut().for_each(|card| card.band = Some(0));
-                text.beside = (0..sheet.cards.len()).map(|card| Beside { card, right: false, inward: false, outward: false }).collect();
+                text.beside = (0..sheet.cards.len()).map(|card| Beside { card, ..Beside::default() }).collect();
             }
             _ => {}
         }
@@ -915,7 +962,26 @@ impl Atlas {
                 Some(file.to_owned() + self.known.contents.get(file)?.called(item)?)
             })
         };
-        cards.get(item).cloned().or_else(in_file)
+        // Every chip of the module says which one it is.
+        let in_chip = || {
+            let chips = self.cards(module).iter().filter(|card| matches!(card.stop, Stop::Chip { .. }));
+            chips.map(|card| below(module, &card.stop)).find_map(|chip| {
+                let rest = self.known.contents.get(&chip)?.called(item)?;
+                Some(format!("{chip}{rest}"))
+            })
+        };
+        cards.get(item).cloned().or_else(in_file).or_else(in_chip)
+    }
+
+    /// The part of the chip whose catalog the layer or the card `key` shows
+    /// something of.
+    pub fn part(&self, key: &str) -> Option<&str> {
+        chain(key).find_map(|key| self.known.parts.get(key)).map(String::as_str)
+    }
+
+    /// What to say of `module` where it is a chip that no catalog has.
+    pub fn without_catalog(&self, module: &str) -> &[String] {
+        self.known.without.get(module).map_or(&[], Vec::as_slice)
     }
 
     /// Changes when what `layer` shows does. 0 where nothing is known.
@@ -925,9 +991,10 @@ impl Atlas {
     }
 
     /// Drops the end of `stops` that leads to no layer below `module`. A
-    /// declaration that moved to another place in its file is found there.
+    /// declaration that moved to another place in its file is found there, and
+    /// a record in another group.
     pub fn trim(&self, module: &str, stops: &mut Vec<Stop>) {
-        if matches!(stops.last(), Some(Stop::Symbol { .. })) && !self.holds(&key(module, stops)) {
+        if matches!(stops.last(), Some(Stop::Symbol { .. } | Stop::Record { .. })) && !self.holds(&key(module, stops)) {
             let moved = self.called(module, &words(stops)).filter(|card| self.holds(card));
             if let Some((_, there)) = moved.as_deref().and_then(parse) {
                 *stops = there;
