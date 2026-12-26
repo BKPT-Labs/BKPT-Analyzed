@@ -3,8 +3,8 @@
 //! view, from the first layer that shows files until the view goes away. It
 //! reads the files as they are saved, and writes and publishes nothing.
 
-use super::super::{SystemGraphView, context_panel::watch_key, plain_path};
-use super::{Block, Code, Declaration, Kind, Relation, Stage, roots};
+use super::super::{SystemGraphView, context_panel::path_key, plain_path};
+use super::{Block, Code, Declaration, Kind, Lines, Relation, Spelling, Stage, roots};
 use crate::{code_impact::supports_code, preferences};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use bkpt_protocol::code::{self, Command, Coverage, IndexConfig, Output, RelationKind, SymbolKind};
@@ -36,12 +36,6 @@ const MOST_RELATIONS: usize = 600_000;
 const SIGNATURE_LINES: usize = 6;
 const SIGNATURE_LENGTH: usize = 160;
 
-/// A path from the project folder as it is matched with another spelling of
-/// it, the way changes on disk are.
-fn key(path: &str) -> String {
-    watch_key(Path::new(path))
-}
-
 /// The folders to index, and the files that layers show.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Scope {
@@ -53,11 +47,13 @@ pub(super) struct Scope {
     widened: bool,
     /// By their keys.
     files: BTreeMap<String, String>,
+    spelling: Spelling,
 }
 
 impl Scope {
     /// `files` are paths from `root` of files that are there. Reads the disk.
-    pub(super) fn new<'a>(root: &Path, files: impl Iterator<Item = &'a str>) -> Self {
+    pub(super) fn new<'a>(root: &Path, files: impl Iterator<Item = &'a str>, spelling: Spelling) -> Self {
+        let key = |path: &str| path_key(Path::new(path), spelling);
         let folder = std::fs::canonicalize(root).ok();
         // bkpt-code and the changes on disk name a file as the disk does,
         // which need not be how the links file spells it.
@@ -65,23 +61,24 @@ impl Scope {
             let (folder, path) = (folder.as_ref()?, Path::new(path));
             let there = std::fs::canonicalize(folder.join(path)).ok()?;
             let there = there.strip_prefix(folder).ok()?.to_str()?.replace('\\', "/");
-            (key(&there) == watch_key(path)).then_some(there)
+            (key(&there) == path_key(path, spelling)).then_some(there)
         };
         let files = files.filter(|path| supports_code(Path::new(path)));
         let files: BTreeMap<String, String> = files.map(|path| (key(path), on_disk(path).unwrap_or_else(|| path.to_owned()))).collect();
         let (folders, widened) = roots(files.values().map(String::as_str), MOST_ROOTS);
-        Self { root: root.to_owned(), within: folders.iter().map(|folder| key(folder)).collect(), folders, widened, files }
+        Self { root: root.to_owned(), within: folders.iter().map(|folder| key(folder)).collect(), folders, widened, files, spelling }
     }
 
     /// The path of an indexed file from the root, with `/`.
     fn relative(&self, path: &Path) -> Option<String> {
         let (root, path) = (plain_path(&self.root), plain_path(path));
-        if !watch_key(&path).strip_prefix(watch_key(&root).trim_end_matches('/'))?.starts_with('/') {
+        let key = |path: &Path| path_key(path, self.spelling);
+        if !key(&path).strip_prefix(key(&root).trim_end_matches('/'))?.starts_with('/') {
             return None;
         }
         let relative: PathBuf = path.components().skip(root.components().count()).collect();
         let relative = relative.to_str()?.replace('\\', "/");
-        let own = key(&relative);
+        let own = key(Path::new(&relative));
         let mut around = own.match_indices('/').filter_map(|(at, _)| own.get(..at));
         let within = self.within.contains(".") || around.any(|folder| self.within.contains(folder));
         (within && supports_code(&path)).then_some(relative)
@@ -89,7 +86,7 @@ impl Scope {
 
     /// The path a layer shows the file `path` by.
     fn shown(&self, path: &str) -> Option<&String> {
-        self.files.get(&key(path))
+        self.files.get(&path_key(Path::new(path), self.spelling))
     }
 }
 
@@ -187,7 +184,7 @@ struct Run {
 }
 
 /// What a file was when it was read.
-type Stat = (Option<SystemTime>, u64);
+pub(super) type Stat = (Option<SystemTime>, u64);
 
 /// The process and what it was asked so far. It moves to the background for
 /// each run.
@@ -345,7 +342,7 @@ impl Worker {
             notes.push(format!("The files lie in more than {MOST_ROOTS} folders, so the folders around them are indexed"));
         }
         notes.extend(self.refused.iter().filter(|(path, _)| scope.folders.contains(*path)).map(|(_, reason)| format!("Not indexed: {reason}")));
-        Code::new(declarations, relations, omitted).with_notes(notes)
+        Code::new(declarations, relations, omitted, scope.spelling).with_notes(notes)
     }
 
     /// Reads how the declarations of the files that layers show are written,
@@ -358,7 +355,7 @@ impl Worker {
             }
         }
         self.written.retain(|path, _| of_file.contains_key(path.as_str()));
-        for (path, declared) in of_file {
+        for (path, mut declared) in of_file {
             let file = scope.root.join(path);
             let Some(before) = stat(&file) else { continue };
             let kept = self.written.get(path).filter(|(of, _)| *of == before);
@@ -376,10 +373,12 @@ impl Worker {
             let text = String::from_utf8_lossy(&text);
             let lines: Vec<&str> = text.lines().collect();
             let mut written = HashMap::new();
+            declared.iter_mut().for_each(|declared| declared.signature = signature(&lines, declared));
+            let headers = declared.iter().filter_map(|declared| declared.header(&lines)).collect();
+            let lines = Lines::new(lines, headers);
             for declared in declared {
-                declared.signature = signature(&lines, declared);
-                declared.block = Block::of(&lines, (declared.first_line, declared.last_line)).filter(|_| same);
-                written.insert(declared.id.clone(), Written { signature: declared.signature.clone(), block: declared.block });
+                declared.block = lines.block((declared.first_line, declared.last_line)).filter(|_| same);
+                written.insert(declared.id.clone(), Written { signature: declared.signature.clone(), block: declared.block.clone() });
             }
             if same {
                 self.written.insert(path.to_owned(), (before, written));
@@ -398,7 +397,7 @@ fn refused_folder(error: &str, folders: &BTreeSet<String>) -> Option<String> {
     folders.iter().filter(is).max_by_key(|folder| folder.len()).cloned()
 }
 
-fn stat(file: &Path) -> Option<Stat> {
+pub(super) fn stat(file: &Path) -> Option<Stat> {
     let metadata = std::fs::metadata(file).ok()?;
     Some((metadata.modified().ok(), metadata.len()))
 }
@@ -589,7 +588,7 @@ mod tests {
     #[test]
     fn only_a_change_to_a_file_in_an_indexed_folder_is_followed() {
         let root = Path::new("project");
-        let scope = Scope::new(root, ["src/a.c", "lib/deep/b.rs", "docs/a.md"].into_iter());
+        let scope = Scope::new(root, ["src/a.c", "lib/deep/b.rs", "docs/a.md"].into_iter(), Spelling::default());
         assert_eq!(scope.folders, ["lib/deep", "src"].map(str::to_owned).into());
         let relative = |path: &str| scope.relative(&root.join(path));
         assert_eq!(relative("src/more/c.h").as_deref(), Some("src/more/c.h"), "also one that nothing links");
@@ -604,11 +603,15 @@ mod tests {
         let folder = tempfile::tempdir()?;
         std::fs::create_dir(folder.path().join("Src"))?;
         std::fs::write(folder.path().join("Src/Main.c"), "int a;")?;
-        let scope = Scope::new(folder.path(), ["Src/Main.c"].into_iter());
+        let of = |file: &'static str, case_sensitive| Scope::new(folder.path(), [file].into_iter(), Spelling { case_sensitive });
+        let exact = of("Src/Main.c", true);
+        assert_eq!(exact.relative(&folder.path().join("Src/Main.c")).and_then(|path| exact.shown(&path).cloned()).as_deref(), Some("Src/Main.c"));
+        assert_eq!(exact.relative(&folder.path().join("src/main.c")), None, "another file there");
+        let scope = of("Src/Main.c", !cfg!(any(windows, target_os = "macos")));
         let written = |path: &str| scope.relative(&folder.path().join(path));
         assert_eq!(written("Src/Main.c").as_deref(), Some("Src/Main.c"));
         if cfg!(any(windows, target_os = "macos")) {
-            assert_eq!(Scope::new(folder.path(), ["src/main.c"].into_iter()), scope, "a link spells it another way than the disk");
+            assert_eq!(of("src/main.c", false), scope, "a link spells it another way than the disk");
             assert_eq!(written("src/main.c").and_then(|path| scope.shown(&path).cloned()).as_deref(), Some("Src/Main.c"));
         } else {
             assert_eq!(written("src/main.c"), None);
@@ -617,7 +620,7 @@ mod tests {
     }
 
     fn index() -> Index {
-        Index { scope: Arc::new(Scope::new(Path::new("p"), ["src/a.c"].into_iter())), wanted: true, ..Index::default() }
+        Index { scope: Arc::new(Scope::new(Path::new("p"), ["src/a.c"].into_iter(), Spelling::default())), wanted: true, ..Index::default() }
     }
 
     fn of(paths: std::ops::Range<usize>) -> impl Iterator<Item = String> {
@@ -689,7 +692,7 @@ mod tests {
         assert_eq!((stage(&index), index.code.is_some()), (Stage::Indexing, true), "nothing followed the files while the view was closed");
         index.next_run();
         index.ran(Ok(Code::default()));
-        index.scope = Arc::new(Scope::new(Path::new("p"), ["src/a.c", "lib/b.c"].into_iter()));
+        index.scope = Arc::new(Scope::new(Path::new("p"), ["src/a.c", "lib/b.c"].into_iter(), Spelling::default()));
         assert_eq!(stage(&index), Stage::Indexing, "another folder");
     }
 
@@ -756,7 +759,7 @@ mod tests {
         let folder = tempfile::tempdir()?;
         let file = folder.path().join("a.c");
         std::fs::write(&file, "int a;\nint b(void)\n{\n}\n")?;
-        let scope = Scope::new(folder.path(), ["a.c"].into_iter());
+        let scope = Scope::new(folder.path(), ["a.c"].into_iter(), Spelling::default());
         let declared = || Declaration {
             id: "b".to_owned(),
             name: "b".to_owned(),
@@ -778,9 +781,9 @@ mod tests {
             (declared.signature, declared.block)
         };
         let first = stat(&file);
-        let block = Block::of(&["int a;", "int b(void)", "{", "}"], (2, 4));
-        assert_eq!(signed(first), ("int b(void)".to_owned(), block));
-        assert_eq!(signed(first), ("int b(void)".to_owned(), block), "as it was kept");
+        let block = Lines::new(vec!["int a;", "int b(void)", "{", "}"], Arc::default()).block((2, 4));
+        assert_eq!(signed(first), ("int b(void)".to_owned(), block.clone()));
+        assert_eq!(signed(first), ("int b(void)".to_owned(), block.clone()), "as it was kept");
         std::fs::write(&file, "int a;\nint b(void) { return 1;\n}\nint c;\n")?;
         assert_eq!(signed(first), ("int b(void)".to_owned(), None), "it changed after it was indexed");
         assert_ne!(signed(stat(&file)).1, block);

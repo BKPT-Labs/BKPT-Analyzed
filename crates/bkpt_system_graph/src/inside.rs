@@ -10,7 +10,7 @@ mod text;
 
 pub use code::{Code, Declaration, Kind, Relation, Stage, roots};
 pub use files::{Digests, FileLink, Found, Layers, OfCode, files, layers};
-pub use text::{Beside, Block, Excerpt, Extract, MOST_BYTES, Row, Text};
+pub use text::{Beside, Block, Excerpt, Extract, Header, Lines, MOST_BYTES, Row, Text, columns};
 
 use crate::topology::rank_terms;
 use std::{
@@ -361,6 +361,8 @@ impl SheetCard {
     pub fn of_file(&self) -> Option<&str> {
         match &self.stop {
             Stop::File { path } | Stop::Symbol { path, .. } => Some(path),
+            // Some declarations of a file, beside a text.
+            Stop::Part { .. } if self.leads.is_some() => self.place.as_ref().map(|place| place.path.as_str()),
             _ => None,
         }
     }
@@ -440,8 +442,25 @@ fn file_name(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
-fn comparable(path: &str) -> String {
-    if cfg!(any(windows, target_os = "macos")) { path.to_lowercase() } else { path.to_owned() }
+/// Whether two paths that differ only in the case of their letters name two
+/// files, which the file system of the project decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spelling {
+    pub case_sensitive: bool,
+}
+
+/// As file systems mostly are on this platform, where none can be asked.
+impl Default for Spelling {
+    fn default() -> Self {
+        Self { case_sensitive: !cfg!(any(windows, target_os = "macos")) }
+    }
+}
+
+impl Spelling {
+    /// `path` as it is compared with another spelling of it.
+    pub fn key(self, path: &str) -> String {
+        if self.case_sensitive { path.to_owned() } else { path.to_lowercase() }
+    }
 }
 
 /// A sheet with what tells it from another, as `Atlas::stamp` does.
@@ -487,6 +506,7 @@ pub struct Known {
     /// The files that would have declarations.
     indexed: HashSet<String>,
     code: Option<Arc<Code>>,
+    spelling: Spelling,
 }
 
 /// What is said on top of what is known. It changes more often than that, and
@@ -577,7 +597,7 @@ fn is_symbol(card: &SheetCard) -> bool {
 }
 
 impl Known {
-    fn new(Layers { cards, sheets, contents, indexed }: Layers, code: Option<Arc<Code>>) -> Self {
+    fn new(Layers { cards, sheets, contents, indexed, spelling }: Layers, code: Option<Arc<Code>>) -> Self {
         let mut files: HashMap<String, Vec<String>> = HashMap::new();
         let mut called: HashMap<String, HashMap<String, String>> = HashMap::new();
         let mut declared = Vec::new();
@@ -591,7 +611,7 @@ impl Known {
                 declared.push(Declared::new(card, Arc::new(vec![id.clone()]), String::new()));
             }
             if let Some(path) = card.file() {
-                files.entry(comparable(path)).or_default().push(id);
+                files.entry(spelling.key(path)).or_default().push(id);
             }
         }
         let mut shown: HashMap<*const Below, (&Below, Vec<String>)> = HashMap::new();
@@ -621,6 +641,7 @@ impl Known {
             code,
             contents,
             indexed,
+            spelling,
             cards: cards.into_iter().map(|(id, cards)| (id, (stamp(&cards), cards.into_iter().map(Arc::new).collect()))).collect(),
             sheets: sheets.into_iter().map(|(id, sheet)| (id, stamped(sheet))).collect(),
         }
@@ -660,7 +681,7 @@ impl Atlas {
     pub fn marked<'a>(&self, stage: &Stage, unsaved: impl IntoIterator<Item = &'a str>) -> Self {
         let mut marks = Marks { trouble: trouble(stage, self.known.code.is_some()), ..Marks::default() };
         let mark = |card: &mut SheetCard| card.mark = UNSAVED.to_owned();
-        for path in unsaved.into_iter().map(comparable) {
+        for path in unsaved.into_iter().map(|path| self.known.spelling.key(path)) {
             for id in self.known.files.get(&path).into_iter().flatten() {
                 let Some((layer, stop)) = parent(id).zip(last(id)) else { continue };
                 if let Some((_, sheet)) = marks.sheets.get(layer).or_else(|| self.known.sheets.get(layer)) {
@@ -682,7 +703,7 @@ impl Atlas {
     /// the index is doing, and edits it does not show.
     pub fn notes(&self, id: &str) -> Vec<String> {
         let path = chain(id).find_map(|key| match last(key)? {
-            Stop::File { path } | Stop::Symbol { path, .. } => Some(comparable(&path)),
+            Stop::File { path } | Stop::Symbol { path, .. } => Some(self.known.spelling.key(&path)),
             _ => None,
         });
         let of_index = match &path {
@@ -741,11 +762,23 @@ impl Atlas {
             Stop::Symbol { path, id } => {
                 let code = self.known.code.as_ref()?;
                 let declared = code.get(code.find(path, id)?)?;
-                Some(((declared.first_line, declared.last_line), declared.block))
+                Some(((declared.first_line, declared.last_line), declared.block.clone()))
             }
             _ => None,
         };
         Some(Extract { path: card.of_file()?.to_owned(), lines })
+    }
+
+    /// The declaration that `place` has the line of, as the index read it.
+    /// The place is that of the card at `stop`, or of a file whose link names
+    /// a declaration.
+    pub fn declaration(&self, stop: &Stop, place: &Place) -> Option<&Declaration> {
+        let code = self.known.code.as_ref()?;
+        let own = match stop {
+            Stop::Symbol { path, id } => code.find(path, id),
+            _ => None,
+        };
+        code.get(own.or_else(|| code.named(&place.path, place.symbol.as_deref()?, place.line))?)
     }
 
     /// The layer `key` while its text is being read.
@@ -844,13 +877,13 @@ impl Atlas {
     /// The cards that show the file `path`, one for each module it is linked
     /// to.
     pub fn file(&self, path: &str) -> &[String] {
-        self.known.files.get(&comparable(path)).map_or(&[], Vec::as_slice)
+        self.known.files.get(&self.known.spelling.key(path)).map_or(&[], Vec::as_slice)
     }
 
     /// The same for a path as an agent names it: from a folder of the
     /// editor, or absolute, in either separator.
     pub fn file_named(&self, name: &str) -> &[String] {
-        let name = comparable(&name.replace('\\', "/"));
+        let name = self.known.spelling.key(&name.replace('\\', "/"));
         let from_each_folder = std::iter::successors(Some(name.as_str()), |path| Some(path.split_once('/')?.1));
         from_each_folder.into_iter().find_map(|path| self.known.files.get(path)).map_or(&[], Vec::as_slice)
     }

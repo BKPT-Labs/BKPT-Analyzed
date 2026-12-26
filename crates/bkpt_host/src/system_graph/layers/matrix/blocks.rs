@@ -36,6 +36,12 @@ pub(super) const CARD: (f32, f32) = (172., 76.);
 pub(super) const GAP: (f32, f32) = (104., 44.);
 /// Between the cards under the modules of a layer, which no line runs to.
 const ROW_GAP: (f32, f32) = (28., 20.);
+
+/// How many cards an area of this size can show open at once.
+pub(super) fn most_open(area: (f32, f32), unit: f32) -> usize {
+    nest::most_open(area, (CARD.0 + ROW_GAP.0, CARD.1 + ROW_GAP.1), unit)
+}
+
 const PAD: f32 = 36.;
 const HEAD: f32 = 58.;
 const FOOT: f32 = 58.;
@@ -6034,7 +6040,7 @@ pub(super) fn render(
         let leads = child.inside.as_ref().and_then(|card| card.leads.clone());
         let opens = child.opens() || leads.is_some();
         let id = leads.unwrap_or_else(|| child.id.clone());
-        let place = child.inside.as_ref().and_then(|card| card.place.clone());
+        let place = child.inside.as_ref().and_then(|card| Some((card.stop.clone(), card.place.clone()?)));
         heading = heading.child(
             div()
                 .pt(sp(4.))
@@ -6049,13 +6055,13 @@ pub(super) fn render(
                             .on_click(cx.listener(move |this, _, _, cx| enter(this, &id, cx))),
                     )
                 })
-                .when_some(place, |row, place| {
+                .when_some(place, |row, (stop, place)| {
                     row.child(
                         Button::new("system-block-open-editor")
                             .small()
                             .map(|button| super::super::super::look::quiet(button, radius, cx))
                             .label("Open in editor")
-                            .on_click(cx.listener(move |this, _, window, cx| open_place(this, &place, window, cx))),
+                            .on_click(cx.listener(move |this, _, window, cx| this.open_place_of(stop.clone(), place.clone(), window, cx))),
                     )
                 }),
         );

@@ -1552,7 +1552,7 @@ mod tests {
 
     #[test]
     fn a_file_name_lights_its_card_and_the_layers_around_it_in_the_module() -> Result<()> {
-        use crate::system_graph::inside::{Atlas, Found, OfCode, Stage, Stop, below, files, layers};
+        use crate::system_graph::inside::{Atlas, Found, OfCode, Spelling, Stage, Stop, below, files, layers};
         let a = assembly()?;
         let links: Vec<serde_json::Value> = (0..20)
             .map(|at| {
@@ -1565,7 +1565,7 @@ mod tests {
             "evidence": {"ev": {"origin": "declaration", "review": "accepted", "source": "engineer", "locator": "Studio"}}
         }))?;
         let links = files(&file, &a);
-        let known = OfCode { code: None, stage: &Stage::Idle, indexes: &|_| true, name: &str::to_owned };
+        let known = OfCode { code: None, stage: &Stage::Idle, indexes: &|_| true, name: &str::to_owned, spelling: Spelling::default() };
         let made = layers(&links, &vec![Found::NoDigest; links.len()], &a, known);
         let atlas = Atlas::of(made, None);
         let found = super::found_files(&atlas, &linked_files(&file, &a), &super::Matched::new(&atlas, " Part07 "));

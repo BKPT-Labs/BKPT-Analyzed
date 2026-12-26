@@ -2195,11 +2195,11 @@ pub(super) fn with_card_menu(
         items.push(("system-menu-open", "Open".to_owned(), Rc::new(move |view, _, cx| super::enter(view, &id, cx))));
     }
     if let Some(place) = card.place.clone() {
-        let open = place.clone();
+        let (stop, open) = (card.stop.clone(), place.clone());
         items.push((
             "system-menu-open-editor",
             "Open in editor".to_owned(),
-            Rc::new(move |view, window, cx| super::open_place(view, &open, window, cx)),
+            Rc::new(move |view, window, cx| view.open_place_of(stop.clone(), open.clone(), window, cx)),
         ));
         items.push((
             "system-menu-copy-path",

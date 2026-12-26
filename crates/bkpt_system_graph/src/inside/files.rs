@@ -2,9 +2,9 @@
 //! The files linked to each module, as the layers below it show them.
 
 use super::{
-    Below, Contents, Fact, FactLink, Line, Place, STEP, Sheet, SheetCard, SheetLink, State, Stop, below,
+    Below, Contents, Fact, FactLink, Line, Place, STEP, Sheet, SheetCard, SheetLink, Spelling, State, Stop, below,
     code::{Code, Count, Layering, Stage, declarations},
-    comparable, described, file_name, key, last, parent, parse, stamped, words,
+    described, file_name, key, last, parent, parse, stamped, words,
 };
 use crate::{
     links_file::{self, DOCUMENT_ROLES, LinksFile},
@@ -207,6 +207,7 @@ pub struct OfCode<'a> {
     pub indexes: &'a dyn Fn(&str) -> bool,
     /// What a module is called.
     pub name: &'a dyn Fn(&str) -> String,
+    pub spelling: Spelling,
 }
 
 impl OfCode<'_> {
@@ -231,6 +232,7 @@ pub struct Layers {
     pub(super) contents: HashMap<String, Contents>,
     /// The files the index reads or would read.
     pub(super) indexed: HashSet<String>,
+    pub(super) spelling: Spelling,
 }
 
 /// The layers below file cards that are made already.
@@ -307,7 +309,7 @@ pub fn layers(links: &[FileLink], found: &[Found], assembly: &Assembly, known: O
     let mut owners: HashMap<String, &str> = HashMap::new();
     for link in links {
         if let Some(module) = link.modules.first() {
-            owners.entry(comparable(&link.path)).or_insert(module);
+            owners.entry(known.spelling.key(&link.path)).or_insert(module);
         }
     }
     let own: BTreeMap<&str, Vec<Linked>> = own
@@ -328,7 +330,8 @@ pub fn layers(links: &[FileLink], found: &[Found], assembly: &Assembly, known: O
         .collect();
 
     let there = links.iter().zip(found).filter(|(link, found)| **found != Found::Missing && (known.indexes)(&link.path));
-    let mut made = Layers { indexed: there.map(|(link, _)| comparable(&link.path)).collect(), ..Layers::default() };
+    let indexed = there.map(|(link, _)| known.spelling.key(&link.path)).collect();
+    let mut made = Layers { indexed, spelling: known.spelling, ..Layers::default() };
     let mut already = Made::default();
     for (module, files) in &own {
         let planned = around(module).any(|module| not_built.contains(module));
@@ -464,11 +467,12 @@ impl<'a> Maker<'a> {
     {
         let mut joined = Joined::default();
         let Some(code) = self.known.code else { return joined };
-        let paths = cards.iter().enumerate().flat_map(|(slot, paths)| paths.iter().map(move |path| (comparable(path), slot)));
+        let spelling = self.known.spelling;
+        let paths = cards.iter().enumerate().flat_map(|(slot, paths)| paths.iter().map(move |path| (spelling.key(path), slot)));
         let slots: HashMap<String, usize> = paths.collect();
         for (slot, path) in cards.iter().enumerate().flat_map(|(slot, paths)| paths.iter().map(move |path| (slot, *path))) {
             for relation in code.of_file(path).iter().flat_map(|at| code.outward(*at)) {
-                let Some(target) = code.get(relation.to).map(|target| comparable(&target.path)) else { continue };
+                let Some(target) = code.get(relation.to).map(|target| spelling.key(&target.path)) else { continue };
                 match slots.get(&target) {
                     Some(to) if *to != slot => joined.links.entry((slot, *to)).or_default().add(relation.call),
                     None if relation.call => {
@@ -676,11 +680,13 @@ impl<'a> Maker<'a> {
             });
         }
         let inside = below(layer, &stop);
-        let has_inside = declares || !named.is_empty();
+        // A few constants alone say less than the text they stand in.
+        let pictured = code.is_some_and(|code| code.has_cards(file.path));
+        let has_inside = pictured || !named.is_empty();
         // Whether it declares anything is not known before there is an index.
         let waits = self.known.code.is_none() && !matches!(self.known.stage, Stage::Failed(_)) && (self.known.indexes)(file.path);
-        let has_text = !gone && !declares && !waits && parse(&inside).is_some();
-        let contents = self.contents(&inside, file, code.filter(|_| declares), &marked, named);
+        let has_text = !gone && !pictured && !waits && parse(&inside).is_some();
+        let contents = self.contents(&inside, file, code.filter(|_| pictured), &marked, named);
 
         let mut facts = vec![line(file.path)];
         for (link, found) in &file.links {
@@ -942,7 +948,7 @@ mod tests {
     fn atlas(links: Vec<Value>, assembly: &Assembly, found: impl Fn(&FileLink) -> Found) -> Result<Atlas> {
         let links = files(&links_file(links)?, assembly);
         let found: Vec<Found> = links.iter().map(found).collect();
-        let known = OfCode { code: None, stage: &Stage::Idle, indexes: &|_| true, name: &str::to_owned };
+        let known = OfCode { code: None, stage: &Stage::Idle, indexes: &|_| true, name: &str::to_owned, spelling: Spelling::default() };
         Ok(Atlas::of(layers(&links, &found, assembly, known), None))
     }
 
@@ -1083,9 +1089,10 @@ mod tests {
             of("src/other.c", "far", 1),
         ];
         let calls = vec![call(0, 2), call(1, 2), call(0, 3), call(1, 3), call(0, 3), call(1, 4)];
-        let code = Code::new(all, calls, HashMap::from([("src/f02.c".to_owned(), "Too large".to_owned())]));
+        let code = Code::new(all, calls, HashMap::from([("src/f02.c".to_owned(), "Too large".to_owned())]), Spelling::default());
         let made_of = |code: Option<&Code>, stage: Stage, missing: &str| {
-            let known = OfCode { code, stage: &stage, indexes: &|path| path.ends_with(".c"), name: &|module| module.replace("root/", "") };
+            let name = |module: &str| module.replace("root/", "");
+            let known = OfCode { code, stage: &stage, indexes: &|path| path.ends_with(".c"), name: &name, spelling: Spelling::default() };
             let found: Vec<Found> = links.iter().map(|link| if link.path == missing { Found::Missing } else { Found::NoDigest }).collect();
             Atlas::of(layers(&links, &found, &assembly, known), None)
         };
@@ -1112,6 +1119,11 @@ mod tests {
         assert_eq!(marks(&*inside(1)?), [(text("gone"), text("Not found")), (text("send"), text(""))]);
         let opens = card(0)?.facts.iter().find_map(|fact| fact.opens.clone()).context("a way to the declaration")?;
         assert_eq!(parse(&opens).and_then(|(_, stops)| stops.last().cloned()), Some(inside(0)?.cards.first().context("run")?.stop.clone()));
+        let found = Atlas::of(made_layers(&links, &assembly, &code), Some(Arc::new(code.clone())));
+        let line_of = |card: &SheetCard| Some(found.declaration(&card.stop, card.place.as_ref()?)?.first_line);
+        assert_eq!(line_of(card(0)?), Some(1), "the editor looks for what the link of a file names");
+        assert_eq!(inside(0)?.cards.iter().map(line_of).collect::<Vec<_>>(), [Some(1), Some(11)]);
+        assert_eq!((line_of(card(1)?), line_of(card(2)?)), (None, None));
         let says = |at: usize, words: &str| anyhow::Ok(card(at)?.listed().any(|fact| fact.text.contains(words)));
         assert!(says(2, "Too large")? && says(13, "does not index .py files")?);
 
@@ -1143,7 +1155,13 @@ mod tests {
     }
 
     fn made_layers(links: &[FileLink], assembly: &Assembly, code: &Code) -> Layers {
-        let known = OfCode { code: Some(code), stage: &Stage::Ready, indexes: &|path| path.ends_with(".c"), name: &str::to_owned };
+        let known = OfCode {
+            code: Some(code),
+            stage: &Stage::Ready,
+            indexes: &|path| path.ends_with(".c") || path.ends_with(".h"),
+            name: &str::to_owned,
+            spelling: code.spelling(),
+        };
         layers(links, &vec![Found::NoDigest; links.len()], assembly, known)
     }
 
@@ -1160,7 +1178,7 @@ mod tests {
         shared["target"]["symbol"] = json!("aim");
         let links = files(&links_file(vec![shared, link("own", MCU, "implements", "src/fid.c")])?, &assembly);
         let all = (0..30).map(|at| declared(Kind::Function, "src/fid.c", &if at == 7 { "aim".to_owned() } else { format!("f{at}") }, (at * 10 + 1, at * 10 + 9)));
-        let code = Code::new(all.collect(), Vec::new(), HashMap::new());
+        let code = Code::new(all.collect(), Vec::new(), HashMap::new(), Spelling::default());
         let atlas = Atlas::of(made_layers(&links, &assembly, &code), Some(Arc::new(code)));
         let file = Stop::File { path: "src/fid.c".to_owned() };
         let [first, second, alone] = ["root/FID1", "root/Service_IO/FID2", MCU].map(|module| below(module, &file));
@@ -1179,6 +1197,50 @@ mod tests {
         let words = words(&parse(of_first).context("a key")?.1);
         assert_eq!(atlas.called("root/FID1", &words).as_ref(), Some(of_first), "{words}");
         assert_eq!(atlas.cards("root/FID1").first().and_then(|card| card.facts.iter().find_map(|fact| fact.opens.clone())).as_ref(), Some(of_first));
+        Ok(())
+    }
+
+    #[test]
+    fn a_header_with_only_a_few_constants_shows_its_source() -> Result<()> {
+        use super::super::code::{Kind, tests::declared};
+        let assembly = assembly()?;
+        let shown = |macros: u32, symbol: Option<&str>| -> Result<(SheetCard, Option<usize>)> {
+            let mut link = link("h", MCU, "implements", "src/pins.h");
+            link["target"]["symbol"] = json!(symbol);
+            let links = files(&links_file(vec![link])?, &assembly);
+            let all = (1..=macros).map(|at| declared(Kind::Macro, "src/pins.h", &format!("PIN_{at}"), (at, at)));
+            let code = Code::new(all.collect(), Vec::new(), HashMap::new(), Spelling::default());
+            let atlas = Atlas::of(made_layers(&links, &assembly, &code), Some(Arc::new(code)));
+            let card = SheetCard::clone(atlas.cards(MCU).first().context("the header")?);
+            let inside = atlas.sheet(&below(MCU, &card.stop)).map(|sheet| sheet.cards.len());
+            Ok((card, inside))
+        };
+        for (macros, opens, cards) in [(0, (false, true), None), (1, (false, true), None), (8, (false, true), None), (9, (true, false), Some(1))] {
+            let (card, inside) = shown(macros, None)?;
+            assert_eq!(((card.has_inside, card.has_text), inside), (opens, cards), "{macros}");
+        }
+        let (card, inside) = shown(3, Some("PIN_2"))?;
+        assert_eq!((card.has_inside, card.has_text, inside), (true, true, Some(1)), "with what its link names beside it");
+        assert!(card.listed().any(|fact| fact.text == "PIN_1"), "the detail pane lists them");
+        Ok(())
+    }
+
+    #[test]
+    fn the_file_system_of_the_project_decides_whether_two_spellings_are_one_file() -> Result<()> {
+        use super::super::code::{Kind, tests::declared};
+        let assembly = assembly()?;
+        let links = files(&links_file(vec![link("a", MCU, "implements", "Src/Main.c")])?, &assembly);
+        for case_sensitive in [false, true] {
+            let all = vec![declared(Kind::Function, "src/main.c", "run", (1, 9))];
+            let code = Code::new(all, Vec::new(), HashMap::new(), Spelling { case_sensitive });
+            let atlas = Atlas::of(made_layers(&links, &assembly, &code), Some(Arc::new(code)));
+            let card = atlas.cards(MCU).first().context("the file")?;
+            assert_eq!(card.has_inside, !case_sensitive);
+            assert_eq!((atlas.file("Src/Main.c").len(), atlas.file("SRC/main.c").len()), (1, usize::from(!case_sensitive)));
+            assert_eq!(atlas.file_named("C:\\work\\SRC\\MAIN.C").len(), usize::from(!case_sensitive));
+            let edited = atlas.marked(&Stage::Idle, ["src/main.c"]);
+            assert_eq!(edited.cards(MCU).first().is_some_and(|card| card.mark == "Unsaved"), !case_sensitive);
+        }
         Ok(())
     }
 
@@ -1235,7 +1297,7 @@ mod tests {
         let links = vec![link("a", MCU, "implements", "src/a.c"), link("b", "root/Service_IO/J6", "implements", "src/pins.c")];
         let links = files(&links_file(links)?, &assembly);
         let all = ["src/a.c", "src/pins.c", "src/other.c"].map(|path| declared(Kind::Function, path, "run", (1, 9)));
-        let code = Code::new(all.to_vec(), vec![call(0, 1), call(0, 2)], HashMap::new());
+        let code = Code::new(all.to_vec(), vec![call(0, 1), call(0, 2)], HashMap::new(), Spelling::default());
         let atlas = Atlas::of(made_layers(&links, &assembly, &code), Some(Arc::new(code)));
         assert_eq!(titles(&atlas, MCU), ["a.c", "to root/Service_IO/J6", "Outside the graph"]);
         let away = atlas.cards(MCU).get(1).context("the other module")?;

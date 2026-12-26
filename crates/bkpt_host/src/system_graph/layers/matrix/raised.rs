@@ -53,6 +53,8 @@ pub(super) struct Raised {
     /// Where it was drawn last: the place its picture would lie at if it had
     /// grown with the card.
     pub(super) place: Place,
+    /// How many pixels taller than it has grown its words made it then.
+    pub(super) taller: f32,
     motion: Option<Motion>,
     /// What it covered last, from the corner of the picture's area.
     bounds: Bounds<Pixels>,
@@ -61,7 +63,8 @@ pub(super) struct Raised {
 
 impl Raised {
     pub(super) fn new(module: String, reach: Reach, place: Place, motion: Option<Motion>) -> Self {
-        Self { module, reach, place, motion, bounds: Bounds::default(), about: OnceCell::new() }
+        let taller = motion.as_ref().map_or(0., |motion| motion.taller);
+        Self { module, reach, place, taller, motion, bounds: Bounds::default(), about: OnceCell::new() }
     }
 }
 
@@ -204,7 +207,7 @@ impl State {
             Moving::Zoom | Moving::Fade => raised.place.travel(end),
         };
         raised.reach = reach;
-        raised.motion = (!cx.reduce_motion()).then(|| motion(kind, raised.place, None, length, cx));
+        raised.motion = (!cx.reduce_motion()).then(|| Motion { taller: raised.taller, ..motion(kind, raised.place, None, length, cx) });
         self.raised.push(raised);
     }
 
@@ -405,9 +408,17 @@ pub(super) fn settle(
         let Some(((to, rect), lift)) = to.zip(overview.card_rect(slot)).zip(state.lift(&raised.module, needed)) else {
             return false;
         };
+        let course = state.course(&raised.module, needed);
+        let mut taller = match (raised.reach, &course) {
+            (Reach::Seat, _) => 0.,
+            (Reach::Layer(zoom), Some((_, course))) => course.taller(zoom),
+            (Reach::Layer(_) | Reach::Pointer, _) => lift.taller,
+        };
         let mut place = to;
         if let Some(motion) = raised.motion.take_if(|motion| !still && motion.progress(now) < 1.) {
-            place = motion.from.toward(to, motion.progress(now));
+            let progress = motion.progress(now);
+            place = motion.from.toward(to, progress);
+            taller = motion.taller + (taller - motion.taller) * motion.from.share(to, progress);
             raised.motion = Some(motion);
             window.request_animation_frame();
         } else {
@@ -417,21 +428,23 @@ pub(super) fn settle(
             }
         }
         let risen = nest::risen(base.zoom, place.zoom);
-        let course = state.course(&raised.module, needed);
-        let rest = course.map(|(nest, course)| nest.outward(course.rest, unit).zoom);
         let layer = course.map(|(nest, course)| (course, nest.inward(place, unit).zoom));
+        // On its way between its seat and an open layer it never was as tall
+        // as its words need, and does not say them.
+        let whole = layer.map_or_else(|| lift.taller(place.zoom), |(course, zoom)| course.taller(zoom));
+        let space = if whole > 0. { (taller / whole).min(1.) } else { 1. };
         let disclosure = nest::drawn_out(base.zoom, place.zoom, pictured);
         let words = said.map(|(words, _)| words).and_then(|words| {
             let room = if words.below { 1. } else { disclosure.summary };
-            let shown = risen * room * layer.map_or(1., |(course, zoom)| course.speaks(zoom, pictured));
+            let shown = risen * space * room * layer.map_or(1., |(course, zoom)| course.speaks(zoom, pictured));
             (shown > 0.).then_some(Words { shown, ..words })
         });
         if let Some((course, zoom)) = layer {
             behind = behind.min(course.behind(zoom));
         }
         let scale = place.zoom * unit;
-        let height = rect.h * scale + lift.taller(place.zoom, rest);
-        raised.place = place;
+        let height = rect.h * scale + taller;
+        (raised.place, raised.taller) = (place, taller);
         raised.bounds = Bounds::new(
             point(px(place.at.0 + rect.x * scale), px(place.at.1 + rect.y * scale)),
             size(px(rect.w * scale), px(height)),

@@ -157,7 +157,10 @@ impl Cache {
                                 let laid = Laid::new(Rc::new(card), Rc::new(overview), revision.clone(), stamp);
                                 layers.insert(id, Rc::new(laid));
                             }
+                            // The text of a card can have given way to that of
+                            // others. Its old lines go with it.
                             None if cache.asked.1.ptr_eq(&atlas) => {
+                                layers.remove(&id);
                                 cache.empty.insert(id);
                             }
                             None => {}
@@ -215,7 +218,6 @@ pub(super) struct Outside {
     place: Place,
     /// The open layer.
     inner: String,
-    lift: Lift,
 }
 
 /// The layer around `instance`, which shows a part of `size` at rest, at
@@ -246,20 +248,21 @@ pub(super) fn outside(
     let card = laid.overview.card_rect(slot)?;
     let lift = Lift::new(card, place, needed(&laid, slot, place.zoom), area, unit);
     let course = Course::new(&nest, card, &lift, rest, area, unit);
-    Some(Outside { parent: parent.to_owned(), course, laid, nest, place, inner: instance.to_owned(), lift })
+    Some(Outside { parent: parent.to_owned(), course, laid, nest, place, inner: instance.to_owned() })
 }
 
 impl Outside {
-    /// What of it shows while the open layer lies at `place`; None once that
-    /// layer rests. A `leaf` does not show in its card: it fades in over it.
-    pub(super) fn around(self, place: Place, leaf: bool, unit: f32) -> Option<Around> {
+    /// What of it shows while the open layer lies at `place` and its card is
+    /// `taller` than it has grown; None once that layer rests. A `leaf` does
+    /// not show in its card: it fades in over it.
+    pub(super) fn around(self, place: Place, taller: f32, leaf: bool, unit: f32) -> Option<Around> {
         let frame = nest::surroundings(place.zoom, self.course.rest.zoom);
         if frame <= 0. {
             return None;
         }
         let card = nest::disclosure(self.nest.outward(place, unit).zoom, !leaf);
         let (behind, shows) = (self.course.behind(place.zoom), card.inside.max(1. - frame));
-        Some(Around { outside: self, behind, frame, shows })
+        Some(Around { outside: self, behind, frame, taller, shows })
     }
 }
 
@@ -269,6 +272,8 @@ pub(super) struct Around {
     /// How much of it shows, and of the card the open layer lies in.
     behind: f32,
     frame: f32,
+    /// How many pixels taller than it has grown that card is.
+    taller: f32,
     /// How much of the open layer itself shows.
     pub(super) shows: f32,
 }
@@ -361,7 +366,7 @@ impl Painter {
         canvas(
             |_, _, _| (),
             move |bounds, _, window, cx| {
-                let Around { outside, behind, frame, shows } = &around;
+                let Around { outside, behind, frame, taller, shows } = &around;
                 let moved = |place: Place| Place {
                     at: (place.at.0 + f32::from(bounds.origin.x), place.at.1 + f32::from(bounds.origin.y)),
                     ..place
@@ -376,8 +381,7 @@ impl Painter {
                     }
                     let seen = brush.seen(window);
                     if let Some((_, mut block)) = outside.laid.overview.painted_modules(&seen).find(|(at, _)| at.is_some() && *at == slot) {
-                        let rest = outside.nest.outward(outside.course.rest, f32::from(sp(1.))).zoom;
-                        block.rect.h += outside.lift.taller(card.zoom, Some(rest)) / brush.scale;
+                        block.rect.h += taller / brush.scale;
                         let open = nest::disclosure(card.zoom, true);
                         block.paint(&brush, nest::Disclosure { summary: 1. - shows, ..open }, painter.mark(block.id), window, cx);
                         let card = brush.bounds(block.rect);
@@ -777,7 +781,7 @@ mod tests {
         let (viewport, rest) = (gpui::size(gpui::px(900.), gpui::px(600.)), Place { zoom: 1., at: (0., 0.) });
         let parent = source.parent(&inner).context("a parent")?.to_owned();
         let shown = |zoom: f32, bases: &HashMap<String, Left>| {
-            outside(&layers, &source, &inner, size, rest, bases, viewport, |_, _, _| 0.)?.around(Place { zoom, ..rest }, false, UNIT)
+            outside(&layers, &source, &inner, size, rest, bases, viewport, |_, _, _| 0.)?.around(Place { zoom, ..rest }, 0., false, UNIT)
         };
         let fitted = HashMap::new();
         assert!(shown(1., &fitted).is_none(), "nothing shows around a layer that fills its area");

@@ -6,8 +6,10 @@
 
 use std::{
     borrow::Cow,
+    collections::{BTreeSet, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
+    sync::Arc,
 };
 
 /// A file with more bytes than this is not read.
@@ -16,6 +18,39 @@ pub const MOST_BYTES: u64 = 2 * 1024 * 1024;
 const MOST_LINES: usize = 400;
 const MOST_COLUMNS: usize = 160;
 const TAB: usize = 4;
+/// The name of a declaration stands in one of its first lines, after what a
+/// template or an attribute says.
+const MOST_HEADER: usize = 6;
+
+/// How many letters wide `character` is drawn: two for the scripts and the
+/// pictures that fill a square, none for a mark on the letter before it.
+fn width(character: char) -> usize {
+    match character as u32 {
+        ..0x300 => 1,
+        0x300..=0x36F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x200B..=0x200F | 0x20D0..=0x20FF | 0xFE00..=0xFE0F | 0xFEFF => 0,
+        0x1100..=0x115F
+        | 0x2600..=0x27BF
+        | 0x2E80..=0x303E
+        | 0x3041..=0xA4CF
+        | 0xA960..=0xA97F
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F
+        | 0xFF01..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F680..=0x1F6FF
+        | 0x1F900..=0x1F9FF
+        | 0x1FA70..=0x1FAFF
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
+/// The width of `text` in letters.
+pub fn columns(text: &str) -> usize {
+    text.chars().map(width).sum()
+}
 
 /// One line as it is drawn.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -59,11 +94,53 @@ impl Text {
     }
 }
 
-/// What tells the lines of a declaration from all others.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// What tells the lines of a declaration from all others: how they read, and
+/// what they lie in. Two classes can have the same method.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Block {
     first: u64,
     whole: u64,
+    scope: Scope,
+    /// Those of its file.
+    headers: Arc<[Header]>,
+}
+
+/// The first lines of a declaration that others can lie in, down to the one
+/// with its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Header {
+    lines: usize,
+    hash: u64,
+}
+
+impl Header {
+    /// That of the declaration `name` at the lines `first` to `last`, counted
+    /// from one.
+    pub fn of(lines: &[&str], (first, last): (u32, u32), name: &str) -> Option<Self> {
+        let name = name.rsplit("::").next().unwrap_or(name);
+        let first = (first as usize).checked_sub(1)?;
+        let own = lines.get(first..(last as usize).min(first + MOST_HEADER))?;
+        let count = own.iter().position(|line| line.contains(name))? + 1;
+        Some(Self { lines: count, hash: hash(own.get(..count)?) })
+    }
+}
+
+/// What the lines above a line say it lies in. An index knows classes and
+/// namespaces, and not every block that holds methods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Scope {
+    /// The last header above it.
+    header: Option<u64>,
+    /// The last line above it that is indented less.
+    around: Option<u64>,
+}
+
+/// The lines of a file, with what is known of what they lie in.
+pub struct Lines<'a> {
+    lines: Vec<&'a str>,
+    headers: Arc<[Header]>,
+    /// The last header above each line.
+    under: Vec<Option<u64>>,
 }
 
 fn hash(lines: &[&str]) -> u64 {
@@ -72,11 +149,48 @@ fn hash(lines: &[&str]) -> u64 {
     hasher.finish()
 }
 
-impl Block {
+impl<'a> Lines<'a> {
+    pub fn new(lines: Vec<&'a str>, headers: Arc<[Header]>) -> Self {
+        let known: HashSet<Header> = headers.iter().copied().collect();
+        let lengths: BTreeSet<usize> = headers.iter().map(|header| header.lines).collect();
+        let mut last = None;
+        let under = (0..lines.len()).map(|at| {
+            let above = last;
+            let starting = lengths.iter().filter_map(|count| Some(Header { lines: *count, hash: hash(lines.get(at..at + count)?) }));
+            last = starting.filter(|header| known.contains(header)).last().map(|header| header.hash).or(last);
+            above
+        });
+        Self { under: under.collect(), lines, headers }
+    }
+
+    fn scope(&self, at: usize) -> Scope {
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        let own = self.lines.get(at).map_or(0, |line| indent(line));
+        let mut above = self.lines.get(..at).unwrap_or_default().iter().rev();
+        let around = above.find(|line| own > 0 && !line.trim().is_empty() && indent(line) < own);
+        Scope { header: self.under.get(at).copied().flatten(), around: around.map(|line| hash(&[line])) }
+    }
+
     /// The block of the lines `first` to `last`, counted from one.
-    pub fn of(lines: &[&str], (first, last): (u32, u32)) -> Option<Self> {
-        let lines = lines.get((first as usize).checked_sub(1)?..last as usize)?;
-        Some(Self { first: hash(lines.get(..1)?), whole: hash(lines) })
+    pub fn block(&self, (first, last): (u32, u32)) -> Option<Block> {
+        let first = (first as usize).checked_sub(1)?;
+        let own = self.lines.get(first..last as usize)?;
+        Some(Block { first: hash(own.get(..1)?), whole: hash(own), scope: self.scope(first), headers: self.headers.clone() })
+    }
+
+    /// Where the `count` lines of `block` start now, counted from zero: where
+    /// they were, or else in the one other place that has them. They must
+    /// still lie in what they lay in.
+    fn place(&self, first: u32, count: usize, block: &Block) -> Option<usize> {
+        let is = |at: &usize| {
+            let starts = self.lines.get(*at..at + 1).is_some_and(|line| hash(line) == block.first);
+            starts && self.lines.get(*at..at + count).is_some_and(|lines| hash(lines) == block.whole) && self.scope(*at) == block.scope
+        };
+        if let Some(at) = (first as usize).checked_sub(1).filter(is) {
+            return Some(at);
+        }
+        let mut places = (0..self.lines.len()).filter(is);
+        places.next().filter(|_| places.next().is_none())
     }
 }
 
@@ -111,9 +225,9 @@ impl Extract {
         let lines: Vec<&str> = text.lines().collect();
         let (first, count) = match self.lines {
             None => (0, lines.len()),
-            Some(((first, last), block)) => {
+            Some(((first, last), ref block)) => {
                 let count = (last as usize + 1).saturating_sub(first as usize);
-                let at = block.and_then(|block| place(&lines, first, count, block));
+                let at = block.as_ref().and_then(|block| Lines::new(lines.clone(), block.headers.clone()).place(first, count, block));
                 (at.ok_or_else(|| "It moved or changed since bkpt-code read the file".to_owned())?, count)
             }
         };
@@ -128,20 +242,6 @@ impl Extract {
             lossy: matches!(text, Cow::Owned(_)),
         })
     }
-}
-
-/// Where the `count` lines of `block` start now, counted from zero: where they
-/// were, or else in the one other place that has them.
-fn place(lines: &[&str], first: u32, count: usize, block: Block) -> Option<usize> {
-    let is = |at: &usize| {
-        let starts = lines.get(*at..at + 1).is_some_and(|line| hash(line) == block.first);
-        starts && lines.get(*at..at + count).is_some_and(|lines| hash(lines) == block.whole)
-    };
-    if let Some(at) = (first as usize).checked_sub(1).filter(is) {
-        return Some(at);
-    }
-    let mut places = (0..lines.len()).filter(is);
-    places.next().filter(|_| places.next().is_none())
 }
 
 /// 1280 as "1,280".
@@ -162,6 +262,11 @@ pub(super) fn lines(count: usize) -> String {
 }
 
 impl Excerpt {
+    /// The number of its first line in the file.
+    pub fn first_line(&self) -> u32 {
+        self.first_line
+    }
+
     /// The text as it is drawn, and what is left out of it. `styles` are the
     /// parts of `text` that have a style, in order.
     pub fn drawn(&self, styles: &[(Range<usize>, usize)]) -> (Text, Vec<String>) {
@@ -171,7 +276,9 @@ impl Excerpt {
             let mut row = Row::default();
             let mut columns = 0;
             for (at, character) in line.char_indices() {
-                if columns >= MOST_COLUMNS {
+                let shown = if character.is_control() && character != '\t' { ' ' } else { character };
+                let wide = if shown == '\t' { TAB - columns % TAB } else { width(shown) };
+                if columns + wide > MOST_COLUMNS {
                     row.push("\u{2026}", None);
                     cut += 1;
                     break;
@@ -181,19 +288,12 @@ impl Excerpt {
                     next += 1;
                 }
                 let style = styles.get(next).filter(|(range, _)| range.contains(&at)).map(|(_, style)| *style);
-                match character {
-                    '\t' => {
-                        let wide = TAB - columns % TAB;
-                        row.push("    ".get(..wide).unwrap_or(" "), None);
-                        columns += wide;
-                    }
+                columns += wide;
+                match shown {
+                    '\t' => row.push("    ".get(..wide).unwrap_or(" "), None),
                     // Only at the start of a file, and nothing to see.
                     '\u{feff}' => {}
-                    _ => {
-                        let shown = if character.is_control() { ' ' } else { character };
-                        row.push(shown.encode_utf8(&mut [0; 4]), style);
-                        columns += 1;
-                    }
+                    _ => row.push(shown.encode_utf8(&mut [0; 4]), style),
                 }
             }
             start += line.len() + 1;
@@ -230,8 +330,14 @@ mod tests {
     const FILE: &str = "one\ntwo {\n\tthree\n}\n\ntwo {\n\tfour\n}\nlast\n";
 
     fn indexed(file: &str, lines: (u32, u32)) -> Extract {
+        within(file, lines, &[])
+    }
+
+    /// The same in a file that also has these declarations others can lie in.
+    fn within(file: &str, lines: (u32, u32), around: &[(&str, (u32, u32))]) -> Extract {
         let all: Vec<&str> = file.lines().collect();
-        Extract { path: "a.rs".to_owned(), lines: Some((lines, Block::of(&all, lines))) }
+        let headers = around.iter().filter_map(|(name, lines)| Header::of(&all, *lines, name)).collect();
+        Extract { path: "a.rs".to_owned(), lines: Some((lines, Lines::new(all, headers).block(lines))) }
     }
 
     fn found(extract: &Extract, file: &str) -> Option<(u32, String)> {
@@ -258,8 +364,40 @@ mod tests {
         assert_eq!(found(&indexed(FILE, (1, 1)), FILE), Some((1, "one".to_owned())));
         assert_eq!(found(&indexed(FILE, (9, 9)), FILE), Some((9, "last".to_owned())));
         assert_eq!(found(&indexed(FILE, (8, 9)), FILE), Some((8, "}\nlast".to_owned())));
-        assert_eq!(Block::of(&["a"], (1, 2)), None);
-        assert_eq!(Block::of(&["a"], (0, 1)), None);
+        let one = Lines::new(vec!["a"], Arc::default());
+        assert_eq!((one.block((1, 2)), one.block((0, 1))), (None, None));
+    }
+
+    #[test]
+    fn the_same_method_of_another_class_is_never_shown_in_its_place() {
+        let blocks = "impl A {\n    fn new() {\n        one();\n    }\n}\n\nimpl B {\n    fn new() {\n        one();\n    }\n}\n";
+        let (first, second) = (within(blocks, (2, 4), &[]), within(blocks, (8, 10), &[]));
+        let line = |extract: &Extract, file: &str| found(extract, file).map(|(line, _)| line);
+        let gone = blocks.get(blocks.find("impl B").unwrap_or_default()..).unwrap_or_default();
+        assert_eq!(line(&first, gone), None, "the other one stands at its very lines now");
+        assert_eq!(line(&second, gone), Some(2));
+        let further = format!("use a;\nuse b;\n{blocks}");
+        assert_eq!((line(&first, &further), line(&second, &further)), (Some(4), Some(10)));
+        let taken_over = blocks.replacen("    fn new() {\n        one();\n    }\n", "", 1);
+        assert_eq!(line(&first, &taken_over), None, "only the other one is left");
+
+        // Here the line above that is indented less says nothing.
+        let class = |name: &str| format!("template <typename T>\nclass {name} {{\npublic:\n  int get() {{ return 1; }}\n}};\n");
+        let file = class("A") + &class("B");
+        let around = [("A", (1, 5)), ("space::B", (6, 10))];
+        let (first, second) = (within(&file, (4, 4), &around), within(&file, (9, 9), &around));
+        assert_eq!((line(&first, &file), line(&second, &file)), (Some(4), Some(9)));
+        assert_eq!((line(&first, &class("B")), line(&second, &class("B"))), (None, Some(4)));
+        let emptied = file.replacen("  int get() { return 1; }\n", "", 1);
+        assert_eq!((line(&first, &emptied), line(&second, &emptied)), (None, Some(8)));
+    }
+
+    #[test]
+    fn a_declaration_out_of_every_other_is_not_taken_for_one_in_a_namespace() {
+        let file = "int f() { return 1; }\nnamespace a {\nint g() { return 1; }\n}\n";
+        let own = within(file, (1, 1), &[("a", (2, 4))]);
+        assert_eq!(found(&own, &format!("\n{file}")).map(|(line, _)| line), Some(2));
+        assert_eq!(found(&own, "namespace a {\nint f() { return 1; }\n}\n"), None);
     }
 
     #[test]
@@ -296,6 +434,19 @@ mod tests {
         assert_eq!(second.text.chars().count(), 161);
         assert_eq!(second.parts.iter().map(|(length, _)| length).sum::<usize>(), second.text.len());
         assert_eq!(left_out, ["1 line cut at 160 columns"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_wide_character_takes_the_room_of_two_letters() -> Result<(), String> {
+        let whole = Extract { path: "a.c".to_owned(), lines: None };
+        assert_eq!((columns("a\u{4e2d}\u{6587}b"), columns("e\u{301}"), columns("\u{1f600}")), (6, 1, 2));
+        let text = format!("// {}\n\u{4e2d}\tint a;", "\u{4e2d}".repeat(100));
+        let (drawn, left_out) = whole.find(text.as_bytes())?.drawn(&[]);
+        let [first, second] = drawn.rows.as_slice() else { return Err("two lines".to_owned()) };
+        assert_eq!((first.text.chars().count(), columns(first.text.trim_end_matches('\u{2026}'))), (3 + 78 + 1, 159));
+        assert_eq!(left_out, ["1 line cut at 160 columns"]);
+        assert_eq!(second.text, "\u{4e2d}  int a;", "a tab goes on to the next of its stops");
         Ok(())
     }
 }

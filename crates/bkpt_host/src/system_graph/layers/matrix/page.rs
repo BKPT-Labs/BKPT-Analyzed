@@ -3,7 +3,7 @@
 //! painted the same way inside a card and as the open layer, and only the
 //! lines in view are shaped.
 
-use super::super::super::inside::{Row, Text};
+use super::super::super::inside::{self, Row, Text};
 use super::{
     blocks::Rect,
     nested::{self, Brush},
@@ -30,7 +30,7 @@ const BAR: f32 = 2.;
 
 /// The size of the frame that shows `text`.
 pub(super) fn size_of(text: &Text) -> (f32, f32) {
-    let columns = text.rows.iter().map(|row| row.text.chars().count()).max().unwrap_or(0).max(LEAST_COLUMNS);
+    let columns = text.rows.iter().map(|row| inside::columns(&row.text)).max().unwrap_or(0).max(LEAST_COLUMNS);
     let lines = if text.rows.is_empty() { EMPTY } else { text.rows.len() as f32 };
     (gutter(text) + columns as f32 * LETTER + PAD, lines * LINE + 2. * PAD)
 }
@@ -100,7 +100,7 @@ impl Page {
                 for at in (rows.start.next_multiple_of(every)..rows.end).step_by(every) {
                     let Some(row) = self.text.rows.get(at) else { continue };
                     let indent = row.text.chars().take_while(|character| *character == ' ').count();
-                    let columns = row.text.trim_end().chars().count().saturating_sub(indent);
+                    let columns = inside::columns(row.text.trim_end()).saturating_sub(indent);
                     if columns > 0 {
                         let rect = Rect {
                             x: left + indent as f32 * LETTER,
@@ -193,5 +193,8 @@ mod tests {
         assert_eq!(short.1, LINE + 2. * PAD);
         assert!((long.0 - short.0 - LETTER).abs() < 0.01, "one digit more");
         assert_eq!(size_of(&Text::default()).1, EMPTY * LINE + 2. * PAD);
+        let row = |text: String| Text { first_line: 1, rows: vec![Row { text, parts: Vec::new() }], ..Text::default() };
+        let (wide, narrow) = (size_of(&row("\u{4e2d}".repeat(50))), size_of(&row("x".repeat(100))));
+        assert_eq!(wide, narrow, "a character as wide as two letters has the room of two");
     }
 }

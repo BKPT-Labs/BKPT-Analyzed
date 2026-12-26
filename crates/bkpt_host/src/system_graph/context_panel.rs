@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::declared::{self, Badge};
-use super::{SystemGraphView, links_file, plain_path, view_file::ViewFile};
+use super::{SystemGraphView, inside::Spelling, links_file, plain_path, view_file::ViewFile};
 use anyhow::{Context as _, Result};
 use editor::Editor;
 use gpui::{prelude::*, *};
@@ -893,8 +893,20 @@ fn evidence_documents(reply: &Value, design: &Value, root: &Path, design_folder:
 /// spelled with another drive letter case, separators or a verbatim
 /// prefix; a mismatch would leave the pane stale until the next selection.
 pub(crate) fn watch_key(path: &Path) -> String {
-    let text = plain_path(path).to_string_lossy().replace('\\', "/");
-    if cfg!(any(windows, target_os = "macos")) { text.to_lowercase() } else { text }
+    path_key(path, Spelling::default())
+}
+
+/// The same where the file system was asked how it takes the case of letters.
+/// That of a drive never counts.
+pub(super) fn path_key(path: &Path, spelling: Spelling) -> String {
+    let mut text = spelling.key(&plain_path(path).to_string_lossy().replace('\\', "/"));
+    if cfg!(windows)
+        && text.get(1..2) == Some(":")
+        && let Some(drive) = text.get_mut(..1)
+    {
+        drive.make_ascii_lowercase();
+    }
+    text
 }
 
 /// The files a reply names, so a change to one of them refreshes it: link

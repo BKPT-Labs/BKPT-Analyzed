@@ -4,14 +4,16 @@
 //! the design keeps acting on that one.
 
 mod code;
+mod look;
 mod text;
 
 use super::{
-    SystemGraphView, context_panel::{confined, watch_key}, links_file::LinksFile, model::Assembly, topology::Topology,
+    SystemGraphView, context_panel::{confined, path_key}, links_file::LinksFile, model::Assembly, topology::Topology,
 };
 use crate::code_impact::supports_code;
 pub(super) use bkpt_system_graph::inside::*;
-use gpui::{AppContext as _, Context, Entity, EntityId, Subscription, Task};
+pub(super) use look::Shown;
+use gpui::{App, AppContext as _, Context, Entity, EntityId, Subscription, Task};
 use language::{Buffer, BufferEvent};
 use project::{PathChange, buffer_store::BufferStoreEvent};
 use std::{
@@ -43,9 +45,8 @@ pub(super) struct Opened {
     /// the files with edits that are not on disk.
     marks: (Stage, BTreeSet<String>),
     digests: Digests,
-    /// The path each linked file has in the links file, by the key a file
-    /// change is matched with.
-    watched: Arc<HashMap<String, String>>,
+    watched: Arc<Watched>,
+    look: look::Look,
     watch: Vec<Subscription>,
     /// The open editors' buffers of linked files.
     buffers: HashMap<EntityId, Subscription>,
@@ -53,6 +54,20 @@ pub(super) struct Opened {
     unsaved: BTreeSet<String>,
     index: code::Index,
     texts: text::Texts,
+}
+
+/// The linked files, as a change on disk or an open editor names them.
+#[derive(Default, PartialEq)]
+struct Watched {
+    spelling: Spelling,
+    /// The path each has in the links file, by the key of its whole path.
+    paths: HashMap<String, String>,
+}
+
+impl Watched {
+    fn path(&self, whole: &Path) -> Option<&String> {
+        self.paths.get(&path_key(whole, self.spelling))
+    }
 }
 
 /// The state of everything the atlas is made from.
@@ -175,7 +190,8 @@ impl Source {
 struct Read {
     atlas: Atlas,
     digests: Digests,
-    watched: HashMap<String, String>,
+    watched: Watched,
+    seen: look::Seen,
     scope: code::Scope,
 }
 
@@ -186,22 +202,27 @@ struct Basis {
     topology: Arc<Topology>,
     code: Option<Arc<Code>>,
     stage: Stage,
+    spelling: Spelling,
 }
 
 fn read(root: &Path, known: &Basis, mut digests: Digests) -> Read {
     let links = files(&known.links, &known.assembly);
+    // Before anything is read of them, so that no change is missed.
+    let seen = look::Seen::new(root, links.iter().map(|link| link.path.as_str()));
     let found = digests.compare(root, &links);
     let of_code = OfCode {
         code: known.code.as_deref(),
         stage: &known.stage,
         indexes: &|path| supports_code(Path::new(path)),
         name: &|module| known.topology.layer_label(module).to_owned(),
+        spelling: known.spelling,
     };
     let layers = layers(&links, &found, &known.assembly, of_code);
     let there = links.iter().zip(&found).filter(|(_, found)| !matches!(found, Found::Missing | Found::Unread));
-    let scope = code::Scope::new(root, there.map(|(link, _)| link.path.as_str()));
-    let watched = links.iter().filter_map(|link| Some((watch_key(&confined(root, &link.path).ok()?), link.path.clone())));
-    Read { atlas: Atlas::of(layers, known.code.clone()), watched: watched.collect(), digests, scope }
+    let scope = code::Scope::new(root, there.map(|(link, _)| link.path.as_str()), known.spelling);
+    let paths = links.iter().filter_map(|link| Some((path_key(&confined(root, &link.path).ok()?, known.spelling), link.path.clone())));
+    let watched = Watched { spelling: known.spelling, paths: paths.collect() };
+    Read { atlas: Atlas::of(layers, known.code.clone()), watched, seen, digests, scope }
 }
 
 impl SystemGraphView {
@@ -245,14 +266,16 @@ impl SystemGraphView {
         for path in std::mem::take(&mut self.inside.touched) {
             digests.forget(&path);
         }
+        let spelling = self.spelling(cx);
         self.inside.making = Some(cx.spawn(async move |this, cx| {
-            let known = Basis { links, assembly, topology, code, stage };
+            let known = Basis { links, assembly, topology, code, stage, spelling };
             let work = cx.background_spawn(async move { read(&root, &known, digests) });
-            let Read { atlas, digests, watched, scope } = work.await;
+            let Read { atlas, digests, watched, seen, scope } = work.await;
             this.update(cx, |this, cx| {
                 this.inside.making = None;
                 this.inside.made = Some(wanted);
                 this.inside.digests = digests;
+                this.inside.look.read(seen);
                 if *this.inside.watched != watched {
                     this.inside.watched = Arc::new(watched);
                     this.inside.buffers_changed = true;
@@ -263,6 +286,16 @@ impl SystemGraphView {
             })
             .log_err();
         }));
+    }
+
+    /// How the file system of the design's project folder takes the case of
+    /// letters. The project asked it when the folder was opened.
+    fn spelling(&self, cx: &App) -> Spelling {
+        let root = self.design_root(cx);
+        let mut folders = self.project.read(cx).visible_worktrees(cx);
+        let of_design = folders.find(|tree| root.as_deref() == Some(&*tree.read(cx).abs_path()));
+        let folder = of_design.as_ref().and_then(|tree| tree.read(cx).as_local());
+        folder.map(|folder| Spelling { case_sensitive: folder.fs_is_case_sensitive() }).unwrap_or_default()
     }
 
     fn set_atlas(&mut self, atlas: Atlas) {
@@ -289,7 +322,7 @@ impl SystemGraphView {
             });
             let changes: Vec<(PathBuf, PathChange)> = changes.collect();
             for (path, _) in &changes {
-                if let Some(path) = this.inside.watched.get(&watch_key(path)) {
+                if let Some(path) = this.inside.watched.path(path) {
                     this.inside.touched.insert(path.clone());
                 }
             }
@@ -336,7 +369,7 @@ impl SystemGraphView {
         let path_of = |buffer: &Entity<Buffer>, cx: &Context<Self>| {
             let file = project::File::from_dyn(buffer.read(cx).file())?;
             let path = file.worktree.read(cx).absolutize(&file.path);
-            self.inside.watched.get(&watch_key(&path)).cloned()
+            self.inside.watched.path(&path).cloned()
         };
         let open: Vec<(Entity<Buffer>, String)> = self
             .project
@@ -490,8 +523,9 @@ mod tests {
             unresolved: 0,
             indirect: 0,
         };
-        let code = Code::new(declared.iter().zip(0..).map(of).collect(), Vec::new(), HashMap::new());
-        let of_code = OfCode { code: Some(&code), stage: &Stage::Ready, indexes: &|_| true, name: &str::to_owned };
+        let spelling = Spelling::default();
+        let code = Code::new(declared.iter().zip(0..).map(of).collect(), Vec::new(), HashMap::new(), spelling);
+        let of_code = OfCode { code: Some(&code), stage: &Stage::Ready, indexes: &|_| true, name: &str::to_owned, spelling };
         let layers = layers(&links, &vec![Found::Same; links.len()], &assembly, of_code);
         Ok(Atlas::of(layers, Some(Arc::new(code))))
     }

@@ -204,6 +204,9 @@ pub(super) struct State {
     in_window: bool,
     /// Where the open layer was drawn last.
     drawn: Option<nest::Place>,
+    /// How many pixels taller than it has grown its card was drawn then in the
+    /// layer around it.
+    framed: f32,
     /// How tall its card is in the layer around it, once raised with its
     /// words, in pixels, as the last frame measured it.
     needed_around: f32,
@@ -217,11 +220,13 @@ pub(super) struct State {
 }
 
 /// Another layer opened: how the two lie to each other, the layer that was
-/// open, and where it was drawn or, when its card opened, that card.
+/// open, and where it was drawn or, when its card opened, that card, which its
+/// words made `taller` than it has grown.
 struct Arrival {
     change: drill::Change,
     from: String,
     place: Option<nest::Place>,
+    taller: f32,
 }
 
 /// The wheel led from one layer into another.
@@ -239,6 +244,8 @@ struct Motion {
     from: nest::Place,
     /// None: to where the layer rests fitted.
     to: Option<nest::Place>,
+    /// How many pixels taller than it has grown the card is at the start.
+    taller: f32,
     kind: Moving,
     started: Instant,
     length: std::time::Duration,
@@ -1271,7 +1278,7 @@ fn open_card(view: &mut SystemGraphView, id: &str, window: &mut Window, cx: &mut
     let Some(card) = closed else { return };
     match (&card.leads, &card.place) {
         (Some(layer), _) => enter(view, layer, cx),
-        (None, Some(place)) => open_place(view, place, window, cx),
+        (None, Some(place)) => view.open_place_of(card.stop.clone(), place.clone(), window, cx),
         (None, None) => {}
     }
 }
@@ -1346,7 +1353,7 @@ fn motion(
         cx.background_executor().timer(length + MOTION_GRACE).await;
         this.update(cx, |_, cx| cx.notify()).log_err();
     });
-    Motion { from, to, kind, started: Instant::now(), length, _guard: guard }
+    Motion { from, to, taller: 0., kind, started: Instant::now(), length, _guard: guard }
 }
 
 impl State {
@@ -1397,7 +1404,7 @@ impl State {
             return;
         }
         let length = if kind == Moving::Glide { nest::GLIDE } else { from.travel(end) };
-        self.motion = Some(motion(kind, from, to, length, cx));
+        self.motion = Some(Motion { taller: self.framed, ..motion(kind, from, to, length, cx) });
     }
 }
 
@@ -1431,9 +1438,12 @@ fn settle(
                     _ => None,
                 };
                 state.zoom = to.map(|to| to.zoom);
-                state.motion = from.filter(|_| !still).map(|from| match landing {
-                    Some(_) => motion(Moving::Glide, from, to, nest::SETTLE, cx),
-                    None => motion(Moving::Zoom, from, None, from.travel(rest), cx),
+                state.motion = from.filter(|_| !still).map(|from| {
+                    let moving = match landing {
+                        Some(_) => motion(Moving::Glide, from, to, nest::SETTLE, cx),
+                        None => motion(Moving::Zoom, from, None, from.travel(rest), cx),
+                    };
+                    Motion { taller: arrival.taller, ..moving }
                 });
             }
             // The layer that was open is a card of this one again, on its
@@ -1453,6 +1463,7 @@ fn settle(
                         Some(Landing::Around(zoom)) => (raised::Reach::Layer(zoom), motion(Moving::Glide, from, None, nest::GLIDE, cx)),
                         _ => (raised::Reach::Seat, motion(Moving::Zoom, from, None, from.travel(base), cx)),
                     };
+                    let moving = Motion { taller: arrival.taller, ..moving };
                     state.raised.push(raised::Raised::new(arrival.from, reach, from, (!still).then_some(moving)));
                 } else if !still {
                     // A hidden module has no card here to go back to.
@@ -1645,7 +1656,7 @@ pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: 
     let to = match around {
         Some(around) if !closer && wanted < rest.zoom => {
             if around.course.closes(paced) {
-                state.landing = Some(Landing::Around(paced));
+                state.landing = Some(Landing::Around(around.course.lands(paced)));
                 enter(view, &around.parent, cx);
                 return;
             }
@@ -1999,10 +2010,14 @@ fn render_layer(
     let flow_action = view.selected_flow_action(cx);
     let flow_id = flow_action.as_ref().map(|action| action.row.id);
     let state = &mut view.layer_canvas.matrix;
-    let arrival = (state.instance != layer && !state.instance.is_empty()).then(|| Arrival {
-        change: drill::change(&state.instance, layer, source.parent(&state.instance), source.parent(layer)),
-        from: state.instance.clone(),
-        place: state.raised.iter().find(|raised| raised.module == layer).map(|raised| raised.place).or(state.drawn),
+    let arrival = (state.instance != layer && !state.instance.is_empty()).then(|| {
+        let change = drill::change(&state.instance, layer, source.parent(&state.instance), source.parent(layer));
+        let card = state.raised.iter().find(|raised| raised.module == layer);
+        let (place, taller) = match card {
+            Some(raised) => (Some(raised.place), raised.taller),
+            None => (state.drawn, if change == drill::Change::Parent { state.framed } else { 0. }),
+        };
+        Arrival { change, from: state.instance.clone(), place, taller }
     });
     match &arrival {
         // Zooming out again finds this layer as it lies now.
@@ -2299,7 +2314,17 @@ fn render_layer(
                 *needed = raised::needed_around(&source, laid, (slot, layer), pictured, zoom, window);
                 *needed
             })
-            .and_then(|outside| outside.around(place, !pictured, unit));
+            .and_then(|outside| {
+                state.framed = match &state.motion {
+                    Some(motion) => {
+                        let to = motion.to.unwrap_or(rest);
+                        let framed = outside.course.framed(to.zoom);
+                        motion.taller + (framed - motion.taller) * motion.from.share(to, motion.progress(now))
+                    }
+                    None => outside.course.framed(place.zoom),
+                };
+                outside.around(place, state.framed, !pictured, unit)
+            });
         }
         if let Some(around) = &around {
             fade *= around.shows;
@@ -2317,11 +2342,14 @@ fn render_layer(
         let near = state.awaited.iter().chain(&state.pointed).chain(state.raised.iter().map(|raised| &raised.module));
         let near: Vec<String> = near.cloned().collect();
         // Of the texts the open layer comes first, then what the pointer is on.
-        let texts = std::iter::once(layer.to_owned()).chain(near.iter().chain(&wanted).cloned()).collect();
+        let texts: Vec<String> = std::iter::once(layer.to_owned()).chain(near.iter().chain(&wanted).cloned()).collect();
+        // Those are drawn over the others.
+        let most = blocks::most_open(area, unit) + near.len() + 1;
         wanted.extend(near);
         wanted.extend(sheet.then(|| layer.to_owned()));
         state.nested.request(&wanted, &source, !generated, aspect, cx);
-        view.want_texts(texts, cx);
+        view.look_again(inside::Shown { layer: layer.to_owned(), cards: texts.clone(), active: window.is_window_active() }, cx);
+        view.want_texts(texts, most, cx);
         (raised, behind) = raised::settle(view, &source, now, window, cx);
         // The index starts with the first layer that shows files, open or
         // drawn in its card, and not with a look at the modules.
@@ -2336,7 +2364,7 @@ fn render_layer(
     } else if sheet && mode == Mode::Diagram {
         let wanted = vec![layer.to_owned()];
         state.nested.request(&wanted, &source, !generated, aspect, cx);
-        view.want_texts(wanted, cx);
+        view.want_texts(wanted, 1, cx);
     }
     let state = &mut view.layer_canvas.matrix;
     let mut side = state.side.unwrap_or(sp(250.)).clamp(sp(180.), sp(640.));

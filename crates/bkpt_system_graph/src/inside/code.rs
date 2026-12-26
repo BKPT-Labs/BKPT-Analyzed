@@ -5,7 +5,7 @@
 //! possible call and never more than that.
 
 use super::{
-    Beside, Block, Fact, Line, Place, Sheet, SheetCard, SheetLink, Stop, Text, below, comparable, file_name, parse,
+    Beside, Block, Extract, Fact, Header, Line, Place, Sheet, SheetCard, SheetLink, Spelling, Stop, Text, below, file_name, parse,
 };
 use std::{
     cmp::Reverse,
@@ -82,8 +82,13 @@ impl Kind {
         !matches!(self, Self::Constant | Self::Static | Self::Variable | Self::Macro | Self::Field | Self::Variant)
     }
 
+    /// Whether others lie in it that are more than a part of its text.
+    fn holds(self) -> bool {
+        self.shown() && !self.callable()
+    }
+
     fn is_type(self) -> bool {
-        self.shown() && !self.callable() && !matches!(self, Self::Module | Self::Namespace)
+        self.holds() && !matches!(self, Self::Module | Self::Namespace)
     }
 }
 
@@ -131,6 +136,26 @@ pub struct Declaration {
 impl Declaration {
     fn lines(&self) -> String {
         lines(self.first_line, self.last_line)
+    }
+
+    /// What the text of others is found by that lie in it. `lines` are those
+    /// of its file.
+    pub fn header(&self, lines: &[&str]) -> Option<Header> {
+        self.kind.holds().then(|| Header::of(lines, (self.first_line, self.last_line), &self.name))?
+    }
+
+    /// The line it starts at in the file `bytes` it was read from, unless it
+    /// moved where it is not found.
+    pub fn line_in(&self, bytes: &[u8]) -> Option<u32> {
+        let lines = (self.first_line, self.last_line);
+        match &self.block {
+            Some(block) => Extract { path: String::new(), lines: Some((lines, Some(block.clone()))) }.find(bytes).ok().map(|found| found.first_line()),
+            // Nothing is kept of the lines of a file that no layer shows.
+            None => {
+                let text = String::from_utf8_lossy(bytes);
+                Header::of(&text.lines().collect::<Vec<_>>(), lines, &self.name).map(|_| self.first_line)
+            }
+        }
     }
 
     fn inside(&self, name: &str) -> bool {
@@ -206,7 +231,7 @@ pub enum Stage {
 }
 
 /// Everything the index says of one revision of the files.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Code {
     declarations: Vec<Declaration>,
     /// What each lies in, in its file.
@@ -222,6 +247,7 @@ pub struct Code {
     omitted: HashMap<String, String>,
     /// What to know of the index as a whole.
     notes: Vec<String>,
+    spelling: Spelling,
 }
 
 /// The folders that hold `files`, none inside another. More than `most` of
@@ -249,10 +275,10 @@ pub fn roots<'a>(files: impl Iterator<Item = &'a str>, most: usize) -> (BTreeSet
 }
 
 impl Code {
-    pub fn new(declarations: Vec<Declaration>, mut relations: Vec<Relation>, omitted: HashMap<String, String>) -> Self {
+    pub fn new(declarations: Vec<Declaration>, mut relations: Vec<Relation>, omitted: HashMap<String, String>, spelling: Spelling) -> Self {
         let mut files: HashMap<String, Vec<u32>> = HashMap::new();
         for (at, declared) in (0..).zip(&declarations) {
-            files.entry(comparable(&declared.path)).or_default().push(at);
+            files.entry(spelling.key(&declared.path)).or_default().push(at);
         }
         let get = |at: &u32| declarations.get(*at as usize);
         let mut parents = vec![None; declarations.len()];
@@ -295,12 +321,16 @@ impl Code {
         relations.dedup_by_key(|relation| (relation.from, relation.to));
         let mut inward = relations.clone();
         inward.sort_unstable_by_key(|relation| (relation.to, relation.from));
-        let omitted = omitted.into_iter().map(|(path, reason)| (comparable(&path), reason)).collect();
-        Self { declarations, parents, inner, files, outward: relations, inward, omitted, notes: Vec::new() }
+        let omitted = omitted.into_iter().map(|(path, reason)| (spelling.key(&path), reason)).collect();
+        Self { declarations, parents, inner, files, outward: relations, inward, omitted, notes: Vec::new(), spelling }
     }
 
     pub fn with_notes(self, notes: Vec<String>) -> Self {
         Self { notes, ..self }
+    }
+
+    pub fn spelling(&self) -> Spelling {
+        self.spelling
     }
 
     pub(super) fn notes(&self) -> &[String] {
@@ -318,11 +348,11 @@ impl Code {
 
     /// What `path` declares, from its first line down.
     pub(super) fn of_file(&self, path: &str) -> &[u32] {
-        self.files.get(&comparable(path)).map_or(&[], Vec::as_slice)
+        self.files.get(&self.spelling.key(path)).map_or(&[], Vec::as_slice)
     }
 
     pub(super) fn omitted(&self, path: &str) -> Option<&str> {
-        self.omitted.get(&comparable(path)).map(String::as_str)
+        self.omitted.get(&self.spelling.key(path)).map(String::as_str)
     }
 
     fn parent(&self, at: u32) -> Option<u32> {
@@ -365,6 +395,12 @@ impl Code {
         let around = std::iter::successors(self.parent(at), |at| self.parent(*at));
         let kind = |at: u32| self.get(at).map(|declared| declared.kind);
         kind(at).is_some_and(Kind::shown) && !around.into_iter().filter_map(kind).any(Kind::callable)
+    }
+
+    /// Whether the layer of a file has cards for what it declares.
+    pub(super) fn has_cards(&self, path: &str) -> bool {
+        let outer = || self.of_file(path).iter().filter(|at| self.parent(**at).is_none());
+        outer().any(|at| self.has_card(*at)) || outer().count() > MOST_LOOSE
     }
 
     /// How many declarations a file has, apart from what is part of a type.
@@ -484,13 +520,14 @@ impl Code {
     }
 
     /// The cards for `callers` and for `calls`, and the ones that both have.
-    /// Those stand on the left only.
+    /// Those stand on the left only. Two cards of one file stand for other
+    /// declarations of it, so both stay.
     fn sides(&self, callers: &BTreeSet<u32>, calls: &BTreeSet<u32>) -> ([Vec<Group<'_>>; 2], Vec<Stop>) {
         let [left, mut right] = [(callers, MORE[0]), (calls, MORE[1])].map(|(side, more)| self.groups(side, more));
         let stops: Vec<Stop> = left.iter().map(Group::stop).collect();
         let mut both = Vec::new();
         right.retain(|group| {
-            let twice = stops.contains(&group.stop());
+            let twice = matches!(group, Group::One(..)) && stops.contains(&group.stop());
             both.extend(twice.then(|| group.stop()));
             !twice
         });
@@ -511,7 +548,7 @@ impl Code {
         let mut files: Vec<(&str, Vec<u32>)> = files.into_iter().collect();
         files.sort_by_key(|(_, listed)| Reverse(listed.len()));
         let rest = if files.len() > MOST_BESIDE { files.split_off(MOST_BESIDE - 1) } else { Vec::new() };
-        let groups = files.into_iter().map(|(path, listed)| Group::File(path, listed));
+        let groups = files.into_iter().map(|(path, listed)| Group::File(more, path, listed));
         groups.chain((!rest.is_empty()).then_some(Group::Rest(more, rest))).collect()
     }
 
@@ -541,7 +578,7 @@ impl Code {
                     ..SheetCard::named(stop, self.whole_title(declared))
                 }
             }
-            Group::File(path, listed) => {
+            Group::File(_, path, listed) => {
                 let listed = listed.iter().filter_map(|at| self.get(*at));
                 let mut facts = vec![Fact { text: said, note: path.to_owned(), ..Fact::default() }];
                 facts.extend(listed.map(|declared| Fact {
@@ -609,7 +646,8 @@ impl Code {
 /// What one card beside a text stands for.
 enum Group<'a> {
     One(u32, &'a Declaration),
-    File(&'a str, Vec<u32>),
+    /// Those of a file on the side with this name.
+    File(&'static str, &'a str, Vec<u32>),
     Rest(&'static str, Vec<(&'a str, Vec<u32>)>),
 }
 
@@ -617,7 +655,7 @@ impl Group<'_> {
     fn stop(&self) -> Stop {
         match self {
             Self::One(_, declared) => Stop::Symbol { path: declared.path.clone(), id: declared.id.clone() },
-            Self::File(path, _) => Stop::File { path: (*path).to_owned() },
+            Self::File(side, path, _) => Stop::Part { name: format!("{side} in {path}") },
             Self::Rest(name, _) => Stop::Part { name: (*name).to_owned() },
         }
     }
@@ -765,7 +803,7 @@ impl Layering<'_> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::{Atlas, key};
+    use super::super::{Atlas, Lines, key};
     use super::*;
     use anyhow::{Context as _, Result};
     use std::sync::Arc;
@@ -828,6 +866,7 @@ pub(super) mod tests {
             ],
             Vec::new(),
             HashMap::new(),
+            Spelling::default(),
         );
         let atlas = atlas(&code, "A.rs".to_lowercase().as_str());
         let sheet = atlas.sheet(&file("a.rs")).context("the file")?;
@@ -865,7 +904,7 @@ pub(super) mod tests {
             (0..).zip(names).map(|(at, name)| declared(Kind::Function, "a.c", name, (at * 10 + 1, at * 10 + 9))).collect();
         all.push(declared(Kind::Function, "b.c", "send", (1, 9)));
         let used = Relation { from: 0, to: 1, call: false };
-        let code = Code::new(all, vec![call(0, 1), used, call(0, 1), call(2, 2), call(1, 3), call(0, 3), call(0, 9)], HashMap::new());
+        let code = Code::new(all, vec![call(0, 1), used, call(0, 1), call(2, 2), call(1, 3), call(0, 3), call(0, 9)], HashMap::new(), Spelling::default());
         let atlas = atlas(&code, "a.c");
         let sheet = atlas.sheet(&file("a.c")).context("the file")?;
         assert_eq!(joined(sheet), [("run", "stop", "1 possible call")]);
@@ -879,8 +918,10 @@ pub(super) mod tests {
     fn written(path: &str, mut all: Vec<Declaration>, relations: Vec<Relation>) -> (String, Atlas) {
         let file_text: String = (1..=600).map(|line| format!("{path} {line}\n")).collect();
         let lines: Vec<&str> = file_text.lines().collect();
-        all.iter_mut().filter(|of| of.path == path).for_each(|of| of.block = Block::of(&lines, (of.first_line, of.last_line)));
-        let code = Code::new(all, relations, HashMap::new());
+        let headers = all.iter().filter(|of| of.path == path).filter_map(|of| of.header(&lines)).collect();
+        let lines = Lines::new(lines, headers);
+        all.iter_mut().filter(|of| of.path == path).for_each(|of| of.block = lines.block((of.first_line, of.last_line)));
+        let code = Code::new(all, relations, HashMap::new(), Spelling::default());
         let mut sheets = HashMap::new();
         Layering { code: &code, made: &mut sheets }.file(&file(path), path);
         let layers = super::super::Layers { sheets, ..Default::default() };
@@ -957,6 +998,41 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_editor_opens_where_a_declaration_is_now() {
+        let file_text: String = (1..=60).map(|line| format!("int f{line}(void);\n")).collect();
+        let lines = Lines::new(file_text.lines().collect(), Default::default());
+        let of = |block| Declaration { block, ..declared(Kind::Function, "a.c", "f31", (31, 33)) };
+        let (kept, unkept) = (of(lines.block((31, 33))), of(None));
+        let line = |file: &str| [&kept, &unkept].map(|declared| declared.line_in(file.as_bytes()));
+        assert_eq!(line(&file_text), [Some(31), Some(31)]);
+        let moved = format!("one\ntwo\nthree\nfour\nfive\nsix\n{file_text}");
+        assert_eq!(line(&moved), [Some(37), None], "no line rather than a wrong one");
+        assert_eq!(line(&file_text.replace("f32", "g")), [None, Some(31)]);
+    }
+
+    #[test]
+    fn a_file_on_both_sides_of_a_function_keeps_a_card_on_each() -> Result<()> {
+        let mut all = vec![declared(Kind::Function, "a.c", "stop", (31, 39))];
+        for (file, name) in [("b.c", "in"), ("b.c", "out"), ("c.c", "in"), ("d.c", "out")] {
+            let first = if name == "in" { 1 } else { 101 };
+            all.extend((0..5).map(|at| declared(Kind::Function, file, &format!("{name}{at}"), (at * 10 + first, at * 10 + first + 8))));
+        }
+        let calls = all.iter().zip(0..).skip(1).map(|(declared, at)| if declared.name.starts_with("in") { call(at, 0) } else { call(0, at) });
+        let relations = calls.collect();
+        let (text, atlas) = written("a.c", all, relations);
+        let stop = inside(&atlas, &file("a.c"), "stop")?;
+        let sheet = read(&atlas, &stop, &text)?;
+        let of_side = |right: usize| -> Vec<(&str, &str)> {
+            sheet.cards.iter().filter(|card| card.band == Some(right)).map(|card| (card.title.as_str(), card.meta.as_str())).collect()
+        };
+        assert_eq!(of_side(0), [("b.c", "5 declarations"), ("c.c", "5 declarations")]);
+        assert_eq!(of_side(1), [("b.c", "5 declarations"), ("d.c", "5 declarations")]);
+        let keys: BTreeSet<String> = sheet.cards.iter().map(|card| below(&stop, &card.stop)).collect();
+        assert_eq!(keys.len(), 4, "each its own card");
+        Ok(())
+    }
+
+    #[test]
     fn many_callers_stand_for_their_files() -> Result<()> {
         let mut all = vec![declared(Kind::Function, "a.c", "stop", (31, 39))];
         for file in 0..12 {
@@ -1008,7 +1084,7 @@ pub(super) mod tests {
             let at = u32::try_from(at).unwrap_or_default();
             declared(Kind::Module, "a.rs", &name, (at + 1, 100 - at))
         });
-        let code = Code::new(all.collect(), Vec::new(), HashMap::new());
+        let code = Code::new(all.collect(), Vec::new(), HashMap::new(), Spelling::default());
         let atlas = atlas(&code, "a.rs");
         let mut layer = file("a.rs");
         for _ in 1..deep {
@@ -1027,7 +1103,7 @@ pub(super) mod tests {
         let mut all: Vec<Declaration> =
             (0..200).map(|at| declared(Kind::Function, "a.c", &format!("f{at:03}"), (at * 10 + 1, at * 10 + 9))).collect();
         all.extend((0..9).map(|at| declared(Kind::Macro, "a.c", &format!("M{at}"), (3000 + at, 3000 + at))));
-        let code = Code::new(all, vec![call(0, 199), call(1, 199), call(198, 199)], HashMap::new());
+        let code = Code::new(all, vec![call(0, 199), call(1, 199), call(198, 199)], HashMap::new(), Spelling::default());
         let atlas = atlas(&code, "a.c");
         let sheet = atlas.sheet(&file("a.c")).context("the file")?;
         let last = sheet.cards.last().context("the last part")?;
