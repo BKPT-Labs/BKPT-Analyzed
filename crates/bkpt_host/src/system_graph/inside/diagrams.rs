@@ -45,8 +45,6 @@ pub(super) struct Diagrams {
     of: (Weak<ViewFile>, Weak<Assembly>),
     /// The same while the kept diagrams do not change.
     kept: Arc<Vec<Diagram>>,
-    /// How many others the view file has that are not shown.
-    not_shown: usize,
     open: Vec<Suggested>,
 }
 
@@ -82,8 +80,7 @@ impl Diagrams {
             return;
         }
         self.of = of;
-        let (kept, issues) = view_file::diagrams(view, assembly);
-        self.not_shown = issues.len();
+        let (kept, _) = view_file::diagrams(view, assembly);
         if !kept.iter().copied().eq(self.kept.iter()) {
             self.kept = Arc::new(kept.into_iter().cloned().collect());
         }
@@ -118,11 +115,6 @@ impl Diagrams {
 }
 
 impl Opened {
-    /// How many kept diagrams are not shown. `view_file::diagrams` says why.
-    pub(in super::super) fn diagrams_not_shown(&self) -> usize {
-        self.diagrams.not_shown
-    }
-
     /// Takes up what there is to draw now.
     pub(super) fn note_diagrams(&mut self, view: &Arc<ViewFile>, assembly: &Arc<Assembly>, edit: &super::super::edit_mode::State) {
         self.diagrams.keep(view, assembly);

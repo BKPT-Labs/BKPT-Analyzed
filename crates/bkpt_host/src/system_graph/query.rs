@@ -69,16 +69,6 @@ impl SystemGraphView {
             .assembly
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("No assembly loaded"))?;
-        Ok(self.view_report_json(assembly))
-    }
-
-    #[cfg(feature = "automation")]
-    fn view_report_json(&self, assembly: &Assembly) -> Value {
-        let view = &self.document.view;
-        let resolved = view_file::resolve(view, assembly);
-        let (diagrams, not_shown) = view_file::diagrams(view, assembly);
-        let mut hidden: Vec<&String> = resolved.hidden.iter().collect();
-        hidden.sort();
         let state = if !self.document.view_writable() {
             "off"
         } else if self.document.view_conflict {
@@ -86,31 +76,40 @@ impl SystemGraphView {
         } else {
             "writable"
         };
-        json!({
-            "path": self.document.view_path(),
-            "state": state,
-            "aliases": resolved.aliases.iter().map(|(id, name)| json!({"occurrence": id, "name": name})).collect::<Vec<_>>(),
-            "groups": resolved.groups.iter().map(|group| json!({
-                "id": view_file::group_node(&group.key),
-                "name": group.name,
-                "in": group.parent,
-                "members": group.members,
-            })).collect::<Vec<_>>(),
-            "hidden": hidden,
-            "diagrams": diagrams.iter().map(|diagram| json!({
-                "id": diagram.id,
-                "label": diagram.label,
-                "subject": diagram.subject,
-                "files": diagram.sources.iter().map(|source| &source.path).collect::<Vec<_>>(),
-            })).collect::<Vec<_>>(),
-            "issues": resolved.issues.iter().chain(&not_shown).map(|issue| json!({
-                "section": format!("{:?}", issue.entry.section).to_lowercase(),
-                "index": issue.entry.index,
-                "member": issue.entry.member,
-                "text": issue.text,
-            })).collect::<Vec<_>>(),
-        })
+        let mut report = view_report_json(&self.document.view, assembly);
+        report["path"] = json!(self.document.view_path());
+        report["state"] = json!(state);
+        Ok(report)
     }
+}
+
+#[cfg(feature = "automation")]
+fn view_report_json(view: &view_file::ViewFile, assembly: &Assembly) -> Value {
+    let resolved = view_file::resolve(view, assembly);
+    let mut hidden: Vec<&String> = resolved.hidden.iter().collect();
+    hidden.sort();
+    json!({
+        "aliases": resolved.aliases.iter().map(|(id, name)| json!({"occurrence": id, "name": name})).collect::<Vec<_>>(),
+        "groups": resolved.groups.iter().map(|group| json!({
+            "id": view_file::group_node(&group.key),
+            "name": group.name,
+            "in": group.parent,
+            "members": group.members,
+        })).collect::<Vec<_>>(),
+        "hidden": hidden,
+        "diagrams": view_file::diagrams(view, assembly).0.iter().map(|diagram| json!({
+            "id": diagram.id,
+            "label": diagram.label,
+            "subject": diagram.subject,
+            "files": diagram.sources.iter().map(|source| &source.path).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "issues": resolved.issues.iter().map(|issue| json!({
+            "section": format!("{:?}", issue.entry.section).to_lowercase(),
+            "index": issue.entry.index,
+            "member": issue.entry.member,
+            "text": issue.text,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// The most a reply to the agent holds, as `page` enforces for Studio's own pages.
@@ -1293,6 +1292,24 @@ mod tests {
                 scene("sounder", "Sounder", vec![contact("in")])
             ]
         }))?)
+    }
+
+    #[cfg(feature = "automation")]
+    #[test]
+    fn a_diagram_that_is_not_shown_is_listed_once() -> Result<()> {
+        let of = |id: &str, subject: &str| {
+            json!({"id": id, "kind": "state", "label": "Alarm", "subject": subject, "edges": [], "sources": [{"path": "main.c", "sha256": "a".repeat(64)}],
+                   "nodes": [{"id": "idle", "label": "Idle", "at": {"path": "main.c", "line": 2}}]})
+        };
+        let view = json!({"schema": view_file::SCHEMA, "diagrams": [of("alarm", "root/controller/mcu"), of("gone", "root/pump")]});
+        let view = view_file::parse(&serde_json::to_vec(&view)?).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let report = super::view_report_json(&view, &assembly()?);
+        assert_eq!(report["diagrams"].as_array().map(Vec::len), Some(1));
+        let issues = report["issues"].as_array().cloned().unwrap_or_default();
+        assert!(matches!(issues.as_slice(), [one] if one["section"] == "diagram" && one["index"] == 1), "{issues:?}");
+        let shown = crate::system_graph::topology::Topology::viewed(&assembly()?, &view, false);
+        assert_eq!(shown.issues().len(), 1, "what the bar counts and lists");
+        Ok(())
     }
 
     fn view(extra_points: usize) -> Result<view_file::ViewFile> {

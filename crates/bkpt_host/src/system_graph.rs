@@ -1081,7 +1081,6 @@ impl SystemGraphView {
                     .read_with(cx, |view, _| {
                         let mut issues = view.topology.latest().issues().to_vec();
                         issues.extend(view.missing_icons());
-                        issues.extend(view.assembly.iter().flat_map(|assembly| view_file::diagrams(&view.document.view, assembly).1));
                         issues
                     })
                     .unwrap_or_default();
@@ -1344,7 +1343,7 @@ impl SystemGraphView {
             .child(div().flex_1().min_w_0());
         if let Some(assembly) = self.assembly.clone() {
             let topology = self.topology(&assembly);
-            let unresolved = topology.issues().len() + self.missing_icons().len() + self.inside.diagrams_not_shown();
+            let unresolved = topology.issues().len() + self.missing_icons().len();
             heading = heading
                 .when(unresolved > 0, |el| el.child(self.view_report(unresolved, cx)))
                 .child(explorer::find(self, &assembly, window, cx));
