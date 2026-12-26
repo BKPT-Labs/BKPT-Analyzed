@@ -1550,7 +1550,7 @@ impl SystemGraphView {
         .detach_and_log_err(cx);
     }
 
-    fn open_link_form(
+    pub(super) fn open_link_form(
         &mut self,
         design: Option<(PathBuf, String)>,
         instance: String,

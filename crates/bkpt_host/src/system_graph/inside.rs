@@ -346,7 +346,7 @@ impl SystemGraphView {
 
     /// How the file system of the design's project folder takes the case of
     /// letters. The project asked it when the folder was opened.
-    fn spelling(&self, cx: &App) -> Spelling {
+    pub(super) fn spelling(&self, cx: &App) -> Spelling {
         let root = self.design_root(cx);
         let mut folders = self.project.read(cx).visible_worktrees(cx);
         let of_design = folders.find(|tree| root.as_deref() == Some(&*tree.read(cx).abs_path()));

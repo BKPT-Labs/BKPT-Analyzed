@@ -76,6 +76,7 @@ impl SystemGraphView {
     fn view_report_json(&self, assembly: &Assembly) -> Value {
         let view = &self.document.view;
         let resolved = view_file::resolve(view, assembly);
+        let (diagrams, not_shown) = view_file::diagrams(view, assembly);
         let mut hidden: Vec<&String> = resolved.hidden.iter().collect();
         hidden.sort();
         let state = if !self.document.view_writable() {
@@ -96,7 +97,13 @@ impl SystemGraphView {
                 "members": group.members,
             })).collect::<Vec<_>>(),
             "hidden": hidden,
-            "issues": resolved.issues.iter().map(|issue| json!({
+            "diagrams": diagrams.iter().map(|diagram| json!({
+                "id": diagram.id,
+                "label": diagram.label,
+                "subject": diagram.subject,
+                "files": diagram.sources.iter().map(|source| &source.path).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "issues": resolved.issues.iter().chain(&not_shown).map(|issue| json!({
                 "section": format!("{:?}", issue.entry.section).to_lowercase(),
                 "index": issue.entry.index,
                 "member": issue.entry.member,

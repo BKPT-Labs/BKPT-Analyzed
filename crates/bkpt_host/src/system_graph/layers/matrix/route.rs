@@ -3,7 +3,7 @@ use super::super::super::{
     Purpose,
     chat_panel::ContextChip,
     context_panel::ROLES,
-    inside::{FactLink, SheetCard, Stop as CardStop},
+    inside::{self, FactLink, SheetCard, Stop as CardStop},
     links_file::LinkOp,
     model::{Assembly, Contact, Endpoint, Scene},
     topology::{Topology, Wiring},
@@ -2211,6 +2211,18 @@ pub(super) fn with_card_menu(
             "Ask about this".to_owned(),
             Rc::new(move |view, window, cx| view.open_node_chat(chip.clone(), place, window, cx)),
         ));
+    }
+    if let CardStop::Diagram { id: diagram } = &card.stop {
+        let (keep, discard, check, remove) = (id.to_owned(), id.to_owned(), diagram.clone(), diagram.clone());
+        if card.ghost {
+            items.push(("system-menu-keep", "Keep".to_owned(), Rc::new(move |view, window, cx| view.keep_diagram(&keep, window, cx))));
+            items.push(("system-menu-discard", "Discard".to_owned(), Rc::new(move |view, _, cx| view.discard_diagram(&discard, cx))));
+        } else {
+            if card.state == inside::State::Stale {
+                items.push(("system-menu-mark-checked", "Mark checked".to_owned(), Rc::new(move |view, _, cx| view.check_diagram(check.clone(), cx))));
+            }
+            items.push(("system-menu-remove", "Remove".to_owned(), Rc::new(move |view, _, cx| view.remove_diagram(remove.clone(), cx))));
+        }
     }
     if matches!(card.stop, CardStop::Chip { .. }) {
         let stop = card.stop.clone();

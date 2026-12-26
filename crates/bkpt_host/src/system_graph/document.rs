@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use super::edit_mode::Restore;
 use super::view_file::{self, ViewFile};
 use super::*;
 use bkpt_system_graph::sidecar::{ChangedOnDisk, digest, ensure_inside, read, replace_sidecar};
@@ -175,7 +176,9 @@ const UNDO_LIMIT: usize = 12;
 /// One step of the one ordered history the Undo button walks back: a view
 /// edit, or one structure edit of the links file that was written.
 enum Step {
-    View(Revision),
+    /// With the batch whose diagrams it kept, to open it again when the edit
+    /// is undone.
+    View(Revision, Option<Restore>),
     Structure(Arc<StructureStep>),
 }
 
@@ -192,6 +195,7 @@ pub(super) struct StructureStep {
 struct Undone {
     view_changed: bool,
     structure: Option<Arc<StructureStep>>,
+    restore: Option<Restore>,
 }
 
 #[derive(Default)]
@@ -315,7 +319,7 @@ impl State {
         }
         if view_changed && !assembly_changed {
             if let Some(previous) = self.last.take() {
-                self.push_step(Step::View(previous));
+                self.push_step(Step::View(previous, None));
             }
         }
         self.settle_last(assembly.cloned());
@@ -325,9 +329,9 @@ impl State {
     /// Puts the previous revision's overlay back. The drawing it was made
     /// on is not: the view resolves against the drawing shown now.
     fn undo(&mut self) -> Option<Undone> {
-        let revision = match self.history.pop_back()? {
-            Step::View(revision) => revision,
-            Step::Structure(step) => return Some(Undone { view_changed: false, structure: Some(step) }),
+        let (revision, restore) = match self.history.pop_back()? {
+            Step::View(revision, restore) => (revision, restore),
+            Step::Structure(step) => return Some(Undone { view_changed: false, structure: Some(step), restore: None }),
         };
         let view_changed = !Arc::ptr_eq(&self.view, &revision.view);
         self.view = revision.view.clone();
@@ -336,7 +340,16 @@ impl State {
             assembly: current,
             view: revision.view,
         });
-        Some(Undone { view_changed, structure: None })
+        Some(Undone { view_changed, structure: None, restore })
+    }
+
+    /// Puts `view` in place as a step of its own, whatever changed before and
+    /// is not recorded yet.
+    fn keep_view(&mut self, view: ViewFile, assembly: Option<&Arc<Assembly>>, restore: Option<Restore>) {
+        self.note_revision(assembly);
+        let before = Revision { assembly: assembly.cloned(), view: std::mem::replace(&mut self.view, Arc::new(view)) };
+        self.push_step(Step::View(before, restore));
+        self.settle_last(assembly.cloned());
     }
 
     fn push_step(&mut self, step: Step) {
@@ -856,6 +869,9 @@ impl SystemGraphView {
         if undone.view_changed {
             self.schedule_view_write(cx);
         }
+        if let Some(restore) = undone.restore {
+            self.reopen_kept_batch(restore, cx);
+        }
         cx.notify();
         true
     }
@@ -892,6 +908,28 @@ impl SystemGraphView {
                 true
             }
         }
+    }
+
+    /// `edit_view` for the kept diagrams, which the layers of the design and
+    /// their names do not depend on.
+    pub(super) fn edit_diagrams(&mut self, op: view_file::DiagramOp, cx: &mut Context<Self>) {
+        match view_file::apply_diagrams(&self.document.view, op) {
+            Err(refusal) => self.refuse(refusal.to_string(), cx),
+            Ok(next) if next == *self.document.view => {}
+            Ok(next) => {
+                self.error = None;
+                self.replace_view(next, None, cx);
+            }
+        }
+    }
+
+    /// Puts an edited overlay in place and saves it, as one step of Undo.
+    pub(super) fn replace_view(&mut self, view: ViewFile, restore: Option<Restore>, cx: &mut Context<Self>) {
+        self.document.keep_view(view, self.assembly.as_ref(), restore);
+        self.settle_route();
+        self.schedule_view_write(cx);
+        self.refresh_inside(cx);
+        cx.notify();
     }
 
     /// Debounce writes to the view sidecar during a burst of edits.
@@ -1880,6 +1918,34 @@ mod tests {
         state.view = grouped_view;
         assert_eq!(state.note_revision(Some(&opened)), (true, true));
         assert!(!state.can_undo(), "opening another design with its overlay is not an edit");
+        Ok(())
+    }
+
+    #[test]
+    fn keeping_diagrams_is_one_step_whatever_was_edited_just_before() -> Result<()> {
+        use anyhow::Context as _;
+        use std::sync::Arc;
+        let assembly = Arc::new(crate::system_graph::view_file::tests::assembly()?);
+        let mut state = super::State::default();
+        state.settle_last(Some(assembly.clone()));
+        let named = |name: &str| super::ViewFile { graph: Some(name.to_owned()), ..Default::default() };
+        // An edit that no redraw recorded yet.
+        state.view = Arc::new(named("moved"));
+        let batch = bkpt_system_graph::draft::Batch::from_value(serde_json::json!({
+            "id": "b-1", "revision": 1, "conversation": "thread-1", "summary": "One",
+            "items": [{"kind": "intent", "ref": "says", "why": "Why", "subject": {"occurrence": "root/CH569_MCU"}, "intent": "Runs it."}],
+            "base": {"document": "a.system.json", "design_sha256": "a".repeat(64), "links_sha256": null}
+        }));
+        let restore = super::Restore { batch: batch.map_err(anyhow::Error::msg)?, left: Some(2) };
+        state.keep_view(named("kept"), Some(&assembly), Some(restore));
+        assert_eq!(state.note_revision(Some(&assembly)), (false, false), "nothing is left to record");
+        let undone = state.undo().context("the Keep")?;
+        assert_eq!((undone.view_changed, undone.structure.is_none()), (true, true));
+        assert_eq!(undone.restore.map(|restore| (restore.batch.id, restore.left)), Some(("b-1".to_owned(), Some(2))));
+        assert_eq!(state.view.graph.as_deref(), Some("moved"));
+        let undone = state.undo().context("the edit before it")?;
+        assert!(undone.restore.is_none() && state.view.graph.is_none());
+        assert!(!state.can_undo());
         Ok(())
     }
 

@@ -1071,7 +1071,7 @@ impl SystemGraphView {
                     .debug_selector(|| "system-view-report".into())
                     .label(format!("View: {unresolved} unresolved"))
                     .tooltip(
-                        "Some names, groups or hidden items in the view file no longer match this graph. They are kept in the file.",
+                        "Some names, groups, hidden items or diagrams in the view file cannot be shown on this graph. They are kept in the file.",
                     ),
             )
             .content(move |_, window, cx| {
@@ -1081,6 +1081,7 @@ impl SystemGraphView {
                     .read_with(cx, |view, _| {
                         let mut issues = view.topology.latest().issues().to_vec();
                         issues.extend(view.missing_icons());
+                        issues.extend(view.assembly.iter().flat_map(|assembly| view_file::diagrams(&view.document.view, assembly).1));
                         issues
                     })
                     .unwrap_or_default();
@@ -1343,7 +1344,7 @@ impl SystemGraphView {
             .child(div().flex_1().min_w_0());
         if let Some(assembly) = self.assembly.clone() {
             let topology = self.topology(&assembly);
-            let unresolved = topology.issues().len() + self.missing_icons().len();
+            let unresolved = topology.issues().len() + self.missing_icons().len() + self.inside.diagrams_not_shown();
             heading = heading
                 .when(unresolved > 0, |el| el.child(self.view_report(unresolved, cx)))
                 .child(explorer::find(self, &assembly, window, cx));

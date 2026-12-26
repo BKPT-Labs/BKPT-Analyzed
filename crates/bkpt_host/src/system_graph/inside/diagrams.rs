@@ -3,16 +3,24 @@
 //! the files they were drawn from, and the ones open suggestions hold, checked
 //! against the files they name.
 
-use super::super::view_file::{self, ViewFile};
-use super::{Assembly, Checked, Drawn, FileLink, Opened, Spelling, Standing};
-use bkpt_system_graph::{
-    diagram::{Diagram, Files},
-    draft::{Batch, Conversion, CurrentSources, Item, Store},
+use super::super::{
+    SystemGraphView,
+    edit_mode::GhostItem,
+    layers::matrix::reveal,
+    view_file::{self, DiagramOp, ViewFile},
 };
+use super::{Assembly, Checked, Digests, Drawn, FileLink, Opened, Spelling, Standing};
+use bkpt_system_graph::{
+    diagram::{self, Diagram, Files, SourceFile},
+    draft::{Batch, Conversion, CurrentSources, Item, Selection, Store},
+};
+use gpui::{AppContext as _, Context, Window};
 use std::{
     collections::{BTreeSet, HashSet},
+    path::Path,
     sync::{Arc, Weak},
 };
+use util::ResultExt as _;
 
 /// An open batch that suggests diagrams, with the conversion the picture was
 /// drawn from. None of its diagrams is checked in that.
@@ -37,6 +45,8 @@ pub(super) struct Diagrams {
     of: (Weak<ViewFile>, Weak<Assembly>),
     /// The same while the kept diagrams do not change.
     kept: Arc<Vec<Diagram>>,
+    /// How many others the view file has that are not shown.
+    not_shown: usize,
     open: Vec<Suggested>,
 }
 
@@ -72,7 +82,8 @@ impl Diagrams {
             return;
         }
         self.of = of;
-        let (kept, _) = view_file::diagrams(view, assembly);
+        let (kept, issues) = view_file::diagrams(view, assembly);
+        self.not_shown = issues.len();
         if !kept.iter().copied().eq(self.kept.iter()) {
             self.kept = Arc::new(kept.into_iter().cloned().collect());
         }
@@ -116,6 +127,11 @@ impl Diagrams {
 }
 
 impl Opened {
+    /// How many kept diagrams are not shown. `view_file::diagrams` says why.
+    pub(in super::super) fn diagrams_not_shown(&self) -> usize {
+        self.diagrams.not_shown
+    }
+
     /// Takes up what there is to draw now.
     pub(super) fn note_diagrams(&mut self, view: &Arc<ViewFile>, assembly: &Arc<Assembly>, edit: &super::super::edit_mode::State) {
         self.diagrams.keep(view, assembly);
@@ -154,10 +170,92 @@ impl Basis {
             let mut batch = open.batch.clone();
             batch.draw_from(&read.files);
             let conversion = (*open.base).clone().with_diagrams(&batch, &current, &mut taken);
-            drawn.extend(conversion.drawn_diagrams(&batch));
+            drawn.extend(conversion.drawn_diagrams(&batch).into_iter().map(|(_, drawn)| drawn));
             proven.push(Proven { batch: batch.id, revision: batch.revision, base: open.base.clone(), conversion: Arc::new(conversion) });
         }
         (drawn, proven)
+    }
+}
+
+/// Each file of `diagram` as it is now, unless one is gone or something in
+/// the diagram is past its end.
+fn sources_now(root: &Path, diagram: &Diagram) -> Result<Vec<SourceFile>, String> {
+    let paths = diagram.sources.iter().map(|source| source.path.as_str()).collect();
+    let files = Digests::default().check(root, &[], &[], &paths).files;
+    let lines = |path: &str| files.get(path).and_then(|read| Some(read.as_ref().ok()?.lines));
+    diagram::check_lines(diagram.kind, &diagram.nodes, &diagram.edges, lines)?;
+    let now = diagram.sources.iter().map(|source| {
+        let read = files.get(&source.path).ok_or_else(|| format!("{} was not read", source.path))?.as_ref().map_err(String::clone)?;
+        Ok(SourceFile { path: source.path.clone(), sha256: read.sha256.clone() })
+    });
+    now.collect()
+}
+
+impl SystemGraphView {
+    /// The batch and the item of the suggested diagram whose card is `card`.
+    fn suggested_diagram(&self, card: &str) -> Option<(String, GhostItem)> {
+        let (batch, reference) = self.edit.suggested_diagrams().into_iter().find(|(_, _, of)| of == card).map(|(batch, reference, _)| (batch, reference))?;
+        let item = self.ghost_items_of(self.edit.store()?.get(batch)?).into_iter().find(|item| item.reference == reference)?;
+        Some((batch.to_owned(), item))
+    }
+
+    /// Keep on the card of a suggested diagram. One with a file that is not
+    /// linked opens the form to link it instead.
+    pub(in super::super) fn keep_diagram(&mut self, card: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((batch, item)) = self.suggested_diagram(card) else {
+            return self.refuse("This suggestion is not open any more.", cx);
+        };
+        if let Some((module, path)) = item.unlinked {
+            self.link_diagram_file(module, path, window, cx);
+            return self.refuse(format!("{} cannot be kept: {}", item.label, item.state.reason().unwrap_or_default()), cx);
+        }
+        let kept = self.draft_keep(&batch, Selection::Items(vec![item.reference]), false, cx);
+        self.report_refusal(kept.map(|_| ()), cx);
+    }
+
+    pub(in super::super) fn discard_diagram(&mut self, card: &str, cx: &mut Context<Self>) {
+        match self.suggested_diagram(card) {
+            Some((batch, item)) => self.discard_ghost_item(&batch, &item.reference, cx),
+            None => self.refuse("This suggestion is not open any more.", cx),
+        }
+    }
+
+    /// Offers to link the file to the module, in the module's own details.
+    pub(in super::super) fn link_diagram_file(&mut self, module: String, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(blocker) = self.links_blocker(cx) {
+            return self.refuse(blocker, cx);
+        }
+        reveal(self, &module, path.clone());
+        self.open_link_form(self.design_identity(), module, None, path, window, cx);
+        cx.notify();
+    }
+
+    /// The engineer compared the diagram with its files as they are now, and
+    /// it still holds.
+    pub(in super::super) fn check_diagram(&mut self, id: String, cx: &mut Context<Self>) {
+        let (Some(root), Some(diagram)) = (self.design_root(cx), self.document.view.diagram(&id).cloned()) else {
+            return self.refuse("This diagram is not kept any more.", cx);
+        };
+        let session = self.document.session();
+        cx.spawn(async move |this, cx| {
+            let read = diagram.clone();
+            let now = cx.background_spawn(async move { sources_now(&root, &read) }).await;
+            this.update(cx, |this, cx| {
+                if this.document.session() != session || this.document.view.diagram(&id) != Some(&diagram) {
+                    return this.refuse("The diagram changed while its files were read. Check it again.", cx);
+                }
+                match now {
+                    Ok(sources) => this.edit_diagrams(DiagramOp::Checked { id, sources }, cx),
+                    Err(reason) => this.refuse(format!("{} cannot be marked as checked: {reason}. Draw it again instead.", diagram.label), cx),
+                }
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    pub(in super::super) fn remove_diagram(&mut self, id: String, cx: &mut Context<Self>) {
+        self.edit_diagrams(DiagramOp::Remove { id }, cx);
     }
 }
 

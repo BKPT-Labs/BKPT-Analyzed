@@ -228,6 +228,19 @@ fn checked_text(named: &str, what: &str, text: &str) -> Result<(), String> {
     if plain_label(text) { Ok(()) } else { Err(format!("{named}{what} must be plain text on one line, 1 to 512 bytes")) }
 }
 
+/// Whether everything is at a line its file has. `lines` knows how many there
+/// are, and nothing is said of a file it does not know.
+pub fn check_lines(kind: Kind, nodes: &[Node], edges: &[Edge], lines: impl Fn(&str) -> Option<u32>) -> Result<(), String> {
+    let (state, transition) = kind.words();
+    let nodes = nodes.iter().map(|node| (state, &node.id, &node.at));
+    for (word, id, at) in nodes.chain(edges.iter().map(|edge| (transition, &edge.id, &edge.at))) {
+        if let Some(lines) = lines(&at.path).filter(|lines| at.line > *lines) {
+            return Err(format!("{word} {id} is at line {} of {}, and that file ends at line {lines}", at.line, at.path));
+        }
+    }
+    Ok(())
+}
+
 fn checked_anchor(named: &str, at: &Anchor) -> Result<(), String> {
     checked_path(&at.path).map_err(|refusal| format!("{named}{refusal}"))?;
     if at.line == 0 {

@@ -961,16 +961,17 @@ impl Conversion {
         self
     }
 
-    /// The diagrams of the batch as the layers show them. One that takes the
+    /// The diagrams of the batch as the layers show them, by their refs. One that takes the
     /// place of a kept diagram stands beside it until then.
-    pub fn drawn_diagrams(&self, batch: &Batch) -> Vec<Drawn> {
+    pub fn drawn_diagrams(&self, batch: &Batch) -> Vec<(String, Drawn)> {
         let drawn = self.items.iter().filter_map(|item| {
             let (Outcome::Draws { diagram, .. } | Outcome::Changed { diagram, .. }) = &item.outcome else {
                 return None;
             };
             let replaces = matches!(batch.item(&item.reference), Some(Item::Diagram(item)) if item.replaces.is_some());
             let id = if replaces { format!("{}/{}", batch.id, item.reference) } else { diagram.id.clone() };
-            Some(Drawn { id, diagram: diagram.clone(), standing: Standing::Suggested(item.outcome.refusal()) })
+            let drawn = Drawn { id, diagram: diagram.clone(), standing: Standing::Suggested(item.outcome.refusal()) };
+            Some((item.reference.clone(), drawn))
         });
         drawn.collect()
     }
@@ -1050,16 +1051,8 @@ fn drawing(batch: &Batch, item: &DiagramItem, current: &CurrentSources, parents:
         changed = changed.or(reason);
         sources.push(source);
     }
-    let (state, transition) = item.diagram_kind.words();
-    let anchors = item.nodes.iter().map(|node| (state, &node.id, &node.at)).chain(item.edges.iter().map(|edge| (transition, &edge.id, &edge.at)));
-    for (word, id, at) in anchors {
-        // The lines of a file that changed were those of the file before.
-        if let Some(lines) = lines.get(at.path.as_str())
-            && at.line > *lines
-        {
-            return Err(format!("{word} {id} is at line {} of {}, and that file ends at line {lines}", at.line, at.path));
-        }
-    }
+    // The lines of a file that changed were those of the file before.
+    diagram::check_lines(item.diagram_kind, &item.nodes, &item.edges, |path| lines.get(path).copied())?;
     let unlinked =
         sources.iter().filter(|source| !current.linked(&source.path, subject, parents)).map(|source| source.path.clone()).collect();
     let diagram = Diagram {

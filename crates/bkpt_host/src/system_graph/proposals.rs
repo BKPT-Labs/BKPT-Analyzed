@@ -41,8 +41,11 @@ enum GhostRow {
     /// A Keep or Discard that takes more items than were chosen.
     Confirm { text: SharedString, keep: bool },
     Batch { id: String, summary: SharedString, counts: SharedString },
-    Actions { id: String, keepable: usize, total: usize },
+    Actions { id: String, keepable: usize, total: usize, diagrams: usize },
     Item { id: String, item: super::edit_mode::GhostItem },
+    /// Over the kept diagrams that need a look.
+    Diagrams,
+    Stale { id: String, card: String, label: SharedString, why: SharedString },
 }
 
 /// An entry of the links file that waits for the engineer's review.
@@ -804,6 +807,7 @@ impl SystemGraphView {
                 id: batch.id.clone(),
                 keepable: items.iter().filter(|item| item.keepable).count(),
                 total: items.len(),
+                diagrams: items.iter().filter(|item| item.keepable && item.kind == "diagram").count(),
             });
             rows.extend(items.into_iter().map(|item| GhostRow::Item { id: batch.id.clone(), item }));
         }
@@ -814,12 +818,28 @@ impl SystemGraphView {
         self.edit.drafts.as_ref().map_or(0, |drafts| drafts.store.batches().iter().map(|batch| batch.items.len()).sum())
     }
 
+    /// The kept diagrams that are stale.
+    fn diagram_rows(&self) -> Vec<GhostRow> {
+        let atlas = self.atlas();
+        let stale = atlas.stale().iter().filter_map(|key| {
+            let card = atlas.card(key)?;
+            let inside::Stop::Diagram { id } = &card.stop else { return None };
+            let why = atlas.sheet(key).map(|sheet| sheet.note.clone()).unwrap_or_default();
+            Some(GhostRow::Stale { id: id.clone(), card: key.clone(), label: card.title.clone().into(), why: why.into() })
+        });
+        let mut rows: Vec<GhostRow> = stale.collect();
+        if !rows.is_empty() {
+            rows.insert(0, GhostRow::Diagrams);
+        }
+        rows
+    }
+
     /// "N to review" in the header while anything waits for review: an
     /// amber drop-down that lists every proposal by source.
     pub(super) fn proposals_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         use gpui_component::Disableable as _;
 
-        let total = self.proposal_total() + self.ghost_item_count();
+        let total = self.proposal_total() + self.ghost_item_count() + self.atlas().stale().len();
         if total == 0 && !self.proposals.menu_open {
             return None;
         }
@@ -854,7 +874,10 @@ impl SystemGraphView {
                             || view.proposals.pending.is_some()
                             || view.proposals.shown.as_ref().is_some_and(|shown| shown.key.projected != shown.links),
                     )).unwrap_or_default();
-                    let ghosts: Rc<[GhostRow]> = owner.read_with(cx, |view, _| view.ghost_rows()).unwrap_or_default().into();
+                    let (mut ghosts, diagrams) = owner.read_with(cx, |view, _| (view.ghost_rows(), view.diagram_rows())).unwrap_or_default();
+                    let suggestions = !ghosts.is_empty();
+                    ghosts.extend(diagrams);
+                    let ghosts: Rc<[GhostRow]> = ghosts.into();
                     let ghost_count = ghosts.len();
                     let count = lines.len();
                     let has_flows = shown.as_ref().is_some_and(|(_, _, flows)| flows.is_some());
@@ -903,9 +926,10 @@ impl SystemGraphView {
                                 .text_color(p.warn)
                                 .child("Graph proposals"),
                         )
-                        .when(ghost_count > 0, |menu| menu
+                        .when(suggestions, |menu| menu
                             .child(div().text_size(sp(10.)).text_color(p.text_dim)
-                                .child("Suggestions from the agent, held only in memory. Keep saves them as planned; Discard changes nothing."))
+                                .child("Suggestions from the agent, held only in memory. Keep saves a diagram as drawn and the rest as planned; Discard changes nothing.")))
+                        .when(ghost_count > 0, |menu| menu
                             .child(div()
                                 .id("system-draft-area")
                                 .debug_selector(|| "system-draft-list".into())
@@ -1006,7 +1030,68 @@ fn ghost_line(
             .child(super::look::section_label(summary, p).flex_1().min_w_0().truncate())
             .child(div().flex_none().text_size(sp(10.)).text_color(p.text_dim).child(counts))
             .into_any_element(),
-        GhostRow::Actions { id, keepable, total } => {
+        GhostRow::Diagrams => line("system-diagrams-heading".into())
+            .items_end()
+            .child(super::look::section_label("Diagrams to look at", p).flex_1().min_w_0().truncate())
+            .into_any_element(),
+        GhostRow::Stale { id, card, label, why } => {
+            let (check_id, remove_id) = (id.clone(), id.clone());
+            let (check_selector, remove_selector) = (format!("system-diagram-check-{id}"), format!("system-diagram-remove-{id}"));
+            let reveal_owner = owner.clone();
+            line(format!("system-diagram-row-{index}").into())
+                .debug_selector(move || format!("system-diagram-{id}"))
+                .cursor_pointer()
+                .hover(|el| el.bg(p.surface_hover))
+                .rounded(sp(radius))
+                .child(div().flex_none().size(sp(6.)).rounded_full().bg(p.warn))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(sp(6.))
+                                .child(div().min_w_0().truncate().text_size(sp(12.)).child(label))
+                                .child(div().flex_none().text_size(sp(10.)).text_color(p.warn).child("Stale")),
+                        )
+                        .child(div().min_w_0().truncate().text_size(sp(10.)).text_color(p.text_dim).child(why.clone())),
+                )
+                .tooltip(ui::Tooltip::text(why))
+                .child(super::look::quiet(
+                    Button::new(SharedString::from(format!("system-diagram-check-{index}")))
+                        .xsmall()
+                        .label("Mark checked")
+                        .debug_selector(move || check_selector.clone())
+                        .tooltip("The diagram still holds for its files as they are now")
+                        .on_click(act(owner, Rc::new(move |view, cx| view.check_diagram(check_id.clone(), cx)))),
+                    radius,
+                    cx,
+                ))
+                .child(super::look::quiet(
+                    Button::new(SharedString::from(format!("system-diagram-remove-{index}")))
+                        .xsmall()
+                        .label("Remove")
+                        .debug_selector(move || remove_selector.clone())
+                        .on_click(act(owner, Rc::new(move |view, cx| view.remove_diagram(remove_id.clone(), cx)))),
+                    radius,
+                    cx,
+                ))
+                .on_click(cx.listener(move |state: &mut PopoverState, _, window, cx| {
+                    reveal_owner
+                        .update(cx, |view, cx| {
+                            view.open_inside(&card);
+                            cx.notify();
+                        })
+                        .log_err();
+                    state.dismiss(window, cx);
+                }))
+                .into_any_element()
+        }
+        GhostRow::Actions { id, keepable, total, diagrams } => {
             let keep_id = id.clone();
             let discard_id = id.clone();
             let keep = Button::new(SharedString::from(format!("system-draft-keep-all-{index}")))
@@ -1017,10 +1102,13 @@ fn ghost_line(
                     move || format!("system-draft-keep-all-{id}")
                 })
                 .disabled(keepable == 0)
-                .tooltip(if keepable == total {
-                    format!("Keep all {total} items as planned, in one step you can undo")
-                } else {
-                    format!("Keep the {keepable} of {total} items that can be kept, as planned, in one step you can undo")
+                .tooltip({
+                    let items = if keepable == total { format!("all {total} items") } else { format!("the {keepable} of {total} items that can be kept") };
+                    match diagrams {
+                        0 => format!("Keep {items} as planned, in one step you can undo"),
+                        _ if diagrams == keepable => format!("Keep {items}, in one step you can undo"),
+                        _ => format!("Keep {items}, the diagrams in a step of their own you can undo first"),
+                    }
                 })
                 .on_click(act(owner, Rc::new(move |view, cx| {
                     let result = view.draft_keep(&keep_id, bkpt_system_graph::draft::Selection::All, false, cx).map(|_| ());
@@ -1060,6 +1148,7 @@ fn ghost_line(
             let (discard_id, discard_reference) = (id.clone(), item.reference.clone());
             let keep_selector = format!("system-draft-keep-{id}-{}", item.reference);
             let discard_selector = format!("system-draft-discard-{id}-{}", item.reference);
+            let link_selector = format!("system-draft-link-{id}-{}", item.reference);
             let reveal_owner = owner.clone();
             line(format!("system-draft-row-{index}").into())
                 .debug_selector(move || selector.clone())
@@ -1085,6 +1174,23 @@ fn ghost_line(
                         .child(div().min_w_0().truncate().text_size(sp(10.)).text_color(p.text_dim).child(below.clone())),
                 )
                 .tooltip(ui::Tooltip::text(format!("{}\n{below}", item.label)))
+                .when_some(item.unlinked.clone(), |row, (module, path)| {
+                    let owner = owner.clone();
+                    row.child(super::look::quiet(
+                        Button::new(SharedString::from(format!("system-draft-link-{index}")))
+                            .xsmall()
+                            .label("Link file")
+                            .debug_selector(move || link_selector.clone())
+                            .tooltip(format!("Link {path} to the module, so that the diagram can be kept"))
+                            .on_click(cx.listener(move |state: &mut PopoverState, _, window, cx| {
+                                cx.stop_propagation();
+                                owner.update(cx, |view, cx| view.link_diagram_file(module.clone(), path.clone(), window, cx)).log_err();
+                                state.dismiss(window, cx);
+                            })),
+                        radius,
+                        cx,
+                    ))
+                })
                 .child(super::look::quiet(
                     Button::new(SharedString::from(format!("system-draft-keep-{index}")))
                         .xsmall()

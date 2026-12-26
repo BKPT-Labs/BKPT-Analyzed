@@ -167,6 +167,8 @@ pub(super) struct GhostItem {
     pub(super) why: String,
     pub(super) state: GhostState,
     pub(super) keepable: bool,
+    /// The module and the file to link to it before a diagram can be kept.
+    pub(super) unlinked: Option<(String, String)>,
 }
 
 /// The batches a redraw of the document draws again with it.
@@ -309,14 +311,57 @@ struct KeepJob {
     batch: draft::Batch,
     conversion: Arc<draft::Conversion>,
     selection: draft::Selection,
+    /// What its diagrams are checked with, when it keeps any.
+    diagrams: Option<DiagramCheck>,
+}
+
+/// What the diagrams of a batch are checked with once more before a Keep.
+struct DiagramCheck {
+    links: Arc<links_file::LinksFile>,
+    spelling: inside::Spelling,
+    assembly: Arc<Assembly>,
+    view: Arc<view_file::ViewFile>,
+    /// The ids the diagrams of other batches are shown with.
+    taken: HashSet<String>,
+}
+
+impl DiagramCheck {
+    /// Reads the files of the chosen diagrams again. Refused when one of them
+    /// cannot be kept in the view file.
+    fn check(mut self, root: &Path, batch: &draft::Batch, conversion: &draft::Conversion, selection: &draft::Selection) -> Result<draft::Conversion, String> {
+        let files = inside::Digests::default().check(root, &[], &[], &batch.diagram_files()).files;
+        let links = inside::files(&self.links, &self.assembly);
+        let current = draft::CurrentSources { files: &files, links: &links, spelling: self.spelling, assembly: &self.assembly, view: &self.view };
+        let conversion = conversion.clone().with_diagrams(batch, &current, &mut self.taken);
+        draft::keep_diagrams(batch, &conversion, selection, &self.view)?;
+        Ok(conversion)
+    }
+}
+
+/// What a Keep wrote in the links file, and the diagrams it may keep in the
+/// view file.
+struct Keeping {
+    structure: Option<draft::Kept>,
+    diagrams: Option<draft::Conversion>,
+}
+
+/// Both parts of a Keep are checked before the first is written.
+async fn keep_in_background(mut job: KeepJob) -> Result<Keeping> {
+    let check = job.diagrams.take();
+    let diagrams = check.map(|check| check.check(&job.root, &job.batch, &job.conversion, &job.selection)).transpose().map_err(anyhow::Error::msg)?;
+    let structure = match job.conversion.keeps_structure(&job.batch, &job.selection) {
+        true => Some(keep_structure(job).await?),
+        false => None,
+    };
+    Ok(Keeping { structure, diagrams })
 }
 
 /// The engine checks the batch's own draft as the preview converted it,
 /// Keep builds the links file from those verdicts, the engine validates
 /// that file, and it is written once, only while the links file is still
 /// the one the conversion read.
-async fn keep_in_background(job: KeepJob) -> Result<draft::Kept> {
-    let KeepJob { design_path, root, design, batch, conversion, selection } = job;
+async fn keep_structure(job: KeepJob) -> Result<draft::Kept> {
+    let KeepJob { design_path, root, design, batch, conversion, selection, diagrams: _ } = job;
     let links = links_file::links_path(&design_path);
     let current = links.is_file().then(|| links.clone());
     let draft_file = temporary_json(&conversion.draft_bytes()?)?;
@@ -345,6 +390,45 @@ async fn keep_in_background(job: KeepJob) -> Result<draft::Kept> {
     })?;
     bkpt_system_graph::transaction::commit_beside(&design_path, &root, &kept.file, kept.expected_links_sha256.as_deref())?;
     Ok(kept)
+}
+
+/// The diagrams of a Keep, ready to be put in the view file.
+struct KeptDrawn {
+    view: view_file::ViewFile,
+    /// The batch as it was open until now, for Undo.
+    restore: Option<Restore>,
+    /// The refs, each with what it became.
+    kept: Vec<(String, String)>,
+}
+
+/// Keeps the chosen diagrams of `before` in `view` and takes them out of the
+/// batch open under its id. That is `before`, or what the other part of the
+/// same Keep left of it.
+fn keep_drawn(
+    store: &mut draft::Store,
+    before: &draft::Batch,
+    conversion: &draft::Conversion,
+    selection: &draft::Selection,
+    view: &view_file::ViewFile,
+) -> std::result::Result<Option<KeptDrawn>, String> {
+    let Some(kept) = draft::keep_diagrams(before, conversion, selection, view)? else {
+        return Ok(None);
+    };
+    let restore = match store.get(&before.id).cloned() {
+        Some(batch) => {
+            let references: Vec<String> = kept.kept.iter().map(|(reference, _)| reference.clone()).collect();
+            let (_, left) = store.discard_items(&before.id, &references)?;
+            Some(Restore { batch, left })
+        }
+        None => None,
+    };
+    let named = kept.kept.into_iter().map(|(reference, id)| {
+        let subject = kept.view.diagram(&id).map(|diagram| diagram.subject.as_str()).unwrap_or_default();
+        let named = format!("diagram {id} of {subject}");
+        (reference, named)
+    });
+    let named = named.collect();
+    Ok(Some(KeptDrawn { view: kept.view, restore, kept: named }))
 }
 
 fn item_kind(item: &draft::Item) -> &'static str {
@@ -441,6 +525,10 @@ fn ghost_items(batch: &draft::Batch, preview: Option<&Preview>, design_sha256: &
         .iter()
         .zip(states)
         .map(|(item, (reference, state, keepable))| GhostItem {
+            unlinked: match preview.and_then(|preview| preview.conversion.as_ref().ok()?.outcome(&reference)) {
+                Some(draft::Outcome::Draws { diagram, unlinked }) => unlinked.first().map(|path| (diagram.subject.clone(), path.clone())),
+                _ => None,
+            },
             reference,
             kind: item_kind(item),
             label: item_label(batch, item),
@@ -528,6 +616,17 @@ impl State {
         self.drafts.as_ref().is_some_and(|drafts| drafts.task.is_some() || drafts.keeping.is_some())
     }
 
+    /// The ids the diagrams of every batch but `batch` are shown with.
+    fn drawn_diagram_ids(&self, batch: &str) -> HashSet<String> {
+        let others = self.drafts.iter().flat_map(|drafts| &drafts.previews).filter(|(id, _)| *id != batch);
+        let conversions = others.filter_map(|(_, preview)| preview.conversion.as_ref().ok());
+        let ids = conversions.flat_map(|conversion| &conversion.items).filter_map(|item| match &item.outcome {
+            draft::Outcome::Draws { diagram, .. } | draft::Outcome::Changed { diagram, .. } => Some(diagram.id.clone()),
+            _ => None,
+        });
+        ids.collect()
+    }
+
     pub(super) fn store(&self) -> Option<&draft::Store> {
         self.drafts.as_ref().map(|drafts| &drafts.store)
     }
@@ -547,6 +646,22 @@ impl State {
             Some((batch, base))
         });
         Some(drawn.collect())
+    }
+
+    /// The suggested diagrams, each with its batch, its ref and its card.
+    pub(super) fn suggested_diagrams(&self) -> Vec<(&str, String, String)> {
+        let drafts = self.drafts.iter();
+        let batches = drafts.flat_map(|drafts| drafts.store.batches().iter().map(move |batch| (drafts, batch)));
+        let drawn = batches.flat_map(|(drafts, batch)| {
+            let preview = drafts.previews.get(&batch.id).filter(|preview| preview.revision == batch.revision);
+            let conversion = preview.and_then(|preview| preview.conversion.as_ref().ok());
+            let drawn = conversion.map(|conversion| conversion.drawn_diagrams(batch)).unwrap_or_default();
+            drawn.into_iter().map(|(reference, drawn)| {
+                let card = inside::below(&drawn.diagram.subject, &inside::Stop::Diagram { id: drawn.id });
+                (batch.id.as_str(), reference, card)
+            })
+        });
+        drawn.collect()
     }
 
     /// The suggestion batch and item a ghost of the picture comes from.
@@ -1802,7 +1917,17 @@ impl SystemGraphView {
         // Exactly the items counted now: an item whose state changes by the
         // time the engine checks again refuses the Keep, naming it.
         let selection = draft::Selection::Items(kept.clone());
-        let job = KeepJob { design_path: design_path.clone(), root, design, batch: batch.clone(), conversion, selection };
+        let draws = kept.iter().any(|reference| matches!(batch.item(reference), Some(draft::Item::Diagram(_))));
+        let diagrams = match (draws, self.links_file(), self.assembly.clone()) {
+            (false, ..) => None,
+            (true, Some((links, _)), Some(assembly)) => {
+                let (links, view) = (links.clone(), self.document.view.clone());
+                Some(DiagramCheck { links, spelling: self.spelling(cx), assembly, view, taken: self.edit.drawn_diagram_ids(&batch.id) })
+            }
+            _ => return Err("The links file is still being read. Try again in a moment.".to_owned()),
+        };
+        let kept_selection = selection.clone();
+        let job = KeepJob { design_path: design_path.clone(), root, design, batch: batch.clone(), conversion, selection, diagrams };
         if let Some(drafts) = self.edit.drafts.as_mut() {
             drafts.keeping = Some(batch.id.clone());
         }
@@ -1815,8 +1940,18 @@ impl SystemGraphView {
                 if let Some(drafts) = this.edit.drafts.as_mut() {
                     drafts.keeping = None;
                 }
+                let mut only_diagrams = false;
                 match result {
-                    Ok(kept) => this.after_keep(design_path, batch, kept),
+                    Ok(Keeping { structure, diagrams }) => {
+                        only_diagrams = structure.is_none();
+                        if let Some(kept) = structure {
+                            this.after_keep(design_path.clone(), batch.clone(), kept);
+                        }
+                        // As with the other part, not on another design.
+                        if let Some(conversion) = diagrams.filter(|_| this.document.source_path() == Some(design_path.as_path())) {
+                            this.after_keep_of_diagrams(&batch, &conversion, &kept_selection, cx);
+                        }
+                    }
                     Err(error) => {
                         this.error = Some(if bkpt_system_graph::sidecar::changed_on_disk(&error) {
                             format!("Nothing was kept: {}", links_file::ENGINEER_CONFLICT)
@@ -1825,7 +1960,11 @@ impl SystemGraphView {
                         })
                     }
                 }
-                this.reproject(cx);
+                if only_diagrams {
+                    this.request_ghosts(cx);
+                } else {
+                    this.reproject(cx);
+                }
                 this.invalidate_context();
                 cx.notify();
             })
@@ -1857,6 +1996,36 @@ impl SystemGraphView {
             self.edit.describe_step(&step, format!("the Keep from batch {:?} revision {}", before.id, before.revision));
         }
         self.journal_write(event);
+    }
+
+    /// The diagrams of a Keep go in the view file as it is now, as one Undo
+    /// step after the one of the links file.
+    fn after_keep_of_diagrams(&mut self, before: &draft::Batch, conversion: &draft::Conversion, selection: &draft::Selection, cx: &mut Context<Self>) {
+        let Some(drafts) = self.edit.drafts.as_mut() else {
+            return;
+        };
+        match keep_drawn(&mut drafts.store, before, conversion, selection, &self.document.view) {
+            Ok(None) => {}
+            Ok(Some(KeptDrawn { view, restore, kept })) => {
+                let left = restore.as_ref().and_then(|restore| restore.left);
+                if left.is_none() {
+                    drafts.previews.remove(&before.id);
+                }
+                let revision = restore.as_ref().map_or(before.revision, |restore| restore.batch.revision);
+                self.replace_view(view, restore, cx);
+                self.journal_write(journal::Event::Kept { batch: before.id.clone(), revision, kept, left });
+            }
+            Err(refusal) => self.error = Some(format!("The diagrams were not kept: {refusal}")),
+        }
+    }
+
+    /// Undo of a Keep of diagrams: the batch is open again as it was.
+    pub(super) fn reopen_kept_batch(&mut self, restore: Restore, cx: &mut Context<Self>) {
+        let (id, revision) = (restore.batch.id.clone(), restore.batch.revision);
+        let what = format!("the Keep of diagrams from batch {id:?} revision {revision}");
+        let restored = self.put_back(restore);
+        self.journal_write(journal::Event::Undone { what, restored });
+        self.request_ghosts(cx);
     }
 
     /// The batch a Keep took is replaced by what is left of it, unless the
@@ -1891,7 +2060,13 @@ impl SystemGraphView {
             .iter()
             .position(|(recorded, _)| recorded.upgrade().is_some_and(|recorded| Arc::ptr_eq(&recorded, step)))?;
         let (_, restore) = self.edit.restores.remove(index);
-        let drafts = self.edit.drafts.as_mut().filter(|drafts| drafts.design == step.design)?;
+        self.edit.drafts.as_ref().filter(|drafts| drafts.design == step.design)?;
+        self.put_back(restore)
+    }
+
+    /// Answers the batch and revision put back, if it was.
+    fn put_back(&mut self, restore: Restore) -> Option<(String, u32)> {
+        let drafts = self.edit.drafts.as_mut()?;
         drafts.previews.remove(&restore.batch.id);
         let put_back = (restore.batch.id.clone(), restore.batch.revision);
         match drafts.store.restore(restore.batch, restore.left) {
@@ -2052,6 +2227,13 @@ impl SystemGraphView {
             && let Some(draft::Item::Intent(change)) = self.edit.drafts.as_ref().and_then(|drafts| drafts.store.get(id)).and_then(|batch| batch.item(reference))
         {
             module = Some(change.subject.occurrence.clone());
+        }
+        let diagram = self.edit.suggested_diagrams().into_iter().find(|(batch, of, _)| *batch == id && of == reference).map(|(_, _, card)| card);
+        if let Some(card) = diagram {
+            self.open_inside(&card);
+            self.error = None;
+            cx.notify();
+            return;
         }
         match module {
             Some(module) => {
@@ -2403,12 +2585,12 @@ pub(super) fn intent_section(shown: &IntentShown, p: va_gpui_kit::theme::Palette
 #[cfg(test)]
 mod tests {
     // Named one by one: a glob of the page would bring gpui's `test` macro.
-    use super::{EDIT_FEATURES, Engine, IntentPreview, declared, element_facts, engine_blocker, intent_text, write_new_design};
-    use super::super::model::Assembly;
-    use anyhow::Result;
+    use super::{EDIT_FEATURES, Engine, IntentPreview, declared, draft, element_facts, engine_blocker, inside, intent_text, write_new_design};
+    use super::super::{links_file, model::Assembly, view_file};
+    use anyhow::{Context as _, Result};
     use bkpt_toolkit_client::system::Capabilities;
-    use serde_json::Value;
-    use std::path::PathBuf;
+    use serde_json::{Value, json};
+    use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
     fn engine(features: &[&str]) -> Engine {
         Engine {
@@ -2672,6 +2854,132 @@ mod tests {
         assert_eq!(store.get("b-1"), Some(&batch), "the batch is back as ghosts");
         assert!(!batch.is_stale(&design_sha256, Some(&sidecar::digest(&std::fs::read(&links_path)?))), "and it is current again");
         assert_eq!(snapshot(root)?, initial);
+        Ok(())
+    }
+
+    /// A batch of one diagram of `src/charge.c`, one of `src/fault.c` and, when
+    /// `mixed`, one module, in a project folder where only the first file is
+    /// linked.
+    struct DiagramBatch {
+        folder: tempfile::TempDir,
+        batch: draft::Batch,
+        conversion: draft::Conversion,
+        store: draft::Store,
+        links: Arc<links_file::LinksFile>,
+        assembly: Arc<Assembly>,
+    }
+
+    fn diagram_batch(mixed: bool) -> Result<DiagramBatch> {
+        let folder = tempfile::tempdir()?;
+        std::fs::create_dir(folder.path().join("src"))?;
+        std::fs::write(folder.path().join("src/charge.c"), "int state;\nstate = IDLE;\n")?;
+        std::fs::write(folder.path().join("src/fault.c"), "void fault(void);\n")?;
+        let assembly = view_file::tests::assembly()?;
+        let subject = "root/CH569_MCU";
+        let diagram = |reference: &str, path: &str| {
+            json!({"kind": "diagram", "ref": reference, "why": "How it charges", "subject": {"occurrence": subject}, "diagram_kind": "state", "label": reference,
+                   "nodes": [{"id": "idle", "label": "Idle", "at": {"path": path, "line": 1}}], "edges": []})
+        };
+        let mut items = vec![diagram("charge", "src/charge.c"), diagram("fault", "src/fault.c")];
+        if mixed {
+            items.push(json!({"kind": "module", "ref": "horn", "why": "An alarm", "parent": {"occurrence": "root"}, "label": "Horn"}));
+        }
+        let design = "a".repeat(64);
+        let batch = json!({"id": "b-1", "revision": 1, "conversation": "thread-1", "summary": "Charging", "items": items,
+                           "base": {"document": "board.system.json", "design_sha256": design, "links_sha256": null}});
+        let mut batch = draft::Batch::from_value(batch).map_err(anyhow::Error::msg)?;
+        let file = links_file::LinksFile::default();
+        let graph = declared::Graph::of(&assembly);
+        let current = draft::Current { file: &file, graph: &graph, design_sha256: &design, links_sha256: None, design_name: "board.system.json" };
+        let conversion = draft::convert(&batch, &current).map_err(anyhow::Error::msg)?;
+        batch.draw_from(&inside::Digests::default().check(folder.path(), &[], &[], &batch.diagram_files()).files);
+        let mut store = draft::Store::new("board.system.json");
+        store.put(batch.clone(), &design, None).map_err(anyhow::Error::msg)?;
+        let links = serde_json::from_value(json!({
+            "schema": links_file::SCHEMA,
+            "links": [{"id": "l", "subject": {"occurrence": subject}, "role": "implements", "target": {"path": "src/charge.c"}, "evidence": "e"}],
+            "evidence": {"e": {"origin": "declaration", "review": "accepted", "source": "engineer", "locator": "Studio"}}
+        }))?;
+        Ok(DiagramBatch { folder, batch, conversion, store, links: Arc::new(links), assembly: Arc::new(assembly) })
+    }
+
+    impl DiagramBatch {
+        fn check(&self, chosen: &[&str], view: &view_file::ViewFile) -> std::result::Result<draft::Conversion, String> {
+            let (links, assembly, view) = (self.links.clone(), self.assembly.clone(), Arc::new(view.clone()));
+            let check = super::DiagramCheck { links, spelling: inside::Spelling::default(), assembly, view, taken: HashSet::new() };
+            check.check(self.folder.path(), &self.batch, &self.conversion, &selection(chosen))
+        }
+    }
+
+    fn selection(chosen: &[&str]) -> draft::Selection {
+        draft::Selection::Items(chosen.iter().map(|chosen| (*chosen).to_owned()).collect())
+    }
+
+    #[test]
+    fn a_kept_diagram_goes_in_the_view_file_and_undo_opens_its_batch_again() -> Result<()> {
+        let mut of = diagram_batch(true)?;
+        let before = view_file::ViewFile::default();
+        let conversion = of.check(&["charge"], &before).map_err(anyhow::Error::msg)?;
+        let kept = super::keep_drawn(&mut of.store, &of.batch, &conversion, &selection(&["charge"]), &before).map_err(anyhow::Error::msg)?;
+        let kept = kept.context("a diagram")?;
+        assert_eq!(kept.kept, [("charge".to_owned(), "diagram charge of root/CH569_MCU".to_owned())]);
+        let diagram = kept.view.diagram("charge").context("it is in the view")?;
+        let text = std::fs::read(of.folder.path().join("src/charge.c"))?;
+        assert_eq!(diagram.sources.iter().map(|source| source.sha256.clone()).collect::<Vec<_>>(), [bkpt_system_graph::sidecar::digest(&text)]);
+        let left: Vec<&str> = of.store.get("b-1").context("the rest")?.items.iter().map(draft::Item::reference).collect();
+        assert_eq!(left, ["fault", "horn"]);
+        let restore = kept.restore.context("a batch for Undo")?;
+        assert_eq!(restore.left, Some(2));
+
+        of.store.restore(restore.batch, restore.left).map_err(anyhow::Error::msg)?;
+        assert_eq!(of.store.get("b-1"), Some(&of.batch), "as it was, with what its files were");
+        Ok(())
+    }
+
+    #[test]
+    fn after_the_links_part_of_a_keep_undo_goes_back_one_part_at_a_time() -> Result<()> {
+        let mut of = diagram_batch(true)?;
+        let view = view_file::ViewFile::default();
+        let conversion = of.check(&["horn", "charge"], &view).map_err(anyhow::Error::msg)?;
+        // What the part in the links file leaves open.
+        let rest = draft::Batch { revision: 2, items: of.batch.items.iter().take(2).cloned().collect(), ..of.batch.clone() };
+        of.store.restore(rest.clone(), Some(1)).map_err(anyhow::Error::msg)?;
+        let kept = super::keep_drawn(&mut of.store, &of.batch, &conversion, &selection(&["horn", "charge"]), &view).map_err(anyhow::Error::msg)?;
+        let restore = kept.and_then(|kept| kept.restore).context("a batch for Undo")?;
+        assert_eq!((restore.batch.revision, restore.left), (2, Some(3)));
+        of.store.restore(restore.batch, restore.left).map_err(anyhow::Error::msg)?;
+        assert_eq!(of.store.get("b-1"), Some(&rest));
+        of.store.restore(of.batch.clone(), Some(2)).map_err(anyhow::Error::msg)?;
+        assert_eq!(of.store.get("b-1"), Some(&of.batch));
+        Ok(())
+    }
+
+    #[test]
+    fn a_keep_is_refused_before_anything_is_written_when_a_diagram_does_not_hold() -> Result<()> {
+        let of = diagram_batch(false)?;
+        let view = view_file::ViewFile::default();
+        let refused = |of: &DiagramBatch, chosen: &[&str], view: &view_file::ViewFile| of.check(chosen, view).err().unwrap_or_default();
+        assert!(refused(&of, &["fault"], &view).contains("src/fault.c is not linked to root/CH569_MCU"));
+        let locked = view_file::ViewFile { locked: Some("board.view.json".to_owned()), ..Default::default() };
+        assert!(refused(&of, &["charge"], &locked).contains("board.view.json"));
+        std::fs::write(of.folder.path().join("src/charge.c"), "int state;\n\nstate = IDLE;\n")?;
+        assert!(refused(&of, &["charge"], &view).contains("src/charge.c changed since the diagram was drawn from it"));
+        std::fs::remove_file(of.folder.path().join("src/charge.c"))?;
+        assert!(refused(&of, &["charge"], &view).contains("src/charge.c is not a file in the project folder"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_diagram_with_a_file_that_is_not_linked_says_which_to_link() -> Result<()> {
+        let of = diagram_batch(false)?;
+        let checked = of.check(&["charge"], &view_file::ViewFile::default()).map_err(anyhow::Error::msg)?;
+        let of_preview = |conversion: draft::Conversion| super::Preview { revision: 1, conversion: Ok(Arc::new(conversion)), report: None, left_out: Some("too many".to_owned()) };
+        let items = super::ghost_items(&of.batch, Some(&of_preview(of.conversion.clone())), &"a".repeat(64), None);
+        assert!(items.iter().all(|item| item.state == super::GhostState::Checking && !item.keepable), "until its files are read");
+        let items = super::ghost_items(&of.batch, Some(&of_preview(checked)), &"a".repeat(64), None);
+        let shown: Vec<_> = items.iter().map(|item| (item.state.name(), item.keepable, item.unlinked.clone())).collect();
+        let link = ("root/CH569_MCU".to_owned(), "src/fault.c".to_owned());
+        assert_eq!(shown, [("drawn", true, None), ("preview_only", false, Some(link))]);
         Ok(())
     }
 
