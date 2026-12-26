@@ -635,7 +635,8 @@ impl State {
     }
 
     /// The open batches that suggest diagrams, each with the conversion it
-    /// was drawn from. `None` while they are drawn again.
+    /// was drawn from. `None` while one is still to be drawn as it is now, as
+    /// after a Keep of a part of it.
     pub(super) fn suggested(&self) -> Option<Vec<(&draft::Batch, &Arc<draft::Conversion>)>> {
         let Some(drafts) = &self.drafts else {
             return Some(Vec::new());
@@ -643,12 +644,15 @@ impl State {
         if drafts.task.is_some() {
             return None;
         }
-        let batches = drafts.store.batches().iter().filter(|batch| inside::suggests(batch));
-        let drawn = batches.filter_map(|batch| {
-            let base = drafts.bases.get(&batch.id).filter(|base| base.revision == batch.revision)?;
-            Some((batch, base))
-        });
-        Some(drawn.collect())
+        let mut drawn = Vec::new();
+        for batch in drafts.store.batches().iter().filter(|batch| inside::suggests(batch)) {
+            let preview = drafts.previews.get(&batch.id).filter(|preview| preview.revision == batch.revision)?;
+            // One that cannot be drawn is not waited for.
+            if preview.conversion.is_ok() {
+                drawn.push((batch, drafts.bases.get(&batch.id)?));
+            }
+        }
+        Some(drawn)
     }
 
     /// The suggested diagrams, each with its batch, its ref and its card.
@@ -2628,7 +2632,7 @@ mod tests {
     use anyhow::{Context as _, Result};
     use bkpt_toolkit_client::system::Capabilities;
     use serde_json::{Value, json};
-    use std::{collections::HashSet, path::PathBuf, sync::Arc};
+    use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::Arc};
 
     fn engine(features: &[&str]) -> Engine {
         Engine {
@@ -2971,6 +2975,38 @@ mod tests {
 
         of.store.restore(restore.batch, restore.left).map_err(anyhow::Error::msg)?;
         assert_eq!(of.store.get("b-1"), Some(&of.batch), "as it was, with what its files were");
+        Ok(())
+    }
+
+    #[test]
+    fn the_other_suggested_diagrams_stay_while_the_rest_of_a_keep_is_drawn() -> Result<()> {
+        let of = diagram_batch(false)?;
+        let empty = view_file::ViewFile::default();
+        let checked = Arc::new(of.check(&["charge"], &empty).map_err(anyhow::Error::msg)?);
+        let preview = |conversion| super::Preview { revision: 1, conversion, report: None, left_out: None };
+        let drafts = super::Drafts {
+            design: PathBuf::from("board.system.json"),
+            store: of.store,
+            previews: HashMap::from([("b-1".to_owned(), preview(Ok(checked.clone())))]),
+            bases: HashMap::from([("b-1".to_owned(), Arc::new(of.conversion))]),
+            drawn: Arc::default(),
+            task: None,
+            waiting: false,
+            keeping: None,
+        };
+        let mut edit = super::State { drafts: Some(drafts), ..Default::default() };
+        let shown = |edit: &super::State| edit.suggested().map(|open| open.iter().map(|(batch, _)| batch.items.len()).collect::<Vec<_>>());
+        assert_eq!(shown(&edit), Some(vec![2]));
+
+        let drafts = edit.drafts.as_mut().context("the batch")?;
+        super::keep_drawn(&mut drafts.store, &of.batch, &checked, &selection(&["charge"]), &empty).map_err(anyhow::Error::msg)?.context("a diagram")?;
+        assert_eq!(drafts.store.get("b-1").map(|batch| batch.items.len()), Some(1));
+        assert_eq!(shown(&edit), None, "the ones shown stay until the rest is drawn");
+
+        let drafts = edit.drafts.as_mut().context("the batch")?;
+        let refused = super::Preview { revision: 2, ..preview(Err("the design changed".to_owned())) };
+        drafts.previews.insert("b-1".to_owned(), refused);
+        assert_eq!(shown(&edit), Some(Vec::new()), "what cannot be drawn is not waited for");
         Ok(())
     }
 
