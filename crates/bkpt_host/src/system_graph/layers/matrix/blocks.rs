@@ -3008,6 +3008,12 @@ impl Overview {
         }
     }
 
+    /// Which of all boxes is the one of the child in card slot `slot`. The
+    /// points of a leaf come before its cards.
+    fn place_of(&self, slot: usize) -> Option<usize> {
+        self.boxes().position(|(own, _)| own == Some(slot))
+    }
+
     /// Where the box of the child in card slot `slot` is drawn.
     pub(super) fn card_rect(&self, slot: usize) -> Option<Rect> {
         self.child(slot).map(|block| block.rect)
@@ -3670,6 +3676,16 @@ pub(super) struct Detail {
 }
 
 impl Detail {
+    /// The selected card of a file an agent can draw, as its chat names it,
+    /// the place of its box, and what to ask for there.
+    fn drawing(&self, card: &Card, overview: &Overview) -> Option<(String, usize, String)> {
+        let slot = self.open?;
+        let child = card.children.get(slot)?;
+        let shown = child.inside.as_ref()?;
+        let words = inside::draw_states(inside::drawable(shown)?);
+        Some((shown.home(&child.id).to_owned(), overview.place_of(slot)?, words))
+    }
+
     pub(super) fn row_of(&self, wire: usize) -> Option<usize> {
         self.rows
             .iter()
@@ -6333,8 +6349,7 @@ pub(super) fn render(
         let opens = child.opens() || leads.is_some();
         let id = leads.unwrap_or_else(|| child.id.clone());
         let place = child.inside.as_ref().and_then(|card| Some((card.stop.clone(), card.place.clone()?)));
-        let source = child.inside.as_ref().and_then(|card| inside::drawable(card));
-        let draws = source.zip(ask.as_ref()).zip(detail.open).map(|((path, ask), slot)| (ask(&child.id), slot, inside::draw_states(path)));
+        let draws = ask.as_ref().zip(detail.drawing(card, overview)).map(|(ask, (id, place, words))| (ask(&id), place, words));
         heading = heading.child(
             button_row()
                 .when(opens, |row| {
@@ -6355,14 +6370,14 @@ pub(super) fn render(
                             .on_click(cx.listener(move |this, _, window, cx| this.open_place_of(stop.clone(), place.clone(), window, cx))),
                     )
                 })
-                .when_some(draws, |row, (chip, slot, words)| {
+                .when_some(draws, |row, (chip, place, words)| {
                     row.child(
                         Button::new("system-block-draw-states")
                             .small()
                             .map(|button| super::super::super::look::quiet(button, radius, cx))
                             .debug_selector(|| "system-block-draw-states".into())
                             .label(inside::DRAW_STATES)
-                            .on_click(cx.listener(move |this, _, window, cx| this.open_node_chat_with(chip.clone(), slot, &words, window, cx))),
+                            .on_click(cx.listener(move |this, _, window, cx| this.open_node_chat_with(chip.clone(), place, &words, window, cx))),
                     )
                 }),
         );
@@ -7301,7 +7316,7 @@ mod tests {
         ZOOM, band_menu, between, bounds_of, bundle_name, candidates, chain, clicked, context_subject,
         excluded, first_label, grid, in_sight, inside, place, searched, selection, sight, zoomed,
     };
-    use anyhow::Result;
+    use anyhow::{Context, Result};
     use gpui::SharedString;
     use std::{
         collections::{HashMap, HashSet},
@@ -9728,6 +9743,36 @@ mod tests {
                 }
                 let listed = Detail::new(&card, &drawn, &[]);
                 assert_eq!(listed.rows.iter().filter(|row| matches!(row.go, Some(Go::Pick(Pick::Card(_))))).count(), count);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_agent_is_asked_for_a_diagram_on_the_card_that_is_selected() -> Result<()> {
+        let assembly = gateway(Vec::new())?;
+        let topology = Topology::new(&assembly);
+        let files = |layer: &str| {
+            let card = |name: &str| inside::SheetCard { is_text: true, has_inside: true, ..sheet_card(name, None) };
+            // The second stands for the file where that lies.
+            let beside = inside::SheetCard { leads: Some(inside::below("root/a", &card("b.c").stop)), ..card("b.c") };
+            inside::Atlas::new(HashMap::from([(layer.to_owned(), vec![card("a.c"), beside])]), HashMap::new())
+        };
+        let (plain, _) = leaf(&assembly, "cm", "board")?;
+        let points = plain.with_cards(&files("cm"));
+        let below_points = Overview::leaf(&points, &assembly, &topology, "board", None);
+        let (plain, _) = overview(&assembly, "board")?;
+        let modules = plain.with_cards(&files("board"));
+        let below_modules = Overview::new(&modules, &topology, None, 1.6);
+        for (card, drawn) in [(points, below_points), (modules, below_modules)] {
+            let first = card.children.iter().position(|child| child.inside.is_some()).context("a file card")?;
+            assert!(!drawn.plan.blocks.is_empty(), "boxes that come before the cards");
+            for slot in [first, first + 1] {
+                let detail = Detail::new(&card, &drawn, &[Pick::Card(slot)]);
+                let (id, place, words) = detail.drawing(&card, &drawn).context("a file to draw")?;
+                let (own, block) = drawn.boxes().nth(place).context("its box")?;
+                assert_eq!((own, block.home()), (Some(slot), id.as_str()));
+                assert!(words.contains(card.children[slot].inside.as_ref().and_then(|card| card.file()).context("its file")?));
             }
         }
         Ok(())
