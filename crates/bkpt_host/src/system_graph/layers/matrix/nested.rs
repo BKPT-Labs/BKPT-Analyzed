@@ -535,7 +535,7 @@ impl Brush {
     }
 
     /// How wide `line` is as it is painted, cut nowhere.
-    fn width(&self, line: &Line, window: &Window) -> Pixels {
+    pub(super) fn width(&self, line: &Line, window: &Window) -> Pixels {
         self.shape(line, SharedString::from(line.text.to_owned()), window).width()
     }
 

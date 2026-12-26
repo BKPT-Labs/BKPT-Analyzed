@@ -1383,8 +1383,7 @@ impl SystemGraphView {
 
     fn write_to_links(&mut self, write: impl FnOnce(&Path, &Path) -> anyhow::Result<String> + Send + 'static, cx: &mut Context<Self>) {
         if let Some(blocker) = self.links_blocker(cx) {
-            self.error = Some(blocker.into());
-            cx.notify();
+            self.refuse(blocker, cx);
             return;
         }
         let (Some((design, _)), Some(root)) = (self.design_identity(), self.design_root(cx)) else {
@@ -1394,12 +1393,10 @@ impl SystemGraphView {
         cx.spawn(async move |this, cx| {
             let result = write.await;
             this.update(cx, |this, cx| {
-                if let Err(error) = result {
-                    this.error = Some(if bkpt_system_graph::sidecar::changed_on_disk(&error) {
-                        links_file::ENGINEER_CONFLICT.to_owned()
-                    } else {
-                        format!("{error:#}")
-                    });
+                match result {
+                    Ok(_) => this.worked(cx),
+                    Err(error) if bkpt_system_graph::sidecar::changed_on_disk(&error) => this.refuse(links_file::ENGINEER_CONFLICT, cx),
+                    Err(error) => this.refuse(format!("{error:#}"), cx),
                 }
                 this.invalidate_context();
                 cx.notify();
@@ -1415,8 +1412,7 @@ impl SystemGraphView {
     /// reason in the error row, when the edit is refused before writing.
     pub(super) fn write_declared(&mut self, op: declared::EditOp, seen: declared::Seen, cx: &mut Context<Self>) -> bool {
         if let Some(blocker) = self.links_blocker(cx) {
-            self.error = Some(blocker.into());
-            cx.notify();
+            self.refuse(blocker, cx);
             return false;
         }
         let (Some((design, _)), Some(assembly), Some(root)) = (self.design_identity(), self.assembly.clone(), self.design_root(cx))
@@ -1424,16 +1420,14 @@ impl SystemGraphView {
             return false;
         };
         if let Some(blocker) = self.links_v2_blocker(&op) {
-            self.error = Some(blocker);
-            cx.notify();
+            self.refuse(blocker, cx);
             return false;
         }
         let graph = declared::Graph::of(&assembly);
         if op.proposable()
             && let Err(refusal) = declared::apply(&links_file::LinksFile::default(), op.clone(), &declared::Author::Engineer, &graph)
         {
-            self.error = Some(refusal);
-            cx.notify();
+            self.refuse(refusal, cx);
             return false;
         }
         let done = op.clone();
@@ -1499,8 +1493,7 @@ impl SystemGraphView {
         cx: &mut Context<Self>,
     ) {
         if let Some(blocker) = self.links_blocker(cx) {
-            self.error = Some(blocker.into());
-            cx.notify();
+            self.refuse(blocker, cx);
             return;
         }
         let Some(root) = self.design_root(cx) else {
@@ -1512,8 +1505,7 @@ impl SystemGraphView {
         let queued = match self.take_link_file() {
             Ok(queued) => queued,
             Err(error) => {
-                self.error = Some(error.to_string());
-                cx.notify();
+                self.refuse(error.to_string(), cx);
                 return;
             }
         };
@@ -1546,10 +1538,10 @@ impl SystemGraphView {
             this.update_in(cx, |this, window, cx| {
                 match relative {
                     Ok(_) if !same_design(design.as_ref(), this.design_identity().as_ref()) => {
-                        this.error = Some("Another design was opened while the file was picked. Pick the file again.".into());
+                        this.refuse("Another design was opened while the file was picked. Pick the file again.", cx);
                     }
                     Ok(path) => this.open_link_form(design, instance, contact, path, window, cx),
-                    Err(error) => this.error = Some(format!("{error:#}")),
+                    Err(error) => this.refuse(format!("{error:#}"), cx),
                 }
                 cx.notify();
             })?;
@@ -1605,8 +1597,7 @@ impl SystemGraphView {
         };
         if form.design != self.design_identity() {
             self.context.link_form = None;
-            self.error = Some("The design changed while the link was being made. Pick the file again.".into());
-            cx.notify();
+            self.refuse("The design changed while the link was being made. Pick the file again.", cx);
             return;
         }
         let symbol = form.symbol.read(cx).value().trim().to_owned();
@@ -1619,8 +1610,7 @@ impl SystemGraphView {
             sha256: None,
         };
         if let Err(refusal) = links_file::checked_request(&request) {
-            self.error = Some(refusal.to_string());
-            cx.notify();
+            self.refuse(refusal.to_string(), cx);
             return;
         }
         self.context.link_form = None;
@@ -1629,22 +1619,14 @@ impl SystemGraphView {
 
     /// Opens a linked project file in an editor, at its line when it has one.
     pub(super) fn open_context_file(&mut self, target: FileTarget, window: &mut Window, cx: &mut Context<Self>) {
-        let refused = |this: &mut Self, message: String, cx: &mut Context<Self>| {
-            this.error = Some(message);
-            cx.notify();
-        };
         let Some(root) = self.design_root(cx) else {
-            return refused(
-                self,
-                self.links_blocker(cx).unwrap_or(super::OUTSIDE_PROJECT).into(),
-                cx,
-            );
+            return self.refuse(self.links_blocker(cx).unwrap_or(super::OUTSIDE_PROJECT), cx);
         };
         if let Err(error) = confined(&root, &target.path) {
-            return refused(self, format!("{error:#}"), cx);
+            return self.refuse(format!("{error:#}"), cx);
         }
         let Some(workspace) = Workspace::for_window(window, cx).map(|workspace| workspace.downgrade()) else {
-            return refused(self, "Open System Graph in a workspace window to open files.".into(), cx);
+            return self.refuse("Open System Graph in a workspace window to open files.", cx);
         };
         let FileTarget { path: relative, line } = target;
         cx.spawn_in(window, async move |this, cx| {
@@ -1675,13 +1657,11 @@ impl SystemGraphView {
                 anyhow::Ok(())
             }
             .await;
-            if let Err(error) = result {
-                this.update(cx, |this, cx| {
-                    this.error = Some(format!("{error:#}"));
-                    cx.notify();
-                })
-                .log_err();
-            }
+            this.update(cx, |this, cx| match result {
+                Ok(()) => this.worked(cx),
+                Err(error) => this.refuse(format!("{error:#}"), cx),
+            })
+            .log_err();
         })
         .detach();
     }

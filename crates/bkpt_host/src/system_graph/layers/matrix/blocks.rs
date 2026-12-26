@@ -563,6 +563,20 @@ pub(super) fn state_ink(state: inside::State, p: Palette) -> Rgba {
     }
 }
 
+/// A row of pills in the frame of a layer.
+struct RowInFrame {
+    /// From the top of the frame.
+    top: f32,
+    heading: &'static str,
+    /// Each with whether it is dashed.
+    pills: Vec<(SharedString, bool)>,
+    more: Option<String>,
+}
+
+fn more_nets(count: usize) -> String {
+    format!("+{count} more, listed at right")
+}
+
 pub(super) fn label_colors(tone: Tone, palette: Palette) -> (Rgba, Rgba, Rgba) {
     match tone {
         Tone::Selected | Tone::Between => (palette.accent, palette.on_accent(), palette.accent),
@@ -3041,6 +3055,84 @@ impl Overview {
                 }
             }
         }
+        self.paint_rows(brush, window, cx);
+    }
+
+    /// The shared nets the row at the top of the frame has room for.
+    fn nets_in_row(&self) -> usize {
+        (((self.plan.frame.w - 28. - 84.) / 196.).floor() as usize).max(1)
+    }
+
+    /// What the row at the foot of the frame counts: its heading, and the
+    /// points that are wired and those that are not, with words for them.
+    fn counted_points(&self) -> Option<(&'static str, [(bool, usize, &'static str); 2])> {
+        if self.wired.is_empty() && self.unwired.is_empty() && self.hidden_only.is_empty() {
+            return None;
+        }
+        let unwired = self.unwired.len();
+        Some(match self.leaf {
+            // A leaf's wired points are the groups themselves.
+            Some(_) => ("On this module", [(true, 0, ""), (false, unwired, "not connected outside")]),
+            None => ("On this layer", [(true, self.wired.len(), "connected to modules"), (false, unwired, "not connected")]),
+        })
+    }
+
+    /// The rows in the frame as the open layer shows them.
+    fn rows_in_frame(&self) -> Vec<RowInFrame> {
+        let mut rows = Vec::new();
+        if !self.nets.is_empty() {
+            let leaves = |net: &Net| net.wires.iter().any(|wire| self.outside.binary_search(wire).is_ok());
+            let nets = self.nets.iter().take(self.nets_in_row());
+            let more = self.nets.len().saturating_sub(self.nets_in_row());
+            rows.push(RowInFrame {
+                top: 18.,
+                heading: "Shared nets",
+                pills: nets.map(|net| (Self::net_label(net).into(), leaves(net))).collect(),
+                more: (more > 0).then(|| more_nets(more)),
+            });
+        }
+        if let Some((heading, counts)) = self.counted_points() {
+            let counts = counts.into_iter().filter(|(_, total, _)| *total > 0);
+            let mut pills: Vec<(SharedString, bool)> = counts.map(|(_, total, text)| (format!("{total} points {text}").into(), false)).collect();
+            if !self.hidden_only.is_empty() {
+                pills.push((format!("{} to hidden modules", self.hidden_only.len()).into(), true));
+            }
+            rows.push(RowInFrame { top: self.plan.frame.h - 40., heading, pills, more: None });
+        }
+        rows
+    }
+
+    /// Paints those rows. They come with the size at which they can be read.
+    fn paint_rows(&self, brush: &nested::Brush, window: &mut Window, cx: &mut App) {
+        let (frame, p) = (self.plan.frame, brush.palette);
+        let share = ((brush.zoom() - 0.3) / 0.1).clamp(0., 1.);
+        if share <= 0. {
+            return;
+        }
+        let brush = &brush.faded(share);
+        let (ground, ink, edge) = label_colors(Tone::Idle, p);
+        for RowInFrame { top, heading, pills, more } in self.rows_in_frame() {
+            let row = Bounds::new(brush.point(frame.x + 14., frame.y + top), size(brush.length(frame.w - 28.), brush.control(24.)));
+            window.with_content_mask(Some(ContentMask { bounds: row }), |window| {
+                let heading = nested::Line { text: heading, size: 11., color: p.text_dim, strong: false, mono: false, italic: false };
+                let down = (row.size.height - brush.text_height(11., window)) / 2.;
+                let width = brush.text(heading, row.origin + point(px(0.), down), row.size.width, window, cx);
+                let mut left = row.origin.x + width + brush.control(6.);
+                for (label, dashed) in &pills {
+                    let label = nested::Line { text: label, size: 10., color: ink, strong: false, mono: true, italic: false };
+                    let width = (brush.width(&label, window) + brush.control(14.)).min(brush.control(190.)) + px(2.);
+                    let pill = Bounds::new(point(left, row.origin.y + brush.control(1.)), size(width, brush.control(22.)));
+                    brush.rect(pill, sp(4.), ground, Some((edge, *dashed)), window);
+                    brush.text_in(label, pill, brush.control(6.), window, cx);
+                    left += width + brush.control(6.);
+                }
+                if let Some(more) = &more {
+                    let more = nested::Line { text: more, size: 10., color: p.text_dim, strong: false, mono: false, italic: false };
+                    let down = (row.size.height - brush.text_height(10., window)) / 2.;
+                    brush.text(more, point(left, row.origin.y + down), row.right() - left, window, cx);
+                }
+            });
+        }
     }
 
     /// The two modules link `index` joins, as card slots.
@@ -4791,7 +4883,7 @@ pub(super) fn pill(
             div()
                 .truncate()
                 .font_family(MONO_FONT)
-                .text_size(sp((10. * zoom).max(6.5)))
+                .text_size(sp(nest::text_size(10., zoom)))
                 .child(label.into()),
         )
 }
@@ -5768,7 +5860,7 @@ pub(super) fn render(
     }
 
     if !overview.nets.is_empty() {
-        let room = (((frame.w - 28. - 84.) / 196.).floor() as usize).max(1);
+        let room = overview.nets_in_row();
         let mut strip = div()
             .absolute()
             .left(z(frame.x + 14.))
@@ -5832,19 +5924,13 @@ pub(super) fn render(
                     .flex_none()
                     .text_size(t(10.))
                     .text_color(p.text_dim)
-                    .child(format!(
-                        "+{} more, listed at right",
-                        overview.nets.len() - room
-                    )),
+                    .child(more_nets(overview.nets.len() - room)),
             );
         }
         sheet = sheet.child(strip);
     }
 
-    if !overview.wired.is_empty()
-        || !overview.unwired.is_empty()
-        || !overview.hidden_only.is_empty()
-    {
+    if let Some((heading, counts)) = overview.counted_points() {
         let mut strip = div()
             .absolute()
             .left(z(frame.x + 14.))
@@ -5860,24 +5946,9 @@ pub(super) fn render(
                     .flex_none()
                     .text_size(t(11.))
                     .text_color(p.text_dim)
-                    .child(if overview.leaf.is_some() {
-                        "On this module"
-                    } else {
-                        "On this layer"
-                    }),
+                    .child(heading),
             );
-        // A leaf's wired points are the groups themselves.
-        for (wired, total, text) in if overview.leaf.is_some() {
-            [
-                (true, 0, ""),
-                (false, overview.unwired.len(), "not connected outside"),
-            ]
-        } else {
-            [
-                (true, overview.wired.len(), "connected to modules"),
-                (false, overview.unwired.len(), "not connected"),
-            ]
-        } {
+        for (wired, total, text) in counts {
             if total > 0 {
                 let target = Pick::Points { wired };
                 strip = strip.child(
@@ -6320,8 +6391,7 @@ pub(super) fn context_line(
                     this.write_declared(op.clone(), seen, cx);
                 }
                 None => {
-                    this.error = Some("The design changed since this row was shown. Review it again.".into());
-                    cx.notify();
+                    this.refuse("The design changed since this row was shown. Review it again.", cx);
                 }
             }))
     };
@@ -7372,6 +7442,20 @@ mod tests {
                 assert!(along <= 1., "two links share a line for {along} px");
             }
         }
+    }
+
+    #[test]
+    fn a_preview_has_the_rows_of_the_open_layer_in_its_frame() -> Result<()> {
+        let (_, overview) = overview(&gateway(Vec::new())?, "board")?;
+        let rows = overview.rows_in_frame();
+        let [nets, points] = rows.as_slice() else {
+            anyhow::bail!("{} rows", rows.len());
+        };
+        assert_eq!((nets.heading, nets.pills.len(), nets.more.as_deref()), ("Shared nets", 2, None));
+        assert_eq!(points.heading, "On this layer");
+        assert_eq!(points.pills.last().map(|(label, dashed)| (label.as_ref(), *dashed)), Some(("6 points not connected", false)));
+        assert!(nets.top < points.top && points.top + 24. < overview.plan.frame.h);
+        Ok(())
     }
 
     #[test]

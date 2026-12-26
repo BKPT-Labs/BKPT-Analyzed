@@ -873,15 +873,13 @@ impl SystemGraphView {
         };
         // A suggestion is not saved, so the view file never names it.
         if op.names().into_iter().any(|node| self.is_suggestion(node, None)) {
-            self.error = Some(super::edit_mode::SUGGESTION_MENU.to_owned());
-            cx.notify();
+            self.refuse(super::edit_mode::SUGGESTION_MENU, cx);
             return false;
         }
         let topology = self.topology(&assembly);
         match view_file::apply_in(&self.document.view, &assembly, &topology, &self.route, op) {
             Err(refusal) => {
-                self.error = Some(refusal.to_string());
-                cx.notify();
+                self.refuse(refusal.to_string(), cx);
                 false
             }
             Ok(next) if next == *self.document.view => true,

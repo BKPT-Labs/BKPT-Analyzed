@@ -880,8 +880,7 @@ impl SystemGraphView {
             .disabled(blocker.is_some())
             .on_click(cx.listener(move |view, _, _, cx| {
                 if let Err(refusal) = view.set_edit_mode(!on, cx) {
-                    view.error = Some(refusal);
-                    cx.notify();
+                    view.refuse(refusal, cx);
                 }
             }));
         if on {
@@ -984,8 +983,7 @@ impl SystemGraphView {
         };
         let name = start.input.read(cx).value().to_string();
         if let Err(refusal) = self.start_design(name, window, cx) {
-            self.error = Some(refusal);
-            cx.notify();
+            self.refuse(refusal, cx);
         }
     }
 
@@ -1233,8 +1231,7 @@ impl SystemGraphView {
         cx: &mut Context<Self>,
     ) -> std::result::Result<(), Arc<super::document::StructureStep>> {
         let refuse = |view: &mut Self, reason: String, cx: &mut Context<Self>| {
-            view.error = Some(format!("Could not undo the hand edit: {reason}"));
-            cx.notify();
+            view.refuse(format!("Could not undo the hand edit: {reason}"), cx);
         };
         if self.document.source_path() != Some(step.design.as_path()) {
             refuse(self, "another design is open.".to_owned(), cx);

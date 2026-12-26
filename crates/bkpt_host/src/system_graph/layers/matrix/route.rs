@@ -1804,8 +1804,7 @@ pub(super) fn toggle(view: &mut SystemGraphView, stop: Stop, cx: &mut Context<Sy
         Stop::Contact(endpoint) => view.is_suggestion(&endpoint.instance, Some(&endpoint.contact)),
     };
     if suggestion && !state(view).stops.contains(&stop) {
-        view.error = Some(super::super::super::edit_mode::SUGGESTION_MENU.to_owned());
-        cx.notify();
+        view.refuse(super::super::super::edit_mode::SUGGESTION_MENU, cx);
         return;
     }
     let stops = &state(view).stops;
@@ -2010,8 +2009,7 @@ pub(super) fn with_menu(
                     "system-menu-suggestion",
                     "A suggestion: keep or discard it first".to_owned(),
                     Rc::new(|view, _, cx| {
-                        view.error = Some(super::super::super::edit_mode::SUGGESTION_MENU.to_owned());
-                        cx.notify();
+                        view.refuse(super::super::super::edit_mode::SUGGESTION_MENU, cx);
                     }),
                 ));
             } else {

@@ -278,11 +278,32 @@ pub struct SystemGraphView {
     /// host when it changes; chips and badges of this view use it.
     pub(crate) view_radius: f32,
     error: Option<String>,
+    /// The message there that says why an action was refused.
+    refusal: Option<String>,
     open_task: Option<Task<anyhow::Result<()>>>,
     /// Edit mode, the engine's capabilities and the intent being edited.
     edit: edit_mode::State,
 }
+/// What is still to say once an action worked: a warning about the design, but
+/// not why an earlier action was refused.
+fn after_success(shown: Option<String>, refusal: Option<String>) -> Option<String> {
+    shown.filter(|shown| refusal.as_ref() != Some(shown))
+}
+
 impl SystemGraphView {
+    /// Says why an action was refused, until one works.
+    pub(super) fn refuse(&mut self, reason: impl Into<String>, cx: &mut Context<Self>) {
+        self.refusal = Some(reason.into());
+        self.error = self.refusal.clone();
+        cx.notify();
+    }
+
+    /// An action worked, so what another was refused for is no news any more.
+    pub(super) fn worked(&mut self, cx: &mut Context<Self>) {
+        self.error = after_success(self.error.take(), self.refusal.take());
+        cx.notify();
+    }
+
     /// The nearest recorded occurrence on the route. A group the engineer
     /// made is not part of the recorded graph, so it stands for its layer.
     pub(super) fn current_instance(&self) -> Option<&str> {
@@ -508,6 +529,7 @@ impl SystemGraphView {
             selection_design: None,
             view_radius: va_gpui_kit::theme::PANE_RADIUS,
             error: None,
+            refusal: None,
             open_task: None,
             edit: Default::default(),
         };
@@ -1605,6 +1627,15 @@ mod tests {
 
     fn demo() -> Result<Assembly> {
         Assembly::parse(include_bytes!("system_graph/drone.json"))
+    }
+
+    #[test]
+    fn a_refusal_goes_with_the_next_action_that_works_and_a_warning_stays() {
+        let said = |text: &str| Some(text.to_owned());
+        assert_eq!(super::after_success(said("Not a file"), said("Not a file")), None);
+        assert_eq!(super::after_success(said("The view file is damaged"), said("Not a file")), said("The view file is damaged"));
+        assert_eq!(super::after_success(said("The view file is damaged"), None), said("The view file is damaged"));
+        assert_eq!(super::after_success(None, said("Not a file")), None, "it was dismissed");
     }
 
     /// A named net on a layer, as the design engine projects one.

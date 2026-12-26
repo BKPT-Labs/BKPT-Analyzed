@@ -184,8 +184,7 @@ impl SystemGraphView {
             || shown.notes_error.is_some()
             || self.changes.message.is_some()
         {
-            self.error = Some("Git changes were refreshed. Open the current comparison before marking it reviewed.".into());
-            cx.notify();
+            self.refuse("Git changes were refreshed. Open the current comparison before marking it reviewed.", cx);
             return;
         }
         let Some(key) = self.changes.key.clone() else {
