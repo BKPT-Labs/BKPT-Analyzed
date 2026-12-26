@@ -122,11 +122,32 @@ fn some_of(names: impl ExactSizeIterator<Item = String>) -> String {
     if more > 0 { format!("{first} and {more} more") } else { first }
 }
 
-impl Record {
-    fn stop(&self) -> Stop {
-        Stop::Record { kind: self.kind, id: plain(&self.id) }
-    }
+/// What the card of each record opens. Ids that a key would hold as one are
+/// told apart by a number.
+fn stops(records: &[Record]) -> Vec<Stop> {
+    let stop = |record: &Record, id: String| Stop::Record { kind: record.kind, id };
+    let whole = records.iter().filter(|record| plain(&record.id) == record.id);
+    let mut taken: HashSet<Stop> = whole.map(|record| stop(record, record.id.clone())).collect();
+    let mut numbers: HashMap<Stop, usize> = HashMap::new();
+    let own = |record: &Record| {
+        let id = plain(&record.id);
+        let first = stop(record, id.clone());
+        if id == record.id || taken.insert(first.clone()) {
+            return first;
+        }
+        let number = numbers.entry(first).or_insert(1);
+        loop {
+            *number += 1;
+            let next = stop(record, format!("{id} ({number})"));
+            if taken.insert(next.clone()) {
+                return next;
+            }
+        }
+    };
+    records.iter().map(own).collect()
+}
 
+impl Record {
     fn group(&self) -> String {
         if self.group.trim().is_empty() { "no group".to_owned() } else { plain(&self.group) }
     }
@@ -142,8 +163,8 @@ impl Record {
         said.into_iter().chain(named).collect::<Vec<_>>().join(" \u{b7} ")
     }
 
-    fn card(&self) -> SheetCard {
-        SheetCard { tag: self.tag(), about: self.about(), ..SheetCard::named(self.stop(), plain(&self.label)) }
+    fn card(&self, stop: Stop) -> SheetCard {
+        SheetCard { tag: self.tag(), about: self.about(), ..SheetCard::named(stop, plain(&self.label)) }
     }
 
     /// Everything the catalog says of it, one line each.
@@ -211,6 +232,7 @@ impl Shaped {
         let base = below(ANY_MODULE, &Stop::Chip { route: plain(&catalog.route), target: plain(&catalog.target) });
         let mut maker = Maker {
             catalog,
+            stops: stops(&catalog.records),
             touching: vec![Vec::new(); catalog.records.len()],
             hidden: vec![0; catalog.records.len()],
             homes: vec![None; catalog.records.len()],
@@ -257,6 +279,8 @@ fn dangling(relations: &[String]) -> Option<String> {
 
 struct Maker<'a> {
     catalog: &'a Catalog,
+    /// What the card of each record opens.
+    stops: Vec<Stop>,
     /// The relations of each record that are shown.
     touching: Vec<Vec<&'a RecordLink>>,
     /// How many of each are not, for want of an evaluation.
@@ -274,6 +298,15 @@ type Slot = (SheetCard, Vec<usize>);
 impl<'a> Maker<'a> {
     fn record(&self, at: usize) -> Option<&'a Record> {
         self.catalog.records.get(at)
+    }
+
+    fn card(&self, at: usize) -> Option<SheetCard> {
+        Some(self.record(at)?.card(self.stops.get(at)?.clone()))
+    }
+
+    /// The records by what their cards open.
+    fn by_stop(&self) -> HashMap<Stop, usize> {
+        self.stops.iter().enumerate().map(|(at, stop)| (stop.clone(), at)).collect()
     }
 
     fn links_of(&self, at: usize) -> Vec<&'a RecordLink> {
@@ -319,7 +352,7 @@ impl<'a> Maker<'a> {
         let card = |at: &usize| {
             let relations = self.links_of(*at).iter().filter(|link| !link.candidate).count();
             let meta = if relations == 0 { "no relations".to_owned() } else { counted(relations, "relation") };
-            Some((SheetCard { meta, has_inside: true, ..self.record(*at)?.card() }, vec![*at]))
+            Some((SheetCard { meta, has_inside: true, ..self.card(*at)? }, vec![*at]))
         };
         records.iter().filter_map(card).collect()
     }
@@ -445,7 +478,7 @@ impl<'a> Maker<'a> {
 
     /// Notes where the card of each record is. Only those are made yet.
     fn find_homes(&mut self) {
-        let records: HashMap<Stop, usize> = self.catalog.records.iter().enumerate().map(|(at, record)| (record.stop(), at)).collect();
+        let records = self.by_stop();
         for (layer, sheet) in &self.sheets {
             let Some(layer) = layer.get(self.base.len()..) else { continue };
             for card in &sheet.cards {
@@ -463,7 +496,7 @@ impl<'a> Maker<'a> {
     /// Fills in what the detail pane says of each record.
     fn say_facts(&mut self) {
         let mut sheets = std::mem::take(&mut self.sheets);
-        let records: HashMap<Stop, usize> = self.catalog.records.iter().enumerate().map(|(at, record)| (record.stop(), at)).collect();
+        let records = self.by_stop();
         for sheet in sheets.values_mut() {
             let here: HashSet<usize> = sheet.cards.iter().filter_map(|card| records.get(&card.stop).copied()).collect();
             for card in &mut sheet.cards {
@@ -530,7 +563,10 @@ impl<'a> Maker<'a> {
             bands: vec!["From".to_owned(), "To".to_owned()],
             ..Sheet::default()
         };
-        let mut placed = HashSet::new();
+        // The few on the right stand there themselves, so that one of them which
+        // is among many on the left stands within its group there.
+        let few = sides.iter().skip(1).filter(|outward| outward.len() <= MOST_BESIDE);
+        let mut placed: HashSet<usize> = few.flat_map(|outward| outward.keys().copied()).collect();
         for (right, side) in sides.into_iter().enumerate() {
             let near = side.into_iter().map(|(at, mut links)| {
                 let back = both.remove(&at);
@@ -614,7 +650,7 @@ impl<'a> Maker<'a> {
             facts.extend(link.facts.iter().map(|(text, note)| Fact { text: text.clone(), note: note.clone(), ..Fact::default() }));
         }
         let meta = words.into_iter().collect::<Vec<_>>().join(", ");
-        Some(SheetCard { meta, leads: self.home(near.at).cloned(), facts, ..record.card() })
+        Some(SheetCard { meta, leads: self.home(near.at).cloned(), facts, ..self.card(near.at)? })
     }
 }
 
@@ -643,6 +679,7 @@ pub struct Chip {
     pub route: String,
     pub target: String,
     /// The modules a firmware binding names for it, each a core or a chip.
+    /// None where only the project's settings name the chip.
     pub modules: Vec<String>,
     pub catalog: Reading,
 }
@@ -656,7 +693,11 @@ impl Chip {
     /// Its card on the layer of a module, or of the whole design when none of
     /// `modules` is in it. `gone` are those that are not.
     fn card(&self, gone: &[&str], bound: bool) -> SheetCard {
-        let stop = self.stop();
+        let stop = match &self.catalog {
+            // It has no target to be told from another by.
+            Reading::Missing(_) => Stop::Part { name: plain(&self.part) },
+            _ => self.stop(),
+        };
         let (mut facts, meta, about, has_inside) = match &self.catalog {
             Reading::Done(shaped) => {
                 let about = format!("{} of target {} in catalog {}", shaped.counts, self.target, self.route);
@@ -667,8 +708,10 @@ impl Chip {
                 let why = "Not read yet: select this card to read its catalog".to_owned();
                 (vec![line(&why)], "Not read yet".to_owned(), why, false)
             }
-            Reading::Now | Reading::Missing(_) => {
-                (Vec::new(), "Reading".to_owned(), format!("Reading target {} of catalog {}", self.target, self.route), false)
+            Reading::Now => (Vec::new(), "Reading".to_owned(), format!("Reading target {} of catalog {}", self.target, self.route), false),
+            Reading::Missing(_) => {
+                let why = self.missing().unwrap_or_default();
+                (vec![line(&why)], "No catalog".to_owned(), why, false)
             }
         };
         let gone = (!gone.is_empty()).then(|| format!("A firmware binding names {}, which this design does not have", gone.join(", ")));
@@ -699,12 +742,13 @@ impl Chip {
 impl Layers {
     /// Adds the card of each chip to the layers of its modules, after what
     /// they show already, with the layers of its catalog. One that is bound
-    /// to no module of the design stands on the layer of all of it.
+    /// to no module of the design stands on the layer of all of it, also
+    /// where all there is to say is that no catalog has it.
     pub fn add_chips(&mut self, chips: &[Chip], assembly: &Assembly) {
         let known: HashSet<&str> = assembly.instances.iter().map(|instance| instance.id.as_str()).collect();
         for chip in chips {
             let (modules, gone): (Vec<&str>, Vec<&str>) = chip.modules.iter().map(String::as_str).partition(|module| known.contains(module));
-            if let Some(missing) = chip.missing() {
+            if let Some(missing) = chip.missing().filter(|_| !modules.is_empty()) {
                 for module in modules {
                     self.without.entry(module.to_owned()).or_default().push(missing.clone());
                 }
@@ -1049,6 +1093,100 @@ mod tests {
             assert_eq!((atlas.without_catalog(MCU), atlas.without_catalog(OTHER)), (&[said.to_owned()][..], &[][..]));
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_chip_of_no_module_that_no_catalog_has_is_named_on_the_layer_of_the_design() -> Result<()> {
+        let catalog = catalog("one", 1, 1);
+        for (modules, reason, first, said) in [
+            (&[][..], None, "Add a firmware binding for the module that is this chip to see it there", "No capability catalog for part one"),
+            (
+                &["root/gone"][..],
+                Some("2 targets fit this name: one, two"),
+                "A firmware binding names root/gone, which this design does not have",
+                "Capability catalog for part one unavailable: 2 targets fit this name: one, two",
+            ),
+        ] {
+            let atlas = atlas(&[chip(&catalog, modules, Reading::Missing(reason.map(str::to_owned)))])?;
+            let [card] = atlas.cards("root") else { anyhow::bail!("one card, not {}", atlas.cards("root").len()) };
+            assert_eq!((card.apart.as_str(), card.meta.as_str()), (NOT_BOUND, "part one \u{b7} No catalog"));
+            assert_eq!(card.facts.iter().map(|fact| fact.text.as_str()).collect::<Vec<_>>(), [first, said]);
+            assert!(atlas.lacks_catalog("root") && !atlas.lacks_catalog(MCU));
+            let key = below("root", &card.stop);
+            assert!(parse(&key).is_some() && !atlas.holds(&key), "it can be selected and opens nothing");
+            assert!(atlas.without_catalog("root").is_empty(), "said once");
+        }
+        // Two of them are two cards.
+        let missing = |part: &str| Chip { part: part.to_owned(), ..chip(&catalog, &[], Reading::Missing(None)) };
+        let atlas = atlas(&[missing("first"), missing("second")])?;
+        let stops: HashSet<&Stop> = atlas.cards("root").iter().map(|card| &card.stop).collect();
+        assert_eq!(stops.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn records_with_ids_that_a_key_holds_as_one_open_each_its_own() -> Result<()> {
+        let ids = ["a\nb", "a\rb", "a\u{fffd}b", "a\tb", "a\u{fffd}b (2)"];
+        let mut catalog = catalog("one", 0, 0);
+        for (at, id) in ids.iter().enumerate() {
+            let own = Record { id: (*id).to_owned(), summary: format!("number {at}"), ..record(RecordKind::Resource, "line", "same") };
+            catalog.records.push(own);
+        }
+        let first = catalog.records.len() - ids.len();
+        catalog.links = (0..ids.len()).map(|at| link(first + at, 1, &format!("joins {at}"))).collect();
+        let atlas = atlas(&[chip(&catalog, &[MCU], done(&catalog, false))])?;
+        let layer = below(MCU, &of_target(&catalog));
+        let shown = sheet(&atlas, &layer)?;
+        let cards: Vec<&SheetCard> = shown.cards.iter().filter(|card| card.title == "same").collect();
+        assert_eq!(cards.iter().map(|card| &card.stop).collect::<HashSet<_>>().len(), ids.len());
+        let mut said = Vec::new();
+        for card in cards {
+            let own = sheet(&atlas, &below(&layer, &card.stop))?;
+            let text = own.body.as_ref().and_then(|body| body.rows.first()).context("its text")?;
+            let joined = own.cards.first().context("what it is joined to")?.meta.clone();
+            assert_eq!(text.text.replace("number", "joins"), joined, "its text and its relation are of one record");
+            assert_eq!(card.about.split(' ').nth(1), text.text.split(' ').nth(1));
+            said.push(text.text.clone());
+        }
+        said.sort();
+        assert_eq!(said, (0..ids.len()).map(|at| format!("number {at}")).collect::<Vec<_>>());
+        let own = Stop::Record { kind: RecordKind::Resource, id: "a\u{fffd}b".to_owned() };
+        let own = sheet(&atlas, &below(&layer, &own))?;
+        assert!(own.body.iter().any(|body| body.rows.iter().any(|row| row.text == "number 2")), "an id that needs no change keeps it");
+        walk(&atlas, &layer)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_has_one_card_on_a_layer_with_many_on_one_side() -> Result<()> {
+        // Nine lead to the first line, one of them in a way of its own, and
+        // that one is led to as well. Then the same the other way round.
+        for (turned, cards) in [(false, 3), (true, 9)] {
+            let mut catalog = catalog("one", 0, 10);
+            let mut joined: Vec<(usize, usize, &str)> = (3..11).map(|at| (at, 2, "clocked by")).collect();
+            joined.extend([(11, 2, "raises"), (2, 11, "clears")]);
+            catalog.links = joined.into_iter().map(|(from, to, label)| if turned { link(to, from, label) } else { link(from, to, label) }).collect();
+            let atlas = atlas(&[chip(&catalog, &[MCU], done(&catalog, false))])?;
+            let layer = below(MCU, &of_target(&catalog));
+            let line = below(&layer, &Stop::Record { kind: RecordKind::Resource, id: "part.line0".to_owned() });
+            let shown = sheet(&atlas, &line)?;
+            let titles: Vec<&str> = shown.cards.iter().map(|card| card.title.as_str()).collect();
+            let stops: HashSet<&Stop> = shown.cards.iter().map(|card| &card.stop).collect();
+            assert_eq!((stops.len(), titles.len()), (cards, cards), "{titles:?}");
+            walk(&atlas, &layer)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_word_without_an_end_is_broken_as_fast_as_it_is_read() {
+        let letters = 2_000_000;
+        let started = std::time::Instant::now();
+        let lines = wrapped(&"m".repeat(letters), 88);
+        // Counting the rest of the word for every line takes minutes.
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+        assert_eq!((lines.len(), lines.last().map(String::len)), (letters.div_ceil(88), Some(letters % 88)));
+        assert_eq!(wrapped("\u{4e00}\u{4e00}\u{4e00}", 3), ["\u{4e00}\u{4e00}", "\u{4e00}"], "a wide letter is not cut");
     }
 
     #[test]

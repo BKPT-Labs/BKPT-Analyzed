@@ -261,6 +261,22 @@ impl Extract {
     }
 }
 
+/// Where `word` is broken to fit in `room`, if it does not. It looks no
+/// further than the first line, however long the word is.
+fn cut(word: &str, room: usize) -> Option<usize> {
+    let (mut wide, mut end) = (0, None);
+    for (at, character) in word.char_indices() {
+        if end.is_none() && at > 0 && wide >= room {
+            end = Some(at);
+        }
+        wide += width(character);
+        if wide > room && end.is_some() {
+            return end;
+        }
+    }
+    None
+}
+
 /// `text` in lines of up to `room` letters, broken between its words where
 /// that can be.
 pub(super) fn wrapped(text: &str, room: usize) -> Vec<String> {
@@ -271,9 +287,7 @@ pub(super) fn wrapped(text: &str, room: usize) -> Vec<String> {
             if !line.is_empty() && columns(&line) + 1 + columns(word) > room {
                 lines.push(std::mem::take(&mut line));
             }
-            while columns(word) > room {
-                let end = word.char_indices().skip(1).find(|(at, _)| columns(word.get(..*at).unwrap_or_default()) >= room);
-                let Some((first, rest)) = end.and_then(|(at, _)| word.split_at_checked(at)) else { break };
+            while let Some((first, rest)) = cut(word, room).and_then(|at| word.split_at_checked(at)) {
                 lines.push(first.to_owned());
                 word = rest;
             }

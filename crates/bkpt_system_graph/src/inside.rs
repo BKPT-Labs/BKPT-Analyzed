@@ -240,6 +240,7 @@ pub fn words(stops: &[Stop]) -> String {
         [.., Stop::Folder { path, .. }] => format!("linked files in {path}"),
         [.., Stop::File { path }] => path.clone(),
         [.., Stop::Symbol { path, id }] => described(path, id),
+        [Stop::Part { name }] => format!("part {name}"),
         [above @ .., Stop::Part { name }] => format!("{}, part {name}", words(above)),
         [.., Stop::Module { id }] => format!("calls to {id}"),
         [.., Stop::Chip { route, target }] => format!("capabilities of target {target} in catalog {route}"),
@@ -982,6 +983,12 @@ impl Atlas {
     /// What to say of `module` where it is a chip that no catalog has.
     pub fn without_catalog(&self, module: &str) -> &[String] {
         self.known.without.get(module).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether the layer of `module` says of a chip that no catalog has it.
+    pub fn lacks_catalog(&self, module: &str) -> bool {
+        let unbound = |card: &Arc<SheetCard>| matches!(card.stop, Stop::Part { .. }) && !card.apart.is_empty();
+        !self.without_catalog(module).is_empty() || self.cards(module).iter().any(unbound)
     }
 
     /// Changes when what `layer` shows does. 0 where nothing is known.
