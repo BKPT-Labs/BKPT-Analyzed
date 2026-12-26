@@ -246,8 +246,7 @@ pub(super) struct State {
     /// How many pixels taller than it has grown its card was drawn then in the
     /// layer around it.
     framed: f32,
-    /// Its card was selected in the layer around it when it opened.
-    entered_selected: bool,
+    entered: Entered,
     /// How the open layer lay in its card when the layer around it was last
     /// seen.
     fitting: Option<nest::Fitting>,
@@ -271,6 +270,37 @@ struct Arrival {
     from: String,
     place: Option<nest::Place>,
     taller: f32,
+}
+
+/// The open layers whose card was selected in the layer around it when they
+/// opened. The card is drawn that way for as long as they are open, and is
+/// selected again when its layer goes back into it, so that no fill jumps.
+#[derive(Default)]
+struct Entered(HashSet<String>);
+
+impl Entered {
+    /// Follows a change of layer: `selected` says whether the card of `layer`
+    /// was selected in the layer it opens from. Answers whether the card of
+    /// `from` is selected again.
+    fn follow(&mut self, change: drill::Change, from: &str, layer: &str, selected: bool) -> bool {
+        match change {
+            drill::Change::Child => {
+                self.0.remove(layer);
+                self.0.extend(selected.then(|| layer.to_owned()));
+                false
+            }
+            drill::Change::Parent => self.0.remove(from),
+            drill::Change::Elsewhere => {
+                self.0.clear();
+                false
+            }
+            drill::Change::Same => false,
+        }
+    }
+
+    fn holds(&self, layer: &str) -> bool {
+        self.0.contains(layer)
+    }
 }
 
 /// The wheel led from one layer into another.
@@ -2151,9 +2181,14 @@ fn render_layer(
     if restated {
         state.carry();
     }
-    let entered_selected = state.card.as_ref().is_some_and(|card| {
-        state.picks.iter().filter_map(|pick| card.picked(*pick)).any(|child| child.id == layer)
-    });
+    if let Some(Arrival { change, from, .. }) = &arrival {
+        let selected = state.card.as_ref().is_some_and(|card| {
+            state.picks.iter().filter_map(|pick| card.picked(*pick)).any(|child| child.id == layer)
+        });
+        if state.entered.follow(*change, from, layer, selected) {
+            state.carried = Some(vec![from.clone()]);
+        }
+    }
     let kept_picks = kept_picks(
         keep || modules_stay,
         state.instance == layer,
@@ -2192,7 +2227,7 @@ fn render_layer(
                 review: state.review.take(),
                 proposed_flow: state.proposed_flow.take(),
                 arrival,
-                entered_selected,
+                entered: std::mem::take(&mut state.entered),
                 ..State::default()
             };
         }
@@ -2437,7 +2472,7 @@ fn render_layer(
         state.fitting = around.as_ref().and_then(|_| state.fitting(&source));
         if let Some(around) = &mut around {
             fade *= around.shows;
-            around.selected = state.entered_selected;
+            around.selected = state.entered.holds(layer);
         }
         // The layers around this one are laid out before a zoom out reaches
         // them, and the ones inside its cards before a card can show one.
@@ -3546,6 +3581,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_card_that_was_selected_when_its_layer_opened_is_selected_again_after_it() {
+        use super::{Entered, drill::Change};
+        let mut entered = Entered::default();
+        assert!(!entered.follow(Change::Child, "root", "root/a", true) && entered.holds("root/a"));
+        assert!(!entered.follow(Change::Child, "root/a", "root/a/b", false) && !entered.holds("root/a/b"));
+        assert!(!entered.follow(Change::Parent, "root/a/b", "root/a", false), "it was not selected");
+        assert!(entered.holds("root/a"), "the one around it still is");
+        assert!(entered.follow(Change::Parent, "root/a", "root", false), "the zoom turned back");
+        assert!(!entered.holds("root/a"), "from here on the layer around it knows");
+
+        entered.follow(Change::Child, "root", "root/a", true);
+        entered.follow(Change::Elsewhere, "root/a", "root/c/d", false);
+        assert!(entered.0.is_empty(), "nothing leads back from there");
     }
 
     #[test]
