@@ -1065,7 +1065,6 @@ fn drawing(batch: &Batch, item: &DiagramItem, current: &CurrentSources, parents:
         sources,
         by: batch.conversation.clone(),
         why: item.why.clone(),
-        rest: Map::new(),
     };
     diagram::check(&diagram)?;
     Ok(match changed {

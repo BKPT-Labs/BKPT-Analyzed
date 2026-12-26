@@ -295,6 +295,12 @@ mod tests {
                "nodes": [{"id": "idle", "label": "Idle", "role": "initial", "at": {"path": "src/charge.c", "line": 2}}], "edges": []})
     }
 
+    /// The same as the view file keeps it, drawn from a file with this digest.
+    fn kept(sha256: &str) -> Value {
+        json!({"id": "charging", "kind": "state", "label": "Charging", "subject": MCU, "nodes": drawing("d")["nodes"], "edges": [],
+               "sources": [{"path": "src/charge.c", "sha256": sha256}]})
+    }
+
     fn batch(revision: u32, items: Vec<Value>) -> Result<Batch> {
         let value = json!({"id": "b-1", "revision": revision, "conversation": "thread-1", "summary": "Charging", "items": items,
                            "base": {"document": "board.system.json", "design_sha256": "a".repeat(64), "links_sha256": null}});
@@ -357,15 +363,7 @@ mod tests {
         let text = "int state;\nstate = IDLE;\n";
         write(text)?;
         let assembly = Arc::new(assembly()?);
-        let mut diagram = drawing("d");
-        for (name, value) in [
-            ("id", json!("charging")),
-            ("kind", json!("state")),
-            ("subject", json!(MCU)),
-            ("sources", json!([{"path": "src/charge.c", "sha256": sidecar::digest(text.as_bytes())}])),
-        ] {
-            diagram[name] = value;
-        }
+        let diagram = kept(&sidecar::digest(text.as_bytes()));
         let view = |x: i32| -> Result<Arc<ViewFile>> {
             let mut view = ViewFile::default();
             view.diagrams.push(view_file::Entry::Known(serde_json::from_value(diagram.clone())?));
@@ -405,10 +403,7 @@ mod tests {
         let folder = tempfile::tempdir()?;
         std::fs::create_dir(folder.path().join("src"))?;
         let file = folder.path().join("src/charge.c");
-        let mut diagram = drawing("d");
-        for (name, value) in [("id", json!("charging")), ("kind", json!("state")), ("subject", json!(MCU)), ("sources", json!([{"path": "src/charge.c", "sha256": "0".repeat(64)}]))] {
-            diagram[name] = value;
-        }
+        let diagram = kept(&"0".repeat(64));
         let diagram: Diagram = serde_json::from_value(diagram)?;
         let text = "int state;\n// more\nstate = IDLE;\n";
         std::fs::write(&file, text)?;

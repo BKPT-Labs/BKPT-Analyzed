@@ -8,7 +8,6 @@ use super::{
     sidecar,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -16,8 +15,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 pub const MAX_NODES: usize = 64;
 pub const MAX_EDGES: usize = 128;
 
+// A diagram and its parts take no unknown field: drawn without it, one could
+// say something else than a newer Studio wrote. The whole diagram is then kept
+// as it is and not drawn.
+
 /// A diagram as the view file keeps it.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Diagram {
     pub id: String,
     pub kind: Kind,
@@ -34,8 +38,6 @@ pub struct Diagram {
     pub by: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub why: String,
-    #[serde(flatten)]
-    pub rest: Map<String, Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -61,10 +63,6 @@ impl Kind {
         }
     }
 }
-
-// The parts of a diagram take no unknown field: drawn without it, a state
-// could say something else than a newer Studio wrote. The whole diagram is
-// then kept as it is and not drawn.
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -256,7 +254,7 @@ fn checked_anchor(named: &str, at: &Anchor) -> Result<(), String> {
 pub mod tests {
     use super::*;
     use anyhow::Result;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     /// Two states of a charger in two files, with a way there and back.
     pub fn charging() -> Value {
@@ -374,13 +372,15 @@ pub mod tests {
 
     #[test]
     fn a_diagram_is_written_as_it_was_read() -> Result<()> {
-        let mut value = charging();
-        value["later"] = json!({"zeta": 1, "alpha": [2]});
-        let read = diagram(value.clone())?;
-        assert_eq!(serde_json::to_string(&read)?, serde_json::to_string(&value)?, "in the same order, with what a newer Studio added");
-        let mut value = charging();
-        value["nodes"][0]["timeout"] = json!(5);
-        assert!(diagram(value).is_err_and(|error| error.to_string().contains("unknown field `timeout`")), "a state is never shown without a part of it");
+        let read = diagram(charging())?;
+        assert_eq!(serde_json::to_string(&read)?, serde_json::to_string(&charging())?, "in the same order");
+        let refused = |change: &dyn Fn(&mut Value)| {
+            let mut value = charging();
+            change(&mut value);
+            diagram(value).err().map(|error| error.to_string()).unwrap_or_default()
+        };
+        assert!(refused(&|value| value["nodes"][0]["timeout"] = json!(5)).contains("unknown field `timeout`"), "a state is never shown without a part of it");
+        assert!(refused(&|value| value["regions"] = json!([])).contains("unknown field `regions`"), "nor is a diagram");
         Ok(())
     }
 

@@ -1984,10 +1984,7 @@ pub fn apply_diagrams(view: &ViewFile, op: DiagramOp) -> Result<ViewFile, Refusa
         }
         DiagramOp::Replace(diagram) => {
             diagram::check(&diagram).map_err(Refusal::Diagram)?;
-            let old = kept.find(|kept| kept.id == diagram.id).ok_or(Refusal::Gone)?;
-            // What a newer Studio wrote beside the drawing stays.
-            let rest = if diagram.rest.is_empty() { std::mem::take(&mut old.rest) } else { diagram.rest };
-            *old = Diagram { rest, ..diagram };
+            *kept.find(|kept| kept.id == diagram.id).ok_or(Refusal::Gone)? = diagram;
         }
         DiagramOp::Checked { id, mut sources } => {
             let old = kept.find(|kept| kept.id == id).ok_or(Refusal::Gone)?;
@@ -2911,13 +2908,19 @@ pub mod tests {
     }
 
     #[test]
-    fn what_a_newer_studio_wrote_beside_a_diagram_stays_when_it_is_drawn_again() -> Result<()> {
-        let mut noted = charging("charging", "Charging")?;
-        noted.rest.insert("pinned".into(), json!([1, 2]));
-        let kept = apply_diagrams(&ViewFile::default(), DiagramOp::Keep(noted)).map_err(refused)?;
-        let next = apply_diagrams(&kept, DiagramOp::Replace(charging("charging", "Charging again")?)).map_err(refused)?;
-        let diagram = next.diagram("charging").ok_or_else(|| anyhow::anyhow!("no diagram"))?;
-        assert_eq!((diagram.label.as_str(), diagram.rest.get("pinned")), ("Charging again", Some(&json!([1, 2]))));
+    fn a_diagram_with_something_a_newer_studio_added_is_kept_as_it_is_and_not_drawn() -> Result<()> {
+        let a = assembly()?;
+        let mut noted = serde_json::to_value(charging("charging", "Charging")?)?;
+        noted["regions"] = json!({"zeta": 1, "alpha": [2]});
+        let mut value = with_a_later_diagram();
+        value["diagrams"] = json!([noted]);
+        let view = read(&value)?;
+        let (drawn, issues) = diagrams(&view, &a);
+        assert!(drawn.is_empty() && issues.iter().map(|issue| issue.text.as_str()).eq([format!("A diagram {OPAQUE}").as_str()]), "{issues:?}");
+        assert_eq!(serde_json::to_string(&serde_json::from_slice::<Value>(&to_bytes(&view)?)?)?, serde_json::to_string(&value)?);
+        assert_eq!(apply_diagrams(&view, DiagramOp::Replace(charging("charging", "Charging again")?)).err(), Some(Refusal::Gone));
+        let forgotten = apply(&view, &a, &["root".into()], Op::Forget(EntryRef { section: Section::Diagram, index: 0, member: None })).map_err(refused)?;
+        assert!(forgotten.diagrams.is_empty());
         Ok(())
     }
 
