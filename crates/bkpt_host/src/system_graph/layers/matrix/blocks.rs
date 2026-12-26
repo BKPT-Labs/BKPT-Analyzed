@@ -1595,6 +1595,22 @@ impl Block {
     fn diagram(&self) -> Option<Kind> {
         self.inside.as_ref()?.diagram()
     }
+
+    /// The card that chats and marks go by, which is another one where this
+    /// card only leads there.
+    fn home(&self) -> &str {
+        self.inside.as_ref().map_or(&*self.id, |card| card.home(&self.id))
+    }
+
+    /// What a review of changes says on it. `changed` are the cards with a
+    /// change in them.
+    fn change(&self, report: &super::super::super::changes::Report, changed: &HashSet<String>) -> Option<&'static str> {
+        if let Some(module) = report.modules.get(self.id.as_ref()) {
+            return Some(if module.added { "Added" } else { "Δ" });
+        }
+        let file = self.inside.as_ref().is_some_and(|card| card.file().is_some());
+        changed.contains(self.home()).then_some(if file { "Δ" } else { "Δ inside" })
+    }
 }
 
 /// What cards of a module are that have no words of their own over them.
@@ -2999,6 +3015,7 @@ impl Overview {
         self.boxes().filter(|(_, block)| seen.overlaps(&block.rect, 0.)).map(|(slot, block)| {
             let module = nested::PaintedModule {
                 id: &block.id,
+                home: block.home(),
                 rect: block.rect,
                 title: &block.title,
                 meta: &block.meta,
@@ -5732,11 +5749,10 @@ pub(super) fn render(
         }
         let dots = up.map_or(dots, |(_, up)| up.place.zoom < DOT_ZOOM);
         let select_id = block.id.clone();
-        let file = block.inside.as_ref().and_then(|card| card.file());
         let of_file = block.inside.as_ref().and_then(|card| card.of_file());
         // Named as a selection of this card names it: in a leaf the card's
         // own title is a bundle of points, not the module they reach.
-        let home = block.inside.as_ref().map_or(&*block.id, |card| card.home(&block.id));
+        let home = block.home();
         let chip = ask.as_ref().filter(|_| !dots).map(|chip| chip(home));
         let asked = chat.as_ref().filter(|chat| chip.as_ref().is_some_and(|chip| chat.is_on(&chip.key, place)));
         let drawn_zoom = match (up, asked) {
@@ -5793,9 +5809,7 @@ pub(super) fn render(
                 badge: block.badge.clone(),
                 radius,
                 pending: pending.contains(home),
-                change: if let Some(module)=changes.modules.get(block.id.as_ref()) {Some(if module.added {"Added"} else {"Δ"})}
-                    else if changed.contains(block.id.as_ref()){Some(if file.is_some() {"Δ"} else {"Δ inside"})}
-                    else if affected.contains_key(&pick){Some("Wire Δ")} else {None},
+                change: block.change(&changes, &changed).or_else(|| affected.contains_key(&pick).then_some("Wire Δ")),
                 open: block.inside.as_ref().is_none_or(|card| card.has_inside || card.leads.is_some() || card.place.is_some()).then(|| {
                     let id = block.id.to_string();
                     let opener: Opener = Rc::new(move |view, window, cx| open_card(view, &id, window, cx));
@@ -9321,6 +9335,33 @@ mod tests {
             apart: "Diagrams".to_owned(),
             ..sheet_card(id, None)
         }
+    }
+
+    #[test]
+    fn a_changed_diagram_looks_the_same_in_the_layer_of_its_file() -> Result<()> {
+        use super::super::{Palette, ThemeKind, changed_fill, nested};
+        let sheet = inside::Sheet { cards: vec![sheet_card("0", None), diagram_card("charge")], ..inside::Sheet::default() };
+        let (_, drawn) = laid_out(sheet);
+        let home = inside::below("root/a", &inside::Stop::Diagram { id: "charge".to_owned() });
+        let changed = super::Rc::new(HashSet::from([home.clone()]));
+        let p = Palette::for_theme(ThemeKind::Dark);
+        let painter = nested::Painter {
+            layers: Default::default(),
+            shapes: Default::default(),
+            level: super::Level::Layer,
+            palette: p,
+            labels_hidden: false,
+            found: None,
+            changed: changed.clone(),
+        };
+        let painted: Vec<_> = drawn.painted_modules(&drawn.plan.frame).collect();
+        let [(_, function), (_, diagram)] = painted.as_slice() else { anyhow::bail!("two cards") };
+        assert_ne!(diagram.id, home, "it only leads to the card on its module");
+        assert_eq!(painter.fill(diagram, false, 1.), super::super::over(changed_fill(p, false), p.bg));
+        assert_eq!((painter.mark(diagram), painter.mark(function)), (Some(p.warn), None));
+        let says: Vec<_> = drawn.boxes().map(|(_, block)| block.change(&Default::default(), &changed)).collect();
+        assert_eq!(says, [None, Some("Δ inside")], "and it says so as an open layer");
+        Ok(())
     }
 
     #[test]

@@ -330,18 +330,18 @@ impl Painter {
     }
 
     /// The outline of a module a Find or a review of changes marks.
-    fn mark(&self, id: &str) -> Option<Rgba> {
-        if self.found.as_ref().is_some_and(|found| found.modules.contains(id)) {
+    pub(super) fn mark(&self, block: &PaintedModule) -> Option<Rgba> {
+        if self.found.as_ref().is_some_and(|found| found.modules.contains(block.id)) {
             Some(self.palette.accent)
         } else {
-            self.changed.contains(id).then_some(self.palette.warn)
+            self.changed.contains(block.home).then_some(self.palette.warn)
         }
     }
 
     /// The color of the card `block`, with `tint` of what fills it left.
-    fn fill(&self, block: &PaintedModule, selected: bool, tint: f32) -> Rgba {
+    pub(super) fn fill(&self, block: &PaintedModule, selected: bool, tint: f32) -> Rgba {
         let p = self.palette;
-        super::fill_of(self.changed.contains(block.id), selected, block.diagram.is_some(), p)
+        super::fill_of(self.changed.contains(block.home), selected, block.diagram.is_some(), p)
             .map_or(p.bg, |fill| super::over(super::tinted(fill, p.bg, tint), p.bg))
     }
 
@@ -398,7 +398,7 @@ impl Painter {
                         block.rect.h += taller / brush.scale;
                         let open = nest::disclosure(card.zoom, true);
                         let fill = painter.fill(&block, *selected, *tint);
-                        block.paint(&brush, nest::Disclosure { summary: 1. - shows, ..open }, (fill, painter.mark(block.id)), window, cx);
+                        block.paint(&brush, nest::Disclosure { summary: 1. - shows, ..open }, (fill, painter.mark(&block)), window, cx);
                         let card = brush.bounds(block.rect);
                         painter.shapes.cover(Level::Layer, card);
                         painter.record(Level::Layer, (&outside.laid, slot, block.id), (card, brush.radius(4.)), *tint, bounds);
@@ -464,7 +464,7 @@ impl Painter {
             let inside = self.inner(slot, block.id);
             let shown = nest::disclosure(place.zoom, inside.is_some());
             let fill = self.fill(&block, false, shown.tint());
-            block.paint(&brush, shown, (fill, self.mark(block.id)), window, cx);
+            block.paint(&brush, shown, (fill, self.mark(&block)), window, cx);
             let bounds = brush.bounds(block.rect);
             self.record(self.level, (laid, slot, block.id), (bounds, brush.radius(4.)), shown.tint(), window.content_mask().bounds);
             if let Some(inside) = inside.filter(|_| depth < DEPTH && shown.inside > 0.)
@@ -657,6 +657,8 @@ impl Brush {
 /// A module as a painted layer shows it.
 pub(super) struct PaintedModule<'a> {
     pub(super) id: &'a str,
+    /// The card its marks go by.
+    pub(super) home: &'a str,
     pub(super) rect: Rect,
     pub(super) title: &'a str,
     pub(super) meta: &'a str,
