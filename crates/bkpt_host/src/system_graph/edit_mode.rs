@@ -3,7 +3,10 @@
 //! toggle, starting a design in a blank project, and the realization and
 //! intent of the picked element in the detail pane.
 use super::*;
-use bkpt_system_graph::{diagram::Files, draft, journal};
+use bkpt_system_graph::{
+    diagram::{Diagram, Files},
+    draft, journal,
+};
 use bkpt_toolkit_client::system::Capabilities;
 use serde_json::{Value, json};
 use std::{
@@ -169,6 +172,14 @@ pub(super) struct GhostItem {
     pub(super) keepable: bool,
     /// The module and the file to link to it before a diagram can be kept.
     pub(super) unlinked: Option<(String, String)>,
+}
+
+/// A diagram an open batch suggests, as the layers show it on `card`.
+pub(super) struct SuggestedDiagram<'a> {
+    pub(super) batch: &'a str,
+    pub(super) reference: String,
+    pub(super) card: String,
+    pub(super) diagram: Diagram,
 }
 
 /// The batches a redraw of the document draws again with it.
@@ -655,8 +666,7 @@ impl State {
         Some(drawn)
     }
 
-    /// The suggested diagrams, each with its batch, its ref and its card.
-    pub(super) fn suggested_diagrams(&self) -> Vec<(&str, String, String)> {
+    pub(super) fn suggested_diagrams(&self) -> Vec<SuggestedDiagram<'_>> {
         let drafts = self.drafts.iter();
         let batches = drafts.flat_map(|drafts| drafts.store.batches().iter().map(move |batch| (drafts, batch)));
         let drawn = batches.flat_map(|(drafts, batch)| {
@@ -665,7 +675,7 @@ impl State {
             let drawn = conversion.map(|conversion| conversion.drawn_diagrams(batch)).unwrap_or_default();
             drawn.into_iter().map(|(reference, drawn)| {
                 let card = inside::below(&drawn.diagram.subject, &inside::Stop::Diagram { id: drawn.id });
-                (batch.id.as_str(), reference, card)
+                SuggestedDiagram { batch: &batch.id, reference, card, diagram: drawn.diagram }
             })
         });
         drawn.collect()
@@ -2270,7 +2280,7 @@ impl SystemGraphView {
         {
             module = Some(change.subject.occurrence.clone());
         }
-        let diagram = self.edit.suggested_diagrams().into_iter().find(|(batch, of, _)| *batch == id && of == reference).map(|(_, _, card)| card);
+        let diagram = self.edit.suggested_diagrams().into_iter().find(|of| of.batch == id && of.reference == reference).map(|of| of.card);
         if let Some(card) = diagram {
             self.open_inside(&card);
             self.error = None;
@@ -2433,7 +2443,7 @@ impl SystemGraphView {
     /// The chat that sent batch `id`, and the cards of its diagrams.
     pub(crate) fn diagram_cards_of(&self, id: &str) -> Option<(String, Vec<String>)> {
         let batch = self.edit.store()?.get(id)?;
-        let cards = self.edit.suggested_diagrams().into_iter().filter(|(of, _, _)| *of == id).map(|(_, _, card)| card);
+        let cards = self.edit.suggested_diagrams().into_iter().filter(|of| of.batch == id).map(|of| of.card);
         Some((batch.conversation.clone(), cards.collect()))
     }
 

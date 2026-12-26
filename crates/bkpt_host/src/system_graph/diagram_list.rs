@@ -8,7 +8,7 @@ use super::{
     look,
     topology::Topology,
 };
-use bkpt_system_graph::diagram::Kind;
+use bkpt_system_graph::diagram::{Diagram, Kind};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Sizable as _,
@@ -35,18 +35,15 @@ pub(super) struct State {
     filter: Option<(Entity<InputState>, Subscription)>,
     listed: Option<Listed>,
     /// The suggested diagrams that were opened, as they were then.
-    seen: HashMap<String, Sent>,
+    seen: HashMap<String, Diagram>,
 }
-
-/// The batch a diagram came with, and its revision.
-type Sent = (String, u32);
 
 struct Listed {
     atlas: Weak<Known>,
     topology: Weak<Topology>,
     rows: Rc<[Row]>,
     /// The suggested ones, by their cards.
-    sent: HashMap<String, Sent>,
+    suggested: HashMap<String, Diagram>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,15 +89,6 @@ fn rows(atlas: &Atlas, topology: &Topology) -> Rc<[Row]> {
     atlas.diagrams().iter().filter_map(row).collect()
 }
 
-/// How many of the suggested diagrams in `sent` were not opened since they
-/// came. `open` are the open layer and the ones around it.
-fn unseen(seen: &mut HashMap<String, Sent>, sent: &HashMap<String, Sent>, open: &[String]) -> usize {
-    seen.retain(|card, _| sent.contains_key(card));
-    for (card, of) in open.iter().filter_map(|layer| sent.get_key_value(layer)) {
-        seen.insert(card.clone(), of.clone());
-    }
-    sent.iter().filter(|(card, of)| seen.get(*card) != Some(*of)).count()
-}
 
 fn button_label(all: usize, new: usize) -> String {
     match new {
@@ -110,8 +98,18 @@ fn button_label(all: usize, new: usize) -> String {
 }
 
 impl State {
-    fn count(&self) -> usize {
-        self.listed.as_ref().map_or(0, |listed| listed.rows.len())
+    /// How many diagrams there are, and how many of the suggested ones were
+    /// not opened as they are now. `open` are the open layer and the ones
+    /// around it.
+    fn counts(&mut self, open: &[String]) -> (usize, usize) {
+        let Some(Listed { rows, suggested, .. }) = &self.listed else { return (0, 0) };
+        self.seen.retain(|card, _| suggested.contains_key(card));
+        for (card, now) in open.iter().filter_map(|layer| suggested.get_key_value(layer)) {
+            if self.seen.get(card) != Some(now) {
+                self.seen.insert(card.clone(), now.clone());
+            }
+        }
+        (rows.len(), suggested.iter().filter(|(card, now)| self.seen.get(*card) != Some(*now)).count())
     }
 
     /// The rows that match what is typed, and the field where there is one.
@@ -139,24 +137,20 @@ impl SystemGraphView {
         }
         let before = self.diagram_list.listed.take();
         let rows = rows(&atlas, &topology);
-        let mut sent = HashMap::new();
+        let mut suggested = HashMap::new();
         if rows.iter().any(|row| row.suggested) {
             // While its batch is drawn again a diagram is still shown as it was.
-            let mut known = before.map(|listed| listed.sent).unwrap_or_default();
-            let store = self.edit.store();
-            known.extend(self.edit.suggested_diagrams().into_iter().filter_map(|(batch, _, card)| {
-                Some((card, (batch.to_owned(), store?.get(batch)?.revision)))
-            }));
-            let suggested = rows.iter().filter(|row| row.suggested);
-            sent = suggested.filter_map(|row| known.remove_entry(&row.card)).collect();
+            let mut known = before.map(|listed| listed.suggested).unwrap_or_default();
+            known.extend(self.edit.suggested_diagrams().into_iter().map(|of| (of.card, of.diagram)));
+            suggested = rows.iter().filter(|row| row.suggested).filter_map(|row| known.remove_entry(&row.card)).collect();
         }
-        self.diagram_list.listed = Some(Listed { atlas: atlas.known(), topology: Arc::downgrade(&topology), rows, sent });
+        self.diagram_list.listed = Some(Listed { atlas: atlas.known(), topology: Arc::downgrade(&topology), rows, suggested });
     }
 
     fn open_diagram_list(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.diagram_list.open = open;
         self.diagram_list.filter = None;
-        if open && self.diagram_list.count() > ROWS_SHOWN {
+        if open && self.diagram_list.listed.as_ref().is_some_and(|listed| listed.rows.len() > ROWS_SHOWN) {
             let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Type to narrow the diagrams"));
             filter.focus_handle(cx).focus(window, cx);
             let filtering = cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
@@ -173,13 +167,11 @@ impl SystemGraphView {
     /// lists them and leads to the layer of each.
     pub(super) fn diagrams_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.list_diagrams();
-        let all = self.diagram_list.count();
+        let open = self.open_layers();
+        let (all, new) = self.diagram_list.counts(&open);
         if all == 0 && !self.diagram_list.open {
             return None;
         }
-        let open = self.open_layers();
-        let State { listed, seen, .. } = &mut self.diagram_list;
-        let new = listed.as_ref().map_or(0, |listed| unseen(seen, &listed.sent, &open));
         let radius = self.view_radius;
         let button = Button::new("system-diagrams")
             .small()
@@ -286,7 +278,7 @@ pub(super) mod tests {
         topology::Topology,
         view_file::tests::assembly,
     };
-    use super::{HashMap, button_label, rows, unseen};
+    use super::{HashMap, Listed, State, Weak, button_label, rows};
     use anyhow::{Context as _, Result};
     use serde_json::json;
 
@@ -338,20 +330,46 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// Lists `diagrams`, as after a batch came in, was drawn again or went.
+    fn list(state: &mut State, diagrams: &[Drawn]) -> Result<()> {
+        let (assembly, atlas) = drawn(diagrams)?;
+        let card = |of: &Drawn| below(MCU, &Stop::Diagram { id: of.id.clone() });
+        let suggested: HashMap<_, _> = diagrams.iter().map(|of| (card(of), of.diagram.clone())).collect();
+        let rows = rows(&atlas, &Topology::new(&assembly));
+        state.listed = Some(Listed { atlas: Weak::new(), topology: Weak::new(), rows, suggested });
+        Ok(())
+    }
+
     #[test]
-    fn a_suggested_diagram_is_new_until_it_was_opened_or_is_gone() {
+    fn a_suggested_diagram_is_new_until_it_was_opened_or_is_gone() -> Result<()> {
         let card = |id: &str| below(MCU, &Stop::Diagram { id: id.to_owned() });
-        let sent = |all: &[(&str, u32)]| all.iter().map(|(id, revision)| (card(id), ("b-1".to_owned(), *revision))).collect::<HashMap<_, _>>();
-        let mut seen = HashMap::new();
-        let two = sent(&[("one", 1), ("two", 1)]);
-        assert_eq!(unseen(&mut seen, &two, &["root".to_owned(), MCU.to_owned()]), 2, "its module is not its layer");
-        let state = below(&card("one"), &Stop::Node { id: "idle".to_owned() });
-        assert_eq!(unseen(&mut seen, &two, &[MCU.to_owned(), card("one"), state]), 1, "also from one of its states");
-        assert_eq!(unseen(&mut seen, &two, &[]), 1, "and it stays so when it is left");
-        assert_eq!(unseen(&mut seen, &sent(&[("one", 2), ("two", 1)]), &[]), 2, "drawn again it is new again");
-        assert_eq!(unseen(&mut seen, &sent(&[("one", 2)]), &[]), 1, "the other was kept or discarded");
-        assert_eq!(unseen(&mut seen, &HashMap::new(), &[]), 0);
-        assert!(seen.is_empty(), "nothing is remembered of what is gone");
+        let (one, two) = (charging("One", None)?, charging("Two", None)?);
+        let mut state = State::default();
+        list(&mut state, &[one.clone(), two.clone()])?;
+        assert_eq!(state.counts(&["root".to_owned(), MCU.to_owned()]), (2, 2), "its module is not its layer");
+        let idle = below(&card("one"), &Stop::Node { id: "idle".to_owned() });
+        assert_eq!(state.counts(&[MCU.to_owned(), card("one"), idle]), (2, 1), "also from one of its states");
+        assert_eq!(state.counts(&[]), (2, 1), "and it stays so when it is left");
+        list(&mut state, &[one.clone()])?;
+        assert_eq!(state.counts(&[]), (1, 0), "the other was kept or discarded, and this one is as it was");
+        let mut again = one.clone();
+        again.diagram.why = "It also cools down".to_owned();
+        list(&mut state, &[again, two])?;
+        assert_eq!(state.counts(&[]), (2, 2), "drawn again it is new again");
+        Ok(())
+    }
+
+    #[test]
+    fn a_diagram_that_comes_after_the_last_one_went_is_new() -> Result<()> {
+        let mut state = State::default();
+        let one = charging("One", None)?;
+        list(&mut state, &[one.clone()])?;
+        assert_eq!(state.counts(&[below(MCU, &Stop::Diagram { id: "one".to_owned() })]), (1, 0));
+        list(&mut state, &[])?;
+        assert_eq!(state.counts(&[]), (0, 0));
+        list(&mut state, &[one])?;
+        assert_eq!(state.counts(&[]), (1, 1), "nothing is remembered of what is gone");
+        Ok(())
     }
 
     #[test]

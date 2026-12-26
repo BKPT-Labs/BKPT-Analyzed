@@ -204,9 +204,10 @@ fn sources_now(root: &Path, diagram: &Diagram) -> Result<Vec<SourceFile>, String
 impl SystemGraphView {
     /// The batch and the item of the suggested diagram whose card is `card`.
     fn suggested_diagram(&self, card: &str) -> Option<(String, GhostItem)> {
-        let (batch, reference) = self.edit.suggested_diagrams().into_iter().find(|(_, _, of)| of == card).map(|(batch, reference, _)| (batch, reference))?;
-        let item = self.ghost_items_of(self.edit.store()?.get(batch)?).into_iter().find(|item| item.reference == reference)?;
-        Some((batch.to_owned(), item))
+        let suggested = self.edit.suggested_diagrams().into_iter().find(|of| of.card == card)?;
+        let items = self.ghost_items_of(self.edit.store()?.get(suggested.batch)?);
+        let item = items.into_iter().find(|item| item.reference == suggested.reference)?;
+        Some((suggested.batch.to_owned(), item))
     }
 
     /// Keep on the card of a suggested diagram. One with a file that is not
