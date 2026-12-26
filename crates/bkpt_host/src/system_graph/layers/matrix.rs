@@ -1802,6 +1802,24 @@ pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: 
     }
 }
 
+/// What the design says its picture is based on, in a line under it. The line
+/// stays, empty, under a picture that has nothing to say there, as one inside
+/// a module: with the same room in every layer, no picture moves when another
+/// layer opens.
+fn basis_line(basis: &str, pictured: bool, p: Palette) -> Option<impl IntoElement> {
+    (pictured || !basis.is_empty()).then(|| {
+        div()
+            .id("system-layer-basis")
+            .debug_selector(|| "system-layer-basis".into())
+            .w_full()
+            .truncate()
+            .text_size(sp(11.))
+            .text_color(p.text_dim)
+            .when(!basis.is_empty(), |line| line.tooltip(ui::Tooltip::text(basis.to_owned())))
+            .child(basis.to_owned())
+    })
+}
+
 /// How a plane of the layer deck is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PlaneLook {
@@ -3258,18 +3276,7 @@ fn render_layer(
                 .when(!leaf && plain.sheet.is_none(), |row| row.child("dashed box: outside this layer or your group")),
         );
     }
-    if !card.description.is_empty() {
-        main = main.child(
-            div()
-                .id("system-layer-basis")
-                .w_full()
-                .truncate()
-                .text_size(sp(11.))
-                .text_color(p.text_dim)
-                .tooltip(ui::Tooltip::text(card.description.clone()))
-                .child(card.description.clone()),
-        );
-    }
+    main = main.children(basis_line(&card.description, diagram.is_some(), p));
     let mut stack = div()
         .id("system-layer-stack")
         .debug_selector(|| "system-layer-stack".into())
@@ -3536,6 +3543,34 @@ fn render_layer(
 mod tests {
     use super::{Card, Topology};
     use anyhow::Result;
+
+    #[gpui::test]
+    fn a_picture_has_the_same_room_whether_its_layer_names_a_basis_or_not(cx: &mut gpui::TestAppContext) {
+        use super::{Palette, ThemeKind, basis_line};
+        use gpui::{Context, IntoElement, ParentElement, Render, Styled, Window, div, px};
+
+        struct Shown(&'static str);
+
+        impl Render for Shown {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(400.)).flex().flex_col().children(basis_line(self.0, true, Palette::for_theme(ThemeKind::Dark)))
+            }
+        }
+
+        assert!(basis_line("", false, Palette::for_theme(ThemeKind::Dark)).is_none(), "a layer without a picture needs no room for it");
+        let (view, cx) = cx.add_window_view(|_, _| Shown("Generated logical layout"));
+        let height = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.debug_bounds("system-layer-basis").map(|bounds| f32::from(bounds.size.height))
+        };
+        let named = height(cx);
+        assert!(named.is_some_and(|height| height > 0.));
+        view.update(cx, |view, cx| {
+            view.0 = "";
+            cx.notify();
+        });
+        assert_eq!(height(cx), named);
+    }
 
     #[test]
     fn the_card_of_a_diagram_looks_like_no_other_and_reads_in_every_theme() {
