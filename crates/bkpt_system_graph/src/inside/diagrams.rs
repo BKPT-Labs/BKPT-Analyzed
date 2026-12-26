@@ -179,6 +179,8 @@ impl Drawn {
         }
         let note = [kind.tag().to_owned(), counted(nodes.len(), state), counted(edges.len(), transition), self.mark().to_lowercase()];
         let note = note.into_iter().chain(self.why_stale()).filter(|part| !part.is_empty());
+        // Every link is drawn, however many: without its transitions it shows
+        // no states. `diagram::MAX_EDGES` is what keeps it readable.
         let mut sheet = Sheet {
             title: label.clone(),
             note: note.collect::<Vec<_>>().join(" \u{b7} "),
@@ -204,7 +206,6 @@ impl Drawn {
             let line = if labels.is_empty() && count == 1 { Line::Plain } else { Line::Labelled };
             sheet.links.push(SheetLink { from, to, labels, count, dashed: self.ghost(), line });
         }
-        sheet.thin();
         sheet
     }
 
@@ -542,22 +543,22 @@ mod tests {
     }
 
     #[test]
-    fn the_largest_diagram_draws_its_arrows_for_the_selected_state() -> Result<()> {
+    fn the_largest_diagram_draws_every_arrow() -> Result<()> {
         let at = Anchor { path: "src/charge.c".to_owned(), line: 1, symbol: None };
         let nodes = (0..diagram::MAX_NODES).map(|number| Node { id: format!("s{number}"), label: format!("S{number}"), role: None, at: at.clone() });
         let edge = |number: usize| Edge {
             id: format!("t{number}"),
             from: format!("s{}", number % 64),
             to: format!("s{}", (number * 7 + 1) % 64),
-            label: String::new(),
+            label: if number % 2 == 0 { format!("event {number}") } else { String::new() },
             at: at.clone(),
         };
         let diagram = Diagram { nodes: nodes.collect(), edges: (0..diagram::MAX_EDGES).map(edge).collect(), ..charge(MCU)? };
         let atlas = atlas(&[], &[Drawn { id: "charging".to_owned(), diagram, standing: Standing::Kept(vec![Found::Same]) }], None)?;
         let sheet = atlas.sheet(&key(MCU)).context("the layer")?;
         assert_eq!((sheet.cards.len(), sheet.arrows.len()), (64, 128));
-        assert!(sheet.links.iter().all(|link| link.line == Line::Selected));
-        assert!(sheet.left_out.iter().any(|text| text.ends_with("drawn for a selected card only")), "{:?}", sheet.left_out);
+        assert!(sheet.links.len() > 40 && sheet.links.iter().all(|link| link.line > Line::Selected), "none waits for a state to be selected");
+        assert!(sheet.left_out.is_empty(), "{:?}", sheet.left_out);
         Ok(())
     }
 }
