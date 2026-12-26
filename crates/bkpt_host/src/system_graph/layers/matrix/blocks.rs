@@ -390,7 +390,7 @@ fn edit_controls(hand: &HandEdit, blocker: Option<&'static str>, radius: f32, cx
             .tooltip(blocker.unwrap_or(tip))
             .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
     };
-    let mut row = div().pt(sp(4.)).flex().flex_wrap().gap(sp(4.));
+    let mut row = button_row();
     match hand {
         HandEdit::Layer(layer) => {
             let layer = layer.clone();
@@ -6336,10 +6336,7 @@ pub(super) fn render(
         let source = child.inside.as_ref().and_then(|card| inside::drawable(card));
         let draws = source.zip(ask.as_ref()).zip(detail.open).map(|((path, ask), slot)| (ask(&child.id), slot, inside::draw_states(path)));
         heading = heading.child(
-            div()
-                .pt(sp(4.))
-                .flex()
-                .gap(sp(4.))
+            button_row()
                 .when(opens, |row| {
                     row.child(
                         Button::new("system-block-open-selected")
@@ -6668,6 +6665,12 @@ pub(super) fn context_line(
         Some(Control::Restore(at)) => line.child(hand("Restore", at.id(), EditOp::Remove(Which::At(at.clone())), cx)),
         None => line,
     }
+}
+
+/// A row of buttons in the details. It goes on in the next line where the
+/// panel is too narrow for all of them.
+fn button_row() -> Div {
+    div().pt(sp(4.)).flex().flex_wrap().gap(sp(4.))
 }
 
 /// "Link a file…" for the module in context, and the small form for a file
@@ -9364,6 +9367,26 @@ mod tests {
                 let (card, labels) = (bottom(cx.debug_bounds("card")), bottom(cx.debug_bounds("card-labels")));
                 assert!(card.zip(labels).is_some_and(|(card, labels)| labels <= card - 1.), "{labels:?} in {card:?} at {zoom}");
             }
+        }
+    }
+
+    #[gpui::test]
+    fn no_button_of_the_details_leaves_the_panel(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, div, px};
+
+        struct Shown;
+
+        impl Render for Shown {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let button = |name: &'static str, width: f32| div().debug_selector(move || name.into()).flex_none().w(px(width)).h(px(20.));
+                div().w(px(230.)).child(super::button_row().child(button("open", 50.)).child(button("editor", 95.)).child(button("draw", 195.)))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Shown);
+        for name in ["open", "editor", "draw"] {
+            let right = cx.debug_bounds(name).map(|bounds| f32::from(bounds.right()));
+            assert!(right.is_some_and(|right| right <= 230.), "{name} ends at {right:?}");
         }
     }
 
