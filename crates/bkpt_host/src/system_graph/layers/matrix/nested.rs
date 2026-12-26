@@ -180,7 +180,7 @@ impl Cache {
 /// `reviewed` designs leave out connections nobody reviewed and say so.
 pub(super) fn lay_out(source: &Source, id: &str, reviewed: bool, aspect: f32) -> Option<(Card, Overview)> {
     // A card says more than a layer whose text is still to be read.
-    if inside::is_inside(id) && source.atlas.sheet(id).is_none() {
+    if inside::is_inside(id) && (source.atlas.sheet(id).is_none() || source.atlas.awaits_text(id)) {
         return None;
     }
     let card = Card::of(source, id)?;
@@ -763,8 +763,12 @@ impl PaintedModule<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::super::{inside::Source, topology::Topology, view_file::tests::assembly};
-    use super::{Laid, Layers, Left, Nest, Place, lay_out, outside};
+    use super::super::super::super::{
+        inside::{Atlas, Sheet, SheetCard, Source, Stop, below},
+        topology::Topology,
+        view_file::tests::assembly,
+    };
+    use super::{Card, Laid, Layers, Left, Nest, Place, lay_out, outside};
     use anyhow::{Context as _, Result};
     use std::{collections::HashMap, rc::Rc, sync::Arc};
 
@@ -790,6 +794,46 @@ mod tests {
         let assembly = Arc::new(assembly()?);
         let topology = Arc::new(Topology::new(&assembly));
         Ok(Source { assembly, topology, atlas: Default::default() })
+    }
+
+    #[test]
+    fn a_file_with_a_diagram_is_laid_out_when_its_text_is_there_and_not_before() -> Result<()> {
+        let module = "root/CH569_MCU".to_owned();
+        let stop = Stop::File { path: "src/main.c".to_owned() };
+        let file = below(&module, &stop);
+        let card = |stop: Stop, has_text: bool| SheetCard {
+            stop,
+            title: "main.c".to_owned(),
+            meta: String::new(),
+            tag: String::new(),
+            band: None,
+            about: String::new(),
+            state: Default::default(),
+            mark: String::new(),
+            drawings: String::new(),
+            ghost: false,
+            has_inside: true,
+            has_text,
+            is_text: false,
+            leads: None,
+            place: None,
+            facts: Vec::new(),
+            more: Arc::default(),
+            apart: String::new(),
+        };
+        let sheet = Sheet { cards: vec![card(Stop::Diagram { id: "charge".to_owned() }, false)], ..Sheet::default() };
+        let atlas = Atlas::new(HashMap::from([(module, vec![card(stop, true)])]), HashMap::from([(file.clone(), sheet)]));
+        let text = atlas.read(&file, Err("It is gone".to_owned())).context("a text, or why there is none")?;
+        let read = atlas.with_texts([(file.clone(), text)], |_| true);
+        let of = |atlas: Atlas| Ok::<_, anyhow::Error>(Source { atlas: Arc::new(atlas), ..source()? });
+
+        let waits = of(atlas)?;
+        assert!(waits.atlas.awaits_text(&file) && lay_out(&waits, &file, false, 1.6).is_none(), "a card says more");
+        let shown = Card::of(&waits, &file).and_then(|card| card.sheet).context("it was opened")?;
+        assert!(shown.cards.is_empty() && shown.body.is_some(), "only that its text is being read");
+        let there = of(read)?;
+        assert!(!there.atlas.awaits_text(&file) && lay_out(&there, &file, false, 1.6).is_some());
+        Ok(())
     }
 
     #[test]

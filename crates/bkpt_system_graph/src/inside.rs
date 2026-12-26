@@ -848,6 +848,13 @@ impl Atlas {
         self.card(key).is_some_and(|card| card.has_text)
     }
 
+    /// Whether the text of the layer `key` is still to be read. What is known
+    /// besides lies elsewhere once the text is there, so none of it is drawn
+    /// before that.
+    pub fn awaits_text(&self, key: &str) -> bool {
+        !self.texts.contains_key(key) && self.extract(key).is_some()
+    }
+
     /// What to read for the text of the layer `key`.
     pub fn extract(&self, key: &str) -> Option<Extract> {
         let card = self.card(key).filter(|card| card.has_text)?;

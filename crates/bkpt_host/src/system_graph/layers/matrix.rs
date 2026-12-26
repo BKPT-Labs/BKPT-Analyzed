@@ -847,7 +847,8 @@ impl Card {
     /// The layer `id` with everything it shows.
     fn of(source: &Source, id: &str) -> Option<Self> {
         if inside::is_inside(id) {
-            let sheet = source.atlas.sheet(id).cloned().or_else(|| Some(Arc::new(source.atlas.unread(id)?)))?;
+            let known = source.atlas.sheet(id).filter(|_| !source.atlas.awaits_text(id));
+            let sheet = known.cloned().or_else(|| Some(Arc::new(source.atlas.unread(id)?)))?;
             return Some(Self::from_sheet(id, &sheet));
         }
         Some(Self::from_assembly(&source.assembly, id, &source.topology)?.with_cards(&source.atlas))
@@ -2092,8 +2093,7 @@ fn still_open(view: &SystemGraphView, source: &Source) -> Option<(Vec<String>, V
     if !shown || state.instance == layer || state.nested.current(&layer, source, aspect(state.viewport)).is_some() {
         return None;
     }
-    let unread = source.atlas.sheet(&layer).is_none() && source.atlas.extract(&layer).is_some();
-    if state.nested.has_none(&layer) && !unread {
+    if state.nested.has_none(&layer) && !source.atlas.awaits_text(&layer) {
         return None;
     }
     let (route, stops) = source.way(&state.instance)?;
@@ -2358,7 +2358,7 @@ fn render_layer(
     // The picture is only worked out for a layer that shows it.
     let diagram = if available && mode == Mode::Diagram {
         // Of a text that is still to be read there is only a word to draw.
-        if state.overview.is_none() && (!sheet || source.atlas.sheet(layer).is_none()) {
+        if state.overview.is_none() && (!sheet || source.atlas.sheet(layer).is_none() || source.atlas.awaits_text(layer)) {
             state.overview = nested::overview(&source, &plain, !generated, aspect).map(Rc::new);
         }
         state.overview.clone()
