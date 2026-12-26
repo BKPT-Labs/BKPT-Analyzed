@@ -18,6 +18,7 @@ pub(crate) use context_panel::query_anchor;
 mod context_map;
 pub(crate) mod changes;
 mod context_panel;
+mod diagram_list;
 pub(crate) use bkpt_system_graph::declared;
 pub(super) mod bench;
 mod catalog;
@@ -260,6 +261,7 @@ pub struct SystemGraphView {
     context: context_panel::State,
     /// The proposals of the links file the header counts and the list shows.
     proposals: proposals::State,
+    diagram_list: diagram_list::State,
     changes: changes::State,
     /// The chips of the workspace that have a capability catalog.
     chips: chips::State,
@@ -519,6 +521,7 @@ impl SystemGraphView {
             layer_canvas: Default::default(),
             context: Default::default(),
             proposals: Default::default(),
+            diagram_list: Default::default(),
             changes,
             chips: Default::default(),
             selection: Rc::from([]),
@@ -1353,6 +1356,7 @@ impl SystemGraphView {
             .children(self.change_base_controls(cx))
             .children(self.git_changes_menu(cx))
             .children(self.proposals_menu(cx))
+            .children(self.diagrams_menu(cx))
             .when(self.assembly.is_some(), |heading| heading.child(self.map_workspace_button(false, cx)))
             .child(look::quiet(
                 Button::new("system-open")

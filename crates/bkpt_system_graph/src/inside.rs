@@ -574,6 +574,8 @@ pub struct Known {
     parts: HashMap<String, String>,
     /// The ids of the diagrams whose files are not what they were.
     stale: Vec<String>,
+    /// The ids of all diagrams, the suggested ones first and then by name.
+    diagrams: Vec<String>,
 }
 
 /// What is said on top of what is known. It changes more often than that, and
@@ -677,7 +679,7 @@ impl Known {
     fn new(Layers { cards, sheets, contents, indexed, spelling, without, parts }: Layers, code: Option<Arc<Code>>) -> Self {
         let mut files: HashMap<String, Vec<String>> = HashMap::new();
         let mut called: HashMap<String, HashMap<String, String>> = HashMap::new();
-        let (mut declared, mut stale) = (Vec::new(), Vec::new());
+        let (mut declared, mut stale, mut diagrams) = (Vec::new(), Vec::new(), Vec::new());
         let layers = cards.iter().chain(sheets.iter().map(|(id, sheet)| (id, &sheet.cards)));
         for (layer, card) in layers.flat_map(|(layer, cards)| cards.iter().map(move |card| (layer, card))) {
             let id = below(layer, &card.stop);
@@ -689,11 +691,15 @@ impl Known {
             }
             if let Some(path) = card.file() {
                 files.entry(spelling.key(path)).or_default().push(id);
-            } else if card.state == State::Stale && matches!(card.stop, Stop::Diagram { .. }) {
-                stale.push(id);
+            } else if card.diagram().is_some() {
+                if card.state == State::Stale {
+                    stale.push(id.clone());
+                }
+                diagrams.push((!card.ghost, card.title.to_lowercase(), id));
             }
         }
         stale.sort();
+        diagrams.sort();
         let mut shown: HashMap<*const Below, (&Below, Vec<String>)> = HashMap::new();
         for (layer, Contents { shared, own }) in &contents {
             for all in [shared, own] {
@@ -725,6 +731,7 @@ impl Known {
             without,
             parts,
             stale,
+            diagrams: diagrams.into_iter().map(|(_, _, id)| id).collect(),
             cards: cards.into_iter().map(|(id, cards)| (id, (stamp(&cards), cards.into_iter().map(Arc::new).collect()))).collect(),
             sheets: sheets.into_iter().map(|(id, sheet)| (id, stamped(sheet))).collect(),
         }
@@ -1052,17 +1059,24 @@ impl Atlas {
         &self.known.stale
     }
 
+    /// The cards of all diagrams on their modules, the suggested ones first and
+    /// then by name.
+    pub fn diagrams(&self) -> &[String] {
+        &self.known.diagrams
+    }
+
     /// The lines and files that the card `key` of a diagram, or of something
     /// in one, was drawn from.
     pub fn drawn_from(&self, key: &str) -> Option<String> {
-        let place = |card: &SheetCard| card.place.as_ref().map(|place| (place.path.clone(), place.line));
         match last(key)? {
             Stop::Node { .. } => {
-                let (path, line) = place(self.card(key)?)?;
+                let Place { path, line, .. } = self.card(key)?.place.as_ref()?;
                 Some(line.map_or_else(|| path.clone(), |line| format!("{path} line {line}")))
             }
             Stop::Diagram { .. } => {
-                let paths: BTreeSet<String> = self.sheet(key)?.cards.iter().filter_map(place).map(|(path, _)| path).collect();
+                let sheet = self.sheet(key)?;
+                let places = sheet.cards.iter().filter_map(|card| card.place.as_ref()).chain(sheet.arrows.iter().map(|arrow| &arrow.place));
+                let paths: BTreeSet<&str> = places.map(|place| place.path.as_str()).collect();
                 Some(paths.into_iter().collect::<Vec<_>>().join(", "))
             }
             _ => None,

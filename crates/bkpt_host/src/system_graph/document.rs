@@ -1255,6 +1255,7 @@ impl SystemGraphView {
         self.test_points = Default::default();
         self.confirmed = Default::default();
         self.proposals = Default::default();
+        self.diagram_list = Default::default();
         self.selection = Default::default();
         self.selection_draft = None;
         self.shapes = Default::default();

@@ -38,15 +38,16 @@ pub enum Standing {
 }
 
 impl Kind {
-    fn tag(self) -> &'static str {
+    /// What the graph calls it, in a word.
+    pub fn tag(self) -> &'static str {
         match self {
             Self::Flow => "flow diagram",
             Self::State => "state diagram",
         }
     }
 
-    /// The same on the card of a file, where it stands alone.
-    fn name(self) -> &'static str {
+    /// The same where it stands alone, as engineers call it.
+    pub fn name(self) -> &'static str {
         match self {
             Self::Flow => "Flow diagram",
             Self::State => "State machine",
@@ -470,6 +471,40 @@ mod tests {
         let one = Drawn { id: "boot".to_owned(), diagram: serde_json::from_value(flow)?, standing: Standing::Kept(Vec::new()) };
         let layers = super::super::Atlas::of({ let mut layers = Layers::default(); layers.add_diagrams(&[one], &assembly()?); layers }, None);
         assert_eq!(layers.cards(MCU).iter().map(|card| (card.meta.as_str(), card.tag.as_str())).collect::<Vec<_>>(), [("1 step, 0 arrows", "flow diagram")]);
+        Ok(())
+    }
+
+    #[test]
+    fn every_diagram_is_listed_once_with_the_suggested_ones_first() -> Result<()> {
+        let named = |id: &str, label: &str, module: &str, standing: Standing| -> Result<Drawn> {
+            let mut one = drawn(module, standing)?;
+            one.id = id.to_owned();
+            one.diagram.label = label.to_owned();
+            Ok(one)
+        };
+        let same = || Standing::Kept(vec![Found::Same, Found::Same]);
+        let all = [
+            named("d-1", "zebra", MCU, same())?,
+            named("d-2", "Apple", IO, Standing::Kept(vec![Found::Differs, Found::Same]))?,
+            named("d-3", "Middle", MCU, Standing::Suggested(None))?,
+            named("d-4", "elsewhere", "root/nowhere", same())?,
+        ];
+        // The layers of both files have a card of each of them as well.
+        let atlas = atlas(&[link("src/charge.c", &[MCU, IO]), link("src/fault.c", &[MCU])], &all, None)?;
+        let card = |module: &str, id: &str| below(module, &Stop::Diagram { id: id.to_owned() });
+        assert_eq!(atlas.diagrams(), [card(MCU, "d-3"), card(IO, "d-2"), card(MCU, "d-1")]);
+        assert_eq!(atlas.stale(), [card(IO, "d-2")]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_diagram_was_also_drawn_from_the_file_only_a_transition_names() -> Result<()> {
+        let mut one = kept(MCU)?;
+        if let Some(edge) = one.diagram.edges.first_mut() {
+            edge.at.path = "src/isr.c".to_owned();
+        }
+        let atlas = atlas(&[], &[one], None)?;
+        assert_eq!(atlas.drawn_from(&key(MCU)).as_deref(), Some("src/charge.c, src/fault.c, src/isr.c"));
         Ok(())
     }
 
