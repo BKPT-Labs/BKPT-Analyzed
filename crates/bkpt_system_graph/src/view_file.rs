@@ -737,6 +737,12 @@ pub fn diagrams<'a>(view: &'a ViewFile, assembly: &Assembly) -> (Vec<&'a Diagram
     (drawn, issues)
 }
 
+/// The kept diagram that is drawn with this id. Other entries can have the id
+/// too, as after a merge of two versions of the file.
+pub fn drawn_diagram<'a>(view: &'a ViewFile, assembly: &Assembly, id: &str) -> Option<&'a Diagram> {
+    diagrams(view, assembly).0.into_iter().find(|diagram| diagram.id == id)
+}
+
 /// The picture chosen for a layer or group: a built-in icon by name, or a
 /// file in the icons folder beside the view file.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -826,6 +832,7 @@ pub enum Refusal {
     /// What `diagram::check` says is wrong with it.
     Diagram(String),
     DiagramKept { id: String },
+    DiagramChanged { id: String },
 }
 
 impl fmt::Display for Refusal {
@@ -885,6 +892,7 @@ impl fmt::Display for Refusal {
                 .write_str("Type a name for the row, or choose Remove row name to show its number."),
             Self::Diagram(reason) => write!(formatter, "This diagram cannot be saved: {reason}."),
             Self::DiagramKept { id } => write!(formatter, "There is a diagram with the id {id} already."),
+            Self::DiagramChanged { id } => write!(formatter, "The kept diagram {id} changed or was removed since. Look at it again."),
         }
     }
 }
@@ -1929,10 +1937,6 @@ pub fn carry_labels(from: &ViewFile, into: &ViewFile) -> Result<ViewFile, Refusa
 }
 
 impl ViewFile {
-    pub fn diagram(&self, id: &str) -> Option<&Diagram> {
-        self.diagrams.iter().filter_map(Entry::known).find(|diagram| diagram.id == id)
-    }
-
     /// An id for a new diagram, read from its label. None of `taken` either.
     pub fn fresh_diagram_id(&self, label: &str, taken: &HashSet<String>) -> String {
         let mut ids = self.diagram_ids();
@@ -1953,17 +1957,23 @@ impl ViewFile {
     }
 }
 
-/// An edit of the kept diagrams. None needs the graph.
+/// An edit of the kept diagrams. One of a diagram that is there has it as it
+/// was drawn: an entry that says something else is another one, also when it
+/// has the same id.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DiagramOp {
     /// A diagram the file does not have yet.
     Keep(Diagram),
-    /// A diagram drawn again, in the place of the one with its id.
-    Replace(Diagram),
+    /// `old` drawn again as `new`.
+    Replace { old: Diagram, new: Diagram },
     /// The engineer read the files again and the diagram still holds. Takes
     /// each of its files as it is now.
-    Checked { id: String, sources: Vec<SourceFile> },
-    Remove { id: String },
+    Checked { of: Diagram, sources: Vec<SourceFile> },
+    Remove(Diagram),
+}
+
+fn entry_of<'a>(entries: &'a mut [Entry<Diagram>], drawn: &Diagram) -> Result<&'a mut Entry<Diagram>, Refusal> {
+    entries.iter_mut().find(|entry| entry.known() == Some(drawn)).ok_or_else(|| Refusal::DiagramChanged { id: drawn.id.clone() })
 }
 
 /// One edit of the kept diagrams, refused like a view edit when the file is
@@ -1973,7 +1983,6 @@ pub fn apply_diagrams(view: &ViewFile, op: DiagramOp) -> Result<ViewFile, Refusa
         return Err(Refusal::Locked { file: file.clone() });
     }
     let mut next = view.clone();
-    let mut kept = next.diagrams.iter_mut().filter_map(Entry::known_mut);
     match op {
         DiagramOp::Keep(diagram) => {
             diagram::check(&diagram).map_err(Refusal::Diagram)?;
@@ -1982,20 +1991,20 @@ pub fn apply_diagrams(view: &ViewFile, op: DiagramOp) -> Result<ViewFile, Refusa
             }
             next.diagrams.push(Entry::Known(diagram));
         }
-        DiagramOp::Replace(diagram) => {
-            diagram::check(&diagram).map_err(Refusal::Diagram)?;
-            *kept.find(|kept| kept.id == diagram.id).ok_or(Refusal::Gone)? = diagram;
+        DiagramOp::Replace { old, new } => {
+            diagram::check(&new).map_err(Refusal::Diagram)?;
+            *entry_of(&mut next.diagrams, &old)? = Entry::Known(new);
         }
-        DiagramOp::Checked { id, mut sources } => {
-            let old = kept.find(|kept| kept.id == id).ok_or(Refusal::Gone)?;
+        DiagramOp::Checked { of, mut sources } => {
             // In the order they were, so that nothing changed is no edit.
-            sources.sort_by_key(|source| old.sources.iter().position(|old| old.path == source.path));
-            old.sources = sources;
-            diagram::check(old).map_err(Refusal::Diagram)?;
+            sources.sort_by_key(|source| of.sources.iter().position(|old| old.path == source.path));
+            let checked = Diagram { sources, ..of.clone() };
+            diagram::check(&checked).map_err(Refusal::Diagram)?;
+            *entry_of(&mut next.diagrams, &of)? = Entry::Known(checked);
         }
-        DiagramOp::Remove { id } => {
-            view.diagram(&id).ok_or(Refusal::Gone)?;
-            next.diagrams.retain(|entry| entry.known().is_none_or(|diagram| diagram.id != id));
+        DiagramOp::Remove(drawn) => {
+            let at = next.diagrams.iter().position(|entry| entry.known() == Some(&drawn));
+            remove(&mut next.diagrams, at.ok_or(Refusal::DiagramChanged { id: drawn.id })?);
         }
     }
     if !within_limits(&next) {
@@ -2863,12 +2872,17 @@ pub mod tests {
         for node in &mut again.nodes {
             node.role = None;
         }
+        let (one, two) = (charging("charging", "Charging")?, charging("charging-2", "Charging")?);
+        let mut checked = one.clone();
+        for source in &mut checked.sources {
+            source.sha256 = "c".repeat(64);
+        }
         let ops = [
-            DiagramOp::Keep(charging("charging", "Charging")?),
-            DiagramOp::Keep(charging("charging-2", "Charging")?),
-            DiagramOp::Checked { id: "charging".into(), sources: changed("c") },
-            DiagramOp::Replace(again.clone()),
-            DiagramOp::Remove { id: "charging-2".into() },
+            DiagramOp::Keep(one.clone()),
+            DiagramOp::Keep(two.clone()),
+            DiagramOp::Checked { of: one, sources: changed("c") },
+            DiagramOp::Replace { old: checked, new: again.clone() },
+            DiagramOp::Remove(two),
         ];
         // What `document::Step` holds: the view before each edit.
         let mut history = vec![first.clone()];
@@ -2887,23 +2901,25 @@ pub mod tests {
         let ids = |view: &ViewFile| view.diagrams.iter().filter_map(Entry::known).map(|diagram| diagram.id.clone()).collect::<Vec<_>>();
         let shown: Vec<Vec<String>> = history.iter().map(ids).collect();
         assert_eq!(shown, [vec![], vec!["charging"], vec!["charging", "charging-2"], vec!["charging", "charging-2"], vec!["charging", "charging-2"], vec!["charging"]]);
-        let digests = |view: &ViewFile| view.diagram("charging").map(|diagram| diagram.sources.iter().map(|source| (source.path.clone(), source.sha256.clone())).collect::<Vec<_>>());
+        let a = assembly()?;
+        let digests = |view: &ViewFile| drawn_diagram(view, &a, "charging").map(|diagram| diagram.sources.iter().map(|source| (source.path.clone(), source.sha256.clone())).collect::<Vec<_>>());
         assert_eq!(
             history.get(3).and_then(digests),
             Some(vec![("src/charge.c".to_owned(), "c".repeat(64)), ("src/fault.c".to_owned(), "c".repeat(64))]),
             "the digests change and the order of the files does not"
         );
-        assert_eq!(history.get(4).and_then(|view| view.diagram("charging")), Some(&again));
+        assert_eq!(history.get(4).and_then(|view| drawn_diagram(view, &a, "charging")), Some(&again));
         assert_eq!(serde_json::from_slice::<Value>(&to_bytes(&first)?)?, with_a_later_diagram(), "undone to the first, the file is what it was");
         Ok(())
     }
 
     #[test]
     fn a_check_that_finds_the_files_as_they_were_is_no_edit() -> Result<()> {
-        let kept = apply_diagrams(&ViewFile::default(), DiagramOp::Keep(charging("charging", "Charging")?)).map_err(refused)?;
-        let mut sources = charging("charging", "Charging")?.sources;
+        let of = charging("charging", "Charging")?;
+        let kept = apply_diagrams(&ViewFile::default(), DiagramOp::Keep(of.clone())).map_err(refused)?;
+        let mut sources = of.sources.clone();
         sources.reverse();
-        assert_eq!(apply_diagrams(&kept, DiagramOp::Checked { id: "charging".into(), sources }).map_err(refused)?, kept);
+        assert_eq!(apply_diagrams(&kept, DiagramOp::Checked { of, sources }).map_err(refused)?, kept);
         Ok(())
     }
 
@@ -2918,7 +2934,8 @@ pub mod tests {
         let (drawn, issues) = diagrams(&view, &a);
         assert!(drawn.is_empty() && issues.iter().map(|issue| issue.text.as_str()).eq([format!("A diagram {OPAQUE}").as_str()]), "{issues:?}");
         assert_eq!(serde_json::to_string(&serde_json::from_slice::<Value>(&to_bytes(&view)?)?)?, serde_json::to_string(&value)?);
-        assert_eq!(apply_diagrams(&view, DiagramOp::Replace(charging("charging", "Charging again")?)).err(), Some(Refusal::Gone));
+        let (old, new) = (charging("charging", "Charging")?, charging("charging", "Charging again")?);
+        assert_eq!(apply_diagrams(&view, DiagramOp::Replace { old, new }).err(), Some(Refusal::DiagramChanged { id: "charging".into() }));
         let forgotten = apply(&view, &a, &["root".into()], Op::Forget(EntryRef { section: Section::Diagram, index: 0, member: None })).map_err(refused)?;
         assert!(forgotten.diagrams.is_empty());
         Ok(())
@@ -2935,7 +2952,7 @@ pub mod tests {
         assert_eq!(serde_json::from_slice::<Value>(&to_bytes(&view)?)?, older);
         let kept = apply_diagrams(&view, DiagramOp::Keep(charging("charging", "Charging")?)).map_err(refused)?;
         assert!(!kept.is_empty());
-        let emptied = apply_diagrams(&kept, DiagramOp::Remove { id: "charging".into() }).map_err(refused)?;
+        let emptied = apply_diagrams(&kept, DiagramOp::Remove(charging("charging", "Charging")?)).map_err(refused)?;
         assert_eq!(to_bytes(&emptied)?, to_bytes(&view)?);
         Ok(())
     }
@@ -2950,13 +2967,19 @@ pub mod tests {
             Some(Refusal::DiagramKept { id: "boot".into() }),
             "the id of a diagram this version cannot read is taken too"
         );
-        for op in [DiagramOp::Replace(charging("boot", "Boot")?), DiagramOp::Remove { id: "boot".into() }, DiagramOp::Checked { id: "gone".into(), sources: Vec::new() }] {
-            assert_eq!(refusal(&kept, op), Some(Refusal::Gone));
+        let (boot, gone) = (charging("boot", "Boot")?, charging("gone", "Gone")?);
+        for (id, op) in [
+            ("boot", DiagramOp::Replace { old: boot.clone(), new: boot.clone() }),
+            ("boot", DiagramOp::Remove(boot)),
+            ("gone", DiagramOp::Checked { sources: gone.sources.clone(), of: gone }),
+        ] {
+            assert_eq!(refusal(&kept, op), Some(Refusal::DiagramChanged { id: id.into() }));
         }
-        let mut other_files = charging("charging", "Charging")?.sources;
+        let of = charging("charging", "Charging")?;
+        let mut other_files = of.sources.clone();
         other_files.truncate(1);
         assert_eq!(
-            refusal(&kept, DiagramOp::Checked { id: "charging".into(), sources: other_files }),
+            refusal(&kept, DiagramOp::Checked { of, sources: other_files }),
             Some(Refusal::Diagram("sources does not have src/fault.c".into())),
             "a diagram is checked as a whole or not"
         );
@@ -2964,7 +2987,33 @@ pub mod tests {
         empty.nodes.clear();
         assert_eq!(refusal(&kept, DiagramOp::Keep(empty)), Some(Refusal::Diagram("a diagram needs at least one state".into())));
         let locked = ViewFile::locked("board.system.view.json".into());
-        assert_eq!(refusal(&locked, DiagramOp::Remove { id: "charging".into() }), Some(Refusal::Locked { file: "board.system.view.json".into() }));
+        assert_eq!(refusal(&locked, DiagramOp::Remove(charging("charging", "Charging")?)), Some(Refusal::Locked { file: "board.system.view.json".into() }));
+        Ok(())
+    }
+
+    #[test]
+    fn of_entries_with_one_id_only_the_one_that_is_drawn_is_edited() -> Result<()> {
+        let a = assembly()?;
+        let mut elsewhere = charging("charging", "Of a removed module")?;
+        elsewhere.subject = "root/Removed".into();
+        let (shown, twice) = (charging("charging", "Charging")?, charging("charging", "Twice")?);
+        let mut view = ViewFile::default();
+        view.diagrams.extend([&elsewhere, &shown, &twice].map(|diagram| Entry::Known(diagram.clone())));
+        let of = drawn_diagram(&view, &a, "charging").cloned().ok_or_else(|| anyhow::anyhow!("a diagram"))?;
+        assert_eq!(of, shown);
+
+        let mut sources = of.sources.clone();
+        for source in &mut sources {
+            source.sha256 = "c".repeat(64);
+        }
+        let checked = Diagram { sources: sources.clone(), ..of.clone() };
+        let again = charging("charging", "Charging again")?;
+        let after = |op: DiagramOp| -> Result<Vec<Diagram>> {
+            Ok(apply_diagrams(&view, op).map_err(refused)?.diagrams.iter().filter_map(Entry::known).cloned().collect())
+        };
+        assert_eq!(after(DiagramOp::Checked { of: of.clone(), sources })?, [elsewhere.clone(), checked, twice.clone()]);
+        assert_eq!(after(DiagramOp::Replace { old: of.clone(), new: again.clone() })?, [elsewhere.clone(), again, twice.clone()]);
+        assert_eq!(after(DiagramOp::Remove(of))?, [elsewhere, twice]);
         Ok(())
     }
 

@@ -861,8 +861,9 @@ pub enum Outcome {
     /// A diagram, before `with_diagrams` checked it.
     Unread,
     /// Keep writes this diagram in the view file, once each of its files is
-    /// linked. `unlinked` has those that are not.
-    Draws { diagram: Diagram, unlinked: Vec<String> },
+    /// linked. `unlinked` has those that are not. `replaces` is the kept one
+    /// that it takes the place of, as that was drawn then.
+    Draws { diagram: Diagram, unlinked: Vec<String>, replaces: Option<Box<Diagram>> },
     /// Drawn as a diagram, but a file changed since it was read from it, for
     /// the reason said here.
     Changed { diagram: Diagram, reason: String },
@@ -875,7 +876,7 @@ impl Outcome {
             Self::Adds(_) | Self::ChangesIntent(_) => None,
             Self::PreviewOnly(reason) | Self::Failed(reason) | Self::Changed { reason, .. } => Some(reason.clone()),
             Self::Unread => Some("its files were not read yet".to_owned()),
-            Self::Draws { diagram, unlinked } => {
+            Self::Draws { diagram, unlinked, .. } => {
                 let named = match unlinked.as_slice() {
                     [] => return None,
                     [one] => format!("{one} is"),
@@ -1022,16 +1023,17 @@ fn drawing(batch: &Batch, item: &DiagramItem, current: &CurrentSources, parents:
     if !current.assembly.instances.iter().any(|instance| instance.id == subject && !instance.draft) {
         return Err(format!("{subject} is not a module of the graph"));
     }
-    let id = match &item.replaces {
+    let replaces = match &item.replaces {
         Some(id) => {
-            let kept = current.view.diagram(id).ok_or_else(|| format!("there is no kept diagram {id} to replace"))?;
+            let kept = view_file::drawn_diagram(current.view, current.assembly, id).ok_or_else(|| format!("there is no kept diagram {id} to replace"))?;
             if kept.subject != subject {
                 return Err(format!("the diagram {id} belongs to {}, so one of {subject} does not replace it", kept.subject));
             }
-            id.clone()
+            Some(Box::new(kept.clone()))
         }
-        None => current.view.fresh_diagram_id(&item.label, taken),
+        None => None,
     };
+    let id = replaces.as_ref().map_or_else(|| current.view.fresh_diagram_id(&item.label, taken), |kept| kept.id.clone());
     let mut lines: HashMap<&str, u32> = HashMap::new();
     let (mut sources, mut changed) = (Vec::new(), None);
     for path in diagram::files(&item.nodes, &item.edges) {
@@ -1069,7 +1071,7 @@ fn drawing(batch: &Batch, item: &DiagramItem, current: &CurrentSources, parents:
     diagram::check(&diagram)?;
     Ok(match changed {
         Some(reason) => Outcome::Changed { diagram, reason },
-        None => Outcome::Draws { diagram, unlinked },
+        None => Outcome::Draws { diagram, unlinked, replaces },
     })
 }
 
@@ -1524,12 +1526,12 @@ pub fn keep_diagrams(batch: &Batch, conversion: &Conversion, selection: &Selecti
             continue;
         }
         conversion.keepable(reference)?;
-        let Some(Outcome::Draws { diagram, .. }) = conversion.outcome(reference) else {
+        let Some(Outcome::Draws { diagram, replaces, .. }) = conversion.outcome(reference) else {
             return Err(format!("{reference} cannot be kept."));
         };
         let mut diagram = diagram.clone();
-        let op = if item.replaces.is_some() {
-            DiagramOp::Replace(diagram.clone())
+        let op = if let Some(old) = replaces {
+            DiagramOp::Replace { old: Diagram::clone(old), new: diagram.clone() }
         } else {
             // Another diagram can have been kept since the conversion.
             if view.has_diagram_id(&diagram.id) {
@@ -2537,7 +2539,7 @@ mod tests {
 
         let disk = Disk::linked()?;
         let conversion = unread.with_diagrams(&batch, &disk.current(), &mut HashSet::new());
-        let Some(Outcome::Draws { diagram, unlinked }) = conversion.outcome("charge") else {
+        let Some(Outcome::Draws { diagram, unlinked, .. }) = conversion.outcome("charge") else {
             return Err(anyhow!("{:?}", conversion.outcome("charge")));
         };
         assert!(unlinked.is_empty() && conversion.keepable("charge").is_ok());
@@ -2664,7 +2666,7 @@ mod tests {
         assert!(in_links(&only).is_err_and(|reason| reason.contains("Nothing in this batch can be kept")));
         let kept = in_view(&only)?.ok_or_else(|| anyhow!("no diagram kept"))?;
         assert_eq!(kept.kept, [("charge".to_owned(), "charging".to_owned())]);
-        assert!(matches!(conversion.outcome("charge"), Some(Outcome::Draws { diagram, .. }) if kept.view.diagram("charging") == Some(diagram)));
+        assert!(matches!(conversion.outcome("charge"), Some(Outcome::Draws { diagram, .. }) if view_file::drawn_diagram(&kept.view, &disk.assembly, "charging") == Some(diagram)));
 
         let structure = chosen(&["horn-in"]);
         assert!(conversion.keeps_structure(&batch, &structure) && in_view(&structure)?.is_none());
@@ -2768,7 +2770,18 @@ mod tests {
             batch_with(vec![item]).map_err(anyhow::Error::msg)
         };
         let batch = replacing("charging", "root/controller")?;
-        let kept = keep_diagrams(&batch, &disk.convert(&batch)?, &Selection::All, &disk.view).map_err(anyhow::Error::msg)?;
+        let checked = disk.convert(&batch)?;
+        let old = view_file::drawn_diagram(&disk.view, &disk.assembly, "charging").cloned().ok_or_else(|| anyhow!("the kept one"))?;
+        let mut sources = old.sources.clone();
+        for source in &mut sources {
+            source.sha256 = "0".repeat(64);
+        }
+        for since in [DiagramOp::Remove(old.clone()), DiagramOp::Checked { of: old, sources }] {
+            let view = view_file::apply_diagrams(&disk.view, since).map_err(|refusal| anyhow!("{refusal}"))?;
+            let refused = keep_diagrams(&batch, &checked, &chosen(&["charge"]), &view).err().unwrap_or_default();
+            assert!(refused.contains("The kept diagram charging changed or was removed since"), "it was checked against another one: {refused}");
+        }
+        let kept = keep_diagrams(&batch, &checked, &Selection::All, &disk.view).map_err(anyhow::Error::msg)?;
         let kept = kept.ok_or_else(|| anyhow!("no diagram kept"))?;
         assert_eq!(kept.kept, [("charge".to_owned(), "charging".to_owned())]);
         let (shown, issues) = view_file::diagrams(&kept.view, &disk.assembly);

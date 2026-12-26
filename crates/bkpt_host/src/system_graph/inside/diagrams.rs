@@ -177,6 +177,8 @@ impl Basis {
     }
 }
 
+const NOT_KEPT: &str = "This diagram is not kept any more.";
+
 /// Asks the agent to draw what the engineer has open. Nothing is sent before
 /// the engineer sends it.
 pub(in super::super) const DRAW_STATES: &str = "Draw the state machine with agent";
@@ -249,22 +251,27 @@ impl SystemGraphView {
         cx.notify();
     }
 
+    /// The kept diagram whose card has this id.
+    fn kept_diagram(&self, id: &str) -> Option<Diagram> {
+        view_file::drawn_diagram(&self.document.view, self.assembly.as_ref()?, id).cloned()
+    }
+
     /// The engineer compared the diagram with its files as they are now, and
     /// it still holds.
     pub(in super::super) fn check_diagram(&mut self, id: String, cx: &mut Context<Self>) {
-        let (Some(root), Some(diagram)) = (self.design_root(cx), self.document.view.diagram(&id).cloned()) else {
-            return self.refuse("This diagram is not kept any more.", cx);
+        let (Some(root), Some(diagram)) = (self.design_root(cx), self.kept_diagram(&id)) else {
+            return self.refuse(NOT_KEPT, cx);
         };
         let session = self.document.session();
         cx.spawn(async move |this, cx| {
             let read = diagram.clone();
             let now = cx.background_spawn(async move { sources_now(&root, &read) }).await;
             this.update(cx, |this, cx| {
-                if this.document.session() != session || this.document.view.diagram(&id) != Some(&diagram) {
-                    return this.refuse("The diagram changed while its files were read. Check it again.", cx);
+                if this.document.session() != session {
+                    return this.refuse("Another design was opened while the files were read. Nothing was marked as checked.", cx);
                 }
                 match now {
-                    Ok(sources) => this.edit_diagrams(DiagramOp::Checked { id, sources }, cx),
+                    Ok(sources) => this.edit_diagrams(DiagramOp::Checked { of: diagram, sources }, cx),
                     Err(reason) => this.refuse(format!("{} cannot be marked as checked: {reason}. Draw it again instead.", diagram.label), cx),
                 }
             })
@@ -274,7 +281,10 @@ impl SystemGraphView {
     }
 
     pub(in super::super) fn remove_diagram(&mut self, id: String, cx: &mut Context<Self>) {
-        self.edit_diagrams(DiagramOp::Remove { id }, cx);
+        match self.kept_diagram(&id) {
+            Some(diagram) => self.edit_diagrams(DiagramOp::Remove(diagram), cx),
+            None => self.refuse(NOT_KEPT, cx),
+        }
     }
 }
 

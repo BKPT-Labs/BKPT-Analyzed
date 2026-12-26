@@ -423,7 +423,10 @@ fn keep_drawn(
         None => None,
     };
     let named = kept.kept.into_iter().map(|(reference, id)| {
-        let subject = kept.view.diagram(&id).map(|diagram| diagram.subject.as_str()).unwrap_or_default();
+        let subject = match before.item(&reference) {
+            Some(draft::Item::Diagram(item)) => item.subject.occurrence.as_str(),
+            _ => "",
+        };
         let named = format!("diagram {id} of {subject}");
         (reference, named)
     });
@@ -526,7 +529,7 @@ fn ghost_items(batch: &draft::Batch, preview: Option<&Preview>, design_sha256: &
         .zip(states)
         .map(|(item, (reference, state, keepable))| GhostItem {
             unlinked: match preview.and_then(|preview| preview.conversion.as_ref().ok()?.outcome(&reference)) {
-                Some(draft::Outcome::Draws { diagram, unlinked }) => unlinked.first().map(|path| (diagram.subject.clone(), path.clone())),
+                Some(draft::Outcome::Draws { diagram, unlinked, .. }) => unlinked.first().map(|path| (diagram.subject.clone(), path.clone())),
                 _ => None,
             },
             reference,
@@ -2923,7 +2926,7 @@ mod tests {
         let kept = super::keep_drawn(&mut of.store, &of.batch, &conversion, &selection(&["charge"]), &before).map_err(anyhow::Error::msg)?;
         let kept = kept.context("a diagram")?;
         assert_eq!(kept.kept, [("charge".to_owned(), "diagram charge of root/CH569_MCU".to_owned())]);
-        let diagram = kept.view.diagram("charge").context("it is in the view")?;
+        let diagram = view_file::drawn_diagram(&kept.view, &of.assembly, "charge").context("it is in the view")?;
         let text = std::fs::read(of.folder.path().join("src/charge.c"))?;
         assert_eq!(diagram.sources.iter().map(|source| source.sha256.clone()).collect::<Vec<_>>(), [bkpt_system_graph::sidecar::digest(&text)]);
         let left: Vec<&str> = of.store.get("b-1").context("the rest")?.items.iter().map(draft::Item::reference).collect();
@@ -2933,6 +2936,30 @@ mod tests {
 
         of.store.restore(restore.batch, restore.left).map_err(anyhow::Error::msg)?;
         assert_eq!(of.store.get("b-1"), Some(&of.batch), "as it was, with what its files were");
+        Ok(())
+    }
+
+    #[test]
+    fn a_keep_that_replaces_a_diagram_is_refused_when_that_one_changed_since_the_check() -> Result<()> {
+        let mut of = diagram_batch(false)?;
+        let empty = view_file::ViewFile::default();
+        let first = of.check(&["charge"], &empty).map_err(anyhow::Error::msg)?;
+        let view = draft::keep_diagrams(&of.batch, &first, &selection(&["charge"]), &empty).map_err(anyhow::Error::msg)?.context("a diagram")?.view;
+        let Some(draft::Item::Diagram(item)) = of.batch.items.first_mut() else { anyhow::bail!("the first diagram") };
+        item.replaces = Some("charge".to_owned());
+        item.label = "Charge again".to_owned();
+        let conversion = of.check(&["charge"], &view).map_err(anyhow::Error::msg)?;
+
+        let old = view_file::drawn_diagram(&view, &of.assembly, "charge").cloned().context("the kept one")?;
+        let removed = view_file::apply_diagrams(&view, view_file::DiagramOp::Remove(old)).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+        let open = of.store.get("b-1").cloned();
+        let refused = super::keep_drawn(&mut of.store, &of.batch, &conversion, &selection(&["charge"]), &removed).err().unwrap_or_default();
+        assert!(refused.contains("The kept diagram charge changed or was removed since"), "{refused}");
+        assert_eq!(of.store.get("b-1").cloned(), open, "the batch stays open as it was");
+
+        let kept = super::keep_drawn(&mut of.store, &of.batch, &conversion, &selection(&["charge"]), &view).map_err(anyhow::Error::msg)?;
+        let kept = kept.context("a diagram")?.view;
+        assert_eq!(view_file::drawn_diagram(&kept, &of.assembly, "charge").map(|diagram| diagram.label.as_str()), Some("Charge again"));
         Ok(())
     }
 
