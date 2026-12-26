@@ -2,7 +2,7 @@
 use super::SystemGraphView;
 use super::inside;
 use super::links_file::{self, LinksFile};
-use crate::capability_graph::{self, ChipTarget};
+use crate::capability_graph::{self, ChipTarget, Listing};
 use bkpt_firmware_client::graph::Target;
 use gpui::{AppContext as _, Context, Task};
 use serde_json::{Map, Value};
@@ -119,23 +119,57 @@ pub(crate) fn parts_match(workspace: &str, catalog: &str) -> bool {
     part_fit(workspace, catalog).is_some()
 }
 
-/// The catalog target of one workspace part: one that fits exactly, else
-/// the only one that fits as a prefix.
-fn target_for<'a>(part: &str, targets: &'a [(String, Target)]) -> Option<&'a (String, Target)> {
+/// What the catalogs have for the name of a part.
+enum Named<'a> {
+    Nothing,
+    One(&'a (String, Target)),
+    /// They fit equally well, so the name does not say which of them it is.
+    Several(Fit, Vec<&'a (String, Target)>),
+}
+
+/// `targets` without those that an earlier catalog has too. The tools name
+/// their catalogs in the order of their routes, and the first one is used.
+fn different<'a>(targets: impl Iterator<Item = &'a (String, Target)>) -> Vec<&'a (String, Target)> {
+    let mut different: Vec<&(String, Target)> = Vec::new();
+    for entry in targets {
+        let same = |(_, known): &&(String, Target)| known.id == entry.1.id && normalized(&known.part) == normalized(&entry.1.part);
+        if !different.iter().any(same) {
+            different.push(entry);
+        }
+    }
+    different
+}
+
+/// The catalog target of one workspace part: the one with that very id, or
+/// the only one that fits exactly, else the only one that fits as a prefix.
+fn target_for<'a>(part: &str, targets: &'a [(String, Target)]) -> Named<'a> {
+    if let [only] = different(targets.iter().filter(|(_, target)| target.id == part)).as_slice() {
+        return Named::One(only);
+    }
     let fit = |target: &Target| {
         [part_fit(part, &target.part), part_fit(part, &target.id)]
             .into_iter()
             .flatten()
             .min_by_key(|fit| *fit != Fit::Exact)
     };
-    if let Some(exact) = targets.iter().find(|(_, target)| fit(target) == Some(Fit::Exact)) {
-        return Some(exact);
+    for wanted in [Fit::Exact, Fit::Prefix] {
+        let fitting = different(targets.iter().filter(|(_, target)| fit(target) == Some(wanted)));
+        match fitting.as_slice() {
+            [] => {}
+            [only] => return Named::One(only),
+            _ => return Named::Several(wanted, fitting),
+        }
     }
-    let mut prefixed = targets.iter().filter(|(_, target)| fit(target) == Some(Fit::Prefix));
-    match (prefixed.next(), prefixed.next()) {
-        (Some(only), None) => Some(only),
-        _ => None,
-    }
+    Named::Nothing
+}
+
+/// Why none of `targets` is the one of a part.
+fn several(targets: &[&(String, Target)]) -> String {
+    let named = targets.iter().map(|(route, target)| {
+        let same = targets.iter().filter(|(_, other)| other.id == target.id).count();
+        if same > 1 { format!("{} in {route}", target.id) } else { target.id.clone() }
+    });
+    format!("{} targets fit this name: {}", targets.len(), named.collect::<Vec<_>>().join(", "))
 }
 
 /// A catalog target of a chip the workspace uses, with the modules it is
@@ -147,41 +181,47 @@ pub(crate) struct Match {
 }
 
 /// The catalog targets of the workspace's chips, one per target, in the
-/// order the chips are recorded.
+/// order the chips are recorded. Where several are exactly the part, each is
+/// offered to the engineer and none is bound to a module.
 pub(crate) fn matches(chips: &[Chip], targets: &[(String, Target)]) -> Vec<Match> {
     let mut found: Vec<Match> = Vec::new();
     for chip in chips {
-        let Some((route, target)) = target_for(&chip.part, targets) else {
-            continue;
+        let (fitting, occurrence) = match target_for(&chip.part, targets) {
+            Named::One(only) => (vec![only], chip.occurrence.as_ref()),
+            Named::Several(Fit::Exact, all) => (all, None),
+            Named::Several(Fit::Prefix, _) | Named::Nothing => continue,
         };
-        let index = match found.iter().position(|known| known.chip.route == *route && known.chip.target == target.id) {
-            Some(index) => index,
-            None => {
-                found.push(Match {
-                    chip: ChipTarget {
-                        route: route.clone(),
-                        target: target.id.clone(),
-                        part: if target.part.is_empty() { chip.part.clone() } else { target.part.clone() },
-                    },
-                    occurrences: Vec::new(),
-                });
-                found.len() - 1
+        for (route, target) in fitting {
+            let index = match found.iter().position(|known| known.chip.route == *route && known.chip.target == target.id) {
+                Some(index) => index,
+                None => {
+                    found.push(Match {
+                        chip: ChipTarget {
+                            route: route.clone(),
+                            target: target.id.clone(),
+                            part: if target.part.is_empty() { chip.part.clone() } else { target.part.clone() },
+                        },
+                        occurrences: Vec::new(),
+                    });
+                    found.len() - 1
+                }
+            };
+            if let (Some(occurrence), Some(known)) = (occurrence, found.get_mut(index))
+                && !known.occurrences.contains(occurrence)
+            {
+                known.occurrences.push(occurrence.clone());
             }
-        };
-        if let (Some(occurrence), Some(known)) = (&chip.occurrence, found.get_mut(index))
-            && !known.occurrences.contains(occurrence)
-        {
-            known.occurrences.push(occurrence.clone());
         }
     }
     found
 }
 
-/// The chips as their modules show them: those with a catalog target, and
-/// those bound to a module for which there is none, or `error` is why nobody
-/// knows.
+/// The chips as their modules show them: those with one catalog target, and
+/// those without, with the reason. `error` is why nobody knows.
 fn shown(chips: &[Chip], targets: &[(String, Target)], error: Option<&str>) -> Vec<inside::Chip> {
-    let found = matches(chips, targets).into_iter().map(|found| inside::Chip {
+    let (certain, others): (Vec<Chip>, Vec<Chip>) =
+        chips.iter().cloned().partition(|chip| matches!(target_for(&chip.part, targets), Named::One(_)));
+    let found = matches(&certain, targets).into_iter().map(|found| inside::Chip {
         part: found.chip.part,
         route: found.chip.route,
         target: found.chip.target,
@@ -190,23 +230,21 @@ fn shown(chips: &[Chip], targets: &[(String, Target)], error: Option<&str>) -> V
     });
     let mut shown: Vec<inside::Chip> = found.collect();
     let with_catalog = shown.len();
-    for chip in chips.iter().filter(|chip| target_for(&chip.part, targets).is_none()) {
-        let Some(module) = &chip.occurrence else { continue };
+    for chip in others {
         let missing = shown.get_mut(with_catalog..).unwrap_or_default();
         if let Some(known) = missing.iter_mut().find(|known| known.part == chip.part) {
-            if !known.modules.contains(module) {
-                known.modules.push(module.clone());
-            }
+            known.modules.extend(chip.occurrence.filter(|module| !known.modules.contains(module)));
             continue;
         }
-        let fitting = targets.iter().filter(|(_, target)| part_fit(&chip.part, &target.part).or(part_fit(&chip.part, &target.id)).is_some());
-        let fitting: Vec<&str> = fitting.map(|(_, target)| target.id.as_str()).collect();
-        let several = (!fitting.is_empty()).then(|| format!("{} targets fit this name: {}", fitting.len(), fitting.join(", ")));
+        let several = match target_for(&chip.part, targets) {
+            Named::Several(_, all) => Some(several(&all)),
+            Named::One(_) | Named::Nothing => None,
+        };
         shown.push(inside::Chip {
-            part: chip.part.clone(),
+            part: chip.part,
             route: String::new(),
             target: String::new(),
-            modules: vec![module.clone()],
+            modules: chip.occurrence.into_iter().collect(),
             catalog: inside::Reading::Missing(several.or_else(|| error.map(str::to_owned))),
         });
     }
@@ -286,7 +324,7 @@ struct Key {
     root: PathBuf,
     design: Option<PathBuf>,
     links: Option<String>,
-    /// Changes of the project's settings files seen so far.
+    /// Changes of the project's settings files and build records seen so far.
     settings: u64,
 }
 
@@ -295,8 +333,11 @@ struct Key {
 #[derive(Default)]
 pub(super) struct State {
     key: Option<Key>,
+    /// While the chips are read.
     task: Option<Task<()>>,
-    targets: Option<Arc<[(String, Target)]>>,
+    listing: Option<Arc<Listing>>,
+    /// The catalogs themselves are to be listed again.
+    anew: bool,
     pub(super) matches: Rc<[Match]>,
     settings: u64,
     /// Why the catalog could not be read for the workspace's chips.
@@ -309,15 +350,46 @@ impl State {
         self.settings = self.settings.wrapping_add(1);
     }
 
+    /// Files of the project changed. Whether its chips are read again.
+    pub(super) fn touched<'a>(&mut self, mut changed: impl Iterator<Item = &'a str>) -> bool {
+        let names_chips = changed.any(|relative| is_settings_file(relative) || is_build_record(relative));
+        if names_chips {
+            self.settings_changed();
+        }
+        names_chips
+    }
+
     /// Lists the catalogs again though nothing changed.
     pub(super) fn list_again(&mut self) {
         self.key = None;
+    }
+
+    /// Lists the catalogs again as the tools have them now. Nothing tells of a
+    /// catalog that something else than Studio replaces.
+    pub(super) fn list_anew(&mut self) {
+        self.list_again();
+        self.listing = None;
+        self.anew = true;
+    }
+
+    /// Whether the chips are to be read for `key` now. `given` is whether the
+    /// open design has the chips that were listed last: it has not when it
+    /// was opened after that, also when it is the same design.
+    fn is_due(&self, key: &Key, given: bool) -> bool {
+        self.key.as_ref() != Some(key) || (!given && self.task.is_none())
     }
 }
 
 /// Only the project document can record the workspace's chips.
 pub(super) fn is_settings_file(relative: &str) -> bool {
     relative.replace('\\', "/") == ".bkpt/bkpt.json"
+}
+
+/// Whether a firmware binding can name the project of this build record. Any
+/// of them counts, also one that no binding names yet: reading the chips
+/// again costs a few small files.
+fn is_build_record(relative: &str) -> bool {
+    relative.replace('\\', "/").rsplit('/').next() == Some(BUILD_RECORD)
 }
 
 impl SystemGraphView {
@@ -336,11 +408,12 @@ impl SystemGraphView {
             links: self.projected_links(),
             settings: self.chips.settings,
         };
-        if self.chips.key.as_ref() == Some(&key) {
+        if !self.chips.is_due(&key, self.has_listed_chips()) {
             return;
         }
         let design = key.design.clone();
-        let known = self.chips.targets.clone().map(|targets| (targets, None));
+        let known = self.chips.listing.clone();
+        let is_known = known.is_some();
         self.chips.key = Some(key);
         self.chips.task = Some(cx.spawn(async move |this, cx| {
             let found = cx
@@ -349,29 +422,32 @@ impl SystemGraphView {
                     if chips.is_empty() {
                         return (chips, known.ok_or_else(String::new));
                     }
-                    let targets = match known {
-                        Some(targets) => Ok(targets),
-                        None => capability_graph::catalog_targets(&AtomicBool::new(false))
-                            .map(|(targets, warning)| (Arc::from(targets), warning)),
-                    };
-                    (chips, targets)
+                    let listing = known.map_or_else(|| capability_graph::list_catalogs(&AtomicBool::new(false)).map(Arc::new), Ok);
+                    (chips, listing)
                 })
                 .await;
             this.update(cx, |this, cx| {
-                let (chips, targets) = found;
-                let (targets, warning) = match targets {
-                    Ok((targets, warning)) => (Some(targets), warning),
+                this.chips.task = None;
+                let (chips, listing) = found;
+                let (listing, warning) = match listing {
+                    Ok(listing) => (Some(listing.clone()), listing.problems.clone()),
                     Err(error) => (None, Some(error)),
                 };
                 this.chips.error = if chips.is_empty() { None } else { warning };
-                this.list_chips(shown(&chips, targets.as_deref().unwrap_or_default(), this.chips.error.as_deref()));
-                this.chips.matches = targets
-                    .as_deref()
-                    .map(|targets| matches(&chips, targets))
-                    .unwrap_or_default()
-                    .into();
+                let targets = listing.as_ref().map_or(&[][..], |listing| listing.targets.as_slice());
+                this.list_chips(shown(&chips, targets, this.chips.error.as_deref()));
+                if let Some(listing) = listing.as_ref().filter(|_| !is_known) {
+                    this.identify_catalogs(&listing.digests);
+                }
+                let found = matches(&chips, targets);
                 // Retry failed routes on the next refresh instead of caching a partial list.
-                this.chips.targets = if this.chips.error.is_none() { targets } else { None };
+                this.chips.listing = if this.chips.error.is_none() { listing } else { None };
+                // The tab in which a bundle was chosen says what is wrong with
+                // that bundle, and is where to choose another.
+                let stays = std::mem::take(&mut this.chips.anew) && this.show_chip && found.is_empty();
+                if !stays {
+                    this.chips.matches = found.into();
+                }
                 if this.chips.matches.is_empty() {
                     this.show_chip = false;
                     this.silicon = None;
@@ -532,6 +608,7 @@ mod tests {
             chip("OTHER9", Some("root/e")),
             chip("UNBOUND7", None),
             chip("PART100", Some("root/f")),
+            chip("PART100", None),
         ];
         let said = |error: Option<&str>| {
             let shown = super::shown(&chips, &targets, error).into_iter().map(|chip| {
@@ -547,9 +624,123 @@ mod tests {
         let several = "2 targets fit this name: one, two";
         assert_eq!(
             said(None),
-            [row("two", "root/b root/c", None), row("one", "root/a", None), row("", "root/d root/e", Some("")), row("", "root/f", Some(several))]
+            [
+                row("two", "root/b root/c", None),
+                row("one", "root/a", None),
+                row("", "root/d root/e", Some("")),
+                row("", "", Some("")),
+                row("", "root/f", Some(several)),
+            ]
         );
-        assert_eq!(said(Some("no tool")).get(2), Some(&row("", "root/d root/e", Some("no tool"))));
+        let failed = said(Some("no tool"));
+        assert_eq!(failed.get(2), Some(&row("", "root/d root/e", Some("no tool"))));
+        assert_eq!(failed.get(3), Some(&row("", "", Some("no tool"))), "also of a chip that no module is bound to");
+        assert_eq!(failed.get(4), Some(&row("", "root/f", Some(several))), "what was listed fits more than once whatever else failed");
+    }
+
+    #[test]
+    fn a_part_that_two_targets_have_is_bound_to_neither_in_any_order() {
+        use crate::system_graph::inside::Reading;
+        let first = ("lab".to_owned(), target("x-core0", "PART100"));
+        let second = ("lab".to_owned(), target("x-core1", "PART100"));
+        let elsewhere = ("shop".to_owned(), target("kit", "PART-100"));
+        let listed = |chips: &[Chip], targets: &[(String, Target)]| {
+            let shown = super::shown(chips, targets, None).into_iter().map(|chip| {
+                let reason = if let Reading::Missing(reason) = chip.catalog { reason } else { None };
+                (chip.target, chip.modules, reason)
+            });
+            shown.collect::<Vec<_>>()
+        };
+        let bound = [chip("PART100", Some("root/mcu"))];
+        for (targets, reason) in [
+            (vec![first.clone(), second.clone()], "2 targets fit this name: x-core0, x-core1"),
+            (vec![second.clone(), first.clone()], "2 targets fit this name: x-core1, x-core0"),
+            (vec![first.clone(), elsewhere.clone()], "2 targets fit this name: x-core0, kit"),
+            (vec![elsewhere.clone(), first.clone()], "2 targets fit this name: kit, x-core0"),
+        ] {
+            assert_eq!(listed(&bound, &targets), [(String::new(), vec!["root/mcu".to_owned()], Some(reason.to_owned()))]);
+            let offered = matches(&bound, &targets);
+            assert_eq!(offered.len(), 2, "the tab lets the engineer choose");
+            assert!(offered.iter().all(|found| found.occurrences.is_empty()), "and opens neither for the module");
+            assert_eq!(choice(&offered, Some("root/mcu"), |module, bound| module == bound), Choice::Pick);
+        }
+        for targets in [vec![first.clone(), second.clone()], vec![second, first.clone()]] {
+            let named = [chip("x-core1", Some("root/mcu"))];
+            assert_eq!(listed(&named, &targets), [("x-core1".to_owned(), vec!["root/mcu".to_owned()], None)], "its own id names one");
+        }
+        // Two parts with one id: the id alone does not say which.
+        let other = ("shop".to_owned(), target("x-core0", "PART200"));
+        let named = [chip("x-core0", Some("root/mcu"))];
+        let reason = "2 targets fit this name: x-core0 in lab, x-core0 in shop";
+        assert_eq!(listed(&named, &[first, other]), [(String::new(), vec!["root/mcu".to_owned()], Some(reason.to_owned()))]);
+    }
+
+    #[test]
+    fn a_target_that_two_catalogs_have_is_one_target() {
+        let targets = ["lab", "shop"].map(|route| (route.to_owned(), target("board", "PART100")));
+        for part in ["PART100", "PART1", "board"] {
+            let found = matches(&[chip(part, Some("root/mcu"))], &targets);
+            let found: Vec<(&str, &str)> = found.iter().map(|found| (found.chip.route.as_str(), found.chip.target.as_str())).collect();
+            assert_eq!(found, [("lab", "board")], "{part}: the one of the first catalog, as before");
+        }
+    }
+
+    #[test]
+    fn another_part_in_a_build_record_alone_is_read_again() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let (root, design) = (folder.path(), folder.path().join("board.json"));
+        let links = json!({
+            "schema": "bkpt.system-links.v1",
+            "firmware": [{"id": "app", "occurrence": "root/mcu", "project": "firmware", "evidence": "e"}]
+        });
+        std::fs::write(crate::system_graph::links_file::links_path(&design), links.to_string())?;
+        std::fs::create_dir(root.join("firmware"))?;
+        let record = root.join("firmware").join("bkpt-project.json");
+        let key = |state: &super::State| super::Key {
+            root: root.to_path_buf(),
+            design: Some(design.clone()),
+            links: Some("same".to_owned()),
+            settings: state.settings,
+        };
+        let mut state = super::State::default();
+        let read = |state: &mut super::State| -> anyhow::Result<Option<Vec<Chip>>> {
+            let now = key(state);
+            if !state.is_due(&now, true) {
+                return Ok(None);
+            }
+            state.key = Some(now);
+            Ok(Some(super::workspace_chips(root, Some(&design))))
+        };
+        std::fs::write(&record, json!({"plan": {"board": {"part": "PART100"}}}).to_string())?;
+        assert_eq!(read(&mut state)?, Some(vec![chip("PART100", Some("root/mcu"))]));
+        std::fs::write(&record, json!({"plan": {"board": {"part": "PART200"}}}).to_string())?;
+        assert!(!state.touched(["firmware/main.c", "firmware/bkpt-project.json.tmp"].into_iter()));
+        assert_eq!(read(&mut state)?, None, "nothing says that a chip changed");
+        assert!(state.touched(["firmware/main.c", "firmware/bkpt-project.json"].into_iter()));
+        assert_eq!(read(&mut state)?, Some(vec![chip("PART200", Some("root/mcu"))]));
+        Ok(())
+    }
+
+    #[test]
+    fn the_same_design_opened_again_is_given_its_chips_again() {
+        let mut state = super::State::default();
+        let key = super::Key { root: "work".into(), design: Some("board.json".into()), links: None, settings: 0 };
+        assert!(state.is_due(&key, false), "the first time");
+        state.key = Some(key.clone());
+        state.task = Some(gpui::Task::ready(()));
+        assert!(!state.is_due(&key, false), "they are being read, and given to what is open then");
+        state.task = None;
+        assert!(!state.is_due(&key, true), "nothing changed");
+        assert!(state.is_due(&key, false), "opening a design forgets what its modules show");
+    }
+
+    #[test]
+    fn listing_anew_asks_the_tools_and_listing_again_does_not() {
+        let mut state = super::State { listing: Some(Default::default()), ..super::State::default() };
+        state.list_again();
+        assert!(state.listing.is_some());
+        state.list_anew();
+        assert!(state.listing.is_none() && state.key.is_none() && state.anew);
     }
 
     fn found(target: &str, occurrences: &[&str]) -> Match {

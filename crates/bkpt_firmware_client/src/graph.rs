@@ -367,8 +367,18 @@ pub fn targets(
     run: &mut dyn FnMut(&[String]) -> Result<Value>,
     route: &str,
 ) -> Result<Vec<Target>> {
-    let rows = section(run, route, None, "targets", &mut None)?;
-    Ok(rows
+    Ok(listing(run, route)?.0)
+}
+
+/// Lists the targets a catalog route covers, with the SHA-256 of the catalog
+/// they were read from, as `CapabilityGraph::catalog_sha256` has it.
+pub fn listing(
+    run: &mut dyn FnMut(&[String]) -> Result<Value>,
+    route: &str,
+) -> Result<(Vec<Target>, String)> {
+    let mut identity = None;
+    let rows = section(run, route, None, "targets", &mut identity)?;
+    let targets = rows
         .iter()
         .map(|row| Target {
             id: text(row, "id"),
@@ -377,7 +387,9 @@ pub fn targets(
             package: text(row, "package"),
             sdk: text(row, "sdk"),
         })
-        .collect())
+        .collect();
+    let (_, catalog_sha256) = identity.unwrap_or_default();
+    Ok((targets, catalog_sha256))
 }
 
 impl CapabilityGraph {

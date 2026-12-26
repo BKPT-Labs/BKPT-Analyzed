@@ -3,7 +3,7 @@ use super::super::super::{
     Purpose,
     chat_panel::ContextChip,
     context_panel::ROLES,
-    inside::{FactLink, SheetCard},
+    inside::{FactLink, SheetCard, Stop as CardStop},
     links_file::LinkOp,
     model::{Assembly, Contact, Endpoint, Scene},
     topology::{Topology, Wiring},
@@ -2210,6 +2210,14 @@ pub(super) fn with_card_menu(
             "system-menu-ask",
             "Ask about this".to_owned(),
             Rc::new(move |view, window, cx| view.open_node_chat(chip.clone(), place, window, cx)),
+        ));
+    }
+    if matches!(card.stop, CardStop::Chip { .. }) {
+        let stop = card.stop.clone();
+        items.push((
+            "system-menu-read-catalog",
+            "Read the catalog again".to_owned(),
+            Rc::new(move |view, _, cx| view.reread_catalog(&stop, cx)),
         ));
     }
     let links: Vec<(FactLink, String)> =

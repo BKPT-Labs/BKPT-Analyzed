@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::{SystemGraphView, look};
+use crate::capability_graph::BundleChanged;
 use crate::firmware::{self, CatalogInfo};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -16,7 +17,7 @@ struct CatalogsChanged(String);
 impl Global for CatalogsChanged {}
 
 pub(super) struct State {
-    _changes: Subscription,
+    _changes: [Subscription; 2],
     // Only list installed packs while the menu is open, even for projects
     // without a chip. Normal graph rendering never reads the pack store.
     listing: Option<Task<()>>,
@@ -41,8 +42,13 @@ impl State {
             }
             cx.notify();
         });
+        // What was read stays as long as its catalog has the same content.
+        let bundle = cx.observe_global::<BundleChanged>(|view, cx| {
+            view.chips.list_anew();
+            cx.notify();
+        });
         Self {
-            _changes: changes,
+            _changes: [changes, bundle],
             listing: None,
             installed: None,
             changing: false,

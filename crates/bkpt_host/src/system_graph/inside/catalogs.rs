@@ -22,6 +22,9 @@ const KEPT: usize = 4;
 pub(super) struct Catalogs {
     /// The chips of the workspace as last listed, with what each card opens.
     chips: Vec<(Stop, Chip)>,
+    /// They were listed since the design was opened, if only to say that
+    /// there are none.
+    given: bool,
     /// What was read, the one asked for last at the end.
     kept: Vec<(Stop, Kept)>,
     failed: HashMap<Stop, String>,
@@ -35,10 +38,12 @@ pub(super) struct Catalogs {
 
 struct Kept {
     catalog: Arc<Catalog>,
+    /// The SHA-256 of the catalog it was read from.
+    digest: String,
     shaped: Arc<Shaped>,
     /// What `shaped` was made with.
     candidates: bool,
-    /// The catalog was installed again since.
+    /// The catalog has other content since, or can have.
     stale: bool,
 }
 
@@ -105,6 +110,26 @@ impl Catalogs {
         self.change();
     }
 
+    /// The catalogs were listed with these digests, by route. What was read of
+    /// one that has another since is shown until it is read again.
+    fn identify(&mut self, digests: &HashMap<String, String>) {
+        for (chip, kept) in &mut self.kept {
+            if let Stop::Chip { route, .. } = chip {
+                kept.stale |= digests.get(route.as_str()).is_some_and(|digest| *digest != kept.digest);
+            }
+        }
+        // It can have begun before the change.
+        self.running = None;
+        self.change();
+    }
+
+    /// Reads the catalog of `chip` again though nothing says that it changed.
+    fn reread(&mut self, chip: &Stop) {
+        self.kept.iter_mut().filter(|(kept, _)| kept == chip).for_each(|(_, kept)| kept.stale = true);
+        self.failed.remove(chip);
+        self.change();
+    }
+
     /// The chip whose catalog is read next: one of `first`, which takes the
     /// place of the one not asked for longest, or else one of `seen`, as long
     /// as there is room.
@@ -139,6 +164,11 @@ impl Catalogs {
         self.kept.retain(|(kept, _)| *kept != chip);
         match made {
             Ok(kept) => {
+                // Other targets of it were read before it changed.
+                let route = |chip: &Stop| if let Stop::Chip { route, .. } = chip { Some(route.clone()) } else { None };
+                let of_catalog = route(&chip);
+                let others = self.kept.iter_mut().filter(|(other, other_kept)| route(other) == of_catalog && other_kept.digest != kept.digest);
+                others.for_each(|(_, other)| other.stale = true);
                 self.kept.push((chip, kept));
                 let over = self.kept.len().saturating_sub(KEPT);
                 self.kept.drain(..over);
@@ -216,7 +246,7 @@ fn catalog(graph: &CapabilityGraph, part: &str, notes: Vec<String>) -> Catalog {
 fn read(chip: &Chip, candidates: bool, cancelled: &AtomicBool) -> Result<Kept, String> {
     let (firmware, graph) = capability_graph::read(&chip.route, &chip.target, cancelled)?;
     let catalog = Arc::new(catalog(&graph, &chip.part, firmware.qualification));
-    Ok(Kept { shaped: Arc::new(Shaped::new(&catalog, candidates)), catalog, candidates, stale: false })
+    Ok(Kept { shaped: Arc::new(Shaped::new(&catalog, candidates)), catalog, digest: graph.catalog_sha256, candidates, stale: false })
 }
 
 /// The chips that `layers` show a card or something inside of.
@@ -237,9 +267,26 @@ impl SystemGraphView {
     /// The workspace uses `chips` now.
     pub(in super::super) fn list_chips(&mut self, chips: Vec<Chip>) {
         let catalogs = &mut self.inside.catalogs;
+        catalogs.given = true;
         if !(chips.is_empty() && catalogs.chips.is_empty()) {
             catalogs.list(chips);
         }
+    }
+
+    /// Whether the open design was given the chips of the workspace.
+    pub(in super::super) fn has_listed_chips(&self) -> bool {
+        self.inside.catalogs.given
+    }
+
+    pub(in super::super) fn identify_catalogs(&mut self, digests: &HashMap<String, String>) {
+        self.inside.catalogs.identify(digests);
+    }
+
+    /// Reads the catalog of `chip` again, and which targets there are now.
+    pub(in super::super) fn reread_catalog(&mut self, chip: &Stop, cx: &mut Context<Self>) {
+        self.inside.catalogs.reread(chip);
+        self.chips.list_anew();
+        cx.notify();
     }
 
     pub(in super::super) fn renew_catalog(&mut self, route: &str) {
@@ -320,7 +367,7 @@ impl SystemGraphView {
     /// Whether the catalog of a chip on `layer`, or the list of all catalogs
     /// where the module is a chip, could not be read.
     pub(in super::super) fn catalogs_failed(&self, layer: &str) -> bool {
-        let unlisted = !self.inside.atlas.without_catalog(layer).is_empty() && self.chip_catalog_error().is_some();
+        let unlisted = self.inside.atlas.lacks_catalog(layer) && self.chip_catalog_error().is_some();
         let failed = &self.inside.catalogs.failed;
         unlisted || (!failed.is_empty() && chips_in(&self.inside.atlas, std::iter::once(layer)).iter().any(|chip| failed.contains_key(chip)))
     }
@@ -355,8 +402,12 @@ mod tests {
     }
 
     fn kept() -> Kept {
+        kept_of("first")
+    }
+
+    fn kept_of(digest: &str) -> Kept {
         let catalog = Arc::new(Catalog::default());
-        Kept { shaped: Arc::new(Shaped::new(&catalog, false)), catalog, candidates: false, stale: false }
+        Kept { shaped: Arc::new(Shaped::new(&catalog, false)), catalog, digest: digest.to_owned(), candidates: false, stale: false }
     }
 
     fn of(targets: &[&str]) -> Vec<Stop> {
@@ -407,6 +458,34 @@ mod tests {
         assert_eq!(read_all(&mut catalogs, &[], &["a", "b"]).len(), 2);
         catalogs.list(vec![chip("b")]);
         assert_eq!(catalogs.kept.len(), 1, "what is not used any more is let go");
+    }
+
+    #[test]
+    fn a_catalog_with_other_content_is_read_again_and_no_other() {
+        let mut catalogs = Catalogs::default();
+        let other = Chip { route: "shop".to_owned(), ..chip("c") };
+        catalogs.list(vec![chip("a"), chip("b"), other.clone()]);
+        let seen: Vec<Stop> = vec![chip("a").stop(), chip("b").stop(), other.stop()];
+        let read = |catalogs: &mut Catalogs, digest: &str| {
+            let mut read = Vec::new();
+            while let Some(next) = catalogs.next(&[], &seen) {
+                catalogs.finish(next.stop(), Ok(kept_of(digest)));
+                read.push(next.target);
+                assert!(read.len() <= 10, "read over and over: {read:?}");
+            }
+            read
+        };
+        assert_eq!(read(&mut catalogs, "first"), ["a", "b", "c"]);
+        let listed = |lab: &str| HashMap::from([("lab".to_owned(), lab.to_owned()), ("shop".to_owned(), "first".to_owned())]);
+        catalogs.identify(&listed("first"));
+        assert!(read(&mut catalogs, "first").is_empty(), "the same content");
+        catalogs.identify(&listed("second"));
+        assert_eq!(done(&catalogs), ["a", "b", "c"], "shown until it is read");
+        assert_eq!(read(&mut catalogs, "second"), ["a", "b"]);
+        // One is asked for by hand, and turns out to have changed again.
+        catalogs.reread(&chip("b").stop());
+        assert_eq!(read(&mut catalogs, "third"), ["b", "a"]);
+        assert!(!catalogs.given);
     }
 
     #[test]

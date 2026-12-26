@@ -2849,7 +2849,7 @@ fn render_layer(
                     .on_click(cx.listener(move |view, _, _, cx| view.show_candidates(!shown, cx))),
             )
         })
-        .when(!without_catalog.is_empty(), |row| {
+        .when(source.atlas.lacks_catalog(layer), |row| {
             row.child(
                 Button::new("system-chip-install")
                     .small()

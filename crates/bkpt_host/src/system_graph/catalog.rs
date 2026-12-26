@@ -527,11 +527,7 @@ impl SystemGraphView {
                         else {
                             return;
                         };
-                        if changes
-                            .iter()
-                            .any(|(path, _, _)| super::chips::is_settings_file(path.as_unix_str()))
-                        {
-                            this.chips.settings_changed();
+                        if this.chips.touched(changes.iter().map(|(path, _, _)| path.as_unix_str())) {
                             cx.notify();
                         }
                         changes.iter().any(|(path, _, change)| {

@@ -22,7 +22,7 @@ use gpui_component::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -129,15 +129,38 @@ pub(crate) struct ChipTarget {
     pub(crate) part: String,
 }
 
-/// Blocking: every target of every installed capability catalog, read
-/// through `bkpt-fw`.
+/// The capability catalogs the firmware tools can read now.
+#[derive(Debug, Default)]
+pub(crate) struct Listing {
+    /// Every target of every catalog, with the route of its catalog.
+    pub(crate) targets: Vec<(String, Target)>,
+    /// The SHA-256 of each catalog, by its route.
+    pub(crate) digests: HashMap<String, String>,
+    /// What could not be listed.
+    pub(crate) problems: Option<String>,
+}
+
+/// The engineer chose another firmware bundle, so any catalog can differ.
+pub(crate) struct BundleChanged;
+impl Global for BundleChanged {}
+
+#[cfg(test)]
 pub(crate) fn catalog_targets(cancelled: &AtomicBool) -> Result<(Vec<(String, Target)>, Option<String>), String> {
+    let listing = list_catalogs(cancelled)?;
+    Ok((listing.targets, listing.problems))
+}
+
+/// Blocking: every target of every installed capability catalog, read
+/// through `bkpt-fw`, which names the catalogs in the order of their routes.
+/// A chosen bundle takes the place of all installed packs, so the two are
+/// never listed together.
+pub(crate) fn list_catalogs(cancelled: &AtomicBool) -> Result<Listing, String> {
     let settings = firmware::load_settings(&firmware::settings_path())?;
     let firmware = firmware::resolve(&settings, None, &firmware::data_directory(), cancelled)?;
     let describe = |error: anyhow::Error| format!("{error:#}");
     let mut run = query(&firmware, cancelled);
     let listing = run(&["routes".to_owned()]).map_err(describe)?;
-    let mut found = Vec::new();
+    let mut found = Listing::default();
     let mut problems = match firmware.source {
         Source::Catalogs => firmware.readiness.discovery.clone(),
         _ => Vec::new(),
@@ -148,15 +171,19 @@ pub(crate) fn catalog_targets(cancelled: &AtomicBool) -> Result<(Vec<(String, Ta
         .flatten()
         .filter_map(|route| route.as_str())
     {
-        match bkpt_firmware_client::graph::targets(&mut run, route) {
-            Ok(targets) => found.extend(targets.into_iter().map(|target| (route.to_owned(), target))),
+        match bkpt_firmware_client::graph::listing(&mut run, route) {
+            Ok((targets, digest)) => {
+                found.targets.extend(targets.into_iter().map(|target| (route.to_owned(), target)));
+                found.digests.insert(route.to_owned(), digest);
+            }
             Err(error) if matches!(firmware.source, Source::Catalogs) && !cancelled.load(Ordering::Relaxed) => {
                 problems.push(format!("Check catalog {route} ({error:#})"));
             }
             Err(error) => return Err(describe(error)),
         }
     }
-    Ok((found, (!problems.is_empty()).then(|| problems.join("\n"))))
+    found.problems = (!problems.is_empty()).then(|| problems.join("\n"));
+    Ok(found)
 }
 
 /// Blocking: resolves the tools, verifies a new bundle and pages the catalog
@@ -380,7 +407,10 @@ impl CapabilityGraphView {
                 })
                 .await;
             this.update(cx, |this, cx| match saved {
-                Ok(()) => this.reload(cx),
+                Ok(()) => {
+                    this.reload(cx);
+                    cx.set_global(BundleChanged);
+                }
                 Err(message) => {
                     this.status = Status::Unavailable(message.into());
                     cx.notify();
