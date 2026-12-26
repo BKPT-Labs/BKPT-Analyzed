@@ -14,7 +14,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::Metadata,
-    io::ErrorKind,
+    io::{ErrorKind, Read as _},
     path::Path,
     sync::Arc,
     time::SystemTime,
@@ -32,6 +32,8 @@ const MOST_TOGETHER: usize = 64;
 const MOST_NAMED: usize = 24;
 /// How much of a folder's path a card shows, from its end.
 const FOLDER_LENGTH: usize = 26;
+/// How much of a file is read to tell whether it is text.
+const BEGINNING: u64 = 8 * 1024;
 /// How many other modules the calls out of one are shown to.
 const MOST_MODULES: usize = 24;
 const OTHER_ROLES: &str = "Other roles";
@@ -140,10 +142,34 @@ impl Found {
     }
 }
 
-/// What was read of linked files, each kept while the file on disk has the
-/// time and the length it was read with.
+/// What was read of files by their path, each with the time and the length the
+/// file had. It holds while the file on disk has them.
+struct Kept<T>(HashMap<String, (Option<SystemTime>, u64, T)>);
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<T> Kept<T> {
+    fn get(&self, path: &str, now: &Metadata) -> Option<&T> {
+        let (time, length, read) = self.0.get(path)?;
+        (time.is_some() && *time == now.modified().ok() && *length == now.len()).then_some(read)
+    }
+
+    fn insert(&mut self, path: &str, now: &Metadata, read: T) {
+        self.0.insert(path.to_owned(), (now.modified().ok(), now.len(), read));
+    }
+}
+
+/// What was read of the files the design names.
 #[derive(Default)]
-pub struct Digests(HashMap<String, (Option<SystemTime>, u64, Option<Reading>)>);
+pub struct Digests {
+    readings: Kept<Option<Reading>>,
+    /// Whether a linked file is text.
+    texts: Kept<bool>,
+}
 
 /// What the project folder says about everything that names a file of it.
 #[derive(Default)]
@@ -153,11 +179,14 @@ pub struct Checked {
     pub diagrams: Vec<Vec<Found>>,
     /// The files suggested diagrams name.
     pub files: Files,
+    /// The linked files that are text.
+    pub texts: HashSet<String>,
 }
 
 impl Digests {
     pub fn forget(&mut self, path: &str) {
-        self.0.remove(path);
+        self.readings.0.remove(path);
+        self.texts.0.remove(path);
     }
 
     /// Compares each link with its file under `root`. Reads the disk.
@@ -177,11 +206,14 @@ impl Digests {
                 links: vec![Found::Unread; links.len()],
                 diagrams: sources.iter().map(|sources| vec![Found::Unread; sources.len()]).collect(),
                 files: paths.iter().map(|path| ((*path).to_owned(), Err("The project folder cannot be read".to_owned()))).collect(),
+                texts: HashSet::new(),
             };
         };
-        let mut named: HashSet<&str> = links.iter().map(|link| link.path.as_str()).chain(paths.iter().copied()).collect();
+        let linked: HashSet<&str> = links.iter().map(|link| link.path.as_str()).collect();
+        let mut named: HashSet<&str> = linked.iter().chain(paths).copied().collect();
         named.extend(sources.iter().flatten().map(|(path, _)| path.as_str()));
-        self.0.retain(|path, _| named.contains(path.as_str()));
+        self.readings.0.retain(|path, _| named.contains(path.as_str()));
+        self.texts.0.retain(|path, _| linked.contains(path.as_str()));
         let files = paths.iter().map(|path| {
             let read = self.read(&folder, path).map_err(|found| match found {
                 Found::Missing => format!("{path} is not a file in the project folder"),
@@ -193,6 +225,7 @@ impl Digests {
         let files = files.collect();
         Checked {
             files,
+            texts: linked.into_iter().filter(|path| self.is_text(&folder, path)).map(str::to_owned).collect(),
             links: recorded.map(|(path, recorded)| self.found(&folder, path, recorded)).collect(),
             diagrams: sources.iter().map(|sources| sources.iter().map(|(path, recorded)| self.found(&folder, path, Some(recorded))).collect()).collect(),
         }
@@ -212,22 +245,37 @@ impl Digests {
     /// Reads the file `path` of `folder` unless that was done, or tells what
     /// was found instead.
     fn read(&mut self, folder: &Path, path: &str) -> Result<Reading, Found> {
-        let metadata = stat(folder, path)?;
-        let (modified, length) = (metadata.modified().ok(), metadata.len());
-        if length > links_file::MAX_HASHED_BYTES {
+        let now = stat(folder, path)?;
+        if now.len() > links_file::MAX_HASHED_BYTES {
             return Err(Found::TooLarge);
         }
-        let kept = self.0.get(path).filter(|(time, size, _)| time.is_some() && *time == modified && *size == length);
-        let read = match kept {
-            Some((_, _, read)) => read.clone(),
+        let read = match self.readings.get(path, &now) {
+            Some(read) => read.clone(),
             None => {
                 let read = links_file::target_reading(folder, path).ok().flatten();
-                self.0.insert(path.to_owned(), (modified, length, read.clone()));
+                self.readings.insert(path, &now, read.clone());
                 read
             }
         };
         read.ok_or(Found::Unread)
     }
+
+    /// Whether the file `path` of `folder` is there and is text.
+    fn is_text(&mut self, folder: &Path, path: &str) -> bool {
+        let Ok(now) = stat(folder, path) else { return false };
+        if let Some(text) = self.texts.get(path, &now) {
+            return *text;
+        }
+        let text = begins_as_text(&folder.join(path)).unwrap_or(false);
+        self.texts.insert(path, &now, text);
+        text
+    }
+}
+
+fn begins_as_text(path: &Path) -> std::io::Result<bool> {
+    let mut beginning = Vec::new();
+    std::fs::File::open(path)?.take(BEGINNING).read_to_end(&mut beginning)?;
+    Ok(!beginning.contains(&0))
 }
 
 /// The file `path` of `folder`, or what was found instead.
@@ -280,6 +328,16 @@ pub struct Layers {
     pub(super) without: HashMap<String, Vec<String>>,
     /// The part each card of a chip is about, by its key.
     pub(super) parts: HashMap<String, String>,
+}
+
+impl Layers {
+    /// Says of the cards of the files at `paths` that they are text.
+    pub fn note_texts(&mut self, paths: &HashSet<String>) {
+        let cards = self.cards.values_mut().chain(self.sheets.values_mut().map(|sheet| &mut sheet.cards));
+        for card in cards.flatten() {
+            card.is_text = card.file().is_some_and(|path| paths.contains(path));
+        }
+    }
 }
 
 /// The layers below file cards that are made already.
@@ -990,6 +1048,36 @@ mod tests {
             "links": links,
             "evidence": {"read": evidence("accepted"), "new": evidence("unreviewed"), "not": evidence("disputed")}
         }))?)
+    }
+
+    #[test]
+    fn a_linked_file_is_text_in_any_language_and_not_when_it_is_binary_or_gone() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let write = |path: &str, bytes: &[u8]| std::fs::write(folder.path().join(path), bytes);
+        write("states.py", b"state = IDLE\n")?;
+        write("states.md", "# \u{dc}bersicht\n".as_bytes())?;
+        write("image.bin", b"\x7fELF\0\0")?;
+        let paths = ["states.py", "states.md", "image.bin", "gone.c"];
+        let linked = paths.iter().map(|path| link(path, MCU, "implements", path)).collect();
+        let assembly = assembly()?;
+        let links = files(&links_file(linked)?, &assembly);
+        let mut digests = Digests::default();
+        let mut offered = || -> Result<Vec<String>> {
+            let checked = digests.check(folder.path(), &links, &[], &BTreeSet::new());
+            let known = OfCode { code: None, stage: &Stage::Idle, indexes: &|_| false, name: &str::to_owned, spelling: Spelling::default() };
+            let mut layers = layers(&links, &checked.links, &assembly, known);
+            layers.note_texts(&checked.texts);
+            let atlas = Atlas::of(layers, None);
+            let mut texts: Vec<String> = atlas.cards(MCU).iter().filter(|card| card.is_text).map(|card| card.title.clone()).collect();
+            texts.sort();
+            Ok(texts)
+        };
+        assert_eq!(offered()?, ["states.md", "states.py"]);
+        assert_eq!(offered()?, ["states.md", "states.py"], "what was read is kept");
+        write("states.py", b"\0\0\0")?;
+        write("gone.c", b"int state;\n")?;
+        assert_eq!(offered()?, ["gone.c", "states.md"], "and read again when the file is another");
+        Ok(())
     }
 
     fn atlas(links: Vec<Value>, assembly: &Assembly, found: impl Fn(&FileLink) -> Found) -> Result<Atlas> {

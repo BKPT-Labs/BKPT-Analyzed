@@ -357,6 +357,8 @@ pub struct SheetCard {
     /// That layer shows text, which is read when it is wanted. Without
     /// `has_inside` it shows nothing else.
     pub has_text: bool,
+    /// It is a file that an agent can read, in whatever language.
+    pub is_text: bool,
     /// The layer it opens instead where that lies somewhere else, as `led`
     /// reads it.
     pub leads: Option<String>,
@@ -383,6 +385,7 @@ impl SheetCard {
             ghost: false,
             has_inside: false,
             has_text: false,
+            is_text: false,
             leads: None,
             place: None,
             facts: Vec::new(),

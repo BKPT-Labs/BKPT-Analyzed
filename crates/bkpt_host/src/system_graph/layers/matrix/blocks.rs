@@ -6196,7 +6196,7 @@ pub(super) fn render(
         let opens = child.opens() || leads.is_some();
         let id = leads.unwrap_or_else(|| child.id.clone());
         let place = child.inside.as_ref().and_then(|card| Some((card.stop.clone(), card.place.clone()?)));
-        let source = child.inside.as_ref().and_then(|card| inside::source_code(card));
+        let source = child.inside.as_ref().and_then(|card| inside::drawable(card));
         let draws = source.zip(ask.as_ref()).zip(detail.open).map(|((path, ask), slot)| (ask(&child.id), slot, inside::draw_states(path)));
         heading = heading.child(
             div()
@@ -9149,6 +9149,7 @@ mod tests {
             ghost: false,
             has_inside: false,
             has_text: false,
+            is_text: false,
             leads: None,
             place: None,
             facts: Vec::new(),

@@ -2207,7 +2207,7 @@ pub(super) fn with_card_menu(
     }
     let draws = match &card.stop {
         CardStop::Diagram { id } if !card.ghost => Some(("system-menu-redraw", "Draw again with agent", inside::draw_again(id))),
-        _ => inside::source_code(card).map(|path| ("system-menu-draw-states", inside::DRAW_STATES, inside::draw_states(path))),
+        _ => inside::drawable(card).map(|path| ("system-menu-draw-states", inside::DRAW_STATES, inside::draw_states(path))),
     };
     if let Some((chip, place)) = chat {
         let asked = chip.clone();

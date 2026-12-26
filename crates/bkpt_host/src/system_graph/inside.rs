@@ -14,7 +14,7 @@ use super::{
 };
 use crate::code_impact::supports_code;
 pub(super) use bkpt_system_graph::inside::*;
-pub(super) use diagrams::{DRAW_STATES, Proven, draw_again, draw_states, files_of, source_code, suggests};
+pub(super) use diagrams::{DRAW_STATES, Proven, draw_again, draw_states, drawable, files_of, suggests};
 pub(super) use look::Shown;
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Subscription, Task};
 use language::{Buffer, BufferEvent};
@@ -264,6 +264,7 @@ fn read(root: &Path, known: &Basis, mut digests: Digests) -> Read {
         spelling: known.spelling,
     };
     let mut layers = layers(&links, found, &known.assembly, of_code);
+    layers.note_texts(&checked.texts);
     layers.add_chips(&known.chips, &known.assembly);
     let (drawn, proven) = known.diagrams.read(&checked, &links, known.spelling, &known.assembly);
     layers.add_diagrams(&drawn, &known.assembly);

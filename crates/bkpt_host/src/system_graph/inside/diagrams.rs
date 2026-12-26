@@ -9,7 +9,7 @@ use super::super::{
     layers::matrix::reveal,
     view_file::{self, DiagramOp, ViewFile},
 };
-use super::{Assembly, Checked, Digests, Drawn, FileLink, Opened, SheetCard, Spelling, Standing, supports_code};
+use super::{Assembly, Checked, Digests, Drawn, FileLink, Opened, SheetCard, Spelling, Standing};
 use bkpt_system_graph::{
     diagram::{self, Diagram, Files, SourceFile},
     draft::{Batch, Conversion, CurrentSources, Item, Selection, Store},
@@ -173,9 +173,10 @@ const NOT_KEPT: &str = "This diagram is not kept any more.";
 /// the engineer sends it.
 pub(in super::super) const DRAW_STATES: &str = "Draw the state machine with agent";
 
-/// The file of a file card, when it is source code.
-pub(in super::super) fn source_code(card: &SheetCard) -> Option<&str> {
-    card.file().filter(|path| supports_code(Path::new(path)))
+/// The file of a file card that an agent can draw. It reads the file itself,
+/// so the languages of the code index do not matter.
+pub(in super::super) fn drawable(card: &SheetCard) -> Option<&str> {
+    card.file().filter(|_| card.is_text)
 }
 
 /// What the engineer sends to have the states of a file drawn.
@@ -320,8 +321,12 @@ mod tests {
     }
 
     fn read_in(folder: &Path, diagrams: &Diagrams, view: &Arc<ViewFile>, assembly: &Arc<Assembly>, digests: Digests) -> Read {
+        read_with(folder, LinksFile::default(), diagrams, view, assembly, digests)
+    }
+
+    fn read_with(folder: &Path, links: LinksFile, diagrams: &Diagrams, view: &Arc<ViewFile>, assembly: &Arc<Assembly>, digests: Digests) -> Read {
         let known = super::super::Basis {
-            links: Arc::default(),
+            links: Arc::new(links),
             assembly: assembly.clone(),
             topology: Arc::new(Topology::new(assembly)),
             code: None,
@@ -331,6 +336,24 @@ mod tests {
             diagrams: diagrams.basis(view),
         };
         read(folder, &known, digests)
+    }
+
+    #[test]
+    fn an_agent_can_draw_every_linked_text_file() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        std::fs::write(folder.path().join("states.py"), "state = IDLE\n")?;
+        std::fs::write(folder.path().join("image.bin"), [0; 4])?;
+        let link = |path: &str| json!({"id": path, "subject": {"occurrence": MCU}, "role": "implements", "target": {"path": path}, "evidence": "e"});
+        let links = json!({
+            "schema": crate::system_graph::links_file::SCHEMA,
+            "links": [link("states.py"), link("image.bin")],
+            "evidence": {"e": {"origin": "declaration", "review": "accepted", "source": "engineer", "locator": "Studio"}},
+        });
+        let read = read_with(folder.path(), serde_json::from_value(links)?, &Diagrams::default(), &Arc::default(), &Arc::new(assembly()?), Digests::default());
+        let cards = read.atlas.cards(MCU);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards.iter().filter_map(|card| drawable(card)).collect::<Vec<_>>(), ["states.py"], "the code index does not read Python");
+        Ok(())
     }
 
     #[test]
