@@ -14,7 +14,7 @@ use super::super::super::{
 use super::super::SystemGraphView;
 use super::{
     Card,
-    blocks::{self, Overview, Rect},
+    blocks::{self, Overview, Pick, Rect, Tone},
     diagram::Kind,
     nest::{self, Course, Lift, Nest, Place},
 };
@@ -329,9 +329,11 @@ impl Painter {
         self.layers.get(id).filter(|laid| slot.is_some() && laid.overview.shows_inside())
     }
 
-    /// The outline of a module a Find or a review of changes marks.
+    /// The outline of a module that is selected or belongs to one that is,
+    /// or that a Find or a review of changes marks.
     pub(super) fn mark(&self, block: &PaintedModule) -> Option<Rgba> {
-        if self.found.as_ref().is_some_and(|found| found.modules.contains(block.id)) {
+        let found = self.found.as_ref().is_some_and(|found| found.modules.contains(block.id));
+        if found || !matches!(block.tone, Tone::Idle | Tone::Dim) {
             Some(self.palette.accent)
         } else {
             self.changed.contains(block.home).then_some(self.palette.warn)
@@ -339,9 +341,9 @@ impl Painter {
     }
 
     /// The color of the card `block`, with `tint` of what fills it left.
-    pub(super) fn fill(&self, block: &PaintedModule, selected: bool, tint: f32) -> Rgba {
+    pub(super) fn fill(&self, block: &PaintedModule, tint: f32) -> Rgba {
         let p = self.palette;
-        super::fill_of(self.changed.contains(block.home), selected, block.diagram.is_some(), p)
+        super::fill_of(self.changed.contains(block.home), block.tone == Tone::Selected, block.diagram.is_some(), p)
             .map_or(p.bg, |fill| super::over(super::tinted(fill, p.bg, tint), p.bg))
     }
 
@@ -388,16 +390,17 @@ impl Painter {
                 let card = moved(outside.nest.outward(place(), f32::from(sp(1.))));
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     let slot = outside.laid.card.children.iter().position(|child| child.id == outside.inner);
+                    let picks = slot.filter(|_| *selected).map_or_else(Vec::new, |slot| outside.laid.overview.picks(slot));
                     let brush = painter.brush(card, *frame);
                     if *behind > 0. {
-                        painter.layer(&outside.laid, moved(outside.place), 1., Some(&outside.inner), 1, window, cx);
+                        painter.layer(&outside.laid, moved(outside.place), 1., Some((&outside.inner, &picks)), 1, window, cx);
                         window.paint_quad(fill(bounds, alpha(painter.palette.well, 1. - behind)));
                     }
                     let seen = brush.seen(window);
-                    if let Some((_, mut block)) = outside.laid.overview.painted_modules(&seen).find(|(at, _)| at.is_some() && *at == slot) {
+                    if let Some((_, mut block)) = outside.laid.overview.painted_modules(&seen, &picks).find(|(at, _)| at.is_some() && *at == slot) {
                         block.rect.h += taller / brush.scale;
                         let open = nest::disclosure(card.zoom, true);
-                        let fill = painter.fill(&block, *selected, *tint);
+                        let fill = painter.fill(&block, *tint);
                         block.paint(&brush, nest::Disclosure { summary: 1. - shows, ..open }, (fill, painter.mark(&block)), window, cx);
                         let card = brush.bounds(block.rect);
                         painter.shapes.cover(Level::Layer, card);
@@ -442,7 +445,7 @@ impl Painter {
         laid: &Laid,
         place: Place,
         fade: f32,
-        open: Option<&str>,
+        open: Option<(&str, &[Pick])>,
         depth: usize,
         window: &mut Window,
         cx: &mut App,
@@ -456,14 +459,15 @@ impl Painter {
             laid.overview.paint_ground(&brush, window);
             return;
         }
-        laid.overview.paint(&brush, &seen, self.labels_hidden, (self.level, &self.shapes), window, cx);
-        for (slot, block) in laid.overview.painted_modules(&seen) {
+        let (open, picks) = open.map_or((None, &[][..]), |(open, picks)| (Some(open), picks));
+        laid.overview.paint(&brush, &seen, (self.labels_hidden, picks), (self.level, &self.shapes), window, cx);
+        for (slot, block) in laid.overview.painted_modules(&seen, picks) {
             if open == Some(block.id) {
                 continue;
             }
             let inside = self.inner(slot, block.id);
             let shown = nest::disclosure(place.zoom, inside.is_some());
-            let fill = self.fill(&block, false, shown.tint());
+            let fill = self.fill(&block, shown.tint());
             block.paint(&brush, shown, (fill, self.mark(&block)), window, cx);
             let bounds = brush.bounds(block.rect);
             self.record(self.level, (laid, slot, block.id), (bounds, brush.radius(4.)), shown.tint(), window.content_mask().bounds);
@@ -472,7 +476,7 @@ impl Painter {
             {
                 let inner = nest.inward(place, f32::from(sp(1.)));
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    self.layer(inside, inner, fade * shown.inside, None, depth + 1, window, cx);
+                    self.layer(inside, inner, fade * shown.inside * blocks::faint(block.tone), None, depth + 1, window, cx);
                 });
             }
         }
@@ -671,16 +675,17 @@ pub(super) struct PaintedModule<'a> {
     pub(super) ghost: bool,
     pub(super) italic: bool,
     pub(super) dim: bool,
+    pub(super) tone: Tone,
     pub(super) badge: Option<&'a Badge>,
     /// What a card inside a module says about its state.
     pub(super) state: inside::State,
 }
 
 impl PaintedModule<'_> {
-    /// The card as `blocks::face` draws one that nothing is selected on,
-    /// without the controls only the open layer has.
+    /// The card as `blocks::face` draws it, without the controls only the
+    /// open layer has.
     fn paint(&self, brush: &Brush, shown: nest::Disclosure, (fill, mark): (Rgba, Option<Rgba>), window: &mut Window, cx: &mut App) {
-        let brush = brush.faded(if self.dim {
+        let brush = brush.faded(if self.dim || self.tone == Tone::Dim {
             0.45
         } else if self.ghost {
             0.72
@@ -693,7 +698,7 @@ impl PaintedModule<'_> {
             brush.rect(bounds, brush.radius(4.), mark.unwrap_or(dot), None, window);
             return;
         }
-        let edge = mark.unwrap_or(blocks::idle_edge(self.ghost, p));
+        let edge = mark.unwrap_or(if self.tone == Tone::Dim { p.border_strong } else { blocks::idle_edge(self.ghost, p) });
         brush.rect(bounds, brush.radius(4.), fill, Some((edge, self.dashed)), window);
         let pad = brush.control(10.) + px(1.);
         let (left, width) = (bounds.origin.x + pad, bounds.size.width - pad * 2.);

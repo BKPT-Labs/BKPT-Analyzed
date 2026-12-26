@@ -504,6 +504,22 @@ pub(super) fn searched(tone: Tone, searching: bool, lit: bool) -> Tone {
     }
 }
 
+/// How much of its colors an item keeps.
+pub(super) fn faint(tone: Tone) -> f32 {
+    if tone == Tone::Dim { 0.45 } else { 1. }
+}
+
+/// Width and color of a line in each tone.
+fn wire_look(tone: Tone, ghost: bool, palette: Palette) -> (f32, Rgba) {
+    match tone {
+        Tone::Between => (2., palette.accent),
+        Tone::Selected | Tone::Related | Tone::Chain => (1.5, palette.accent),
+        Tone::Idle if ghost => (1., palette.accent),
+        Tone::Idle => (1., super::idle_wire(palette)),
+        Tone::Dim => (1., palette.border),
+    }
+}
+
 /// Fill, ink and edge of a label in each tone.
 /// Where a label chip is drawn: over its place in the picture, no larger
 /// than its text needs once the text has stopped growing. The chips docked
@@ -573,6 +589,8 @@ struct RowInFrame {
     heading: &'static str,
     /// Each with whether it is dashed.
     pills: Vec<(SharedString, bool)>,
+    /// What they stand for, in the same order, as far as it can be selected.
+    picks: Vec<Pick>,
     more: Option<String>,
 }
 
@@ -1600,6 +1618,11 @@ impl Block {
     /// card only leads there.
     fn home(&self) -> &str {
         self.inside.as_ref().map_or(&*self.id, |card| card.home(&self.id))
+    }
+
+    /// What a selection names it: the box at `place`, in card slot `slot`.
+    fn pick(&self, slot: Option<usize>, place: usize) -> Pick {
+        if self.inside.is_some() { Pick::Card(slot.unwrap_or(place)) } else { Pick::Module(place) }
     }
 
     /// What a review of changes says on it. `changed` are the cards with a
@@ -3011,8 +3034,9 @@ impl Overview {
     pub(super) fn painted_modules<'a>(
         &'a self,
         seen: &'a Rect,
+        picks: &'a [Pick],
     ) -> impl Iterator<Item = (Option<usize>, nested::PaintedModule<'a>)> {
-        self.boxes().filter(|(_, block)| seen.overlaps(&block.rect, 0.)).map(|(slot, block)| {
+        self.boxes().enumerate().filter(|(_, (_, block))| seen.overlaps(&block.rect, 0.)).map(|(place, (slot, block))| {
             let module = nested::PaintedModule {
                 id: &block.id,
                 home: block.home(),
@@ -3027,6 +3051,7 @@ impl Overview {
                 ghost: block.ghost,
                 italic: block.renamed,
                 dim: block.hidden,
+                tone: self.tone(picks, block.pick(slot, place)),
                 badge: block.badge.as_ref(),
                 state: block.inside.as_ref().map(|card| card.state).unwrap_or_default(),
             };
@@ -3041,13 +3066,20 @@ impl Overview {
         brush.rect(brush.bounds(self.plan.frame), brush.radius(6.), ground, Some((p.border_strong, false)), window);
     }
 
+    /// What a selection of the card in slot `slot` alone selects here.
+    pub(super) fn picks(&self, slot: usize) -> Vec<Pick> {
+        let mut boxes = self.boxes().enumerate();
+        let picked = boxes.find_map(|(place, (at, block))| (at == Some(slot)).then(|| block.pick(at, place)));
+        picked.into_iter().collect()
+    }
+
     /// Paints everything of the layer but its modules, as the open layer
-    /// draws it with nothing selected.
+    /// draws it with `picks` selected.
     pub(super) fn paint(
         &self,
         brush: &nested::Brush,
         seen: &Rect,
-        labels_hidden: bool,
+        (labels_hidden, picks): (bool, &[Pick]),
         (level, shapes): (Level, &Shapes),
         window: &mut Window,
         cx: &mut App,
@@ -3092,13 +3124,18 @@ impl Overview {
             page.paint(brush, seen, window, cx);
         }
         page::paint_headings(&plan.headings, brush, window, cx);
-        for trace in plan.traces.iter().filter(|trace| !trace.for_selected) {
+        for trace in &plan.traces {
+            let tone = self.tone(picks, trace.pick);
+            if trace.for_selected && matches!(tone, Tone::Idle | Tone::Dim) {
+                continue;
+            }
             let reach = bounds_of(&trace.points);
             // A line shorter than a few pixels says nothing at this size.
             if !seen.overlaps(&reach, 0.) || brush.length(reach.w.max(reach.h)) < px(3.) {
                 continue;
             }
-            let color = brush.color(if trace.ghost { p.accent } else { super::idle_wire(p) });
+            let (width, color) = wire_look(tone, trace.ghost, p);
+            let color = brush.color(color);
             let points: Vec<_> = trace.points.iter().map(|(x, y)| brush.point(*x, *y)).collect();
             if let Pick::Link(index) = trace.pick
                 && let Some([first, second]) = self.links.get(index).map(|link| link.ends)
@@ -3112,7 +3149,7 @@ impl Overview {
                 );
             }
             let bend = if dots { 0. } else { f32::from(brush.length(BEND)) };
-            paint_bent(&points, trace.dashed, bend, 1., color, window);
+            paint_bent(&points, trace.dashed, bend, width, color, window);
             if dots {
                 continue;
             }
@@ -3120,20 +3157,22 @@ impl Overview {
             if trace.arrows[1]
                 && let [.., before, tip] = points.as_slice()
             {
-                paint_arrow(*before, *tip, head, 1., color, window);
+                paint_arrow(*before, *tip, head, width, color, window);
             }
             if trace.arrows[0]
                 && let [tip, after, ..] = points.as_slice()
             {
-                paint_arrow(*after, *tip, head, 1., color, window);
+                paint_arrow(*after, *tip, head, width, color, window);
             }
         }
-        let (ground, ink, edge) = label_colors(Tone::Idle, p);
         for chip in &plan.chips {
-            let link = matches!(chip.pick, Pick::Link(_));
+            let (link, tone) = (matches!(chip.pick, Pick::Link(_)), self.tone(picks, chip.pick));
+            let (ground, ink, edge) = label_colors(tone, p);
+            let brush = &brush.faded(faint(tone));
+            let quiet = matches!(tone, Tone::Idle | Tone::Dim);
             // Smaller than this, the least size of text would run the exits
             // docked under a module into each other.
-            if zoom < 0.4 || (link && (labels_hidden || !roomy)) {
+            if (quiet && zoom < 0.4) || (link && (labels_hidden || (quiet && !roomy))) {
                 continue;
             }
             let rect = chip_rect(plan, chip, zoom);
@@ -3155,7 +3194,7 @@ impl Overview {
                 }
             }
         }
-        self.paint_rows(brush, window, cx);
+        self.paint_rows(brush, picks, window, cx);
     }
 
     /// The shared nets the row at the top of the frame has room for.
@@ -3188,37 +3227,41 @@ impl Overview {
                 top: 18.,
                 heading: "Shared nets",
                 pills: nets.map(|net| (Self::net_label(net).into(), leaves(net))).collect(),
+                picks: (0..self.nets_in_row()).map(Pick::Net).collect(),
                 more: (more > 0).then(|| more_nets(more)),
             });
         }
         if let Some((heading, counts)) = self.counted_points() {
             let counts = counts.into_iter().filter(|(_, total, _)| *total > 0);
+            let picks = counts.clone().map(|(wired, _, _)| Pick::Points { wired }).collect();
             let mut pills: Vec<(SharedString, bool)> = counts.map(|(_, total, text)| (format!("{total} points {text}").into(), false)).collect();
             if !self.hidden_only.is_empty() {
                 pills.push((format!("{} to hidden modules", self.hidden_only.len()).into(), true));
             }
-            rows.push(RowInFrame { top: self.plan.frame.h - 40., heading, pills, more: None });
+            rows.push(RowInFrame { top: self.plan.frame.h - 40., heading, pills, picks, more: None });
         }
         rows
     }
 
     /// Paints those rows. They come with the size at which they can be read.
-    fn paint_rows(&self, brush: &nested::Brush, window: &mut Window, cx: &mut App) {
+    fn paint_rows(&self, brush: &nested::Brush, selected: &[Pick], window: &mut Window, cx: &mut App) {
         let (frame, p) = (self.plan.frame, brush.palette);
         let share = ((brush.zoom() - 0.3) / 0.1).clamp(0., 1.);
         if share <= 0. {
             return;
         }
         let brush = &brush.faded(share);
-        let (ground, ink, edge) = label_colors(Tone::Idle, p);
-        for RowInFrame { top, heading, pills, more } in self.rows_in_frame() {
+        for RowInFrame { top, heading, pills, picks, more } in self.rows_in_frame() {
             let row = Bounds::new(brush.point(frame.x + 14., frame.y + top), size(brush.length(frame.w - 28.), brush.control(24.)));
             window.with_content_mask(Some(ContentMask { bounds: row }), |window| {
                 let heading = nested::Line { text: heading, size: 11., color: p.text_dim, strong: false, mono: false, italic: false };
                 let down = (row.size.height - brush.text_height(11., window)) / 2.;
                 let width = brush.text(heading, row.origin + point(px(0.), down), row.size.width, window, cx);
                 let mut left = row.origin.x + width + brush.control(6.);
-                for (label, dashed) in &pills {
+                for (index, (label, dashed)) in pills.iter().enumerate() {
+                    let tone = picks.get(index).map_or(Tone::Idle, |pick| self.tone(selected, *pick));
+                    let (ground, ink, edge) = label_colors(tone, p);
+                    let brush = &brush.faded(faint(tone));
                     let label = nested::Line { text: label, size: 10., color: ink, strong: false, mono: true, italic: false };
                     let width = (brush.width(&label, window) + brush.control(14.)).min(brush.control(190.)) + px(2.);
                     let pill = Bounds::new(point(left, row.origin.y + brush.control(1.)), size(width, brush.control(22.)));
@@ -5601,11 +5644,7 @@ pub(super) fn render(
                             Tone::Idle if direct == Some(true) => (1.25, p.accent),
                             Tone::Idle if direct == Some(false) => (1.25, p.ok),
                             Tone::Idle if both => (1., va_gpui_kit::theme::mix(p.text_dim, p.ok, 0.5)),
-                            Tone::Idle if trace.ghost => (1., p.accent),
-                            Tone::Between => (2., p.accent),
-                            Tone::Selected | Tone::Related | Tone::Chain => (1.5, p.accent),
-                            Tone::Idle => (1., super::idle_wire(p)),
-                            Tone::Dim => (1., p.border),
+                            _ => wire_look(tone, trace.ghost, p),
                         };
                         let points: Vec<_> = trace
                             .points
@@ -5741,7 +5780,7 @@ pub(super) fn render(
     // Drawn after everything else of the picture, which they cover.
     let mut over = Vec::with_capacity(raised.len());
     for (place, (slot, block)) in overview.boxes().enumerate() {
-        let pick = if block.inside.is_some() { Pick::Card(slot.unwrap_or(place)) } else { Pick::Module(place) };
+        let pick = block.pick(slot, place);
         let up = raised.iter().position(|up| Some(up.slot) == slot);
         let up = up.and_then(|order| Some((order, raised.get(order)?)));
         if up.is_none() && !in_sight(sight, &block.rect) {
@@ -9354,13 +9393,55 @@ mod tests {
             found: None,
             changed: changed.clone(),
         };
-        let painted: Vec<_> = drawn.painted_modules(&drawn.plan.frame).collect();
+        let painted: Vec<_> = drawn.painted_modules(&drawn.plan.frame, &[]).collect();
         let [(_, function), (_, diagram)] = painted.as_slice() else { anyhow::bail!("two cards") };
         assert_ne!(diagram.id, home, "it only leads to the card on its module");
-        assert_eq!(painter.fill(diagram, false, 1.), super::super::over(changed_fill(p, false), p.bg));
+        assert_eq!(painter.fill(diagram, 1.), super::super::over(changed_fill(p, false), p.bg));
         assert_eq!((painter.mark(diagram), painter.mark(function)), (Some(p.warn), None));
         let says: Vec<_> = drawn.boxes().map(|(_, block)| block.change(&Default::default(), &changed)).collect();
         assert_eq!(says, [None, Some("Δ inside")], "and it says so as an open layer");
+        Ok(())
+    }
+
+    #[test]
+    fn a_card_that_was_opened_while_it_was_selected_looks_selected_around_its_layer() -> Result<()> {
+        use super::super::{Palette, ThemeKind, nested};
+        let sheet = inside::Sheet {
+            cards: ["0", "1", "2"].map(|name| sheet_card(name, None)).to_vec(),
+            links: vec![sheet_link(0, 1, "calls")],
+            ..inside::Sheet::default()
+        };
+        let (_, drawn) = laid_out(sheet);
+        let p = Palette::for_theme(ThemeKind::Dark);
+        let painter = nested::Painter {
+            layers: Default::default(),
+            shapes: Default::default(),
+            level: super::Level::Layer,
+            palette: p,
+            labels_hidden: false,
+            found: None,
+            changed: Default::default(),
+        };
+        let picks = drawn.picks(0);
+        assert_eq!(picks, [Pick::Card(0)], "as a click on it selects it");
+        let (tones, marks): (Vec<_>, Vec<_>) =
+            drawn.painted_modules(&drawn.plan.frame, &picks).map(|(_, card)| (card.tone, painter.mark(&card))).unzip();
+        assert_eq!(tones, [Tone::Selected, Tone::Dim, Tone::Dim]);
+        assert_eq!(marks, [Some(p.accent), None, None]);
+        let line = |picks: &[Pick]| super::wire_look(drawn.tone(picks, Pick::Link(0)), false, p);
+        assert_eq!(line(&picks), (1.5, p.accent), "the line that leaves it stands out, as in the open layer");
+        assert_eq!(line(&[]), (1., super::super::idle_wire(p)));
+        let fills = |picks: &[Pick]| drawn.painted_modules(&drawn.plan.frame, picks).map(|(_, card)| painter.fill(&card, 1.)).collect::<Vec<_>>();
+        let (with, without) = (fills(&picks), fills(&[]));
+        assert_ne!(with.first(), without.first());
+        assert_eq!(with.get(1..), without.get(1..));
+        assert!(drawn.painted_modules(&drawn.plan.frame, &[]).all(|(_, card)| card.tone == Tone::Idle && painter.mark(&card).is_none()));
+
+        let assembly = gateway(Vec::new())?;
+        let (card, drawn) = overview(&assembly, "board")?;
+        let slots = 0..card.children.len();
+        assert!(slots.clone().all(|slot| drawn.picks(slot) == [Pick::Module(slot)]), "and a module of a layer as one");
+        assert!(drawn.picks(slots.end).is_empty());
         Ok(())
     }
 
