@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The words over the row of diagrams in the layer of their module.
 const DIAGRAMS: &str = "Diagrams";
+/// What is said of a kept diagram, wherever it is shown. A suggested one says
+/// that it is suggested, which only an agent does.
+const BY_AGENT: &str = "Drawn by the agent";
 
 /// A diagram as the layers show it.
 #[derive(Clone, Debug, PartialEq)]
@@ -57,6 +60,15 @@ fn spot(at: &Anchor) -> String {
 impl Drawn {
     fn ghost(&self) -> bool {
         matches!(self.standing, Standing::Suggested(_))
+    }
+
+    /// What to know at a glance of where it comes from.
+    fn mark(&self) -> &'static str {
+        match self.standing {
+            Standing::Suggested(_) => "Suggested",
+            Standing::Kept(_) if self.diagram.by.is_empty() => "",
+            Standing::Kept(_) => BY_AGENT,
+        }
     }
 
     /// Whether a file it was drawn from is another now, or gone.
@@ -116,7 +128,7 @@ impl Drawn {
             tag: kind.tag().to_owned(),
             about: why.clone(),
             state: self.state(),
-            mark: if self.ghost() { "Suggested".to_owned() } else { String::new() },
+            mark: self.mark().to_owned(),
             ghost: self.ghost(),
             has_inside: true,
             place: from.map(|node| place(&node.at)),
@@ -165,13 +177,11 @@ impl Drawn {
                 labels.push(edge.label.clone());
             }
         }
-        let note = format!("{} \u{b7} {} \u{b7} {}", kind.tag(), counted(nodes.len(), state), counted(edges.len(), transition));
+        let note = [kind.tag().to_owned(), counted(nodes.len(), state), counted(edges.len(), transition), self.mark().to_lowercase()];
+        let note = note.into_iter().chain(self.why_stale()).filter(|part| !part.is_empty());
         let mut sheet = Sheet {
             title: label.clone(),
-            note: match self.why_stale() {
-                Some(why) => format!("{note} \u{b7} {why}"),
-                None => note,
-            },
+            note: note.collect::<Vec<_>>().join(" \u{b7} "),
             cards: nodes.iter().map(|node| self.node(node, files)).collect(),
             arrows: edges
                 .iter()
@@ -265,7 +275,10 @@ impl Layers {
 mod tests {
     use super::super::{Atlas, Code, Declaration, Digests, FileLink, OfCode, Spelling, Stage, files::layers, text::tests::block_of};
     use super::*;
-    use crate::{diagram::tests::charging, view_file::tests::assembly};
+    use crate::{
+        diagram::tests::charging,
+        view_file::{self, tests::assembly},
+    };
     use anyhow::{Context as _, Result};
     use serde_json::json;
     use std::{collections::BTreeSet, sync::Arc};
@@ -348,7 +361,7 @@ mod tests {
             (0, 1, "over heat", "src/charge.c", Some(8)),
             (0, 0, "retry", "src/charge.c", Some(9)),
         ]);
-        assert_eq!(sheet.note, "state diagram \u{b7} 2 states \u{b7} 4 transitions");
+        assert_eq!(sheet.note, "state diagram \u{b7} 2 states \u{b7} 4 transitions \u{b7} drawn by the agent");
 
         assert!(atlas.holds(&state(MCU, "fault")), "its text can be opened");
         assert_eq!(atlas.called(MCU, "fault in diagram charging"), Some(state(MCU, "fault")), "as a chat calls it");
@@ -396,7 +409,7 @@ mod tests {
             let note = atlas.sheet(&key(MCU)).context("the layer")?.note.clone();
             Ok((state_of(&key(MCU))?, atlas.stale().to_vec(), state_of(&state(MCU, "fault"))?, note))
         };
-        let same = "state diagram \u{b7} 2 states \u{b7} 4 transitions".to_owned();
+        let same = "state diagram \u{b7} 2 states \u{b7} 4 transitions \u{b7} drawn by the agent".to_owned();
         assert_eq!(of([Found::Same, Found::Same])?, (State::Plain, Vec::new(), State::Plain, same.clone()));
         let stale = vec![key(MCU)];
         assert_eq!(of([Found::Same, Found::Differs])?, (State::Stale, stale.clone(), State::Stale, format!("{same} \u{b7} stale: src/fault.c changed since")));
@@ -406,6 +419,26 @@ mod tests {
         for unknown in [Found::Unread, Found::TooLarge] {
             assert_eq!(of([Found::Same, unknown])?, (State::NotChecked, Vec::new(), State::NotChecked, same.clone()), "never as fresh, never as stale");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_kept_diagram_says_that_an_agent_drew_it_also_when_the_design_is_opened_again() -> Result<()> {
+        let view = json!({"schema": view_file::SCHEMA, "diagrams": [charge(MCU)?]});
+        let view = view_file::parse(&serde_json::to_vec(&view)?).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let again = view_file::parse(&view_file::to_bytes(&view)?).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let assembly = assembly()?;
+        let shown = |diagram: &Diagram| -> Result<(String, String)> {
+            let atlas = atlas(&[], &[Drawn { id: diagram.id.clone(), diagram: diagram.clone(), standing: Standing::Kept(vec![Found::Same; 2]) }], None)?;
+            let card = atlas.card(&key(MCU)).context("the card")?;
+            Ok((card.mark.clone(), atlas.sheet(&key(MCU)).context("the layer")?.note.clone()))
+        };
+        let kept = view_file::drawn_diagram(&again, &assembly, "charging").context("it is there again")?;
+        let (mark, note) = shown(kept)?;
+        assert_eq!(mark, "Drawn by the agent");
+        assert!(note.ends_with("drawn by the agent"), "{note}");
+        let (mark, note) = shown(&Diagram { by: String::new(), ..kept.clone() })?;
+        assert!(mark.is_empty() && note.ends_with("4 transitions"), "nothing says so of one written by hand: {note}");
         Ok(())
     }
 
