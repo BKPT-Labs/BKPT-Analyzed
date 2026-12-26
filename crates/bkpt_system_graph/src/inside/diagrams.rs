@@ -9,7 +9,7 @@ use crate::{
     model::Assembly,
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -282,10 +282,14 @@ impl Layers {
             return;
         }
         let spelling = self.spelling;
+        // Its file once, however many spellings of its path it uses.
+        let keys = |drawn: &Drawn| -> BTreeSet<String> {
+            diagram::files(&drawn.diagram.nodes, &drawn.diagram.edges).into_iter().map(|path| spelling.key(path)).collect()
+        };
         let mut drawn_from: HashMap<String, Vec<&Drawn>> = HashMap::new();
         for drawn in &diagrams {
-            for path in diagram::files(&drawn.diagram.nodes, &drawn.diagram.edges) {
-                drawn_from.entry(spelling.key(path)).or_default().push(drawn);
+            for path in keys(drawn) {
+                drawn_from.entry(path).or_default().push(drawn);
             }
         }
         let mut cards: HashMap<String, Vec<String>> = HashMap::new();
@@ -312,9 +316,9 @@ impl Layers {
             let files = paths.iter().filter_map(|path| Some(((*path).to_owned(), card_of(path)?))).collect();
             let card = drawn.card(&files);
             let layer = below(subject, &card.stop);
-            for path in paths {
+            for path in keys(drawn) {
                 let there = SheetCard { has_inside: false, leads: Some(layer.clone()), ..card.clone() };
-                of_file.entry(spelling.key(path)).or_default().push(there);
+                of_file.entry(path).or_default().push(there);
             }
             self.sheets.insert(layer, drawn.sheet(&files));
             of_module.entry(subject).or_default().push(card);
@@ -597,6 +601,23 @@ mod tests {
         }
         let found: Vec<String> = atlas.declared("charging").into_iter().flat_map(|(_, declared)| declared.cards()).collect();
         assert_eq!((found, atlas.called(MCU, "diagram charging")), (vec![key(MCU)], Some(key(MCU))), "Find and a chat know it once");
+        Ok(())
+    }
+
+    #[test]
+    fn a_diagram_that_spells_a_file_in_two_ways_is_drawn_from_it_once() -> Result<()> {
+        let mut twice = kept(MCU)?;
+        if let Some(node) = twice.diagram.nodes.last_mut() {
+            node.at.path = "SRC/Charge.c".to_owned();
+        }
+        let spelled = diagram::files(&twice.diagram.nodes, &twice.diagram.edges);
+        assert!(spelled.contains("src/charge.c") && spelled.contains("SRC/Charge.c"));
+        let atlas = atlas(&[link("src/charge.c", &[MCU, IO])], &[twice], Some(code(functions("src/charge.c", 2))))?;
+        let one = vec![("Charging".to_owned(), key(MCU))];
+        assert_eq!(in_files(&atlas, "src/charge.c")?, [one.clone(), one], "one card in the layer of the file, for both modules");
+        for card in atlas.file("src/charge.c") {
+            assert_eq!(atlas.card(card).context("the card")?.drawings, "State machine");
+        }
         Ok(())
     }
 
