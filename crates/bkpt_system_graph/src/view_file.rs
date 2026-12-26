@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{
+    declared,
+    diagram::{self, Diagram, SourceFile},
     icon::{self, IconRef},
     model::Assembly,
     topology::Topology,
@@ -24,10 +26,12 @@ const MAX_TEST_POINTS: usize = 1024;
 const MAX_ASSIGNMENTS: usize = 1024;
 const MAX_REMEMBERED: usize = 64;
 const MAX_ROW_NAMES: usize = 1024;
+const MAX_DIAGRAMS: usize = 128;
 const MAX_NAME_BYTES: usize = 128;
 
-/// The engineer's own names, groups and hidden items for one graph. It never
-/// changes the recorded graph; `resolve` matches it against the graph and the
+/// The engineer's own names, groups and hidden items for one graph, and the
+/// flow and state diagrams kept for its modules. It never changes the
+/// recorded graph; `resolve` matches it against the graph and the
 /// writer serializes this model, so entries that no longer match stay in the
 /// file.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -55,6 +59,8 @@ pub struct ViewFile {
     /// the modules in it, since a row's number changes with the design.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_names: Vec<Entry<RowName>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagrams: Vec<Entry<Diagram>>,
     #[serde(flatten)]
     pub rest: Map<String, Value>,
     /// The file name of a sidecar Studio could not read or that a newer
@@ -76,6 +82,7 @@ impl Default for ViewFile {
             assignments: Vec::new(),
             bench_instruments: Vec::new(),
             row_names: Vec::new(),
+            diagrams: Vec::new(),
             rest: Map::new(),
             locked: None,
         }
@@ -194,6 +201,7 @@ impl ViewFile {
             && self.assignments.is_empty()
             && self.bench_instruments.is_empty()
             && self.row_names.is_empty()
+            && self.diagrams.is_empty()
             && self.rest.is_empty()
     }
 }
@@ -249,6 +257,7 @@ pub fn parse(bytes: &[u8]) -> Result<ViewFile, Unreadable> {
         || !members
         || !row_members
         || view.row_names.len() > MAX_ROW_NAMES
+        || view.diagrams.len() > MAX_DIAGRAMS
         || view.aliases.len() > MAX_ALIASES
         || view.hidden.len() > MAX_HIDDEN
         || view.icons.len() > MAX_ICONS
@@ -257,7 +266,7 @@ pub fn parse(bytes: &[u8]) -> Result<ViewFile, Unreadable> {
         || view.bench_instruments.len() > MAX_REMEMBERED
     {
         return Err(broken(format!(
-            "it holds more than {MAX_GROUPS} groups, {MAX_MEMBERS} members in a group, {MAX_ALIASES} names or {MAX_HIDDEN} hidden items"
+            "it holds more than {MAX_GROUPS} groups, {MAX_MEMBERS} members in a group, {MAX_ALIASES} names, {MAX_HIDDEN} hidden items or {MAX_DIAGRAMS} diagrams"
         )));
     }
     Ok(view)
@@ -314,6 +323,7 @@ pub enum Section {
     Group,
     Hidden,
     RowName,
+    Diagram,
 }
 
 /// One entry of the file, for the report's Forget button. `member` names a
@@ -686,7 +696,45 @@ pub fn resolve(view: &ViewFile, assembly: &Assembly) -> Resolved {
             members,
         });
     }
+    resolved.issues.extend(diagrams(view, assembly).1);
     resolved
+}
+
+/// The diagrams that can be drawn, in file order, and why each other one is
+/// not.
+pub fn diagrams<'a>(view: &'a ViewFile, assembly: &Assembly) -> (Vec<&'a Diagram>, Vec<Issue>) {
+    let mut drawn = Vec::new();
+    let mut issues = Vec::new();
+    if view.locked.is_some() || view.diagrams.is_empty() {
+        return (drawn, issues);
+    }
+    let instances: HashSet<&str> = assembly.instances.iter().map(|instance| instance.id.as_str()).collect();
+    let mut ids = HashSet::new();
+    for (index, entry) in view.diagrams.iter().enumerate() {
+        let text = match entry {
+            Entry::Opaque(_) => format!("A diagram {OPAQUE}"),
+            Entry::Known(diagram) => {
+                if let Err(reason) = diagram::check(diagram) {
+                    format!("The diagram {:?} is not shown: {reason}.", diagram.label)
+                } else if !instances.contains(diagram.subject.as_str()) {
+                    format!(
+                        "The diagram \"{}\" is of [{}], which is no longer in the graph, so it is not shown.",
+                        diagram.label, diagram.subject
+                    )
+                } else if !ids.insert(diagram.id.as_str()) {
+                    format!(
+                        "The diagram \"{}\" repeats the id {} of an earlier diagram, so it is not shown.",
+                        diagram.label, diagram.id
+                    )
+                } else {
+                    drawn.push(diagram);
+                    continue;
+                }
+            }
+        };
+        issues.push(Issue { entry: EntryRef { section: Section::Diagram, index, member: None }, text });
+    }
+    (drawn, issues)
 }
 
 /// The picture chosen for a layer or group: a built-in icon by name, or a
@@ -775,6 +823,9 @@ pub enum Refusal {
     Unassigned,
     Assigned,
     EmptyRowName,
+    /// What `diagram::check` says is wrong with it.
+    Diagram(String),
+    DiagramKept { id: String },
 }
 
 impl fmt::Display for Refusal {
@@ -816,7 +867,7 @@ impl fmt::Display for Refusal {
             ),
             Self::TooLarge => write!(
                 formatter,
-                "The view file would grow past its limits (1 MiB, {MAX_GROUPS} groups, {MAX_MEMBERS} modules in a group, {MAX_ALIASES} names, {MAX_HIDDEN} hidden items). The edit was not made."
+                "The view file would grow past its limits (1 MiB, {MAX_GROUPS} groups, {MAX_MEMBERS} modules in a group, {MAX_ALIASES} names, {MAX_HIDDEN} hidden items, {MAX_DIAGRAMS} diagrams). The edit was not made."
             ),
             Self::UnknownIcon => formatter.write_str(
                 "Choose a built-in icon, or an .icon.json file directly inside the icons folder beside the graph.",
@@ -832,6 +883,8 @@ impl fmt::Display for Refusal {
             ),
             Self::EmptyRowName => formatter
                 .write_str("Type a name for the row, or choose Remove row name to show its number."),
+            Self::Diagram(reason) => write!(formatter, "This diagram cannot be saved: {reason}."),
+            Self::DiagramKept { id } => write!(formatter, "There is a diagram with the id {id} already."),
         }
     }
 }
@@ -892,6 +945,7 @@ fn within_limits(view: &ViewFile) -> bool {
         && view.assignments.len() <= MAX_ASSIGNMENTS
         && view.bench_instruments.len() <= MAX_REMEMBERED
         && view.row_names.len() <= MAX_ROW_NAMES
+        && view.diagrams.len() <= MAX_DIAGRAMS
         && view
             .groups
             .iter()
@@ -1412,6 +1466,7 @@ fn applied(
                     .and_then(Entry::known_mut)
                     .is_some_and(|group| remove(&mut group.members, member)),
                 (Section::RowName, _) => remove(&mut next.row_names, entry.index),
+                (Section::Diagram, _) => remove(&mut next.diagrams, entry.index),
             };
             if !removed {
                 return Err(Refusal::Gone);
@@ -1867,6 +1922,85 @@ pub fn carry_labels(from: &ViewFile, into: &ViewFile) -> Result<ViewFile, Refusa
         }
     }
     // A view past its limits would not open again: the labels stay where they are.
+    if !within_limits(&next) {
+        return Err(Refusal::TooLarge);
+    }
+    Ok(next)
+}
+
+impl ViewFile {
+    pub fn diagram(&self, id: &str) -> Option<&Diagram> {
+        self.diagrams.iter().filter_map(Entry::known).find(|diagram| diagram.id == id)
+    }
+
+    /// An id for a new diagram, read from its label. None of `taken` either.
+    pub fn fresh_diagram_id(&self, label: &str, taken: &HashSet<String>) -> String {
+        let mut ids = self.diagram_ids();
+        ids.extend(taken.iter().cloned());
+        declared::slug(label, "diagram", &ids)
+    }
+
+    pub fn has_diagram_id(&self, id: &str) -> bool {
+        self.diagram_ids().contains(id)
+    }
+
+    fn diagram_ids(&self) -> HashSet<String> {
+        let id = |entry: &Entry<Diagram>| match entry {
+            Entry::Known(diagram) => Some(diagram.id.clone()),
+            Entry::Opaque(value) => value.get("id").and_then(Value::as_str).map(str::to_owned),
+        };
+        self.diagrams.iter().filter_map(id).collect()
+    }
+}
+
+/// An edit of the kept diagrams. None needs the graph.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DiagramOp {
+    /// A diagram the file does not have yet.
+    Keep(Diagram),
+    /// A diagram drawn again, in the place of the one with its id.
+    Replace(Diagram),
+    /// The engineer read the files again and the diagram still holds. Takes
+    /// each of its files as it is now.
+    Checked { id: String, sources: Vec<SourceFile> },
+    Remove { id: String },
+}
+
+/// One edit of the kept diagrams, refused like a view edit when the file is
+/// locked or would grow past its limits.
+pub fn apply_diagrams(view: &ViewFile, op: DiagramOp) -> Result<ViewFile, Refusal> {
+    if let Some(file) = &view.locked {
+        return Err(Refusal::Locked { file: file.clone() });
+    }
+    let mut next = view.clone();
+    let mut kept = next.diagrams.iter_mut().filter_map(Entry::known_mut);
+    match op {
+        DiagramOp::Keep(diagram) => {
+            diagram::check(&diagram).map_err(Refusal::Diagram)?;
+            if view.has_diagram_id(&diagram.id) {
+                return Err(Refusal::DiagramKept { id: diagram.id });
+            }
+            next.diagrams.push(Entry::Known(diagram));
+        }
+        DiagramOp::Replace(diagram) => {
+            diagram::check(&diagram).map_err(Refusal::Diagram)?;
+            let old = kept.find(|kept| kept.id == diagram.id).ok_or(Refusal::Gone)?;
+            // What a newer Studio wrote beside the drawing stays.
+            let rest = if diagram.rest.is_empty() { std::mem::take(&mut old.rest) } else { diagram.rest };
+            *old = Diagram { rest, ..diagram };
+        }
+        DiagramOp::Checked { id, mut sources } => {
+            let old = kept.find(|kept| kept.id == id).ok_or(Refusal::Gone)?;
+            // In the order they were, so that nothing changed is no edit.
+            sources.sort_by_key(|source| old.sources.iter().position(|old| old.path == source.path));
+            old.sources = sources;
+            diagram::check(old).map_err(Refusal::Diagram)?;
+        }
+        DiagramOp::Remove { id } => {
+            view.diagram(&id).ok_or(Refusal::Gone)?;
+            next.diagrams.retain(|entry| entry.known().is_none_or(|diagram| diagram.id != id));
+        }
+    }
     if !within_limits(&next) {
         return Err(Refusal::TooLarge);
     }
@@ -2689,6 +2823,197 @@ pub mod tests {
         .map_err(refused)?;
         assert_eq!(forgotten.row_names.len(), 3);
         assert!(resolve(&forgotten, &a).issues.iter().all(|issue| issue.text.contains("Lost")));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn charging(id: &str, label: &str) -> Result<Diagram> {
+        let mut value = diagram::tests::charging();
+        value["id"] = json!(id);
+        value["label"] = json!(label);
+        value["subject"] = json!("root/Service_IO");
+        diagram::tests::diagram(value)
+    }
+
+    /// A view file with names, a diagram of a newer Studio and what else that
+    /// one wrote.
+    #[cfg(test)]
+    fn with_a_later_diagram() -> Value {
+        json!({
+            "schema": SCHEMA,
+            "aliases": [{"target": {"occurrence": "root/FID1"}, "name": "Mark"}],
+            "groups": [],
+            "hidden": [],
+            "diagrams": [{"id": "boot", "kind": "sequence", "label": "Boot", "lanes": ["rom", "app"]}],
+            "declared": {"zeta": 1}
+        })
+    }
+
+    #[cfg(test)]
+    fn read(value: &Value) -> Result<ViewFile> {
+        parse(&serde_json::to_vec(value)?).map_err(|error| anyhow::anyhow!("{error:?}"))
+    }
+
+    #[test]
+    fn each_edit_of_the_diagrams_reopens_and_its_undo_is_the_file_before_it() -> Result<()> {
+        let first = read(&with_a_later_diagram())?;
+        let changed = |sha256: &str| {
+            let of = |path: &str| SourceFile { path: path.into(), sha256: sha256.repeat(64) };
+            vec![of("src/fault.c"), of("src/charge.c")]
+        };
+        let mut again = charging("charging", "Charging, with a pause")?;
+        again.kind = diagram::Kind::Flow;
+        for node in &mut again.nodes {
+            node.role = None;
+        }
+        let ops = [
+            DiagramOp::Keep(charging("charging", "Charging")?),
+            DiagramOp::Keep(charging("charging-2", "Charging")?),
+            DiagramOp::Checked { id: "charging".into(), sources: changed("c") },
+            DiagramOp::Replace(again.clone()),
+            DiagramOp::Remove { id: "charging-2".into() },
+        ];
+        // What `document::Step` holds: the view before each edit.
+        let mut history = vec![first.clone()];
+        for op in ops {
+            let before = history.last().ok_or_else(|| anyhow::anyhow!("no view"))?;
+            let next = apply_diagrams(before, op).map_err(refused)?;
+            assert_ne!(next, *before);
+            assert_eq!(read(&serde_json::from_slice(&to_bytes(&next)?)?)?, next, "it opens again as it was written");
+            let written: Value = serde_json::from_slice(&to_bytes(&next)?)?;
+            for section in ["aliases", "declared"] {
+                assert_eq!(written[section], with_a_later_diagram()[section]);
+            }
+            assert_eq!(written["diagrams"][0], with_a_later_diagram()["diagrams"][0], "the diagram of a newer Studio stays as it was");
+            history.push(next);
+        }
+        let ids = |view: &ViewFile| view.diagrams.iter().filter_map(Entry::known).map(|diagram| diagram.id.clone()).collect::<Vec<_>>();
+        let shown: Vec<Vec<String>> = history.iter().map(ids).collect();
+        assert_eq!(shown, [vec![], vec!["charging"], vec!["charging", "charging-2"], vec!["charging", "charging-2"], vec!["charging", "charging-2"], vec!["charging"]]);
+        let digests = |view: &ViewFile| view.diagram("charging").map(|diagram| diagram.sources.iter().map(|source| (source.path.clone(), source.sha256.clone())).collect::<Vec<_>>());
+        assert_eq!(
+            history.get(3).and_then(digests),
+            Some(vec![("src/charge.c".to_owned(), "c".repeat(64)), ("src/fault.c".to_owned(), "c".repeat(64))]),
+            "the digests change and the order of the files does not"
+        );
+        assert_eq!(history.get(4).and_then(|view| view.diagram("charging")), Some(&again));
+        assert_eq!(serde_json::from_slice::<Value>(&to_bytes(&first)?)?, with_a_later_diagram(), "undone to the first, the file is what it was");
+        Ok(())
+    }
+
+    #[test]
+    fn a_check_that_finds_the_files_as_they_were_is_no_edit() -> Result<()> {
+        let kept = apply_diagrams(&ViewFile::default(), DiagramOp::Keep(charging("charging", "Charging")?)).map_err(refused)?;
+        let mut sources = charging("charging", "Charging")?.sources;
+        sources.reverse();
+        assert_eq!(apply_diagrams(&kept, DiagramOp::Checked { id: "charging".into(), sources }).map_err(refused)?, kept);
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_newer_studio_wrote_beside_a_diagram_stays_when_it_is_drawn_again() -> Result<()> {
+        let mut noted = charging("charging", "Charging")?;
+        noted.rest.insert("pinned".into(), json!([1, 2]));
+        let kept = apply_diagrams(&ViewFile::default(), DiagramOp::Keep(noted)).map_err(refused)?;
+        let next = apply_diagrams(&kept, DiagramOp::Replace(charging("charging", "Charging again")?)).map_err(refused)?;
+        let diagram = next.diagram("charging").ok_or_else(|| anyhow::anyhow!("no diagram"))?;
+        assert_eq!((diagram.label.as_str(), diagram.rest.get("pinned")), ("Charging again", Some(&json!([1, 2]))));
+        Ok(())
+    }
+
+    #[test]
+    fn a_view_file_from_before_diagrams_is_written_without_the_section() -> Result<()> {
+        let mut older = with_a_later_diagram();
+        if let Some(object) = older.as_object_mut() {
+            object.shift_remove("diagrams");
+        }
+        let view = read(&older)?;
+        assert!(view.diagrams.is_empty());
+        assert_eq!(serde_json::from_slice::<Value>(&to_bytes(&view)?)?, older);
+        let kept = apply_diagrams(&view, DiagramOp::Keep(charging("charging", "Charging")?)).map_err(refused)?;
+        assert!(!kept.is_empty());
+        let emptied = apply_diagrams(&kept, DiagramOp::Remove { id: "charging".into() }).map_err(refused)?;
+        assert_eq!(to_bytes(&emptied)?, to_bytes(&view)?);
+        Ok(())
+    }
+
+    #[test]
+    fn an_edit_of_a_diagram_that_cannot_be_written_is_refused() -> Result<()> {
+        let kept = apply_diagrams(&read(&with_a_later_diagram())?, DiagramOp::Keep(charging("charging", "Charging")?)).map_err(refused)?;
+        let refusal = |view: &ViewFile, op: DiagramOp| apply_diagrams(view, op).err();
+        assert_eq!(refusal(&kept, DiagramOp::Keep(charging("charging", "Other")?)), Some(Refusal::DiagramKept { id: "charging".into() }));
+        assert_eq!(
+            refusal(&kept, DiagramOp::Keep(charging("boot", "Boot")?)),
+            Some(Refusal::DiagramKept { id: "boot".into() }),
+            "the id of a diagram this version cannot read is taken too"
+        );
+        for op in [DiagramOp::Replace(charging("boot", "Boot")?), DiagramOp::Remove { id: "boot".into() }, DiagramOp::Checked { id: "gone".into(), sources: Vec::new() }] {
+            assert_eq!(refusal(&kept, op), Some(Refusal::Gone));
+        }
+        let mut other_files = charging("charging", "Charging")?.sources;
+        other_files.truncate(1);
+        assert_eq!(
+            refusal(&kept, DiagramOp::Checked { id: "charging".into(), sources: other_files }),
+            Some(Refusal::Diagram("sources does not have src/fault.c".into())),
+            "a diagram is checked as a whole or not"
+        );
+        let mut empty = charging("other", "Other")?;
+        empty.nodes.clear();
+        assert_eq!(refusal(&kept, DiagramOp::Keep(empty)), Some(Refusal::Diagram("a diagram needs at least one state".into())));
+        let locked = ViewFile::locked("board.system.view.json".into());
+        assert_eq!(refusal(&locked, DiagramOp::Remove { id: "charging".into() }), Some(Refusal::Locked { file: "board.system.view.json".into() }));
+        Ok(())
+    }
+
+    #[test]
+    fn a_view_file_holds_128_diagrams() -> Result<()> {
+        let mut view = ViewFile::default();
+        for number in 0..MAX_DIAGRAMS {
+            view.diagrams.push(Entry::Known(charging(&format!("d{number}"), "Charging")?));
+        }
+        assert!(parse(&to_bytes(&view)?).is_ok());
+        assert_eq!(apply_diagrams(&view, DiagramOp::Keep(charging("one-more", "Charging")?)).err(), Some(Refusal::TooLarge));
+        view.diagrams.push(Entry::Known(charging("one-more", "Charging")?));
+        assert!(matches!(parse(&to_bytes(&view)?), Err(Unreadable::Broken(reason)) if reason.contains("128 diagrams")));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_diagram_gets_an_id_no_other_has() -> Result<()> {
+        let view = read(&with_a_later_diagram())?;
+        assert_eq!(view.fresh_diagram_id("Boot", &HashSet::new()), "boot-2", "a diagram this version cannot read has its id too");
+        assert_eq!((view.fresh_diagram_id("Motor: start, stop", &HashSet::new()), view.fresh_diagram_id("\u{2731}", &HashSet::from(["diagram-2".to_owned()]))), ("motor-start-stop".to_owned(), "diagram".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_diagram_that_is_not_shown_says_why_and_can_be_forgotten() -> Result<()> {
+        let a = assembly()?;
+        let mut view = read(&with_a_later_diagram())?;
+        let mut gone = charging("gone", "Of a removed module")?;
+        gone.subject = "root/Removed".into();
+        let mut broken = charging("broken", "By hand")?;
+        broken.edges[0].to = "nowhere".into();
+        for diagram in [charging("charging", "Charging")?, gone, broken, charging("charging", "Twice")?, charging("last", "Last")?] {
+            view.diagrams.push(Entry::Known(diagram));
+        }
+        let (drawn, issues) = diagrams(&view, &a);
+        assert_eq!(drawn.iter().map(|diagram| diagram.label.as_str()).collect::<Vec<_>>(), ["Charging", "Last"]);
+        let texts: Vec<(usize, &str)> = issues.iter().map(|issue| (issue.entry.index, issue.text.as_str())).collect();
+        assert_eq!(texts.iter().map(|(index, _)| *index).collect::<Vec<_>>(), [0, 2, 3, 4]);
+        for (text, expected) in texts.iter().map(|(_, text)| *text).zip([
+            "kept unchanged in the view file",
+            "[root/Removed], which is no longer in the graph",
+            "\"nowhere\", which is no state",
+            "repeats the id charging",
+        ]) {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert_eq!(resolve(&view, &a).issues, issues);
+        let forgotten = apply(&view, &a, &["root".into()], Op::Forget(EntryRef { section: Section::Diagram, index: 2, member: None })).map_err(refused)?;
+        assert_eq!(forgotten.diagrams.len(), 5);
+        assert!(diagrams(&forgotten, &a).1.iter().all(|issue| !issue.text.contains("root/Removed")));
+        assert_eq!(diagrams(&ViewFile { locked: Some("x".into()), ..view.clone() }, &a), (Vec::new(), Vec::new()));
         Ok(())
     }
 }

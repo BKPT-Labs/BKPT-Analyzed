@@ -146,6 +146,12 @@ pub fn replace_sidecar(path: &Path, bytes: &[u8], expected: Option<&str>, confli
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+
+/// Whether `text` has the form of a SHA-256 digest.
+pub fn is_digest(text: &str) -> bool {
+    text.len() == 64 && text.chars().all(|character| character.is_ascii_hexdigit())
+}
+
 pub fn read(path: &Path) -> Result<Vec<u8>> {
     ensure!(
         path.metadata()?.is_file(),

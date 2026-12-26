@@ -350,6 +350,7 @@ fn item_kind(item: &draft::Item) -> &'static str {
         draft::Item::Point(_) => "point",
         draft::Item::Connection(_) => "connection",
         draft::Item::Intent(_) => "intent",
+        draft::Item::Diagram(_) => "diagram",
     }
 }
 
@@ -380,6 +381,7 @@ fn item_label(batch: &draft::Batch, item: &draft::Item) -> String {
             (None, Some(relation)) => format!("Intent of {} {relation}", change.subject.occurrence),
             (None, None) => format!("Intent of {}", change.subject.occurrence),
         },
+        draft::Item::Diagram(diagram) => diagram.label.clone(),
     }
 }
 
