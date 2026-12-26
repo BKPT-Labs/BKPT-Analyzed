@@ -5134,8 +5134,56 @@ pub(super) fn badge_mark(
         .child(if compact { badge.short().to_owned() } else { badge.label() })
 }
 
-pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> Stateful<Div> {
+pub(super) fn face(mut face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> Stateful<Div> {
     let p = current_palette(cx);
+    if zoom < DOT_ZOOM {
+        return card_of(face, Vec::new(), zoom, p);
+    }
+    let c = move |value: f32| sp(value * nest::text_zoom(zoom));
+    let chat = face.chat.take().map(|(chat_element, chat_selector, chip, place)| {
+        div()
+            .id(chat_element)
+            .group("system-node-chat-button")
+            .on_mouse_down(MouseButton::Left, |_, _, _| refuse_pan())
+            .debug_selector(move || chat_selector.to_string())
+            .flex_none()
+            .px(c(2.))
+            .tooltip(ui::Tooltip::text("Ask the agent about this in a new thread"))
+            .child(
+                svg()
+                    .path("icons/chat.svg")
+                    .size(sp(nest::text_size(12., zoom)))
+                    .text_color(p.text_dim)
+                    .group_hover("system-node-chat-button", |icon| icon.text_color(p.accent)),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.open_node_chat(chip.clone(), place, window, cx);
+            }))
+            .into_any_element()
+    });
+    let open = face.open.take().map(|(open_element, open_selector, opener)| {
+        opens_mark(zoom, p)
+            .id(open_element)
+            .on_mouse_down(MouseButton::Left, |_, _, _| refuse_pan())
+            .debug_selector(move || open_selector.to_string())
+            .hover(|el| el.text_color(p.accent))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                opener(this, window, cx);
+            }))
+            .into_any_element()
+    });
+    card_of(face, chat.into_iter().chain(open).collect(), zoom, p)
+}
+
+/// The mark on a card that something opens in.
+fn opens_mark(zoom: f32, p: Palette) -> Div {
+    div().flex_none().px(sp(4. * nest::text_zoom(zoom))).text_color(p.text_dim).child("›")
+}
+
+/// The card of `face` with `controls` at the end of the line of its name.
+fn card_of(face: Face, controls: Vec<AnyElement>, zoom: f32, p: Palette) -> Stateful<Div> {
     let z = move |value: f32| sp(value * zoom);
     let c = move |value: f32| sp(value * nest::text_zoom(zoom));
     let t = move |value: f32| sp(nest::text_size(value, zoom));
@@ -5165,6 +5213,7 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
             .tooltip(ui::Tooltip::text(face.title));
     }
     let pending_id = SharedString::from(format!("{selector}-pending"));
+    let labels_selector = format!("{selector}-labels");
     // The name keeps priority: with little room the badge is a letter.
     let compact = zoom < 1. || face.title.chars().count() > 14;
     let mark = face
@@ -5253,46 +5302,9 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
                 .children(mark)
                 .when_some(face.change, |row, text| row.child(div().text_color(if p.kind == super::ThemeKind::Light { p.text } else { p.warn }).text_size(t(10.)).child(text)))
                 .when(face.pending, |row| row.child(pending_dot(pending_id, c(7.), p)))
-                .when_some(face.chat, |row, (chat_element, chat_selector, chip, place)| {
-                    row.child(
-                        div()
-                            .id(chat_element)
-                            .group("system-node-chat-button")
-                            .on_mouse_down(MouseButton::Left, |_, _, _| refuse_pan())
-                            .debug_selector(move || chat_selector.to_string())
-                            .flex_none()
-                            .px(c(2.))
-                            .tooltip(ui::Tooltip::text("Ask the agent about this in a new thread"))
-                            .child(
-                                svg()
-                                    .path("icons/chat.svg")
-                                    .size(t(12.))
-                                    .text_color(p.text_dim)
-                                    .group_hover("system-node-chat-button", |icon| icon.text_color(p.accent)),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.open_node_chat(chip.clone(), place, window, cx);
-                            })),
-                    )
-                })
-                .when_some(face.open, |row, (open_element, open_selector, opener)| {
-                    row.child(
-                        div()
-                            .id(open_element)
-                            .on_mouse_down(MouseButton::Left, |_, _, _| refuse_pan())
-                            .debug_selector(move || open_selector.to_string())
-                            .flex_none()
-                            .px(c(4.))
-                            .text_color(p.text_dim)
-                            .hover(|el| el.text_color(p.accent))
-                            .child("›")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                opener(this, window, cx);
-                            })),
-                    )
-                }),
+                // They may be taller than the name, whose line stays as it is:
+                // the lines under it lie as in a painted card, and end in it.
+                .children(controls.into_iter().map(|control| div().flex_none().h(t(12.)).flex().items_center().child(control))),
         )
         .when(roomy && face.shown.summary.max(face.shown.note) > 0., |el| {
             // The count shares the meta line, so it appears without
@@ -5312,7 +5324,7 @@ pub(super) fn face(face: Face, zoom: f32, cx: &mut Context<SystemGraphView>) -> 
                     }),
             )
             .when(face.shown.summary > 0. && !(face.nets.is_empty() && face.more == 0), |el| {
-                el.child(badges.opacity(face.shown.summary))
+                el.child(badges.debug_selector(move || labels_selector.clone()).opacity(face.shown.summary))
             })
         })
         .when_some(face.words, |el, words| {
@@ -9240,6 +9252,66 @@ mod tests {
         let sheet = card.sheet.clone().unwrap_or_default();
         let drawn = Overview::sheet(&card, &sheet, 1.6);
         (card, drawn)
+    }
+
+    #[gpui::test]
+    fn no_line_of_a_card_crosses_its_lower_edge(cx: &mut gpui::TestAppContext) {
+        use super::{Badge, Face, card_of, nest, opens_mark};
+        use super::super::{Palette, ThemeKind};
+        use gpui::{Context, IntoElement, Render, Window};
+
+        struct Shown {
+            zoom: f32,
+            badge: Option<Badge>,
+        }
+
+        impl Render for Shown {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let p = Palette::for_theme(ThemeKind::Dark);
+                let nets = [SharedString::from("Drawn by the agent"), "Linked".into()];
+                let face = Face {
+                    id: "card".into(),
+                    selector: "card".into(),
+                    size: CARD,
+                    title: "alarm_evaluate".into(),
+                    meta: "function \u{b7} lines 62 to 69".into(),
+                    nets: &nets,
+                    more: 1,
+                    inside: true,
+                    diagram: Some(super::Kind::State),
+                    tint: 1.,
+                    tone: Tone::Idle,
+                    dashed: false,
+                    ghost: false,
+                    italic: false,
+                    dim: false,
+                    open: None,
+                    chat: None,
+                    mark: Some(("1 linked".into(), p.accent)),
+                    badge: self.badge.clone(),
+                    radius: 3.,
+                    pending: true,
+                    change: Some("Δ"),
+                    shown: nest::disclosure(1., true),
+                    words: None,
+                };
+                card_of(face, vec![opens_mark(self.zoom, p).into_any_element()], self.zoom, p)
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| Shown { zoom: 1., badge: None });
+        for zoom in (0..=70).map(|step| super::ROOMY + step as f32 * 0.02) {
+            for badge in [None, Some(Badge::Declared)] {
+                view.update(cx, |view, cx| {
+                    *view = Shown { zoom, badge };
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let bottom = |of: Option<gpui::Bounds<gpui::Pixels>>| of.map(|bounds| f32::from(bounds.bottom()));
+                let (card, labels) = (bottom(cx.debug_bounds("card")), bottom(cx.debug_bounds("card-labels")));
+                assert!(card.zip(labels).is_some_and(|(card, labels)| labels <= card - 1.), "{labels:?} in {card:?} at {zoom}");
+            }
+        }
     }
 
     fn diagram_card(id: &str) -> inside::SheetCard {
