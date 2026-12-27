@@ -5,13 +5,14 @@ use crate::SessionMode;
 impl Worker {
     pub(super) async fn open(
         &mut self,
-        setup: Setup,
+        mut setup: Setup,
         mode: SessionMode,
     ) -> std::result::Result<(), String> {
         if self.state.model.connection().is_some() || self.state.view.busy.is_some() {
             return Err("Disconnect or wait before starting another session".into());
         }
         if self.state.view.phase == Phase::Failed { self.recover_failed_connection().await?; }
+        self.know_probe(&mut setup).await?;
         if let Some(artifacts) = setup.launch_artifacts.clone() {
             self.launch_setup = Some(std::sync::Arc::new(setup.clone()));
             self.launch_pending = true;
@@ -115,7 +116,7 @@ impl Worker {
         if self.state.model.connection().is_none() {
             return Err("Session ended while the connection was being established".into());
         }
-        if self.state.setup.uses_jlink() {
+        if self.state.setup.uses_jlink_library() {
             self.state.view.scan_restored = false;
             self.state.view.scan = None;
             if let Some(error) = discovery_error {

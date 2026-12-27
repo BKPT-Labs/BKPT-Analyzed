@@ -90,7 +90,7 @@ pub struct DebugWorkspace {
     pub(crate) trace_preferences: crate::hardware_trace::TracePreferences,
     pub(crate) capture_preferences: crate::trace_capture::CapturePreferences,
     pub(crate) history_view_preferences: crate::history_viewport::HistoryViewPreferences,
-    pub(crate) history_preferences: std::collections::BTreeMap<String, bkpt_debug_runtime::HistorySettings>,
+    pub(crate) history_preferences: crate::history_setup::HistoryPreferences,
     pub(crate) symbol_preferences: crate::symbol_watches::SymbolPreferences,
     pub(crate) stack_input_errors: std::collections::BTreeMap<bkpt_debug_model::PanelId, String>,
     panel_error: Option<String>,

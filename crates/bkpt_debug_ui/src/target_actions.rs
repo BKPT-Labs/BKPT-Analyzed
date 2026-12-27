@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{DebugEvent, DebugWorkspace};
 use bkpt_debug_model::config::{CoreRole, ImageId};
-use bkpt_debug_runtime::{Command, TARGET_CHOICES};
+use bkpt_debug_runtime::{Command, TargetChoice};
 use gpui::*;
 
 /// The probe an unattended caller may select from those attached now.
@@ -51,16 +51,16 @@ pub fn choose_probe(kind: &str, attached: &[&str], requested: Option<&str>, comp
 
 /// The supported architecture to debug `kind` with: the requested one, the
 /// current one when it supports the probe, or the only one that does.
-pub fn architecture_for_probe(current: &str, kind: &str, requested: Option<&str>) -> Result<&'static str, String> {
-    let supported: Vec<&'static str> = TARGET_CHOICES
+pub fn architecture_for_probe<'a>(known: &'a [TargetChoice], current: &str, kind: &str, requested: Option<&str>) -> Result<&'a str, String> {
+    let supported: Vec<&str> = known
         .iter()
-        .filter(|(_, probe, _)| *probe == kind)
-        .map(|(architecture, _, _)| *architecture)
+        .filter(|choice| choice.probe_kind == kind)
+        .map(|choice| choice.architecture.as_str())
         .collect();
     let choices = || {
-        TARGET_CHOICES
+        known
             .iter()
-            .map(|(architecture, probe, _)| format!("{architecture} with {probe}"))
+            .map(|choice| format!("{} with {}", choice.architecture, choice.probe_kind))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -256,7 +256,7 @@ impl DebugWorkspace {
         if target_changed || hardware.architecture.is_empty() {
             setup.select_target(architecture, kind)?;
         }
-        if !setup.uses_jlink() && (target_changed || setup.local.hardware.serial != serial) {
+        if !setup.uses_jlink_library() && (target_changed || setup.local.hardware.serial != serial) {
             for binding in setup.local.cores.values_mut() {
                 binding.endpoint = None;
                 binding.cpuid = None;
@@ -281,7 +281,7 @@ impl DebugWorkspace {
         self.live.snapshot.error = None;
         // A different SEGGER device can select another CPU. Keep the current
         // launch target until the save checks all roles, including inactive ones.
-        if !setup.uses_jlink() || (setup.session.cores.len() == 1 && !setup.local.has_inactive_cores) {
+        if !setup.uses_jlink_library() || (setup.session.cores.len() == 1 && !setup.local.has_inactive_cores) {
             self.live.setup = Some(setup.clone());
         }
         self.live.saving = true;
@@ -310,10 +310,15 @@ impl DebugWorkspace {
                 "serial": hardware.serial, "device": hardware.device,
                 "simulated": setup.is_some_and(|setup| setup.uses_simulator()),
             })),
-            "supported": TARGET_CHOICES.iter().map(|(architecture, probe, label)| serde_json::json!({
-                "architecture": architecture, "probe_kind": probe, "label": label,
+            "supported": self.target_choices().iter().map(|choice| serde_json::json!({
+                "architecture": choice.architecture, "probe_kind": choice.probe_kind, "label": choice.label,
             })).collect::<Vec<_>>(),
         })
+    }
+
+    /// The targets that can be chosen, as Setup's menu offers them.
+    pub fn target_choices(&self) -> Vec<TargetChoice> {
+        self.live.setup.as_ref().map(|setup| setup.target_choices()).unwrap_or_default()
     }
 
     /// The serials of attached probes of `kind`, from the latest listing.
@@ -407,7 +412,7 @@ impl DebugWorkspace {
         if kind != setup.local.hardware.probe_kind {
             return Err("Choose the matching architecture and probe in Setup first".into());
         }
-        if !setup.uses_jlink() {
+        if !setup.uses_jlink_library() {
             for binding in setup.local.cores.values_mut() {
                 binding.endpoint = None;
                 binding.cpuid = None;
@@ -626,17 +631,18 @@ mod tests {
     fn a_probe_kind_selects_a_supported_architecture_from_the_catalog() {
         use super::architecture_for_probe;
         use bkpt_debug_runtime::TARGET_CHOICES;
+        let known = Setup::draft(std::env::temp_dir()).target_choices();
         for (architecture, probe, _) in TARGET_CHOICES {
             let offered = TARGET_CHOICES.iter().filter(|(_, other, _)| other == probe).count();
-            assert_eq!(architecture_for_probe(architecture, probe, None).unwrap(), *architecture);
-            assert_eq!(architecture_for_probe("", probe, Some(*architecture)).unwrap(), *architecture);
+            assert_eq!(architecture_for_probe(&known, architecture, probe, None).unwrap(), *architecture);
+            assert_eq!(architecture_for_probe(&known, "", probe, Some(*architecture)).unwrap(), *architecture);
             if offered == 1 {
-                assert_eq!(architecture_for_probe("", probe, None).unwrap(), *architecture);
+                assert_eq!(architecture_for_probe(&known, "", probe, None).unwrap(), *architecture);
             }
         }
-        assert!(architecture_for_probe("", "no-such-probe", None).unwrap_err().contains("Supported"));
+        assert!(architecture_for_probe(&known, "", "no-such-probe", None).unwrap_err().contains("Supported"));
         let (_, probe, _) = TARGET_CHOICES[0];
-        assert!(architecture_for_probe("", probe, Some("no-such-architecture")).is_err());
+        assert!(architecture_for_probe(&known, "", probe, Some("no-such-architecture")).is_err());
     }
 
     fn probe(kind: &str, serial: &str) -> bkpt_debug_runtime::Snapshot {

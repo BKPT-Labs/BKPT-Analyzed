@@ -359,7 +359,7 @@ impl DebugWorkspace {
                 .child(button("advanced-probe-settings", "Advanced probe settings…", p)
                     .on_click(cx.listener(|this, _, window, cx| this.edit_hardware_settings(window, cx))));
         }
-        if setup.uses_jlink() {
+        if setup.uses_jlink_library() {
             let hardware = &setup.local.hardware;
             let (color, message) = match setup.jlink_probe_blocker() {
                 Some(reason) => (p.warn, reason.to_owned()),
@@ -455,7 +455,7 @@ impl DebugWorkspace {
         } else {
             body = body.child(self.scan_target_control("targets-scan", p, cx));
         }
-        if snapshot.scan.is_some() && !setup.uses_jlink() {
+        if snapshot.scan.is_some() && !setup.uses_jlink_library() {
             body = body.child(self.core_choice("scan-session-cores", false, p, cx)).child(
                 button("targets-show-cores", "Choose firmware for these CPUs…", p).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -480,7 +480,7 @@ impl DebugWorkspace {
         }
         if snapshot.scan.is_some() {
             body = body.child(self.target_discovery(p, cx));
-        } else if setup.uses_jlink() && snapshot.connection.is_some() {
+        } else if setup.uses_jlink_library() && snapshot.connection.is_some() {
             body = body.child(div().text_color(p.text_dim).child(
                 "No CoreSight inventory was returned for this session. After disconnecting, use Scan target to inspect the device."
             ));
@@ -744,7 +744,7 @@ impl DebugWorkspace {
                 None => "Runs on the simulator · choose the MCU model under Simulator".into(),
             }));
         }
-        if setup.uses_jlink() {
+        if setup.uses_jlink_library() {
             let reason = setup.jlink_endpoint_blocker(self.live.single_core.as_ref());
             return row.child(div().text_color(if reason.is_some() { p.warn } else { p.text_dim })
                 .child(reason.unwrap_or("J-Link uses the CPU selected by SEGGER during Attach or Start.")));
@@ -755,7 +755,7 @@ impl DebugWorkspace {
         })
             .unwrap_or_else(|| match (endpoint, scan) {
                 (Some(_), None) => "CPU connection saved".into(),
-                (None, None) if setup.local.hardware.architecture == "riscv" => "CPU detected at launch".into(),
+                (None, None) if !setup.scans_target() => "CPU detected at launch".into(),
                 (None, None) => "Scan the device to identify its CPUs".into(),
                 _ => "Choose the CPU for this firmware".into(),
             });
@@ -776,7 +776,7 @@ impl DebugWorkspace {
                     row = row.child(self.cpu_route_menu(core.role.clone(), "Choose CPU", choices, endpoint, cx));
                 }
             }
-        } else if idle && setup.local.hardware.architecture == "riscv" {
+        } else if idle && !setup.scans_target() {
             row = row.child(div().text_color(p.text_dim).child("This target is identified when debugging starts. Multiple CPUs require explicit hart identifiers."))
                 .child(button(SharedString::from(format!("cpu-hardware-{}", core.role.0)), "Set CPU identifiers…", p)
                     .on_click(cx.listener(|this, _, window, cx| this.edit_hardware_settings(window, cx))));

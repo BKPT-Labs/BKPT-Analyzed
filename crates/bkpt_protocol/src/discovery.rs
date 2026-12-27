@@ -37,9 +37,8 @@ pub struct Scan {
 }
 impl Scan {
     pub fn validate(&self) -> Result<()> {
-        if self.probe.serial.is_empty()
-            || self.probe.serial.len() > 128
-            || self.probe.serial.chars().any(char::is_control)
+        self.probe.check_wires()?;
+        if !self.probe.is_pinned()
             || self.probe.speed_khz.is_some_and(|n| n == 0 || n > 50_000)
             || self.elfs.len() > 16
         {
@@ -70,7 +69,11 @@ impl Scan {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ProbeInfo {
     pub kind: String,
+    /// Empty when the probe has none. Then `location` names it.
     pub serial: String,
+    /// The USB port, for `probe.location`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
     pub version: String,
     pub vid: Option<String>,
     pub pid: Option<String>,

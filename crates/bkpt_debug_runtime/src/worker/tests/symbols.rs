@@ -612,14 +612,16 @@ async fn capture_rejects_running_core_and_missing_contract_without_changing_requ
 async fn local_history_rejection_does_not_make_hardware_cleanup_uncertain() {
     let mut w = worker().await;
     w.state.view.history.pending = Some("Configuring capture".into());
+    w.state.view.history.pending_core = Some("control".into());
     w.finish_history(w.state.view.history.generation, Err(Error { code:"arguments".into(), message:"Invalid local arguments".into(),
         outcome:Outcome::NotSent, remote:None }));
-    assert!(!w.state.view.history.cleanup_uncertain);
+    assert!(!history_capture(&mut w).cleanup_uncertain);
     assert!(!w.state.view.history.refresh_due);
     w.state.view.history.pending = Some("Configuring capture".into());
+    w.state.view.history.pending_core = Some("control".into());
     w.finish_history(w.state.view.history.generation, Err(Error { code:"transport".into(), message:"Reply lost".into(),
         outcome:Outcome::Unknown, remote:None }));
-    assert!(w.state.view.history.cleanup_uncertain);
+    assert!(history_capture(&mut w).cleanup_uncertain);
     assert!(w.state.view.history.refresh_due);
 }
 
@@ -628,21 +630,21 @@ async fn failed_history_mutation_reconciles_once_without_retrying_failed_status(
     let mut w = worker().await;
     let (connection, mut peer) = transport(None).await;
     w.test_client = Some(connection.client.clone());
-    w.command(Command::History(crate::HistoryCommand::Disarm)).await.unwrap();
+    w.command(Command::History(crate::CaptureCommand::Disarm.on("control"))).await.unwrap();
     let request = peer.request().await;
     assert_eq!(request["op"], "etm.disarm");
     peer.send(json!({"id":request["id"],"ok":false,"error":{"code":"native_error","message":"Cleanup needs reconciliation"}})).await;
     finish(&mut w).await;
-    assert!(w.state.view.history.cleanup_uncertain);
-    assert!(w.state.view.history.status_due);
-    assert!(!w.state.view.history.reconcile_on_error);
+    assert!(history_capture(&mut w).cleanup_uncertain);
+    assert!(history_capture(&mut w).status_due);
+    assert!(!history_capture(&mut w).reconcile_on_error);
     w.pump_history().await;
     let request = peer.request().await;
     assert_eq!(request["op"], "etm.status");
     peer.send(json!({"id":request["id"],"ok":false,"error":{"code":"native_error","message":"Status unavailable"}})).await;
     finish(&mut w).await;
-    assert!(w.state.view.history.cleanup_uncertain);
-    assert!(!w.state.view.history.status_due);
+    assert!(history_capture(&mut w).cleanup_uncertain);
+    assert!(!history_capture(&mut w).status_due);
     assert!(w.tasks.is_empty());
     assert!(tokio::time::timeout(Duration::from_millis(25), peer.lines.next_line()).await.is_err());
     connection.close().await;

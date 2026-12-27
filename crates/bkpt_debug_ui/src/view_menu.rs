@@ -102,14 +102,12 @@ impl DebugWorkspace {
     }
 
     pub(crate) fn target_feature_visible(&self, feature: &str) -> bool {
-        // Instruction capture currently targets the first configured core, just
-        // like the runtime worker. Source navigation must not change admission.
-        let role = if feature == "etm" {
-            self.live.setup.as_ref().and_then(|setup| setup.session.cores.first()).map(|core| &core.role)
-        } else {
-            self.presentations.views.get(&PanelKind::Source)
-                .and_then(|view| view.selected.as_ref()).or(self.live.single_core.as_ref())
-        };
+        // Every core has a recorder of its own. Source navigation must not change admission.
+        if let Some(setup) = self.live.setup.as_ref().filter(|_| feature == "etm") {
+            return setup.session.cores.iter().any(|core| self.core_feature_visible(Some(&core.role), feature));
+        }
+        let role = self.presentations.views.get(&PanelKind::Source)
+            .and_then(|view| view.selected.as_ref()).or(self.live.single_core.as_ref());
         self.core_feature_visible(role, feature)
     }
 

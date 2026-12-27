@@ -310,6 +310,7 @@ async fn main() {
         app_toolkit: None,
         app_tools: Default::default(),
         app_simulators: Vec::new(),
+        probes: Default::default(),
         record_sessions: false,
         record_full_stack_frames: false,
         record_rtos_tasks: false,

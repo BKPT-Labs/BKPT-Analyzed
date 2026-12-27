@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use crate::{
-    history_store as store, trace_history::query, HistoryCommand as H, HistoryRecording,
+    history_store as store, trace_history::query, CaptureCommand as C, HistoryCommand as H, HistoryRecording,
     HistoryStore,
 };
 use p::{etm, etm_catalog as catalog, etm_query as q};
@@ -15,7 +15,7 @@ pub(super) enum HistoryReply {
     Decoded(etm::DecodeResult),
     Store(HistoryStore),
     Deleted(Vec<PathBuf>, Vec<String>),
-    Open(HistoryRecording, Option<u64>),
+    Open(HistoryRecording, Option<(m::config::CoreRole, u64)>),
     Live(HistoryRecording),
     Queries(Vec<q::Response>),
     Analysis(crate::HistoryAnalysis),
@@ -274,11 +274,13 @@ impl Worker {
         if self.state.view.recorded_mode && !command.replay_read() {
             return Err("Recorded instruction history permits file reads only".into());
         }
-        if let H::Arm(settings) = &mut command {
+        if let H::Core { action: C::Arm(settings), .. } = &mut command {
             if self.state.view.architecture.as_deref().unwrap_or(&self.state.setup.local.hardware.architecture) == "riscv" {
                 settings.sink = etm::Sink::Auto;
                 settings.start_symbol.clear();
                 settings.end_symbol.clear();
+                settings.record = Default::default();
+                settings.take_over = false;
                 if settings.continuous { settings.stop_when_full = false; }
             } else {
                 // Preferences survive architecture changes, but an Arm capture
@@ -286,24 +288,42 @@ impl Worker {
                 settings.continuous = false;
             }
         }
-        if let H::Configure(settings) = command {
-            self.state.view.history.configure_revision = self.state.view.history.configure_revision.wrapping_add(1);
-            self.state.view.history.configure_next = Some(settings);
-            self.state.view.history.configure_disarmed = false;
-            self.state.view.history.configuration_pending = true;
-            self.state.view.history.error = None;
+        if let H::Core { role, .. } = &command {
+            if !self.state.setup.session.cores.iter().any(|core| core.role == *role) {
+                return Err(format!("Configure the core '{}' first", role.0));
+            }
+        }
+        if let H::Core { role, action: C::Configure(settings) } = command {
+            let capture = self.state.view.history.capture_mut(&role);
+            capture.configure_revision = capture.configure_revision.wrapping_add(1);
+            capture.configure_next = Some(settings);
+            capture.configure_disarmed = false;
+            capture.configuration_pending = true;
+            capture.error = None;
             return Ok(());
+        }
+        if let H::Core { role, action: action @ (C::Discover | C::Disarm) } = &command {
+            // A question and a stop wait for their turn. Nobody asks for them twice.
+            if self.state.view.history.pending.is_some() || self.state.view.busy.is_some() {
+                let capture = self.state.view.history.capture_mut(role);
+                if matches!(action, C::Disarm) { capture.off_at_halt = true; } else { capture.discover_due = true; }
+                return Ok(());
+            }
+        }
+        if let H::FollowCore(role) = command {
+            let state = &mut self.state.view.history;
+            state.chosen = Some(role.clone());
+            if state.followed.as_ref() != Some(&role) {
+                state.followed = Some(role);
+                state.selected = None;
+                state.clear_navigation();
+            }
+            command = H::SetFollow(true);
         }
         if let H::SetFollow(enabled) = command {
             self.state.view.history.inspection_next.retain(|action| !matches!(action, H::Follow));
             self.state.view.history.follow = enabled;
-            self.state.view.history.open_next = None;
-            if enabled {
-                self.state.view.history.open_next = self.state.view.history.events.iter()
-                    .filter(|event| matches!(event.stage.as_str(), "decoded" | "live"))
-                    .max_by_key(|event| event.stop_id)
-                    .and_then(|event| event.recording.clone().map(|path| (path, Some(event.stop_id))));
-            }
+            self.state.view.history.open_next = enabled.then(|| self.state.view.history.newest()).flatten();
             return Ok(());
         }
         if let H::Replay(path) = command {
@@ -370,12 +390,7 @@ impl Worker {
         if matches!(command, H::Follow) {
             let state = &mut self.state.view.history;
             state.follow = true;
-            state.open_next = state
-                .events
-                .iter()
-                .filter(|e| matches!(e.stage.as_str(), "decoded" | "live"))
-                .max_by_key(|e| e.stop_id)
-                .and_then(|e| e.recording.clone().map(|path| (path, Some(e.stop_id))));
+            state.open_next = state.newest();
             return Ok(());
         }
         // Choosing a saved capture pins it; inspecting the current capture must
@@ -385,34 +400,17 @@ impl Worker {
             self.state.view.history.open_next = None;
             self.state.view.history.live_refresh_due = false;
         }
-        if matches!(command, H::Arm(_))
-            && self
-                .state
-                .view
-                .history
-                .status
-                .as_ref()
-                .is_some_and(|s| s.owned)
-        {
-            return Err("Stop history before changing capture settings".into());
-        }
-        let hardware = matches!(
-            command,
-            H::Discover | H::ReadStatus | H::Arm(_) | H::Disarm | H::Snapshot
-        );
+        let hardware = matches!(command, H::Core { .. });
         let mut options = offline();
-        if hardware {
+        let mut only_reads = false;
+        if let H::Core { role, action } = &command {
+            if matches!(action, C::Arm(_)) && self.state.view.history.captures.get(role)
+                .and_then(|capture| capture.status.as_ref()).is_some_and(|status| status.owned)
+            {
+                return Err("Stop history before changing capture settings".into());
+            }
             self.can_read()?;
-            let role = self
-                .state
-                .setup
-                .session
-                .cores
-                .first()
-                .ok_or("Configure a core first")?
-                .role
-                .clone();
-            self.can_read_core(&role)?;
+            self.can_read_core(role)?;
             let connection = self
                 .state
                 .model
@@ -420,35 +418,39 @@ impl Worker {
                 .ok_or("Attach and pause to configure instruction history")?;
             let core = connection
                 .cores()
-                .get(&role)
+                .get(role)
                 .ok_or("Core is disconnected")?;
-            if matches!(command, H::Disarm) && core.state == m::RunState::Running {
-                self.state.view.history.off_at_halt = true;
+            let runs = self.state.works_while_running(role, "etm");
+            if matches!(action, C::Disarm) && core.state == m::RunState::Running && !runs {
+                self.state.view.history.capture_mut(role).off_at_halt = true;
                 return Ok(());
             }
-            if core.state != m::RunState::Halted {
+            if core.state != m::RunState::Halted && !runs {
                 return Err("Pause to configure or snapshot instruction history".into());
             }
-            let operation = match command {
-                H::Discover => "etm.discover",
-                H::ReadStatus => "etm.status",
-                H::Arm(_) => "etm.arm",
-                H::Disarm => "etm.disarm",
+            let operation = match action {
+                C::Discover => "etm.discover",
+                C::ReadStatus => "etm.status",
+                C::Arm(_) => "etm.arm",
+                C::Disarm => "etm.disarm",
                 _ => "etm.snapshot",
             };
-            self.state.require_operation(&role, operation)?;
-            self.state.view.history.context = Some(self.symbol_context(&role)?);
-            options = self.scoped(&role)?;
+            self.state.require_operation(role, operation)?;
+            let context = self.symbol_context(role)?;
+            let capture = self.state.view.history.capture_mut(role);
+            capture.context = Some(context);
+            capture.asks = matches!(action, C::Discover | C::ReadStatus);
+            // This request answers the stop that came before it. One that comes later still counts.
+            if matches!(action, C::Arm(_) | C::Disarm) {
+                capture.off_at_halt = false;
+                capture.notes.clear();
+            }
+            options = self.scoped(role)?;
             options.timeout_ms = Some(30_000);
-        }
-        if let H::Arm(settings) = &command {
-            if settings.continuous {
-                if self.state.view.architecture.as_deref().unwrap_or(&self.state.setup.local.hardware.architecture) != "riscv" {
-                    return Err("Continuous instruction trace requires a RISC-V N-Trace backend".into());
-                }
-                if !(1..=3600).contains(&settings.keep_seconds) || settings.keep_mb > 1_048_576 {
-                    return Err("Live history requires 1–3600 seconds and a disk budget of 0–1048576 MiB".into());
-                }
+            if runs {
+                // The core may stop at any moment, and that does not matter here.
+                options.expected_state_revision = None;
+                only_reads = matches!(action, C::ReadStatus);
             }
         }
         let deleting = matches!(command, H::DeleteSession(_) | H::ClearRecordings);
@@ -467,12 +469,12 @@ impl Worker {
             result?
         };
         let project = self.state.setup.root.clone();
-        let recording_directory = if matches!(command, H::Arm(_)) && (self.state.setup.record_sessions || self.state.view.recording_directory.is_some()) {
+        let recording_directory = if matches!(command, H::Core { action: C::Arm(_), .. }) && (self.state.setup.record_sessions || self.state.view.recording_directory.is_some()) {
             let reply = client.call::<op::SessionStatus>(a::Empty {}, offline()).await.map_err(|error| error.to_string())?;
             reply.result.recording.filter(|recording| recording.instruction_trace).map(|recording| recording.directory)
         } else { None };
         let record_session = recording_directory.is_some();
-        if !matches!(command, H::Discover | H::ReadStatus | H::Disarm)
+        if !matches!(command, H::Core { action: C::Discover | C::ReadStatus | C::Disarm, .. })
             && !self.state.view.recorded_mode
             && self.state.history_lease.is_none()
         {
@@ -511,11 +513,17 @@ impl Worker {
             H::SelectFunction { ticket, .. } => Some(*ticket),
             _ => None,
         };
-        self.state.view.history.reconcile_on_error = matches!(command, H::Arm(_) | H::Disarm);
-        if matches!(command, H::ReadStatus | H::Discover) {
-            self.state.view.history.status_due = false;
+        self.state.view.history.pending_core = None;
+        if let H::Core { role, action } = &command {
+            self.state.view.history.pending_core = Some(role.clone());
+            let capture = self.state.view.history.capture_mut(role);
+            capture.error = None;
+            capture.reconcile_on_error = matches!(action, C::Arm(_) | C::Disarm);
+            if matches!(action, C::ReadStatus | C::Discover) {
+                capture.status_due = false;
+            }
         }
-        if hardware {
+        if hardware && !only_reads {
             self.state.view.busy = Some("Configuring instruction history".into());
         }
         self.state.view.history.pending = Some(
@@ -531,7 +539,7 @@ impl Worker {
         let arch = self.state.view.architecture.clone().unwrap_or_else(|| self.state.setup.local.hardware.architecture.clone());
         // Allocate the name before dispatch, so events arriving before the arm
         // reply are checked against the same output and frozen source context.
-        let output = if let H::Arm(settings) = &command {
+        let output = if let H::Core { role, action: C::Arm(settings) } = &command {
             let folder = project.clone();
             let arch = arch.clone();
             let output = match disk(move || {
@@ -543,18 +551,18 @@ impl Worker {
                 Ok(path) => path,
                 Err(e) => {
                     self.state.view.history.pending = None;
+                    self.state.view.history.pending_core = None;
                     self.state.view.busy = None;
                     return Err(e.to_string());
                 }
             };
             if let Err(e) = etm::validate_arm(&settings.arm(output.clone())) {
                 self.state.view.history.pending = None;
+                self.state.view.history.pending_core = None;
                 self.state.view.busy = None;
                 return Err(e.to_string());
             }
-            self.state.view.history.active_output = Some(output.clone());
-            self.state.view.history.events.clear();
-            self.state.view.history.newest_stop = 0;
+            self.state.view.history.capture_mut(role).begin(output.clone());
             Some(output)
         } else {
             None
@@ -565,15 +573,15 @@ impl Worker {
             let _held_lease = lease.clone();
             let result: Result<(u64, HistoryReply)> = async {
                 match command {
-                    H::ReadStatus => client
+                    H::Core { action: C::ReadStatus, .. } => client
                         .call::<op::EtmStatus>(a::Empty {}, options)
                         .await
                         .map(|r| (r.event_sequence, HistoryReply::Status(r, None))),
-                    H::Discover => client
+                    H::Core { action: C::Discover, .. } => client
                         .call::<op::EtmDiscover>(a::Empty {}, options)
                         .await
                         .map(|r| (r.event_sequence, HistoryReply::Status(r, None))),
-                    H::Arm(mut settings) => {
+                    H::Core { action: C::Arm(mut settings), .. } => {
                         settings = disk(move || {
                             settings.decoder = if arch == "riscv" {
                                 String::new()
@@ -601,11 +609,11 @@ impl Worker {
                         let warning = marker.err().map(|error| format!("Capture armed, but its local recording marker could not be saved: {error}"));
                         Ok((reply.event_sequence, HistoryReply::Status(reply, warning)))
                     }
-                    H::Disarm => client
+                    H::Core { action: C::Disarm, .. } => client
                         .call::<op::EtmDisarm>(a::Empty {}, options)
                         .await
                         .map(|r| (r.event_sequence, HistoryReply::Status(r, None))),
-                    H::Snapshot => client
+                    H::Core { action: C::Snapshot, .. } => client
                         .call::<op::EtmSnapshot>(etm::Snapshot { rearm: true }, options)
                         .await
                         .map(|r| (r.event_sequence, HistoryReply::Snapshot(r))),
@@ -655,9 +663,9 @@ impl Worker {
                     H::Open(path) => open(&client, path)
                         .await
                         .map(|(s, v)| (s, HistoryReply::Open(v, None))),
-                    H::OpenCaptured { path, stop_id } => open(&client, path)
+                    H::OpenCaptured { path, role, stop_id } => open(&client, path)
                         .await
-                        .map(|(s, v)| (s, HistoryReply::Open(v, Some(stop_id)))),
+                        .map(|(s, v)| (s, HistoryReply::Open(v, Some((role, stop_id))))),
                     H::RefreshLive => refresh_live(&client, selected.ok_or_else(|| failure("Open live history first"))?).await
                         .map(|(sequence, recording)| (sequence, HistoryReply::Live(recording))),
                     H::Cursor { position, ticket } => {
@@ -769,10 +777,9 @@ impl Worker {
         if self.state.view.busy.as_deref() == Some("Configuring instruction history") {
             self.state.view.busy = None;
         }
+        let was_hardware = self.state.view.history.pending.as_deref() == Some("Configuring capture");
         let state = &mut self.state.view.history;
-        let was_hardware = state.pending.as_deref() == Some("Configuring capture");
-        let configuring_revision = state.configuring_revision.take();
-        let reconcile_on_error = std::mem::take(&mut state.reconcile_on_error);
+        let role = state.pending_core.take();
         state.pending = None;
         if state.replay_next.is_some() {
             state.function_job = None;
@@ -785,47 +792,60 @@ impl Worker {
         if let Some(ticket) = state.function_job.take() {
             state.function_selection = Some((ticket, result.as_ref().err().map(ToString::to_string)));
         }
+        let mut capture = role.as_ref().map(|role| state.captures.entry(role.clone()).or_default());
+        let (configuring_revision, reconcile_on_error) = capture.as_mut()
+            .map(|capture| (capture.configuring_revision.take(), std::mem::take(&mut capture.reconcile_on_error)))
+            .unwrap_or_default();
         match result {
             Err(e) => {
-                state.error = Some(e.to_string());
-                if was_hardware && configuring_revision == Some(state.configure_revision) {
-                    state.configure_next = None;
-                    state.configuration_pending = false;
-                }
                 let hardware_admitted = was_hardware && e.outcome != Outcome::NotSent;
-                state.status_due |= hardware_admitted && reconcile_on_error;
                 state.refresh_due = hardware_admitted;
-                state.cleanup_uncertain |= hardware_admitted;
+                let Some(capture) = capture else {
+                    state.error = Some(e.to_string());
+                    return;
+                };
+                capture.error = Some(e.to_string());
+                if was_hardware && configuring_revision == Some(capture.configure_revision) {
+                    capture.configure_next = None;
+                    capture.configuration_pending = false;
+                }
+                capture.status_due |= hardware_admitted && reconcile_on_error;
+                // This answer to a question comes before anything touches the recorder.
+                let only_asked = capture.asks && e.code == "capability_unavailable";
+                capture.cleanup_uncertain |= hardware_admitted && !only_asked;
             }
             Ok((_, HistoryReply::Status(reply, warning))) => {
-                if state.context.as_ref().is_none_or(|c| {
+                let Some(capture) = capture else { return; };
+                if capture.context.as_ref().is_none_or(|c| {
                     !c.current(self.state.model.connection()) || c.session != reply.session_id
                 }) {
-                    state.error = Some("History reply belongs to an earlier session".into());
+                    capture.error = Some("History reply belongs to an earlier session".into());
                     return;
                 }
-                state.off_at_halt = false;
-                state.cleanup_uncertain =
+                capture.off_at_halt &= reply.result.owned;
+                capture.cleanup_uncertain =
                     reply.result.native.cleanup_pending && !reply.result.owned;
                 if let Some(output) = &reply.result.output {
-                    state.active_output = Some(output.clone());
+                    capture.active_output = Some(output.clone());
                 }
-                state.status = Some(reply.result);
-                state.status_context = state.context.clone();
+                capture.status = Some(reply.result);
+                capture.status_context = capture.context.clone();
                 state.refresh_due = true;
                 if let Some(warning) = warning {
-                    state.error = Some(warning);
-                    state.status_due = true;
+                    capture.error = Some(warning);
+                    capture.status_due = true;
                 }
             }
             Ok((_, HistoryReply::Snapshot(reply))) => {
-                state.status_due = true;
+                let Some(capture) = capture else { return; };
+                capture.status_due = true;
                 if let Some(e) = reply.result.rearm_error {
-                    state.error = Some(e.to_string());
+                    capture.error = Some(e.to_string());
                 }
+                state.followed = role.clone();
                 state.open_next = reply.result.recording.map(|path| (path, None));
                 if state.open_next.is_none() && reply.result.raw_bytes > 0 {
-                    let options = state
+                    let options = capture
                         .status
                         .as_ref()
                         .map(|s| s.decode.clone())
@@ -837,7 +857,7 @@ impl Worker {
                         toolchain_prefix: options.toolchain_prefix,
                     });
                 } else if reply.result.raw_bytes == 0 && state.open_next.is_none() {
-                    state.error=Some("The snapshot contains no trace bytes. Continue before taking another snapshot.".into());
+                    capture.error = Some("The snapshot contains no trace bytes. Let the program run before taking another snapshot.".into());
                 }
                 state.refresh_due = true;
             }
@@ -875,7 +895,9 @@ impl Worker {
                 state.refresh_due = true;
             }
             Ok((_, HistoryReply::Open(recording, stop))) => {
-                if stop.is_none_or(|stop| state.follow && stop == state.newest_stop) {
+                if stop.is_none_or(|(role, stop)| state.follow && state.followed.as_ref().is_none_or(|followed| *followed == role)
+                    && state.captures.get(&role).is_some_and(|capture| capture.newest_stop == stop))
+                {
                     if recording.continuous() && state.open_next.as_ref().is_some_and(|(path, _)| *path == recording.path) {
                         state.open_next = None;
                         state.live_refresh_due = state.follow;
@@ -940,6 +962,19 @@ impl Worker {
             }
         }
     }
+    /// Whether the recorder of this core can be asked now.
+    fn capture_ready(&self, role: &m::config::CoreRole) -> bool {
+        if self.can_read().is_err() || self.can_read_core(role).is_err() {
+            return false;
+        }
+        let Some(connection) = self.state.model.connection().filter(|connection| connection.cores().contains_key(role)) else {
+            return false;
+        };
+        // An older Toolkit gets its automatic requests while everything is halted.
+        self.state.works_while_running(role, "etm") || connection.cores().iter().all(|(role, core)| {
+            core.state == m::RunState::Halted && self.can_read_core(role).is_ok()
+        })
+    }
     pub(super) async fn pump_history(&mut self) {
         if !self.state.view.history.protects_recordings()
             && self.state.view.history.decode_next.is_none()
@@ -949,50 +984,65 @@ impl Worker {
         if self.state.view.history.pending.is_some() || self.state.view.busy.is_some() {
             return;
         }
-        let capture_ready = self.can_read().is_ok()
-            && self.state.model.connection().is_some_and(|c| {
-                c.cores().iter().all(|(role, core)| {
-                    core.state == m::RunState::Halted && self.can_read_core(role).is_ok()
-                })
-            });
-        let mut configuring = false;
+        for capture in self.state.view.history.captures.values_mut() {
+            // Switching off what is not on needs no request, and must not take the turn of another core.
+            let is_on = capture.cleanup_uncertain || capture.status.as_ref().is_some_and(|status| status.owned);
+            if matches!(capture.configure_next, Some(None)) && !is_on {
+                capture.configure_next = None;
+                capture.configuration_pending = false;
+            }
+        }
+        let find = |is_due: fn(&crate::HistoryCapture) -> bool| {
+            self.state.view.history.captures.iter()
+                .find(|(role, capture)| is_due(capture) && self.capture_ready(role))
+                .map(|(role, _)| role.clone())
+        };
+        let to_configure = find(|capture| capture.configure_next.is_some());
+        let to_stop = find(|capture| capture.off_at_halt);
+        let to_read = find(|capture| capture.status_due);
+        let to_discover = find(|capture| capture.discover_due);
+        let mut configuring = None;
         let command = if let Some(path) = self.state.view.history.replay_next.take() {
             Some(H::Replay(path))
-        } else if self.state.view.history.configure_next.is_some() && capture_ready {
-            configuring = true;
-            self.state.view.history.configuring_revision = Some(self.state.view.history.configure_revision);
-            let next = self.state.view.history.configure_next.take().flatten();
-            if !std::mem::take(&mut self.state.view.history.configure_disarmed)
-                && (self.state.view.history.status.as_ref().is_some_and(|status| status.owned)
-                    || self.state.view.history.cleanup_uncertain)
+        } else if let Some(role) = to_configure {
+            let capture = self.state.view.history.capture_mut(&role);
+            capture.configuring_revision = Some(capture.configure_revision);
+            let next = capture.configure_next.take().flatten();
+            let action = if !std::mem::take(&mut capture.configure_disarmed)
+                && (capture.status.as_ref().is_some_and(|status| status.owned) || capture.cleanup_uncertain)
             {
                 // Keep the requested configuration until ownership is released.
-                self.state.view.history.configure_next = next.map(Some);
-                self.state.view.history.configure_disarmed = true;
-                self.state.view.history.configuration_pending = self.state.view.history.configure_next.is_some();
-                Some(H::Disarm)
+                capture.configure_next = next.map(Some);
+                capture.configure_disarmed = true;
+                capture.configuration_pending = capture.configure_next.is_some();
+                Some(C::Disarm)
             } else {
-                self.state.view.history.configuration_pending = false;
-                next.map(H::Arm)
-            }
-        } else if self.state.view.history.off_at_halt && capture_ready {
+                capture.configuration_pending = false;
+                next.map(C::Arm)
+            };
+            configuring = Some(role.clone());
+            action.map(|action| action.on(role))
+        } else if let Some(role) = to_stop {
             // One attempt per explicit request, including refused cleanup.
-            self.state.view.history.off_at_halt = false;
-            Some(H::Disarm)
+            self.state.view.history.capture_mut(&role).off_at_halt = false;
+            Some(C::Disarm.on(role))
         } else if let Some(action) = self.state.view.history.inspection_next.pop_front() {
             Some(action)
         } else if let Some((start, end, pixels, max_depth)) = self.state.view.history.window_next.take() {
             Some(H::Window { start, end, pixels, max_depth })
         } else if let Some((position, ticket)) = self.state.view.history.cursor_next.take() {
             Some(H::Cursor { position, ticket })
-        } else if self.state.view.history.status_due && capture_ready {
-            self.state.view.history.status_due = false;
-            Some(H::ReadStatus)
+        } else if let Some(role) = to_read {
+            self.state.view.history.capture_mut(&role).status_due = false;
+            Some(C::ReadStatus.on(role))
+        } else if let Some(role) = to_discover {
+            self.state.view.history.capture_mut(&role).discover_due = false;
+            Some(C::Discover.on(role))
         } else if let Some(args) = self.state.view.history.decode_next.take() {
             Some(H::DecodeSnapshot(args))
         } else if let Some((path, stop)) = self.state.view.history.open_next.take() {
             Some(match stop {
-                Some(stop_id) => H::OpenCaptured { path, stop_id },
+                Some((role, stop_id)) => H::OpenCaptured { path, role, stop_id },
                 None => H::Open(path),
             })
         } else if self.state.view.history.live_refresh_due && self.state.view.history.follow
@@ -1007,16 +1057,28 @@ impl Worker {
             None
         };
         if let Some(command) = command {
+            // What the worker does by itself must not take away an error that nobody has read.
             let previous_error = self.state.view.history.error.clone();
+            let core = match &command { H::Core { role, .. } => Some(role.clone()), _ => None };
+            let previous_core_error = core.as_ref().and_then(|role| self.state.view.history.captures.get(role)?.error.clone());
             if let Err(e) = self.history_command(command).await {
-                self.state.view.history.error = Some(e);
-                if configuring {
-                    self.state.view.history.configure_next = None;
-                    self.state.view.history.configuration_pending = false;
-                    self.state.view.history.configuring_revision = None;
+                if let Some(role) = core {
+                    self.state.view.history.capture_mut(&role).error = Some(e);
+                } else {
+                    self.state.view.history.error = Some(e);
                 }
-            } else if self.state.view.history.error.is_none() {
-                self.state.view.history.error = previous_error;
+                if let Some(role) = configuring {
+                    let capture = self.state.view.history.capture_mut(&role);
+                    capture.configure_next = None;
+                    capture.configuration_pending = false;
+                    capture.configuring_revision = None;
+                }
+            } else {
+                let history = &mut self.state.view.history;
+                history.error = history.error.take().or(previous_error);
+                if let Some(capture) = core.and_then(|role| history.captures.get_mut(&role)) {
+                    capture.error = capture.error.take().or(previous_core_error);
+                }
             }
         }
     }
@@ -1036,17 +1098,183 @@ mod tests {
         let project = Project::new();
         let mut worker = worker(&project).await;
         worker.state.view.busy = Some("Reading resources".into());
-        worker.history_command(H::Configure(Some(crate::HistorySettings::default()))).await.unwrap();
+        worker.history_command(C::Configure(Some(crate::HistorySettings::default())).on("control")).await.unwrap();
         worker.pump_history().await;
-        assert!(worker.state.view.history.configuration_pending);
+        assert!(capture(&mut worker).configuration_pending);
         assert!(worker.tasks.is_empty());
-        worker.history_command(H::Configure(None)).await.unwrap();
+        worker.history_command(C::Configure(None).on("control")).await.unwrap();
         worker.history_command(H::SetFollow(true)).await.unwrap();
         assert!(worker.state.view.history.follow);
         worker.state.view.busy = None;
         worker.pump_history().await;
-        assert!(!worker.state.view.history.configuration_pending);
+        assert!(!capture(&mut worker).configuration_pending);
         assert!(worker.tasks.is_empty(), "Disabling before an arm starts must never arm");
+    }
+
+    fn etm_status(owned: bool, output: &Value) -> Value {
+        json!({"owned":owned,"output":output,"decode":{},"native":{
+            "schema":1,"owned_cleanup":0,"state":if owned {"armed"} else {"off"},"frozen":false,"available":true,"cleanup_pending":false,
+            "sinks":{"etf":true,"etr":false},"catalog":{"rev":1,"backend":"fixture"},
+            "source":{"architecture":"fixture","ap":0,"base":"0","idr0":"0","idr1":"0","idr2":"0"},
+            "sink":{"kind":"etf","ap":0,"base":"0"},"route":{"funnel_input":0,"replicator_block_port":0},
+            "buffer":{"base":"0","capacity":4096,"bytes_used":0,"rwp":"0","wrapped":false,"status":"armed","mem_error":false},
+            "policies":{"requires_elf_reservation":false,"advanced_override":false,"buffer_symbols":{},"allowed_buffer_regions":[]}}})
+    }
+
+    /// Both cores of the fixture run, and Toolkit says for which of them that does not matter.
+    fn both_run(worker: &mut Worker, no_halt_needed: &[&str]) {
+        let mut status = crate::tests::status(0);
+        status.result.cores = ["ap0", "ap3"].map(|core| serde_json::from_value(crate::tests::core(core, true)).unwrap()).into();
+        worker.state.status(status).unwrap();
+        worker.state.view.target_capabilities = Some(serde_json::from_value(json!({"target":{},"cores":no_halt_needed.iter().map(|core|
+            json!({"core_id":core,"features":{"etm":{"state":"supported","code":"available","reason":"","evidence":"native_scan",
+                "operations":["etm.arm"],"while_running":true}}})).collect::<Vec<_>>()})).unwrap());
+    }
+
+    #[tokio::test]
+    async fn both_cores_record_at_once_while_they_run_and_answers_stay_with_their_core() {
+        use etm::{Cycles, Settings};
+        let project = Project::new();
+        let mut worker = worker(&project).await;
+        let (connection, mut peer) = transport(&mut worker).await;
+        both_run(&mut worker, &["ap0", "ap3"]);
+        let settings = |cycles| crate::HistorySettings {
+            cpu_hz: 64_000_000, record: Settings { cycles, ..Default::default() }, ..Default::default()
+        };
+        worker.history_command(C::Configure(Some(settings(Some(Cycles::AtLeast(16))))).on("worker")).await.unwrap();
+        worker.history_command(C::Configure(Some(settings(None))).on("control")).await.unwrap();
+        let mut armed = BTreeMap::new();
+        for _ in 0..2 {
+            worker.pump_history().await;
+            let request = peer.request().await;
+            assert_eq!(request["op"], "etm.arm");
+            assert!(request.get("expected_state_revision").is_none_or(Value::is_null), "A core that runs may stop at any time");
+            let core = request["scope"]["core_id"].as_str().unwrap().to_owned();
+            peer.send(json!({"id":request["id"],"ok":true,"session_id":"session","scope":{"core_id":core},"state_revision":8,"stop_id":3,
+                "result":etm_status(true, &request["args"]["output"])})).await;
+            let job = tokio::time::timeout(Duration::from_secs(3), worker.tasks.join_next()).await.unwrap().unwrap().unwrap();
+            worker.finish(job);
+            armed.insert(core, request["args"].clone());
+        }
+        assert_eq!(armed["ap3"]["settings"]["cycles"], 16);
+        assert!(armed["ap0"].get("settings").is_none(), "Nothing chosen sends nothing, so an older Toolkit takes it too");
+        assert!(armed["ap0"].get("take_over").is_none());
+        for (role, core) in [("control", "ap0"), ("worker", "ap3")] {
+            let capture = &worker.state.view.history.captures[&m::config::CoreRole::from(role)];
+            let status = capture.status.as_ref().unwrap();
+            assert!(status.owned && capture.error.is_none());
+            assert_eq!(status.output.as_ref().unwrap(), &PathBuf::from(armed[core]["output"].as_str().unwrap()), "{role}");
+        }
+        worker.history_command(C::Disarm.on("worker")).await.unwrap();
+        let request = peer.request().await;
+        assert_eq!((&request["op"], &request["scope"]["core_id"]), (&json!("etm.disarm"), &json!("ap3")));
+        peer.send(json!({"id":request["id"],"ok":true,"session_id":"session","scope":{"core_id":"ap3"},"state_revision":8,"stop_id":3,
+            "result":etm_status(false, &Value::Null)})).await;
+        let job = worker.tasks.join_next().await.unwrap().unwrap();
+        worker.finish(job);
+        assert!(capture(&mut worker).status.as_ref().unwrap().owned, "The other core goes on");
+        connection.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_core_that_needs_a_halt_waits_for_it_and_does_not_hold_up_the_other() {
+        let project = Project::new();
+        let mut worker = worker(&project).await;
+        let (connection, mut peer) = transport(&mut worker).await;
+        both_run(&mut worker, &["ap3"]);
+        assert!(worker.history_command(C::Snapshot.on("control")).await.unwrap_err().contains("Pause"));
+        for role in ["control", "worker"] {
+            worker.history_command(C::Configure(Some(crate::HistorySettings { cpu_hz: 64_000_000, ..Default::default() })).on(role)).await.unwrap();
+        }
+        worker.pump_history().await;
+        let request = peer.request().await;
+        assert_eq!((&request["op"], &request["scope"]["core_id"]), (&json!("etm.arm"), &json!("ap3")));
+        assert!(capture(&mut worker).configuration_pending && capture(&mut worker).error.is_none());
+        connection.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_question_waits_for_its_turn_and_a_refusal_leaves_nothing_to_clean_up() {
+        let project = Project::new();
+        let mut worker = worker(&project).await;
+        let (connection, mut peer) = transport(&mut worker).await;
+        both_run(&mut worker, &["ap0", "ap3"]);
+        // Both arrive before the first answer, as when a session starts with the form open.
+        worker.history_command(C::Configure(Some(crate::HistorySettings { cpu_hz: 64_000_000, ..Default::default() })).on("worker")).await.unwrap();
+        worker.pump_history().await;
+        worker.history_command(C::Discover.on("control")).await.unwrap();
+        let arm = peer.request().await;
+        assert_eq!((&arm["op"], &arm["scope"]["core_id"]), (&json!("etm.arm"), &json!("ap3")));
+        peer.send(json!({"id":arm["id"],"ok":true,"session_id":"session","scope":{"core_id":"ap3"},"state_revision":8,"stop_id":3,
+            "result":etm_status(false, &Value::Null)})).await;
+        let job = worker.tasks.join_next().await.unwrap().unwrap();
+        worker.finish(job);
+        assert!(!worker.state.view.history.protects_recordings());
+        worker.pump_history().await;
+        let question = peer.request().await;
+        assert_eq!((&question["op"], &question["scope"]["core_id"]), (&json!("etm.discover"), &json!("ap0")));
+        peer.send(json!({"id":question["id"],"ok":false,"error":{"code":"capability_unavailable","message":"two ELF images"}})).await;
+        let job = worker.tasks.join_next().await.unwrap().unwrap();
+        worker.finish(job);
+        assert!(capture(&mut worker).error.as_ref().unwrap().contains("two ELF images"));
+        assert!(!worker.state.view.history.protects_recordings(), "Nothing was armed");
+        assert!(worker.state.view.history.captures[&m::config::CoreRole::from("worker")].error.is_none());
+        connection.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_comes_during_a_question_is_not_lost() {
+        let project = Project::new();
+        let mut worker = worker(&project).await;
+        let (connection, mut peer) = transport(&mut worker).await;
+        both_run(&mut worker, &["ap0", "ap3"]);
+        let is_owned = |worker: &mut Worker| capture(worker).status.as_ref().is_some_and(|status| status.owned);
+        let answer = |request: &Value, owned: bool| json!({"id":request["id"],"ok":true,"session_id":"session",
+            "scope":request["scope"],"state_revision":8,"stop_id":3,"result":etm_status(owned, &Value::Null)});
+        worker.history_command(C::Configure(Some(crate::HistorySettings { cpu_hz: 64_000_000, ..Default::default() })).on("control")).await.unwrap();
+        for op in ["etm.arm", "etm.status"] {
+            capture(&mut worker).status_due = op == "etm.status";
+            worker.pump_history().await;
+            let request = peer.request().await;
+            assert_eq!(request["op"], op);
+            if op == "etm.status" { worker.history_command(C::Disarm.on("control")).await.unwrap(); }
+            peer.send(answer(&request, true)).await;
+            let job = worker.tasks.join_next().await.unwrap().unwrap();
+            worker.finish(job);
+        }
+        assert!(is_owned(&mut worker));
+        worker.pump_history().await;
+        let request = peer.request().await;
+        assert_eq!((&request["op"], &request["scope"]["core_id"]), (&json!("etm.disarm"), &json!("ap0")));
+        peer.send(answer(&request, false)).await;
+        let job = worker.tasks.join_next().await.unwrap().unwrap();
+        worker.finish(job);
+        assert!(!is_owned(&mut worker) && !capture(&mut worker).off_at_halt);
+
+        // To switch off what is off takes no turn from the other core.
+        worker.history_command(C::Configure(None).on("control")).await.unwrap();
+        worker.history_command(C::Configure(Some(crate::HistorySettings { cpu_hz: 64_000_000, ..Default::default() })).on("worker")).await.unwrap();
+        worker.pump_history().await;
+        assert!(!capture(&mut worker).configuration_pending);
+        let request = tokio::time::timeout(Duration::from_secs(3), peer.request()).await.expect("The other core waits for nothing");
+        assert_eq!((&request["op"], &request["scope"]["core_id"]), (&json!("etm.arm"), &json!("ap3")));
+        connection.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_n_trace_core_gets_no_settings_of_an_etm() {
+        let project = Project::new();
+        let mut worker = worker(&project).await;
+        let (connection, mut peer) = transport(&mut worker).await;
+        worker.state.view.architecture = Some("riscv".into());
+        let settings = crate::HistorySettings {
+            cpu_hz: 64_000_000, take_over: true,
+            record: etm::Settings { cycles: Some(etm::Cycles::AtLeast(16)), ..Default::default() }, ..Default::default()
+        };
+        worker.history_command(C::Arm(settings).on("control")).await.unwrap();
+        let args = peer.request().await["args"].clone();
+        assert!(args.get("settings").is_none() && args.get("take_over").is_none(), "{args}");
+        connection.close().await;
     }
 
     #[tokio::test]
@@ -1054,23 +1282,23 @@ mod tests {
         let project = Project::new();
         let mut worker = worker(&project).await;
         let (connection, mut peer) = transport(&mut worker).await;
-        worker.history_command(H::Configure(Some(crate::HistorySettings { cpu_hz:64_000_000, ..Default::default() }))).await.unwrap();
+        worker.history_command(C::Configure(Some(crate::HistorySettings { cpu_hz:64_000_000, ..Default::default() })).on("control")).await.unwrap();
         worker.pump_history().await;
         let arm = peer.request().await;
         assert_eq!(arm["op"], "etm.arm");
-        worker.history_command(H::Configure(None)).await.unwrap();
+        worker.history_command(C::Configure(None).on("control")).await.unwrap();
         peer.send(json!({"id":arm["id"],"ok":false,"error":{"code":"native_error","message":"partial capture setup"}})).await;
         let job = worker.tasks.join_next().await.unwrap().unwrap();
         worker.finish(job);
-        assert!(worker.state.view.history.configuration_pending);
+        assert!(capture(&mut worker).configuration_pending);
         worker.pump_history().await;
         let stop = peer.request().await;
         assert_eq!(stop["op"], "etm.disarm");
         peer.send(json!({"id":stop["id"],"ok":false,"error":{"code":"native_error","message":"cleanup needs attention"}})).await;
         let job = worker.tasks.join_next().await.unwrap().unwrap();
         worker.finish(job);
-        assert!(!worker.state.view.history.configuration_pending);
-        assert!(worker.state.view.history.configure_next.is_none(), "Failed cleanup must not loop");
+        assert!(!capture(&mut worker).configuration_pending);
+        assert!(capture(&mut worker).configure_next.is_none(), "Failed cleanup must not loop");
         connection.close().await;
     }
 
@@ -1080,12 +1308,12 @@ mod tests {
         let mut worker = worker(&project).await;
         worker.state.model.disconnect();
         worker.state.setup.local.hardware.engine = project.0.join("missing-toolkit.exe").to_string_lossy().into_owned();
-        worker.history_command(H::Configure(Some(crate::HistorySettings::default()))).await.unwrap();
+        worker.history_command(C::Configure(Some(crate::HistorySettings::default())).on("control")).await.unwrap();
         worker.state.view.history.refresh_due = true;
         worker.pump_history().await;
         assert!(worker.state.view.history.error.is_some());
-        assert!(worker.state.view.history.configure_next.is_some());
-        assert!(worker.state.view.history.configuration_pending);
+        assert!(capture(&mut worker).configure_next.is_some());
+        assert!(capture(&mut worker).configuration_pending);
     }
 
     #[tokio::test]
@@ -1095,7 +1323,7 @@ mod tests {
         worker.state.setup.record_sessions = true;
         worker.state.setup.record_instruction_trace = true;
         let (connection, mut peer) = transport(&mut worker).await;
-        let command = H::Arm(crate::HistorySettings { cpu_hz: 64_000_000, ..Default::default() });
+        let command = C::Arm(crate::HistorySettings { cpu_hz: 64_000_000, ..Default::default() }).on("control");
         let (failed, ()) = tokio::join!(worker.history_command(command.clone()), async {
             let request = peer.request().await;
             assert_eq!(request["op"], "session.status");
@@ -1118,7 +1346,7 @@ mod tests {
         assert_eq!(request["op"], "etm.arm");
         let output = PathBuf::from(request["args"]["output"].as_str().unwrap());
         assert!(output.starts_with(directory.join("artifacts")));
-        assert_eq!(worker.state.view.history.active_output.as_ref(), Some(&output));
+        assert_eq!(capture(&mut worker).active_output.as_ref(), Some(&output));
         peer.send(json!({"id":request["id"],"ok":false,"error":{"code":"test","message":"fixture stops before hardware"}})).await;
         let job = worker.tasks.join_next().await.unwrap().unwrap();
         worker.finish(job);
@@ -1148,7 +1376,7 @@ mod tests {
         let project = Project::new();
         let mut worker = worker(&project).await;
         let (connection, mut peer) = transport(&mut worker).await;
-        worker.history_command(H::Arm(crate::HistorySettings { cpu_hz:64_000_000, ..Default::default() })).await.unwrap();
+        worker.history_command(C::Arm(crate::HistorySettings { cpu_hz:64_000_000, ..Default::default() }).on("control")).await.unwrap();
         let request = peer.request().await;
         assert_eq!(request["op"], "etm.arm");
         let output = PathBuf::from(request["args"]["output"].as_str().unwrap());
@@ -1163,29 +1391,30 @@ mod tests {
         peer.send(json!({"id":request["id"],"ok":true,"session_id":"session","scope":{"core_id":"ap0"},"state_revision":7,"stop_id":3,"result":status})).await;
         let job = tokio::time::timeout(Duration::from_secs(3), worker.tasks.join_next()).await.unwrap().unwrap().unwrap();
         worker.finish(job);
-        assert!(worker.state.view.history.status.as_ref().unwrap().owned);
-        assert!(worker.state.view.history.error.as_ref().unwrap().contains("local recording marker"));
-        assert!(worker.state.view.history.status_due);
+        assert!(capture(&mut worker).status.as_ref().unwrap().owned);
+        assert!(capture(&mut worker).error.as_ref().unwrap().contains("local recording marker"));
+        assert!(capture(&mut worker).status_due);
         worker.pump_history().await;
         let request = peer.request().await;
         assert_eq!(request["op"], "etm.status");
         peer.send(json!({"id":request["id"],"ok":true,"session_id":"session","scope":{"core_id":"ap0"},"state_revision":7,"stop_id":3,"result":status})).await;
         let job = tokio::time::timeout(Duration::from_secs(3), worker.tasks.join_next()).await.unwrap().unwrap().unwrap();
         worker.finish(job);
-        assert!(worker.state.view.history.status.as_ref().unwrap().owned);
-        assert!(!worker.state.view.history.status_due);
-        assert!(worker.state.view.history.error.as_ref().unwrap().contains("local recording marker"));
-        let accepted = worker.state.view.history.status_context.clone();
-        assert_eq!(accepted, worker.state.view.history.context);
+        assert!(capture(&mut worker).status.as_ref().unwrap().owned);
+        assert!(!capture(&mut worker).status_due);
+        assert!(capture(&mut worker).error.as_ref().unwrap().contains("local recording marker"));
+        let accepted = capture(&mut worker).status_context.clone();
+        assert_eq!(accepted, capture(&mut worker).context);
         // A failed refresh for new symbols must not relabel the retained status
         // as evidence about those symbols.
-        worker.state.view.history.context.as_mut().unwrap().source_revision = Some(99);
+        capture(&mut worker).context.as_mut().unwrap().source_revision = Some(99);
         let generation = worker.state.view.history.generation;
         worker.finish_history(generation, Err(failure("refresh failed")));
-        assert_eq!(worker.state.view.history.status_context, accepted);
-        assert_ne!(worker.state.view.history.status_context, worker.state.view.history.context);
+        assert_eq!(capture(&mut worker).status_context, accepted);
+        let status_context = capture(&mut worker).status_context.clone();
+        assert_ne!(status_context, capture(&mut worker).context);
         worker.state.view.history.disconnected(true);
-        assert!(worker.state.view.history.status_context.is_none());
+        assert!(capture(&mut worker).status_context.is_none());
         connection.close().await;
     }
 
@@ -1193,14 +1422,14 @@ mod tests {
     async fn deferred_stop_waits_for_the_pause_reply_after_the_halt_event() {
         let project = Project::new();
         let mut worker = worker(&project).await;
-        worker.state.view.history.off_at_halt = true;
+        capture(&mut worker).off_at_halt = true;
         worker
             .state
             .execution
             .begin(&["control".into()], &RunAction::Pause);
         worker.pump_history().await;
         assert!(
-            worker.state.view.history.off_at_halt,
+            capture(&mut worker).off_at_halt,
             "An in-flight pause must not consume deferred cleanup"
         );
         assert!(worker.tasks.is_empty());
@@ -1225,6 +1454,13 @@ mod tests {
             worker.state.view.history.error.as_deref(),
             Some("Native rearm failed")
         );
+    }
+
+    fn capture(worker: &mut Worker) -> &mut crate::HistoryCapture {
+        worker.state.view.history.capture_mut(&"control".into())
+    }
+    fn of_control(stop: u64) -> Option<(m::config::CoreRole, u64)> {
+        Some(("control".into(), stop))
     }
 
     struct Project(PathBuf);
@@ -1373,7 +1609,7 @@ mod tests {
         let (connection, mut peer) = transport(&mut worker).await;
         let directory = project.0.join("saved recording/decoded");
         worker.state.view.history.follow = true;
-        worker.state.view.history.open_next = Some((project.0.join("automatic/decoded"), Some(7)));
+        worker.state.view.history.open_next = Some((project.0.join("automatic/decoded"), of_control(7)));
         worker.history_command(H::Open(directory.join("history.vadb"))).await.unwrap();
         peer.finish_open(&mut worker, &directory).await;
         assert_eq!(worker.state.view.history.selected.as_ref().unwrap().path, directory);
@@ -1419,7 +1655,7 @@ mod tests {
         worker.state.view.history.selected = Some(std::sync::Arc::new(selected));
         worker.state.view.history.follow = true;
         worker.state.view.history.live_refresh_due = true;
-        worker.state.view.history.off_at_halt = true;
+        capture(&mut worker).off_at_halt = true;
         worker.state.execution.begin(&["control".into()], &RunAction::Pause);
         worker.pump_history().await;
         worker.history_command(H::SelectInvocation(7)).await.unwrap();
@@ -1489,7 +1725,7 @@ mod tests {
         worker.history_command(H::Replay(Some(latest.clone()))).await.unwrap();
         assert_eq!(worker.tasks.len(), 1);
         assert!(worker.state.history_lease.is_none());
-        for command in [H::Discover, H::ReadStatus, H::Arm(Default::default()), H::Disarm, H::Snapshot, H::ClearRecordings] {
+        for command in [C::Discover.on("control"), C::ReadStatus.on("control"), C::Arm(Default::default()).on("control"), C::Disarm.on("control"), C::Snapshot.on("control"), H::ClearRecordings] {
             assert!(worker.history_command(command).await.unwrap_err().contains("file reads only"));
         }
         peer.finish_open(&mut worker, &first).await;
@@ -1512,8 +1748,8 @@ mod tests {
         let latest = project.0.join("snapshot-7/decoded");
         worker.state.view.history.selected = Some(std::sync::Arc::new(recording(saved.clone())));
         worker.state.view.history.follow = true;
-        worker.state.view.history.newest_stop = 7;
-        worker.state.view.history.open_next = Some((older.clone(), Some(6)));
+        capture(&mut worker).newest_stop = 7;
+        worker.state.view.history.open_next = Some((older.clone(), of_control(6)));
         worker.pump_history().await;
         peer.finish_open(&mut worker, &older).await;
         assert_eq!(
@@ -1521,7 +1757,7 @@ mod tests {
             saved,
             "A queued stop-6 result must not be relabelled as the newer stop 7"
         );
-        worker.state.view.history.open_next = Some((latest.clone(), Some(7)));
+        worker.state.view.history.open_next = Some((latest.clone(), of_control(7)));
         worker.pump_history().await;
         peer.finish_open(&mut worker, &latest).await;
         assert_eq!(
@@ -1542,8 +1778,8 @@ mod tests {
             let target = std::sync::Arc::new(source_recording(saved.clone(), true));
             worker.state.view.history.selected = Some(target.clone());
             worker.history_command(H::SetFollow(follow)).await.unwrap();
-            worker.state.view.history.newest_stop = 7;
-            let queued = follow.then(|| (latest.clone(), Some(7)));
+            capture(&mut worker).newest_stop = 7;
+            let queued = follow.then(|| (latest.clone(), of_control(7)));
             worker.state.view.history.open_next = queued.clone();
             for (command, parts) in [
                 (H::Window { start: 10, end: 50, pixels: 1200, max_depth: 128 }, vec![q::Part::NodesWindow]),
@@ -1593,8 +1829,8 @@ mod tests {
         let latest = project.0.join("snapshot-7/decoded");
         worker.state.view.history.selected = Some(saved.clone());
         worker.state.view.history.follow = true;
-        worker.state.view.history.newest_stop = 7;
-        worker.history_command(H::OpenCaptured { path: latest.clone(), stop_id: 7 }).await.unwrap();
+        capture(&mut worker).newest_stop = 7;
+        worker.history_command(H::OpenCaptured { path: latest.clone(), role: "control".into(), stop_id: 7 }).await.unwrap();
         worker.history_command(H::Window { start: 10, end: 50, pixels: 1200, max_depth: 128 }
             .for_recording(saved.clone())).await.unwrap();
         worker.history_command(H::Cursor { position: 33, ticket: 1 }
@@ -1627,7 +1863,7 @@ mod tests {
             assert_eq!(worker.state.view.history.cursor_ticket, 0);
             assert!(worker.state.view.history.error.is_none());
             let current = worker.state.view.history.selected.as_ref().unwrap().clone();
-            let capture = H::Snapshot.for_recording(current);
+            let capture = C::Snapshot.on("control").for_recording(current);
             assert!(!capture.replay_read());
             assert!(worker.history_command(capture).await.unwrap_err().contains("inspection only"));
         }
@@ -1642,7 +1878,7 @@ mod tests {
         let saved = project.0.join("saved/decoded");
         let snapshot = project.0.join("manual/decoded");
         worker.state.view.history.follow = false;
-        worker.state.view.history.newest_stop = 9;
+        capture(&mut worker).newest_stop = 9;
         worker
             .history_command(H::Open(saved.clone()))
             .await
@@ -2056,8 +2292,8 @@ mod tests {
         worker.history_command(H::Window { start: 0, end: 50000, pixels: 1200, max_depth: 128 }).await.unwrap();
         let first = peer.request().await;
         worker.history_command(H::SetFollow(true)).await.unwrap();
-        worker.state.view.history.newest_stop = 7;
-        worker.state.view.history.open_next = Some((latest.clone(), Some(7)));
+        capture(&mut worker).newest_stop = 7;
+        worker.state.view.history.open_next = Some((latest.clone(), of_control(7)));
         for start in [100, 200, 300] {
             worker.history_command(H::Window { start, end: start + 100, pixels: 2222, max_depth: 128 }).await.unwrap();
         }
@@ -2066,7 +2302,7 @@ mod tests {
         }
         assert_eq!(worker.state.view.history.cursor_next, Some((33, 3)));
         assert!(worker.state.view.history.follow);
-        assert_eq!(worker.state.view.history.open_next, Some((latest.clone(), Some(7))));
+        assert_eq!(worker.state.view.history.open_next, Some((latest.clone(), of_control(7))));
         peer.send(json!({"id":first["id"],"ok":true,"result":response(q::Part::NodesWindow,&path)})).await;
         finish_job(&mut worker).await;
         worker.pump_history().await;

@@ -41,7 +41,7 @@ pub use peripherals::{PeripheralCatalog, PeripheralWatch, SvdRegister};
 mod hardware_trace;
 mod trace_history;
 mod history_store;
-pub use trace_history::{HistoryCommand, HistorySettings, HistoryState, HistoryStore, HistorySession, HistoryRecording, HistoryCursor, HistoryPrecision, HistoryAnalysis};
+pub use trace_history::{CaptureCommand, HistoryCapture, HistoryCommand, HistorySettings, HistoryState, HistoryStore, HistorySession, HistoryRecording, HistoryCursor, HistoryPrecision, HistoryAnalysis};
 pub use bkpt_client::protocol::{etm as history_protocol, etm_query as history_query};
 mod trace_setup;
 mod target_summary;
@@ -72,7 +72,7 @@ mod tests;
 mod toolkit;
 mod target_selection;
 pub mod simulator;
-pub use target_selection::TARGET_CHOICES;
+pub use target_selection::{ProbeFacts, TargetChoice, TARGET_CHOICES};
 pub use simulator::SIMULATOR_KIND;
 mod worker;
 /// The contained engine owner, also used for the bench owner's own engine.
@@ -143,6 +143,8 @@ pub struct Snapshot {
     pub agent_resources: BTreeMap<String, AgentResource>,
     pub toolkit_operations: Arc<Vec<bkpt_client::protocol::results::OperationDescription>>,
     pub toolkit_identity: Option<bkpt_client::protocol::identity::Identity>,
+    /// What the running Toolkit can do with each kind of probe.
+    pub probe_facts: ProbeFacts,
     pub agent_observations: std::collections::VecDeque<Arc<AgentObservation>>,
     pub control: SessionControl,
     pub agent_generation: u64,
@@ -219,7 +221,7 @@ impl Snapshot {
             session_epoch: self.session_epoch, control: self.control.clone(), phase: self.phase,
             busy: self.busy.clone(), error: self.error.clone(), needs_refresh: self.needs_refresh,
             recorded_mode: self.recorded_mode, recording_directory: self.recording_directory.clone(),
-            toolkit_operations: self.toolkit_operations.clone(), toolkit_identity: self.toolkit_identity.clone(),
+            toolkit_operations: self.toolkit_operations.clone(), toolkit_identity: self.toolkit_identity.clone(), probe_facts: self.probe_facts.clone(),
             agent_operations: self.agent_operations.clone(), agent_policy: self.agent_policy.clone(),
             agent_contexts: self.agent_contexts.clone(), agent_resources: self.agent_resources.clone(), target_capabilities: self.target_capabilities.clone(),
             ..Default::default()

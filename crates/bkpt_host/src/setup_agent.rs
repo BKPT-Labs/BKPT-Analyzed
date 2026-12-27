@@ -427,7 +427,8 @@ async fn select_probe(
     let debugger = &owner.debugger;
     let (current, kind_now, _) = closed(debugger.read_with(cx, |view, _| view.selected_target()))?
         .ok_or("Open the project in Setup first")?;
-    let wanted = bkpt_debug_ui::architecture_for_probe(&current, &probe_kind, architecture.as_deref())?;
+    let choices = closed(debugger.read_with(cx, |view, _| view.target_choices()))?;
+    let wanted = bkpt_debug_ui::architecture_for_probe(&choices, &current, &probe_kind, architecture.as_deref())?;
     let switched = wanted != current || probe_kind != kind_now;
     let (marker, refreshed) = closed(debugger.update(cx, |view, cx| {
         (view.discovery_marker(), view.refresh_probes_as(switched.then_some((wanted, probe_kind.as_str())), cx))

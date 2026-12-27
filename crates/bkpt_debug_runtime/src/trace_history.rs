@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Retained instruction history. Toolkit owns capture, decoding and all queries.
 use bkpt_client::protocol::{etm, etm_catalog, etm_query as q};
+use bkpt_debug_model::config::CoreRole;
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, VecDeque}, path::PathBuf, sync::Arc};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HistorySettings {
     pub enabled: bool,
@@ -17,6 +18,14 @@ pub struct HistorySettings {
     pub breakpoint: bool,
     pub fault: bool,
     pub every_halt: bool,
+    /// Save a history whenever the trigger in `record` stops the recorder.
+    pub on_trigger: bool,
+    /// How many of those are saved before it needs a new start.
+    pub trigger_limit: u32,
+    /// What the recorder writes down. Without a choice it records every instruction.
+    pub record: etm::Settings,
+    /// Use trace units that the program or another tool has left on.
+    pub take_over: bool,
     pub timestamps: bool,
     pub stop_when_full: bool,
     pub continuous: bool,
@@ -38,6 +47,10 @@ impl Default for HistorySettings {
             breakpoint: true,
             fault: true,
             every_halt: false,
+            on_trigger: true,
+            trigger_limit: 10,
+            record: etm::Settings::default(),
+            take_over: false,
             timestamps: true,
             stop_when_full: false,
             continuous: false,
@@ -51,7 +64,8 @@ impl Default for HistorySettings {
 impl HistorySettings {
     pub fn arm(&self, output: PathBuf) -> etm::Arm {
         let optional = |s: &String| (!s.trim().is_empty()).then(|| s.trim().to_owned());
-        let on = if self.every_halt {
+        let saves_triggers = self.on_trigger && self.record.trigger.is_some();
+        let mut on = if self.every_halt {
             vec![etm::StopTrigger::Halt]
         } else {
             [
@@ -63,14 +77,16 @@ impl HistorySettings {
             .filter_map(|(on, trigger)| on.then_some(trigger))
             .collect()
         };
+        if saves_triggers { on.push(etm::StopTrigger::Trigger); }
         etm::Arm {
             output,
-            cpu_hz: self.cpu_hz,
+            cpu_hz: (self.cpu_hz != 0).then_some(self.cpu_hz),
             sink: self.sink,
             buffer_start_symbol: optional(&self.start_symbol),
             buffer_end_symbol: optional(&self.end_symbol),
             decode: etm::AutoDecode {
                 on,
+                trigger_limit: saves_triggers.then_some(self.trigger_limit),
                 decoder: optional(&self.decoder).map(Into::into),
                 toolchain_prefix: optional(&self.toolchain_prefix),
             },
@@ -81,26 +97,38 @@ impl HistorySettings {
             spool_kb: None,
             keep_seconds: self.continuous.then_some(self.keep_seconds),
             keep_mb: self.continuous.then_some(self.keep_mb),
+            // Only a real choice is sent, so an older Toolkit still takes the rest.
+            settings: (self.record != etm::Settings::default()).then(|| self.record.clone()),
+            take_over: self.take_over,
         }
     }
 }
 
+/// Something for the recorder of one core.
 #[derive(Clone, Debug)]
-pub enum HistoryCommand {
+pub enum CaptureCommand {
     Configure(Option<HistorySettings>),
-    SetFollow(bool),
-    /// Session replay replaces its selected artifact without controlling a target.
-    Replay(Option<PathBuf>),
     Discover,
     ReadStatus,
     Arm(HistorySettings),
     Disarm,
     Snapshot,
+}
+
+#[derive(Clone, Debug)]
+pub enum HistoryCommand {
+    Core { role: CoreRole, action: CaptureCommand },
+    SetFollow(bool),
+    /// Follow the histories of this core from now on.
+    FollowCore(CoreRole),
+    /// Session replay replaces its selected artifact without controlling a target.
+    Replay(Option<PathBuf>),
     DecodeSnapshot(etm::Decode),
     RefreshRecordings,
     Open(PathBuf),
     OpenCaptured {
         path: PathBuf,
+        role: CoreRole,
         stop_id: u64,
     },
     RefreshLive,
@@ -135,6 +163,11 @@ pub enum HistoryCommand {
     ClearRecordings,
 }
 
+impl CaptureCommand {
+    pub fn on(self, role: impl Into<CoreRole>) -> HistoryCommand {
+        HistoryCommand::Core { role: role.into(), action: self }
+    }
+}
 impl HistoryCommand {
     pub fn is_inspection(&self) -> bool {
         matches!(self, Self::Window { .. } | Self::Cursor { .. } | Self::SelectInvocation(_) | Self::SelectFunction { .. } | Self::LoadAnalysis
@@ -235,8 +268,9 @@ impl HistoryRecording {
             == serde_json::to_value(&response.source).ok()
     }
 }
+/// The recorder of one core. Several cores can record at the same time.
 #[derive(Clone, Debug, Default, Serialize)]
-pub struct HistoryState {
+pub struct HistoryCapture {
     pub configuration_pending: bool,
     #[serde(skip)]
     pub(crate) configure_next: Option<Option<HistorySettings>>,
@@ -248,6 +282,95 @@ pub struct HistoryState {
     /// Provenance of the accepted status, independent of a pending request.
     pub status_context: Option<crate::SymbolContext>,
     pub context: Option<crate::SymbolContext>,
+    /// What went wrong with this recorder.
+    pub error: Option<String>,
+    pub events: Vec<etm::AutoResult>,
+    /// What Toolkit has said about this recorder since it was armed, the newest last.
+    pub notes: Vec<String>,
+    pub off_at_halt: bool,
+    pub cleanup_uncertain: bool,
+    #[serde(skip)]
+    pub(crate) active_output: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) newest_stop: u64,
+    // Several histories of triggers can have the same stop.
+    #[serde(skip)]
+    pub(crate) newest_capture: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) status_due: bool,
+    /// Ask what this recorder can do as soon as nothing else is going on.
+    #[serde(skip)]
+    pub(crate) discover_due: bool,
+    /// The request that is on its way only asks and changes nothing.
+    #[serde(skip)]
+    pub(crate) asks: bool,
+    #[serde(skip)]
+    pub(crate) reconcile_on_error: bool,
+}
+impl HistoryCapture {
+    pub(crate) fn begin(&mut self, output: PathBuf) {
+        self.active_output = Some(output);
+        self.events.clear();
+        self.newest_stop = 0;
+        self.newest_capture = None;
+    }
+    pub fn is_recording(&self) -> bool {
+        self.active_output.is_some() && self.status.as_ref().is_none_or(|status| status.owned)
+    }
+    /// Whether it records in this session. A new status of the same session changes nothing about that.
+    pub fn records_in(&self, session: &str) -> bool {
+        self.is_recording() && self.context.as_ref().is_some_and(|context| context.session.as_deref() == Some(session))
+    }
+    fn accept(&mut self, result: &etm::AutoResult) -> bool {
+        let is_own = |path: &PathBuf| self.active_output.as_ref().is_some_and(|root| path.starts_with(root));
+        if !result.capture.iter().chain(&result.recording).all(is_own) { return false; }
+        if result.stop_id > self.newest_stop
+            || result.stop_id == self.newest_stop && (self.newest_capture.is_none() || result.stage == "captured")
+        {
+            self.newest_stop = result.stop_id;
+            self.newest_capture = result.capture.clone();
+        }
+        // A stop has one history. A trigger has one each time, and says so before it has a path.
+        let by_trigger = result.trigger == Some(true);
+        self.events.retain(|event| event.stop_id != result.stop_id || (event.trigger == Some(true)) != by_trigger
+            || by_trigger && event.capture.is_some() && event.capture != result.capture);
+        self.events.push(result.clone());
+        if self.events.len() > 32 {
+            self.events.remove(0);
+        }
+        true
+    }
+    fn is_newest(&self, result: &etm::AutoResult) -> bool {
+        result.stop_id == self.newest_stop
+            && (result.capture.is_none() || self.newest_capture.is_none() || result.capture == self.newest_capture)
+    }
+    fn disconnected(&mut self, released: bool) {
+        // Raw evidence remains in the catalog; cancelled decode is not reported
+        // as still running after the owning engine has been reaped.
+        let mut events = std::mem::take(&mut self.events);
+        for event in &mut events {
+            if matches!(event.stage.as_str(), "captured" | "decoding") {
+                event.stage = "cancelled".into();
+            }
+        }
+        *self = Self { events, error: self.error.take(), cleanup_uncertain: !released,
+            configure_revision: self.configure_revision, ..Self::default() };
+    }
+}
+
+/// A decoded history to open, and whose it is when nobody has picked it by hand.
+pub(crate) type OpenNext = (PathBuf, Option<(CoreRole, u64)>);
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct HistoryState {
+    pub captures: BTreeMap<CoreRole, HistoryCapture>,
+    /// The core that the pending action is for. None for work on files.
+    pub pending_core: Option<CoreRole>,
+    /// The core whose newest history is shown. The first one that has any, until a choice.
+    pub followed: Option<CoreRole>,
+    /// The core that somebody chose. It gets the view back once it records.
+    #[serde(skip)]
+    pub(crate) chosen: Option<CoreRole>,
     pub pending: Option<String>,
     pub error: Option<String>,
     pub store: HistoryStore,
@@ -260,18 +383,11 @@ pub struct HistoryState {
     pub navigation_epoch: u64,
     pub function_selection: Option<(u64, Option<String>)>,
     #[serde(skip)] pub(crate) function_job: Option<u64>,
-    pub events: Vec<etm::AutoResult>,
-    pub off_at_halt: bool,
-    pub cleanup_uncertain: bool,
     pub follow: bool,
     #[serde(skip)]
     pub(crate) generation: u64,
     #[serde(skip)]
-    pub(crate) active_output: Option<PathBuf>,
-    #[serde(skip)]
-    pub(crate) newest_stop: u64,
-    #[serde(skip)]
-    pub(crate) open_next: Option<(PathBuf, Option<u64>)>,
+    pub(crate) open_next: Option<OpenNext>,
     #[serde(skip)]
     pub(crate) replay_next: Option<Option<PathBuf>>,
     #[serde(skip)]
@@ -284,10 +400,6 @@ pub struct HistoryState {
     pub(crate) live_refreshed_at: Option<std::time::Instant>,
     #[serde(skip)]
     pub(crate) inspection_next: VecDeque<HistoryCommand>,
-    #[serde(skip)]
-    pub(crate) status_due: bool,
-    #[serde(skip)]
-    pub(crate) reconcile_on_error: bool,
     #[serde(skip)]
     pub(crate) window_next: Option<(u64, u64, u32, u32)>,
     #[serde(skip)]
@@ -304,6 +416,18 @@ fn serialize_selected<S: serde::Serializer>(
     recording.as_deref().serialize(serializer)
 }
 impl HistoryState {
+    pub(crate) fn capture_mut(&mut self, role: &CoreRole) -> &mut HistoryCapture {
+        self.captures.entry(role.clone()).or_default()
+    }
+    /// The newest decoded history of the followed core.
+    pub(crate) fn newest(&self) -> Option<OpenNext> {
+        self.captures.iter().filter(|(role, _)| self.followed.as_ref().is_none_or(|followed| followed == *role))
+            .find_map(|(role, capture)| {
+                let event = capture.events.iter().filter(|event| matches!(event.stage.as_str(), "decoded" | "live"))
+                    .max_by_key(|event| event.stop_id)?;
+                Some((event.recording.clone()?, Some((role.clone(), event.stop_id))))
+            })
+    }
     pub(crate) fn clear_navigation(&mut self) {
         self.navigation_epoch = self.navigation_epoch.wrapping_add(1);
         self.analysis = None;
@@ -337,87 +461,78 @@ impl HistoryState {
         self.inspection_next.push_back(command);
     }
     pub fn protects_recordings(&self) -> bool {
-        self.cleanup_uncertain
-            || self.pending.is_some()
+        self.pending.is_some()
             || self.window_next.is_some()
             || self.cursor_next.is_some()
-            || self.status.as_ref().is_some_and(|s| s.owned)
-            || self
-                .events
-                .iter()
-                .any(|e| matches!(e.stage.as_str(), "captured" | "decoding"))
+            || self.captures.values().any(|capture| {
+                capture.cleanup_uncertain
+                    || capture.status.as_ref().is_some_and(|status| status.owned)
+                    || capture.events.iter().any(|event| matches!(event.stage.as_str(), "captured" | "decoding"))
+            })
     }
     pub(crate) fn event(
         &mut self,
         event: &etm::HistoryEvent,
         connection: Option<&bkpt_debug_model::Connection>,
     ) {
-        let Some(context) = &self.context else {
+        let Some(session) = connection.filter(|connection| connection.session_id() == event.session_id) else {
             return;
         };
-        if !context.current(connection)
-            || context.session.as_ref() != Some(&event.session_id)
-            || connection
-                .and_then(|c| c.cores().get(&context.role))
-                .is_none_or(|c| c.endpoint != event.scope.core_id)
-        {
+        let Some((role, _)) = session.cores().iter().find(|(role, core)| {
+            core.endpoint == event.scope.core_id
+                && self.captures.get(*role).and_then(|capture| capture.context.as_ref())
+                    .is_some_and(|context| context.role == **role && context.current(connection))
+        }) else {
             return;
-        }
+        };
+        let records = |role: &&CoreRole| self.captures.get(*role).is_some_and(HistoryCapture::is_recording);
+        let holds_view = self.chosen.as_ref().filter(records).or(self.followed.as_ref().filter(records)).cloned();
+        let Some(capture) = self.captures.get_mut(role) else {
+            return;
+        };
         let result = &event.result;
-        if result.capture.as_ref().is_some_and(|path| {
-            self.active_output
-                .as_ref()
-                .is_none_or(|root| !path.starts_with(root))
-        }) {
+        if !capture.accept(result) {
             return;
         }
-        if result.recording.as_ref().is_some_and(|path| self.active_output.as_ref().is_none_or(|root| !path.starts_with(root))) {
-            return;
+        let is_newest = capture.is_newest(result);
+        if matches!(result.stage.as_str(), "decoded" | "failed" | "skipped") {
+            capture.status_due = true;
+            self.refresh_due = true;
         }
-        self.newest_stop = self.newest_stop.max(result.stop_id);
-        if self.follow && matches!(result.stage.as_str(), "decoded" | "live") && result.stop_id == self.newest_stop {
+        if self.follow && is_newest && matches!(result.stage.as_str(), "decoded" | "live") {
+            // Two recording cores do not take the view from each other.
+            if holds_view.is_some_and(|holder| holder != *role) {
+                return;
+            }
+            self.followed = Some(role.clone());
             if result.capture.is_none() && self.selected.as_ref().is_some_and(|selected| Some(&selected.path) == result.recording.as_ref() && selected.continuous()) {
                 self.live_refresh_due = true;
             } else {
-                self.open_next = result.recording.clone().map(|path| (path, Some(result.stop_id)));
+                self.open_next = result.recording.clone().map(|path| (path, Some((role.clone(), result.stop_id))));
             }
         }
-        self.events.retain(|e| e.stop_id != result.stop_id);
-        self.events.push(result.clone());
-        if self.events.len() > 32 {
-            self.events.remove(0);
-        }
-        if matches!(result.stage.as_str(), "decoded" | "failed" | "skipped") {
-            self.refresh_due = true;
-            self.status_due = true;
-        }
+    }
+    pub(crate) fn note(&mut self, session: &str, core: &str, message: &str, connection: Option<&bkpt_debug_model::Connection>) {
+        const KEPT: usize = 2;
+        let role = connection.filter(|connection| connection.session_id() == session)
+            .and_then(|connection| connection.cores().iter().find(|(_, state)| state.endpoint == core)).map(|(role, _)| role);
+        let Some(capture) = role.and_then(|role| self.captures.get_mut(role)) else { return };
+        capture.notes.push(message.to_owned());
+        let old = capture.notes.len().saturating_sub(KEPT);
+        capture.notes.drain(..old);
     }
     pub(crate) fn disconnected(&mut self, released: bool) {
         self.clear_navigation();
         self.generation += 1;
         self.pending = None;
-        self.context = None;
-        self.status = None;
-        self.status_context = None;
-        self.off_at_halt = false;
-        self.configuration_pending = false;
-        self.configure_next = None;
-        self.configure_disarmed = false;
-        self.configuring_revision = None;
+        self.pending_core = None;
         self.follow = false;
         self.open_next = None;
         self.decode_next = None;
-        self.active_output = None;
-        self.status_due = false;
         self.live_refresh_due = false;
         self.live_refreshed_at = None;
-        self.cleanup_uncertain = !released;
-        // Raw evidence remains in the catalog; cancelled decode is not reported
-        // as still running after the owning engine has been reaped.
-        for event in &mut self.events {
-            if matches!(event.stage.as_str(), "captured" | "decoding") {
-                event.stage = "cancelled".into();
-            }
+        for capture in self.captures.values_mut() {
+            capture.disconnected(released);
         }
     }
 }
@@ -443,6 +558,15 @@ pub(crate) fn query(path: PathBuf, part: q::Part) -> q::Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn recording(connection: &bkpt_debug_model::Connection) -> BTreeMap<CoreRole, HistoryCapture> {
+        connection.cores().iter().map(|(role, core)| (role.clone(), HistoryCapture {
+            context: Some(crate::SymbolContext {
+                role: role.clone(), session: Some(connection.session_id().into()),
+                source_revision: Some(core.source_revision), identities: core.artifacts.clone(),
+            }),
+            active_output: Some("capture".into()), ..Default::default()
+        })).collect()
+    }
     #[test]
     fn inspection_queue_coalesces_each_kind_without_dropping_follow_or_selection() {
         let mut history = HistoryState::default();
@@ -487,21 +611,17 @@ mod tests {
     async fn live_events_open_the_stream_and_reject_foreign_output_paths() {
         let state = crate::tests::state().await;
         let connection = state.model.connection().unwrap();
-        let core = &connection.cores()[&"control".into()];
         let mut history = HistoryState {
             follow: true,
-            context: Some(crate::SymbolContext {
-                role: "control".into(), session: Some(connection.session_id().into()),
-                source_revision: Some(core.source_revision), identities: core.artifacts.clone(),
-            }),
-            active_output: Some("capture".into()), ..Default::default()
+            captures: recording(connection),
+            ..Default::default()
         };
         let mut event: etm::HistoryEvent = serde_json::from_value(serde_json::json!({
             "type":"event","event":"etm_history","seq":"8","session_id":"session","scope":{"core_id":"ap0"},
             "result":{"stop_id":5,"stage":"live","capture":null,"recording":"capture/live","capture_ms":10,"error":null}
         })).unwrap();
         history.event(&event, Some(connection));
-        assert_eq!(history.open_next, Some(("capture/live".into(), Some(5))));
+        assert_eq!(history.open_next, Some(("capture/live".into(), Some(("control".into(), 5)))));
         history.open_next = None;
         event.result.recording = Some("foreign/live".into());
         history.event(&event, Some(connection));
@@ -513,6 +633,64 @@ mod tests {
         history.disconnected(true);
         history.event(&event, Some(connection));
         assert!(!history.live_refresh_due);
+    }
+    #[tokio::test]
+    async fn a_new_status_of_the_session_keeps_a_recorder_and_a_new_session_does_not() {
+        let mut state = crate::tests::state().await;
+        let before = state.model.connection().unwrap().clone();
+        let captures = recording(&before);
+        let role = CoreRole::from("control");
+        state.status(crate::tests::status(0)).unwrap();
+        let after = state.model.connection().unwrap();
+        assert_ne!(before.incarnation(), after.incarnation());
+        assert!(captures[&role].records_in(after.session_id()));
+        assert!(!captures[&role].records_in("another"));
+        assert!(!HistoryCapture::default().records_in(after.session_id()));
+    }
+    #[tokio::test]
+    async fn the_chosen_core_gets_the_view_once_it_records() {
+        let state = crate::tests::state().await;
+        let connection = state.model.connection().unwrap();
+        let (control, worker) = (CoreRole::from("control"), CoreRole::from("worker"));
+        let mut history = HistoryState { follow: true, captures: recording(connection), ..Default::default() };
+        history.captures.get_mut(&worker).unwrap().active_output = None;
+        (history.chosen, history.followed) = (Some(worker.clone()), Some(worker.clone()));
+        let mut decoded = |history: &mut HistoryState, core: &str, stop: u64| {
+            let event: etm::HistoryEvent = serde_json::from_value(serde_json::json!({
+                "type":"event","event":"etm_history","seq":"8","session_id":"session","scope":{"core_id":core},
+                "result":{"stop_id":stop,"stage":"decoded","capture":null,"recording":"capture/one","capture_ms":10,"error":null}
+            })).unwrap();
+            history.event(&event, Some(connection));
+            history.followed.clone().unwrap()
+        };
+        assert_eq!(decoded(&mut history, "ap0", 5), control, "Something is better than an empty view");
+        history.captures.get_mut(&worker).unwrap().active_output = Some("capture".into());
+        assert_eq!(decoded(&mut history, "ap3", 6), worker);
+        assert_eq!(decoded(&mut history, "ap0", 7), worker);
+    }
+    #[tokio::test]
+    async fn what_toolkit_says_about_a_recorder_stays_with_its_core() {
+        let state = crate::tests::state().await;
+        let connection = state.model.connection();
+        let mut history = HistoryState { captures: recording(connection.unwrap()), ..Default::default() };
+        let session = connection.unwrap().session_id().to_owned();
+        for message in ["one", "two", "three"] { history.note(&session, "ap3", message, connection); }
+        history.note("another session", "ap3", "four", connection);
+        history.note(&session, "no such core", "five", connection);
+        let (worker, control) = (CoreRole("worker".into()), CoreRole("control".into()));
+        assert_eq!(history.captures[&worker].notes, ["two", "three"]);
+        assert!(history.captures[&control].notes.is_empty());
+    }
+    #[test]
+    fn the_defaults_record_and_say_nothing_about_a_clock() {
+        let arm = HistorySettings::default().arm("capture".into());
+        etm::validate_arm(&arm).unwrap();
+        assert!(serde_json::to_value(&arm).unwrap().get("cpu_hz").is_none(), "Nobody knows it, and 0 is no clock");
+        let known = HistorySettings { cpu_hz: 64_000_000, ..Default::default() }.arm("capture".into());
+        assert_eq!(serde_json::to_value(&known).unwrap()["cpu_hz"], 64_000_000);
+        // Only a rolling history counts seconds, and Toolkit says so.
+        let rolling = HistorySettings { continuous: true, ..Default::default() }.arm("capture".into());
+        assert!(etm::validate_arm(&rolling).unwrap_err().message.contains("give cpu_hz"));
     }
     #[test]
     fn stop_mode_never_enables_either_continuous_backend_path() {
@@ -537,16 +715,9 @@ mod tests {
     async fn events_fence_foreign_sessions_and_late_old_decodes_before_arm_reply() {
         let state = crate::tests::state().await;
         let connection = state.model.connection().unwrap();
-        let core = &connection.cores()[&"control".into()];
         let mut history = HistoryState {
             follow: true,
-            context: Some(crate::SymbolContext {
-                role: "control".into(),
-                session: Some(connection.session_id().into()),
-                source_revision: Some(core.source_revision),
-                identities: core.artifacts.clone(),
-            }),
-            active_output: Some("capture".into()),
+            captures: recording(connection),
             ..Default::default()
         };
         let event = |stop: u64, session: &str, stage: &str| {
@@ -557,10 +728,10 @@ mod tests {
         history.event(&event(5, "session", "decoded"), Some(connection));
         assert_eq!(
             history.open_next,
-            Some(("capture/snapshot-6/decoded".into(), Some(6)))
+            Some(("capture/snapshot-6/decoded".into(), Some(("control".into(), 6))))
         );
         history.event(&event(7, "foreign", "decoded"), Some(connection));
-        assert_eq!(history.newest_stop, 6);
+        assert_eq!(history.captures[&"control".into()].newest_stop, 6);
         history.disconnected(true);
         history.event(&event(8, "session", "decoded"), Some(connection));
         assert!(history.open_next.is_none());
@@ -571,16 +742,9 @@ mod tests {
     async fn queued_open_keeps_the_decoded_stop_id_when_a_newer_capture_arrives() {
         let state = crate::tests::state().await;
         let connection = state.model.connection().unwrap();
-        let core = &connection.cores()[&"control".into()];
         let mut history = HistoryState {
             follow: true,
-            context: Some(crate::SymbolContext {
-                role: "control".into(),
-                session: Some(connection.session_id().into()),
-                source_revision: Some(core.source_revision),
-                identities: core.artifacts.clone(),
-            }),
-            active_output: Some("capture".into()),
+            captures: recording(connection),
             ..Default::default()
         };
         for (stop, stage) in [(6, "decoded"), (7, "captured")] {
@@ -594,10 +758,10 @@ mod tests {
             })).unwrap();
             history.event(&event, Some(connection));
         }
-        assert_eq!(history.newest_stop, 7);
+        assert_eq!(history.captures[&"control".into()].newest_stop, 7);
         assert_eq!(
             history.open_next,
-            Some(("capture/snapshot-6/decoded".into(), Some(6))),
+            Some(("capture/snapshot-6/decoded".into(), Some(("control".into(), 6)))),
             "The queued path must retain its own stop ID, not adopt the latest capture's ID"
         );
     }

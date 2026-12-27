@@ -200,7 +200,10 @@ impl DebugWorkspace {
             "history-state" => {
                 let history = &self.live.snapshot.history;
                 return Ok(json!({
-                    "history": {"selected": history.selected.is_some(), "pending": history.pending, "error": history.error,
+                    "history": {"selected": history.selected.is_some(), "pending": history.pending,
+                        "error": history.error.as_ref().or_else(|| history.captures.values().find_map(|capture| capture.error.as_ref())),
+                        "followed": history.followed, "path": history.selected.as_ref().map(|recording| &recording.path),
+                        "core": history.selected.as_ref().map(|recording| &recording.summary.source.core_id),
                         "analysis_error":history.analysis_error,"navigation_epoch":history.navigation_epoch,
                         "summary": history.selected.as_ref().and_then(|recording| recording.summary.summary.as_ref()),
                         "analysis": history.analysis.as_ref().map(|data| json!({"functions":data.functions.len(),
@@ -267,12 +270,20 @@ impl DebugWorkspace {
                 return Ok(result);
             }
             "history" => {
-                use bkpt_debug_runtime::HistoryCommand as H;
+                use bkpt_debug_runtime::{CaptureCommand as C, HistoryCommand as H};
+                if text("operation") == "configure" {
+                    let role = self.history_core(text("role"))?;
+                    self.automate_history_settings(&role, &v["settings"], cx)?;
+                    return Ok(json!({"cores": self.history_setup_snapshot(cx)}));
+                }
+                // Without a core it is the first one.
+                let core=|| self.history_core(text("role"));
                 let command=match text("operation") {
-                    "discover"=>H::Discover,
-                    "arm"=>H::Arm(serde_json::from_value(v["settings"].clone()).map_err(|e|e.to_string())?),
-                    "stop"=>H::Disarm,
-                    "snapshot"=>H::Snapshot,
+                    "discover"=>C::Discover.on(core()?),
+                    "arm"=>C::Arm(serde_json::from_value(v["settings"].clone()).map_err(|e|e.to_string())?).on(core()?),
+                    "stop"=>C::Disarm.on(core()?),
+                    "snapshot"=>C::Snapshot.on(core()?),
+                    "follow-core"=>H::FollowCore(core()?),
                     "follow"=>H::Follow,
                     "recordings"=>H::RefreshRecordings,
                     "open"=>H::Open(text("path").into()),
@@ -660,6 +671,8 @@ impl DebugWorkspace {
                 snapshot["liveWatches"]=json!(s.live_watches);
                 snapshot["hardwareResources"]=json!(s.resources);
                 snapshot["history"]=json!(s.history);
+                self.add_first_capture(&mut snapshot["history"]);
+                snapshot["historySetup"]=self.history_setup_snapshot(cx);
                 snapshot["historyCallBlocks"]=json!(self.history_call_blocks(cx));
                 snapshot["historyGraph"]=self.live.trace_ui.history.graph.as_ref().map(|g|g.read(cx).snapshot()).unwrap_or(Value::Null);
                 snapshot["historyCode"]=self.history_code_snapshot(cx);

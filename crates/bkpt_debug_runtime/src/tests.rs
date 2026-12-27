@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 fn setup() -> Setup {
-    Setup { launch_artifacts: None, app_toolkit: None, app_tools: Default::default(), app_simulators: Vec::new(), record_sessions: false, record_full_stack_frames: false, record_rtos_tasks: false, record_instruction_trace: false, root: std::env::temp_dir(), session: serde_json::from_value(json!({"schemaVersion":1,"cores":[
+    Setup { launch_artifacts: None, app_toolkit: None, app_tools: Default::default(), app_simulators: Vec::new(), probes: Default::default(), record_sessions: false, record_full_stack_frames: false, record_rtos_tasks: false, record_instruction_trace: false, root: std::env::temp_dir(), session: serde_json::from_value(json!({"schemaVersion":1,"cores":[
         {"role":"control","label":"Control","primaryImage":"app","images":[{"id":"boot","elf":"boot.elf"},{"id":"app","elf":"app.elf"}]},
         {"role":"worker","label":"Worker","primaryImage":"app","images":[{"id":"boot","elf":"peer/boot.elf"},{"id":"app","elf":"peer/app.elf"}]}]})).unwrap(),
         local: serde_json::from_value(json!({"schemaVersion":1,"cores":{"control":{"endpoint":"ap0"},"worker":{"endpoint":"ap3"}}})).unwrap() }

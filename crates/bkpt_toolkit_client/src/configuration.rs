@@ -99,7 +99,7 @@ impl ProjectFirmware {
 
     fn select_active(&self, setup: &mut Setup) -> Result<()> {
         if self.inactive.is_empty() { return Ok(()); }
-        if setup.uses_jlink() {
+        if setup.uses_jlink_library() {
             // Validate the full inventory on load and in the save transaction.
             // Filtering first could hide another owner of the SDK endpoint.
             setup.effective_config().map_err(anyhow::Error::msg)?;
@@ -256,7 +256,7 @@ fn decode_setup(root: &Path, toolkit: Option<PathBuf>, settings: &Map<String, Va
     setup.restore_target_profile().map_err(anyhow::Error::msg)?;
     // Agent attach and trace configuration can use the saved setup
     // directly, before the engineer has ever opened the CPU picker.
-    if setup.uses_jlink() {
+    if setup.uses_jlink_library() {
         setup.bind_default_endpoint();
     }
     setup.effective_config().map_err(anyhow::Error::msg)?;
@@ -278,6 +278,7 @@ fn decode_inventory(root: &Path, toolkit: Option<PathBuf>, settings: &Map<String
         app_toolkit: toolkit,
         app_tools: Default::default(),
         app_simulators: Vec::new(),
+        probes: Default::default(),
         record_sessions: false,
         record_full_stack_frames: false,
         record_rtos_tasks: false,
@@ -339,9 +340,10 @@ pub fn save_setup_if_current(mut setup: Setup, previous: Option<&Setup>) -> Resu
     let root = setup.root.clone();
     update_settings(&root, previous, |settings| {
         let inventory = ProjectFirmware::read(settings);
-        if !inventory.inactive.is_empty() || setup.uses_jlink() {
-            let stored = decode_inventory(&root, None, settings, &inventory)?;
-            if setup.uses_jlink() {
+        if !inventory.inactive.is_empty() || setup.uses_jlink_library() {
+            let mut stored = decode_inventory(&root, None, settings, &inventory)?;
+            stored.probes = setup.probes.clone();
+            if setup.uses_jlink_library() {
                 check_jlink_retarget(&stored, &inventory, &setup.local.hardware.device)?;
             }
             if !inventory.inactive.is_empty() {
@@ -383,7 +385,7 @@ fn check_jlink_retarget(stored: &Setup, inventory: &ProjectFirmware, device: &st
     } else {
         stored
     };
-    if previous.uses_jlink() && previous.session.cores.len() > 1
+    if previous.uses_jlink_library() && previous.session.cores.len() > 1
         && previous.local.hardware.device.trim() != device.trim()
         && let Some((role, _)) = previous.local.cores.iter()
             .find(|(_, binding)| binding.endpoint.as_deref() == Some("default"))

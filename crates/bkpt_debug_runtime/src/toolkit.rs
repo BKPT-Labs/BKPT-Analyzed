@@ -24,7 +24,7 @@ fn brief(text: &str) -> String {
 }
 
 pub(crate) fn open_error(error: bkpt_client::Error, setup: &Setup) -> String {
-    if setup.uses_jlink() && error.message.contains("J-Link attach needs one unambiguous AHB-AP") {
+    if setup.uses_jlink_library() && error.message.contains("J-Link attach needs one unambiguous AHB-AP") {
         return format!("{error}. Check the SEGGER device, wiring and target power. Try a lower SWD speed in Probe > Advanced probe settings. If the target exposes multiple AHB-APs, use a probe that supports explicit access paths.");
     }
     if error.code != "reset_refused" {
@@ -166,7 +166,7 @@ impl Setup {
             probe: self.probe_config(true)?,
             tools: self.discovery_tools()?,
             elfs: vec![],
-            trace_features: !self.uses_jlink(),
+            trace_features: self.probe_support().map_or(!self.uses_jlink_library(), |probe| probe.trace_scan),
         })
     }
 
@@ -178,6 +178,10 @@ impl Setup {
             return Ok(p::ProbeConfig {
                 kind: p::ProbeKind::Simulator,
                 serial: String::new(),
+                location: None,
+                interface: None,
+                protocol: None,
+                jtag_chain: None,
                 device: None,
                 jlink_dir: None,
                 speed_khz: None,
@@ -193,9 +197,13 @@ impl Setup {
             kind: serde_json::from_value(serde_json::Value::String(h.probe_kind.clone()))
                 .map_err(|_| format!("This Toolkit client does not support probe backend '{}'; update Toolkit/client together", h.probe_kind))?,
             serial: h.serial.clone(),
-            device: (self.uses_jlink() && !scan).then(|| h.device.trim().to_owned()),
-            jlink_dir: self.uses_jlink().then(|| self.jlink_directory()).flatten(),
-            speed_khz: h.speed_khz.or_else(|| self.uses_jlink().then_some(Self::JLINK_DEFAULT_KHZ)),
+            location: None,
+            interface: None,
+            protocol: None,
+            jtag_chain: None,
+            device: (self.uses_jlink_library() && !scan).then(|| h.device.trim().to_owned()),
+            jlink_dir: self.uses_jlink_library().then(|| self.jlink_directory()).flatten(),
+            speed_khz: h.speed_khz.or_else(|| self.uses_jlink_library().then_some(Self::JLINK_DEFAULT_KHZ)),
             board: (!h.board.is_empty()).then(|| h.board.clone()),
         };
         Ok(probe)
@@ -313,6 +321,8 @@ impl Setup {
             cores,
             tools: self.tools()?,
             port: 0,
+            reset: None,
+            debug_during_sleep: false,
             recording: self.record_sessions.then(|| p::SessionRecording { directory: self.root.join(".bkpt/sessions"), full_stack_frames: self.record_full_stack_frames,
                 rtos_tasks: self.record_rtos_tasks, instruction_trace: self.record_instruction_trace, }),
         };

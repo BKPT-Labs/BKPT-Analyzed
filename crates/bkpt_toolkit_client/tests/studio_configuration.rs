@@ -47,6 +47,36 @@ fn saved_jlink_project_binds_the_sdk_cpu_before_agent_attach_without_writing() -
 }
 
 #[test]
+fn a_jlink_project_keeps_the_addresses_of_both_cores_when_no_toolkit_runs() -> anyhow::Result<()> {
+    use bkpt_debug_runtime::{ProbeFacts, config::Setup};
+    use bkpt_toolkit_client::configuration::{load_workspace, save_setup_if_current};
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::create_dir(root.join(".bkpt"))?;
+    let mut setup = Setup::draft(root.to_owned());
+    setup.probes = ProbeFacts::new(vec![serde_json::from_value(json!({"kind":"jlink","architectures":["cortex-m"],
+        "scan":true,"trace_scan":true,"explicit_cores":true,"vendor_library":false}))?]);
+    setup.select_target("cortex-m", "jlink").map_err(anyhow::Error::msg)?;
+    setup.local.hardware.serial = "12345".into();
+    let mut twin = setup.session.cores[0].clone();
+    twin.role = "radio".into();
+    setup.session.cores.push(twin);
+    for (role, endpoint) in [("application", "ap3:0xe000e000"), ("radio", "ap0:0xe000e000")] {
+        setup.local.cores.entry(role.into()).or_default().endpoint = Some(endpoint.into());
+    }
+    let saved = save_setup_if_current(setup.clone(), None).map_err(anyhow::Error::msg)?;
+    assert!(saved.probe_support().is_some(), "A save keeps what is known about the probe");
+    let loaded = load_workspace(root, None)?;
+    assert_eq!(loaded.local.cores, setup.local.cores);
+    assert!(!fs::read_to_string(root.join(".bkpt/bkpt.json"))?.contains("vendor_library"));
+    let mut edited = loaded.clone();
+    edited.local.hardware.speed_khz = Some(4000);
+    let saved = save_setup_if_current(edited, Some(&loaded)).map_err(anyhow::Error::msg)?;
+    assert_eq!(saved.local.cores, setup.local.cores);
+    Ok(())
+}
+
+#[test]
 fn multicore_jlink_retarget_checks_the_previous_hardware_profile() -> anyhow::Result<()> {
     use bkpt_debug_runtime::{app_settings::SimulatorInstance, config::Setup};
     use bkpt_toolkit_client::configuration::save_setup;

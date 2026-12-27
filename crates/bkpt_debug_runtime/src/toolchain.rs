@@ -170,7 +170,7 @@ impl Setup {
 
     pub fn resolved_tools(&self) -> Result<bkpt_client::protocol::Tools, String> {
         let hardware = &self.local.hardware;
-        if self.uses_jlink() {
+        if self.uses_jlink_library() {
             if let Some(directory) = self.jlink_directory() {
                 let library = directory.join(Self::JLINK_LIBRARY);
                 if !library.is_file() {

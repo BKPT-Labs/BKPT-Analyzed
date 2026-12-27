@@ -219,7 +219,7 @@ pub(crate) fn checks(setup: &Setup, snapshot: &Snapshot, single_core: Option<&Co
             };
             check(TargetSection::Probe, "Probe", true, format!("{} · {}{state}", h.probe_kind, h.serial), "")
         };
-        probe.required = setup.uses_jlink();
+        probe.required = setup.uses_jlink_library();
         out.push(probe);
     }
 
@@ -290,7 +290,10 @@ pub(crate) fn checks(setup: &Setup, snapshot: &Snapshot, single_core: Option<&Co
             }
         }
     }
-    out.push(if !missing.is_empty() {
+    out.push(if snapshot.recorded_mode {
+        // The files of a recording are not the ones that this list has looked for.
+        check(TargetSection::Firmware, "Firmware image", true, "From the recording", "")
+    } else if !missing.is_empty() {
         check(
             TargetSection::Firmware, "Firmware image",
             false,
@@ -314,9 +317,9 @@ pub(crate) fn checks(setup: &Setup, snapshot: &Snapshot, single_core: Option<&Co
         check(TargetSection::Discovery, "Target discovered", true, connected.iter().map(|core| setup.session.core(&core.role).map(|configured| configured.label.clone()).unwrap_or_else(|| core.role.0.clone())).collect::<Vec<_>>().join(", "), "")
     } else if setup.uses_simulator() {
         check(TargetSection::Discovery, "Target discovered", false, "No scan needed: the simulator starts with the session", "Use Start or Attach")
-    } else if setup.local.hardware.architecture == "riscv" {
-        check(TargetSection::Discovery, "Target discovered", false, "No separate scan required", "Use Attach or Start to read the RISC-V target information")
-    } else if setup.uses_jlink() {
+    } else if !setup.scans_target() {
+        check(TargetSection::Discovery, "Target discovered", false, "No separate scan required", "Use Attach or Start to read the target information")
+    } else if setup.uses_jlink_library() {
         let inventory = snapshot.scan.as_ref().filter(|scan| {
             scan.probe.kind == "jlink" && scan.probe.serial == setup.local.hardware.serial
         });
@@ -344,16 +347,16 @@ pub(crate) fn checks(setup: &Setup, snapshot: &Snapshot, single_core: Option<&Co
     });
 
     let endpoint = |role: &CoreRole| {
-        if setup.uses_jlink() {
+        if setup.uses_jlink_library() {
             return setup.jlink_endpoint_blocker(single_core).is_none().then(|| "default".to_owned());
         }
-        if cores.len() == 1 && (simulator || h.architecture == "riscv")
+        if cores.len() == 1 && !setup.scans_target()
             && setup.local.cores.get(role).and_then(|binding| binding.endpoint.as_ref()).is_none() {
             return Some("default".to_owned());
         }
         let binding = setup.local.cores.get(role)?;
         let endpoint = binding.endpoint.as_deref()?;
-        if !setup.uses_simulator() && setup.local.hardware.architecture != "riscv" {
+        if setup.scans_target() {
             if let Some(scan) = &snapshot.scan {
                 let resolved = bkpt_debug_runtime::discovery::scan_core(scan, endpoint, binding.cpuid)?;
                 if !scan.attach_candidates.iter().any(|candidate| candidate.core_id == resolved && candidate.available) {
@@ -589,7 +592,7 @@ impl DebugWorkspace {
                 "next": "Open Setup for this project folder in Studio"});
         };
         let simulated = setup.uses_simulator();
-        let no_scan = setup.uses_jlink() || setup.target_scan_unavailable().is_some();
+        let no_scan = setup.uses_jlink_library() || setup.target_scan_unavailable().is_some();
         let draft = setup.has_draft_firmware();
         let mut firmware = Vec::new();
         let projected = self.next_launch_setup().and_then(|next| {
@@ -635,10 +638,10 @@ impl DebugWorkspace {
             let next = match check.section {
                 _ if check.done => "",
                 Some(TargetSection::Probe) if simulated => "Choose the simulator and MCU under Setup > Debug > Simulator",
-                Some(TargetSection::Probe) if !needs_probe && setup.uses_jlink() && setup.local.hardware.device.trim().is_empty() =>
+                Some(TargetSection::Probe) if !needs_probe && setup.uses_jlink_library() && setup.local.hardware.device.trim().is_empty() =>
                     "Ask for the exact SEGGER device name and use bkpt_setup select_probe with that device and the selected serial",
-                Some(TargetSection::Probe) if !needs_probe && setup.uses_jlink() => check.hint,
-                Some(TargetSection::Cores) if setup.uses_jlink() => check.hint,
+                Some(TargetSection::Probe) if !needs_probe && setup.uses_jlink_library() => check.hint,
+                Some(TargetSection::Cores) if setup.uses_jlink_library() => check.hint,
                 Some(TargetSection::Simulators) if !simulated => "",
                 Some(TargetSection::Discovery) if !missing(TargetSection::Cores) => "",
                 Some(TargetSection::Discovery) if !no_scan && scanned =>
@@ -799,6 +802,10 @@ mod tests {
         setup.local.hardware.engine = "does/not/exist/bkpt".into();
         let c = checks(&setup, &snapshot, None);
         assert!(!find(&c, "Toolkit").done);
+
+        let recording = Snapshot { recorded_mode: true, ..Default::default() };
+        let firmware = checks(&setup, &recording, None);
+        assert!(find(&firmware, "Firmware image").done, "A recording brings its own images");
     }
 
     #[test]

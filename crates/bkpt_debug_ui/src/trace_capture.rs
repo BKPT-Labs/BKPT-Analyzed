@@ -756,7 +756,7 @@ impl DebugWorkspace {
             self.live.trace_ui.acquisition.off_requested.remove(role);
             return None;
         }
-        if core.state != bkpt_debug_model::RunState::Halted { return None; }
+        if core.state != bkpt_debug_model::RunState::Halted && !snapshot.captures_while_running(role) { return None; }
         let watches = self.symbol_watch_intents(role);
         // A current context or refusal proves the initial watch restore reached
         // the worker. Do not compare paths: SVD admission canonicalizes them.
@@ -847,7 +847,7 @@ impl DebugWorkspace {
                 if self.live.snapshot.connection.is_none() {
                     "Enabled · waiting for a debug session"
                 } else if self.live.snapshot.connection.as_ref().and_then(|connection| connection.cores().get(role))
-                    .is_some_and(|core| core.state == bkpt_debug_model::RunState::Running) {
+                    .is_some_and(|core| core.state == bkpt_debug_model::RunState::Running) && !self.live.snapshot.captures_while_running(role) {
                     "Enabled · pause this core to arm"
                 } else {
                     "Enabled · not armed; check capture setup"
@@ -877,7 +877,7 @@ impl DebugWorkspace {
             .as_ref()
             .and_then(|connection| connection.cores().get(role))
             .is_some_and(|core| core.state == bkpt_debug_model::RunState::Halted);
-        if !halted && saved.is_some_and(|channels| channels != &state.channels) {
+        if !halted && !self.live.snapshot.captures_while_running(role) && saved.is_some_and(|channels| channels != &state.channels) {
             return "Capture change saved · pause this core to apply".into();
         }
         if state
@@ -959,7 +959,7 @@ impl DebugWorkspace {
                     format!("Not yet determined: {}", feature.reason),
                     p.text_dim,
                 ),
-                None if self.live.setup.as_ref().is_some_and(|setup| setup.uses_jlink()) => (
+                None if self.live.setup.as_ref().is_some_and(|setup| setup.uses_jlink_library()) => (
                     "Scan target to check support.".into(),
                     p.text_dim,
                 ),

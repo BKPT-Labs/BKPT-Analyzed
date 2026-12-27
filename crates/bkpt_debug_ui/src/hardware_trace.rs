@@ -213,7 +213,7 @@ impl DebugWorkspace {
         for (selected, label, id) in [(false, "ITM & DWT", "trace-tab-dwt"), (true, "Instruction trace setup", "trace-tab-etm")] {
             if (selected && !instruction_trace) || (!selected && !hardware_trace) { continue; }
             tabs = tabs.child(button(id, label, p).when(etm == selected, |tab| tab.bg(p.surface_hover).text_color(p.accent))
-                .on_click(cx.listener(move |this, _, _, cx| { this.live.trace_ui.acquisition.etm_tab = selected; cx.notify(); })));
+                .on_click(cx.listener(move |this, _, _, cx| { this.live.trace_ui.acquisition.etm_tab = selected; this.discover_history(cx); cx.notify(); })));
         }
         if !etm {
             tabs = tabs.child(crate::trace_capture::trace_help("dwt-help",
@@ -221,7 +221,7 @@ impl DebugWorkspace {
         }
         body = body.child(tabs);
         if etm {
-            return body.child(self.history_controls(p, cx)).into_any_element();
+            return body.child(self.history_setup(p, cx)).into_any_element();
         }
         let Some(setup) = &self.live.setup else {
             return body

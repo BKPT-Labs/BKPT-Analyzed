@@ -87,6 +87,7 @@ mod hardware_trace;
 mod trace_capture;
 mod history;
 mod history_graph;
+mod history_setup;
 mod history_analysis;
 mod history_viewport;
 mod history_navigation;

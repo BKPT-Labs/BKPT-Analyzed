@@ -107,6 +107,8 @@ pub struct Setup {
     /// Host preference, never serialized into workspace bindings.
     pub app_toolkit: Option<PathBuf>,
     pub app_tools: crate::toolchain::ToolPaths,
+    /// From the running Toolkit. The debug worker keeps it current.
+    pub probes: crate::target_selection::ProbeFacts,
     /// Simulators registered on this computer; a host preference like `app_tools`.
     pub app_simulators: Vec<crate::app_settings::SimulatorInstance>,
     pub record_sessions: bool,
@@ -124,6 +126,7 @@ impl Setup {
             launch_artifacts: None,
             app_toolkit: None,
             app_tools: Default::default(),
+            probes: Default::default(),
             app_simulators: Vec::new(),
             record_sessions: false,
             record_full_stack_frames: false,
@@ -204,7 +207,7 @@ impl Setup {
                 .retain(|b| !b.targets.is_empty());
         }
         // Older single-core projects may have no local endpoint yet.
-        if role.is_some() || self.uses_jlink() {
+        if role.is_some() || self.uses_jlink_library() {
             selected.bind_default_endpoint();
         }
         selected.effective_config()?;

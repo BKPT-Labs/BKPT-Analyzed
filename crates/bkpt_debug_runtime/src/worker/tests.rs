@@ -22,6 +22,10 @@ mod recordings;
 mod agent;
 mod agent_operations;
 
+fn history_capture(worker: &mut Worker) -> &mut crate::HistoryCapture {
+    worker.state.view.history.capture_mut(&"control".into())
+}
+
 #[tokio::test]
 async fn agent_catalog_reuses_connected_transport_without_target_commands_or_control_changes() {
     let mut worker = worker().await;

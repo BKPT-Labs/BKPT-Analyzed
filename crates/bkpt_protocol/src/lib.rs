@@ -87,9 +87,34 @@ pub struct DebugConfig {
     /// Port zero requests a locally available consecutive endpoint range.
     #[serde(default)]
     pub port: u16,
+    /// How a launch and a restart reset the target. Omit it for the way that is known
+    /// for this chip. A chip that nobody has described is only reset with this, because
+    /// the reset can reach cores that are not part of this session. The new probe host
+    /// takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset: Option<ResetChoice>,
+    /// Keep the memory of the chip on while its cores sleep. Without it, some chips give
+    /// wrong bytes and no error then. It changes registers that the program uses too, and
+    /// the chip can need more current. The capability `debug_during_sleep` of a core says
+    /// whether its chip needs it. The new probe host takes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub debug_during_sleep: bool,
     /// Opt-in per-connection evidence. Omit to create no session recording.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording: Option<SessionRecording>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResetChoice {
+    /// The name of the way, for example `system`.
+    #[schemars(length(min = 1, max = 64))]
+    pub method: String,
+    /// The ID of the core that asks the chip for the reset. With one core it can be
+    /// omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 128))]
+    pub core: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -121,6 +146,10 @@ pub enum AttachMode {
 #[serde(rename_all = "snake_case")]
 pub enum AttachState {
     Halt,
+    /// Leave every core as it is and only watch. No debugger is started, so nothing can
+    /// be stepped, and no breakpoint can be set. The ELF of a core can be omitted, and
+    /// then values are named by their address. The new probe host takes it.
+    Keep,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -177,7 +206,28 @@ impl Arch {
 #[serde(deny_unknown_fields)]
 pub struct ProbeConfig {
     pub kind: ProbeKind,
+    /// Empty only for a simulator, or for a probe that `location` names.
     pub serial: String,
+    /// The place of the probe, as `probe.list` tells it, for one that has no serial or
+    /// the same as another one. Or `tcp:HOST:PORT` for a probe in a network, which no
+    /// list can show. New probe host only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 256))]
+    pub location: Option<String>,
+    /// The debug interface of a probe that has several, by its number. Without it, the
+    /// fastest one is taken. New probe host only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<u32>,
+    /// How the probe talks to the chip: `swd` or `jtag`. Without it, SWD. The board has
+    /// to connect the pins, and SWO has none of its own on JTAG. New probe host only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<WireProtocol>,
+    /// Bits of the instruction register of every device on the JTAG chain, counted from
+    /// TDO. It is only needed when the chain does not show them, and the error then says
+    /// so. New probe host only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 1024), inner(range(min = 1, max = 1024)))]
+    pub jtag_chain: Option<Vec<u32>>,
     #[serde(default)]
     pub device: Option<String>,
     #[serde(default)]
@@ -192,11 +242,54 @@ pub struct ProbeConfig {
     pub board: Option<String>,
 }
 
+/// The wires between a probe and a chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum WireProtocol {
+    Swd,
+    Jtag,
+}
+
+impl ProbeConfig {
+    /// Whether the settings of the wires fit together.
+    pub fn check_wires(&self) -> Result<()> {
+        let Some(chain) = &self.jtag_chain else {
+            return Ok(());
+        };
+        let why = if self.protocol != Some(WireProtocol::Jtag) {
+            "probe.jtag_chain needs probe.protocol jtag"
+        } else if !(1..=1024).contains(&chain.len())
+            || chain.iter().any(|bits| !(1..=1024).contains(bits))
+        {
+            "probe.jtag_chain has one length for each device, from 1 to 1024 bits"
+        } else {
+            return Ok(());
+        };
+        Err(Error::new("bad_arguments", why))
+    }
+
+    /// One certain probe has to be meant.
+    pub fn is_pinned(&self) -> bool {
+        let is_clean = |text: &str, longest| {
+            !text.is_empty() && text.len() <= longest && !text.chars().any(char::is_control)
+        };
+        match &self.location {
+            Some(at) => {
+                is_clean(at, 256) && (self.serial.is_empty() || is_clean(&self.serial, 128))
+            }
+            None => is_clean(&self.serial, 128),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ProbeKind {
     Stlink,
     Jlink,
+    /// Probes with the protocol of Arm: DAPLink, MCU-Link and many others, also on boards.
+    /// New probe host only.
+    Cmsisdap,
     /// FTDI MPSSE JTAG (FT2232H/FT4232H adapters and on-board bridges).
     Ftdi,
     /// An external MCU simulator that serves GDB RSP and the side channels of
@@ -209,6 +302,7 @@ impl ProbeKind {
         match self {
             Self::Stlink => "stlink",
             Self::Jlink => "jlink",
+            Self::Cmsisdap => "cmsisdap",
             Self::Ftdi => "ftdi",
             Self::Simulator => "simulator",
         }
@@ -440,11 +534,20 @@ pub fn hello() -> Value {
         "toolkit":env!("CARGO_PKG_VERSION"), "max_message_bytes":MAX_MESSAGE_BYTES})
 }
 
+/// Everything in one document. The schema of a result is in `results` only, and its
+/// operation points to it, so that the document stays below [`MAX_MESSAGE_BYTES`].
 pub fn schemas() -> Value {
+    let mut operations = operations();
+    for operation in &mut operations {
+        let name = operation["name"]
+            .as_str()
+            .expect("every operation has a name");
+        operation["result"] = json!({"$ref": format!("#/results/{name}")});
+    }
     json!({"request":schema_for!(Request),"debug_config":schema_for!(DebugConfig),
         "script":schema_for!(Script),"error":schema_for!(Error),"response":results::envelope_schema(),
         "hello":schema_for!(results::Hello),"events":results::event_schemas(),
-        "operations":operations(),"results":results::result_schemas()})
+        "operations":operations,"results":results::result_schemas()})
 }
 
 #[cfg(test)]

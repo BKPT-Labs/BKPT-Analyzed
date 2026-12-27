@@ -41,7 +41,7 @@ impl Setup {
     }
 
     pub fn restored_discovery(&self) -> Option<ScanResult> {
-        if self.uses_jlink() {
+        if self.uses_jlink_library() {
             return None;
         }
         let value = self.session.extra.get("targetDiscovery")
@@ -75,7 +75,7 @@ impl Setup {
 }
 
 pub(crate) fn jlink_inventory(setup: &Setup, scan: ScanResult) -> Result<ScanResult, String> {
-    if !setup.uses_jlink() || scan.probe.kind != "jlink"
+    if !setup.uses_jlink_library() || scan.probe.kind != "jlink"
         || scan.probe.serial != setup.local.hardware.serial
         || scan.effects.target_writes || scan.effects.halt || scan.effects.reset
         || scan.configuration.is_some() || scan.attach_candidates.iter().any(|core| core.available)
@@ -99,7 +99,7 @@ pub fn scan_core<'a>(scan: &'a ScanResult, endpoint: &str, cpuid: Option<u32>) -
 }
 
 pub fn probe_selected_candidate<'a>(setup: &Setup, scan: &'a ScanResult) -> Option<&'a AttachCandidate> {
-    if !matches!(setup.local.hardware.architecture.as_str(), "" | "cortex-m")
+    if !setup.scans_target()
         || scan.probe.serial != setup.local.hardware.serial
         || scan.probe.kind != setup.local.hardware.probe_kind
         || !scan.topology.complete_within_bounds

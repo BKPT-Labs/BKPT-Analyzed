@@ -362,8 +362,7 @@ impl DebugWorkspace {
                         }
                     }
                     let capture_changed = snapshot.capture_lifecycle_revision != this.live.snapshot.capture_lifecycle_revision
-                        || snapshot.history.status.as_ref().map(|s| (&s.native.state, s.owned))
-                            != this.live.snapshot.history.status.as_ref().map(|s| (&s.native.state, s.owned));
+                        || !recorder_states(&snapshot).eq(recorder_states(&this.live.snapshot));
                     let changed = snapshot
                         .connection
                         .as_ref()
@@ -413,7 +412,10 @@ impl DebugWorkspace {
                         this.live.simulator_providers_requested = false;
                     }
                     let caught_fault = crate::fault_analyzer::new_catch(&this.live.snapshot, &snapshot);
+                    let has_new_facts = !this.live.snapshot.probe_facts.says_the_same(&snapshot.probe_facts);
+                    if let Some(setup) = &mut this.live.setup { setup.probes = snapshot.probe_facts.clone(); }
                     this.live.snapshot = snapshot;
+                    if has_new_facts { this.refresh_readiness(cx); }
                     if let Some(role) = caught_fault {
                         this.reveal_panel(PanelKind::FaultAnalyzer, cx);
                         if this.presentations.views.contains_key(&PanelKind::FaultAnalyzer) {
@@ -935,6 +937,10 @@ impl DebugWorkspace {
             .retain(|_, p| p.selection().core_role != role);
         self.command(Command::Run(role, action), cx);
     }
+}
+fn recorder_states(snapshot: &Snapshot) -> impl Iterator<Item = (&bkpt_debug_model::config::CoreRole, Option<(&str, bool)>)> {
+    snapshot.history.captures.iter().map(|(role, capture)|
+        (role, capture.status.as_ref().map(|status| (status.native.state.as_str(), status.owned))))
 }
 fn apply_live_update(current: &mut Snapshot, incoming: &mut Snapshot) -> bool {
     if !incoming.is_live_update_from(current) {

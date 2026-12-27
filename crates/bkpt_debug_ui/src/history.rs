@@ -1,22 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Shared ETM / N-Trace controls and a bounded retained-history viewer.
-use crate::{workspace::{button, checkbox}, DebugWorkspace, PanelKind};
-use bkpt_debug_runtime::{history_protocol::Sink, history_query as q};
-use bkpt_debug_runtime::{Command, HistoryCommand as H, HistorySettings};
+//! A bounded viewer of retained instruction histories, for ETM and N-Trace.
+use crate::{workspace::button, DebugWorkspace, PanelKind};
+use bkpt_debug_runtime::history_query as q;
+use bkpt_debug_runtime::{Command, HistoryCommand as H};
 use gpui::{prelude::*, *};
-use gpui_component::{
-    input::{Input, InputEvent, InputState},
-    tooltip::Tooltip,
-    Sizable,
-};
+use gpui_component::tooltip::Tooltip;
 
 use va_gpui_kit::theme::{sp, Palette, MONO_FONT};
 
 #[derive(Default)]
 pub(crate) struct HistoryUi {
-    inputs: Option<[Entity<InputState>; 5]>,
-    subscriptions: Vec<Subscription>,
-    restored: Option<(String, u64)>,
+    pub(crate) setup: crate::history_setup::HistorySetupUi,
     confirm_clear: Option<Option<std::path::PathBuf>>,
     pub(crate) graph: Option<Entity<crate::history_graph::HistoryGraph>>,
     pub(crate) analysis: crate::history_analysis::AnalysisUi,
@@ -25,7 +19,7 @@ pub(crate) struct HistoryUi {
     #[cfg(feature="automation")]
     pub(crate) sweep_frames: u64,
 }
-fn bytes(n: u64) -> String {
+pub(crate) fn bytes(n: u64) -> String {
     if n >= 1024 * 1024 * 1024 {
         format!("{:.2} GiB", n as f64 / (1024. * 1024. * 1024.))
     } else if n >= 1024 * 1024 {
@@ -67,101 +61,15 @@ impl DebugWorkspace {
             }
         }).detach();
     }
-    pub(crate) fn history_settings(&self) -> HistorySettings {
-        let mut settings = self.history_preferences
-            .get(&self.watch_workspace())
-            .cloned()
-            .unwrap_or_default();
-        if self.target_architecture() != "riscv" { settings.continuous = false; }
-        settings
-    }
-    fn remember_history_settings(&mut self, mut settings: HistorySettings) {
-        let key = self.watch_workspace();
-        if self.target_architecture() != "riscv" {
-            settings.continuous = self.history_preferences.get(&key).is_some_and(|saved| saved.continuous);
-        }
-        self.history_preferences.insert(key, settings);
-    }
-    pub(crate) fn history_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.live.trace_ui.history.inputs.is_some() {
-            return;
-        }
-        let s = self.history_settings();
-        self.live.trace_ui.history.inputs = Some(
-            [
-                (
-                    "Core clock in Hz",
-                    if s.cpu_hz == 0 {
-                        String::new()
-                    } else {
-                        s.cpu_hz.to_string()
-                    },
-                ),
-                ("Catalog default", s.start_symbol),
-                ("Catalog default", s.end_symbol),
-                ("Seconds", s.keep_seconds.to_string()),
-                ("0: no size limit", s.keep_mb.to_string()),
-            ]
-            .map(|(label, value)| {
-                cx.new(|cx| {
-                    let mut input = InputState::new(window, cx).placeholder(label);
-                    input.set_value(value, window, cx);
-                    input
-                })
-            }),
-        );
-        if let Some(inputs) = self.live.trace_ui.history.inputs.clone() {
-            self.live.trace_ui.history.subscriptions = inputs.iter().map(|input| {
-                cx.subscribe(input, |this, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                        let previous = this.history_settings();
-                        match this.save_history_fields(cx) {
-                            Ok(settings) if settings.cpu_hz != previous.cpu_hz
-                                || settings.start_symbol != previous.start_symbol
-                                || settings.end_symbol != previous.end_symbol
-                                || settings.keep_seconds != previous.keep_seconds
-                                || settings.keep_mb != previous.keep_mb => this.apply_history_settings(cx),
-                            Err(error) => { this.live.snapshot.record_error(error); cx.notify(); }
-                            _ => {}
-                        }
-                    }
-                })
-            }).collect();
-        }
-    }
-    pub(crate) fn restore_history(&mut self, cx: &mut Context<Self>) {
-        if self.recordings.active() { return; }
-        if !self.target_feature_visible("etm") { return; }
-        let Some(connection) = &self.live.snapshot.connection else {
-            self.live.trace_ui.history.restored = None;
-            return;
-        };
-        let key = (connection.session_id().to_owned(), connection.incarnation());
-        if self.live.trace_ui.history.restored.as_ref() == Some(&key) { return; }
-        self.live.trace_ui.history.restored = Some(key);
-        let settings = self.history_settings();
-        if settings.enabled {
-            self.command(Command::History(H::SetFollow(settings.follow)), cx);
-            self.command(Command::History(H::Configure(Some(settings))), cx);
-        }
-    }
-    fn apply_history_settings(&mut self, cx: &mut Context<Self>) {
-        self.save_layout();
-        if self.live.snapshot.connection.is_some() {
-            let settings = self.history_settings();
-            self.history_action(H::Configure(settings.enabled.then_some(settings)), cx);
-        }
-        cx.notify();
-    }
     pub(crate) fn history_action(&mut self, mut action: H, cx: &mut Context<Self>) {
         let selected_action = match &action { H::Inspect { action, .. } => action.as_ref(), _ => &action };
         if matches!(selected_action, H::SelectInvocation(_)) {
             self.live.trace_ui.history.analysis.selection = None;
         }
-        if matches!(selected_action,H::SelectInvocation(_) | H::SelectFunction { .. } | H::Open(_) | H::Follow) {
+        if matches!(selected_action,H::SelectInvocation(_) | H::SelectFunction { .. } | H::Open(_) | H::Follow | H::FollowCore(_)) {
             self.live.trace_ui.history.selection_cleared=false;
         }
-        if matches!(action, H::Open(_) | H::Follow) {
+        if matches!(action, H::Open(_) | H::Follow | H::FollowCore(_)) {
             self.return_to_live_code(cx);
             self.live.trace_ui.history.graph = None;
         }
@@ -171,269 +79,8 @@ impl DebugWorkspace {
         }
         self.command(Command::History(action), cx);
     }
-    fn save_history_fields(&mut self, cx: &App) -> Result<HistorySettings, String> {
-        let mut s = self.history_settings();
-        if let Some(inputs) = &self.live.trace_ui.history.inputs {
-            let clock = inputs[0].read(cx).value();
-            s.cpu_hz = if clock.trim().is_empty() {
-                0
-            } else {
-                clock
-                    .trim()
-                    .parse()
-                    .map_err(|_| "Enter a whole core clock rate in Hz")?
-            };
-            s.start_symbol = inputs[1].read(cx).value().to_string();
-            s.end_symbol = inputs[2].read(cx).value().to_string();
-            s.keep_seconds = inputs[3].read(cx).value().trim().parse()
-                .map_err(|_| "Enter the rolling live history duration in seconds (1–3600)")?;
-            s.keep_mb = inputs[4].read(cx).value().trim().parse()
-                .map_err(|_| "Enter the live history disk budget in MiB (0 for no size limit)")?;
-            if !(1..=3600).contains(&s.keep_seconds) || s.keep_mb > 1_048_576 {
-                return Err("Live history requires 1–3600 seconds and a disk budget of 0–1048576 MiB".into());
-            }
-        }
-        self.remember_history_settings(s.clone());
-        self.save_layout();
-        Ok(s)
-    }
-    pub(crate) fn history_controls(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let state = self.live.snapshot.history.clone();
-        let riscv = self.target_architecture() == "riscv";
-        let mut card = div()
-            .min_w_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(sp(6.))
-            .p(sp(8.))
-            .border_1()
-            .border_color(p.border);
-        let settings = self.history_settings();
-        let enabled = settings.enabled;
-        card = card.child(checkbox("history-enabled", if riscv { "Enable N-Trace" } else { "Enable ETM" }, enabled, p)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                match if enabled { Ok(this.history_settings()) } else { this.save_history_fields(cx) } {
-                    Ok(mut settings) => {
-                        settings.enabled = !enabled;
-                        let follow = settings.follow;
-                        this.remember_history_settings(settings);
-                        if !enabled {
-                            this.reveal_panel(PanelKind::EtmHistory, cx);
-                            this.history_action(H::SetFollow(follow), cx);
-                        }
-                        this.apply_history_settings(cx);
-                    }
-                    Err(error) => { this.live.snapshot.record_error(error); cx.notify(); }
-                }
-            })));
-        card = card.child(div().text_color(p.text_dim).child(if riscv && settings.continuous {
-            "Decode N-Trace while the core runs. Enabling arms automatically; disabling releases capture at the next halt."
-        } else {
-            "Capture the on-chip instruction window at the selected stops. Enabling arms capture automatically; disabling releases it at the next halt."
-        }));
-        if riscv {
-            let mut modes = div().flex().gap(sp(4.)).items_center().child("Capture");
-            for (continuous, label) in [(false, "At stops"), (true, "Continuous")] {
-                modes = modes.child(button(if continuous { "history-continuous" } else { "history-at-stops" }, label, p)
-                    .when(settings.continuous == continuous, |button| button.bg(p.surface_3))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        match this.save_history_fields(cx) {
-                            Ok(mut settings) => {
-                                settings.continuous = continuous;
-                                this.remember_history_settings(settings);
-                                this.apply_history_settings(cx);
-                            }
-                            Err(error) => { this.live.snapshot.record_error(error); cx.notify(); }
-                        }
-                    })));
-            }
-            card = card.child(modes);
-        }
-        if state.configuration_pending {
-            card = card.child(div().text_color(p.text_dim).child("Applying settings when the target is paused and the current capture finishes…"));
-        }
-        if let Some(status) = &state.status {
-            let n = &status.native;
-            card = card.child(
-                div()
-                    .text_color(if n.available { p.text_dim } else { p.warn })
-                    .child(format!(
-                        "{} · {} · {} buffer · {} used{}",
-                        n.state,
-                        n.sink.kind,
-                        bytes(n.buffer.capacity as u64),
-                        bytes(n.buffer.bytes_used as u64),
-                        if n.buffer.wrapped { " · wrapped" } else { "" }
-                    )),
-            );
-            if let Some(error) = &n.error {
-                card = card.child(div().text_color(p.warn).child(error.clone()));
-            }
-            if status.owned && n.state == "off" {
-                card = card.child(
-                    div()
-                        .text_color(p.warn)
-                        .child("Capture stopped. Disable and enable instruction trace to retry."),
-                );
-            }
-            if n.policies.requires_elf_reservation {
-                card=card.child(div().text_color(p.text_dim).child("ETR requires a buffer reserved by the loaded ELF. Use both boundary symbols, or leave both blank for the target defaults."));
-            }
-        } else {
-            card =
-                card.child(div().text_color(p.text_faint).child(
-                    "Enable instruction trace to detect the target's trace sink and buffer.",
-                ));
-        }
-        if let Some(inputs) = &self.live.trace_ui.history.inputs {
-            let mut fields = div().flex().flex_wrap().gap(sp(6.));
-            for (i, label) in [
-                "Core Hz",
-                "ETR start symbol",
-                "ETR end symbol",
-                "Rolling history (s)",
-                "Disk budget (MiB)",
-            ]
-            .iter()
-            .enumerate()
-            {
-                if (riscv && (1..=2).contains(&i)) || (i >= 3 && !(riscv && settings.continuous)) {
-                    continue;
-                }
-                fields = fields.child(
-                    div()
-                        .w(sp(if i == 0 { 125. } else { 170. }))
-                        .child(
-                            div()
-                                .text_color(p.text_faint)
-                                .text_size(sp(10.))
-                                .child(*label),
-                        )
-                        .child(Input::new(&inputs[i]).small()),
-                );
-            }
-            card = card.child(fields);
-        }
-        let settings = self.history_settings();
-        if !riscv {
-            let mut sinks = div().flex().gap(sp(4.)).items_center().child("Sink");
-            for (label, sink) in [("Auto", Sink::Auto), ("ETF", Sink::Etf), ("ETR", Sink::Etr)] {
-                let selected =
-                    std::mem::discriminant(&settings.sink) == std::mem::discriminant(&sink);
-                sinks = sinks.child(
-                    button(
-                        SharedString::from(format!("history-sink-{label}")),
-                        label,
-                        p,
-                    )
-                    .when(selected, |b| b.bg(p.surface_3))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Ok(mut s) = this.save_history_fields(cx) {
-                            s.sink = sink;
-                            this.remember_history_settings(s);
-                            this.apply_history_settings(cx);
-                        }
-                        cx.notify();
-                    })),
-                );
-            }
-            card = card.child(sinks);
-        }
-        let mut triggers = div().flex().flex_wrap().gap(sp(4.));
-        for (id, label, on) in [
-            (0, "Pause", settings.pause),
-            (1, "Breakpoint", settings.breakpoint),
-            (2, if riscv { "Trap" } else { "Fault" }, settings.fault),
-            (3, "Every halt", settings.every_halt),
-            (4, "Timestamps", settings.timestamps),
-            (5, "Stop when full", settings.stop_when_full),
-        ] {
-            if id >= 4 && !riscv {
-                continue;
-            }
-            if riscv && settings.continuous && id != 4 { continue; }
-            triggers = triggers.child(
-                checkbox(
-                    SharedString::from(format!("history-toggle-{id}")),
-                    label,
-                    on,
-                    p,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Ok(mut s) = this.save_history_fields(cx) {
-                        match id {
-                            0 => s.pause = !s.pause,
-                            1 => s.breakpoint = !s.breakpoint,
-                            2 => s.fault = !s.fault,
-                            3 => s.every_halt = !s.every_halt,
-                            4 => s.timestamps = !s.timestamps,
-                            _ => s.stop_when_full = !s.stop_when_full,
-                        };
-                        this.remember_history_settings(s);
-                        this.apply_history_settings(cx);
-                    }
-                    cx.notify();
-                })),
-            );
-        }
-        card = card
-            .child(triggers)
-            .child(div().text_color(p.text_faint).child(if riscv {
-            if settings.continuous {
-                "Rolling live history discards older data at the selected limits. Stops finish the current window without taking separate snapshots."
-            } else {
-                "Circular mode keeps the latest on-chip window. Every halt also captures steps and watchpoints."
-            }
-        } else {
-            "Every halt captures pauses, breakpoints, faults, steps, and watchpoints. Changes apply at the next halt."
-        }));
-        if riscv && settings.continuous {
-            card = card.child(div().text_color(p.text_dim).child("Continuous history can be reopened from its recording. Debug Timeline replay currently supports captures at stops."));
-        }
-        let follow = if self.live.snapshot.connection.is_some() { state.follow } else { settings.follow };
-        card = card.child(checkbox("history-follow", "Show newest capture automatically", follow, p)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                let mut settings = this.history_settings();
-                settings.follow = !follow;
-                this.remember_history_settings(settings);
-                this.save_layout();
-                this.history_action(H::SetFollow(!follow), cx);
-            })))
-            .child(div().text_color(p.text_faint).child("Display only; capture triggers are unchanged. Turn off to keep the current capture while inspecting it."));
-        if let Some(pending) = &state.pending {
-            card = card.child(div().text_color(p.text_dim).child(pending.clone()));
-        }
-        if let Some(error) = &state.error {
-            card = card.child(div().text_color(p.danger).child(error.clone()));
-        }
-        for event in state.events.iter().rev().take(4) {
-            card = card.child(
-                div()
-                    .text_ellipsis()
-                    .text_color(if event.error.is_some() {
-                        p.warn
-                    } else {
-                        p.text_dim
-                    })
-                    .child(format!(
-                        "Stop {} · {} · {} ms{}",
-                        event.stop_id,
-                        event.stage,
-                        event.capture_ms,
-                        event
-                            .error
-                            .as_ref()
-                            .map(|e| format!(" · {e}"))
-                            .unwrap_or_default()
-                    )),
-            );
-        }
-        card.child(self.history_recordings(p, cx))
-            .into_any_element()
-    }
-    fn history_recordings(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let state = self.live.snapshot.history.clone();
+    pub(crate) fn history_recordings(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let state = &self.live.snapshot.history;
         let root = self
             .live
             .setup
@@ -607,6 +254,24 @@ impl DebugWorkspace {
         }
         body.into_any_element()
     }
+    fn history_core_label(&self, role: &bkpt_debug_model::config::CoreRole) -> String {
+        self.live.setup.as_ref().and_then(|setup| setup.session.core(role)).map_or_else(|| role.0.clone(), |core| core.label.clone())
+    }
+    /// Which core the view follows. Only a chip on which several cores have histories needs it.
+    fn history_core_choice(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let history = &self.live.snapshot.history;
+        let cores: Vec<_> = history.captures.iter().filter(|(_, capture)| capture.is_recording() || !capture.events.is_empty()).collect();
+        if cores.len() < 2 { return div().hidden().into_any_element(); }
+        let mut choice = div().flex().flex_wrap().items_center().gap(sp(6.)).child("Follow");
+        for (role, capture) in cores {
+            let target = role.clone();
+            let newest = capture.events.iter().rev().find_map(|event| event.error.as_ref().map(|_| " · failed"));
+            choice = choice.child(button(SharedString::from(format!("history-core-{}", role.0)), format!("{}{}", self.history_core_label(role), newest.unwrap_or_default()), p)
+                .when(history.followed.as_ref() == Some(role), |button| button.bg(p.surface_hover).text_color(p.accent))
+                .on_click(cx.listener(move |this, _, _, cx| this.history_action(H::FollowCore(target.clone()), cx))));
+        }
+        choice.into_any_element()
+    }
     pub(crate) fn history_view(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let state = self.live.snapshot.history.clone();
         let mut body = div()
@@ -645,6 +310,11 @@ impl DebugWorkspace {
         if let Some(error) = &state.error {
             body = body.child(div().text_color(p.danger).child(error.clone()));
         }
+        for (role, error) in state.captures.iter().filter_map(|(role, capture)| Some((role, capture.error.as_ref()?))) {
+            let text = if state.captures.len() > 1 { format!("{}: {error}", self.history_core_label(role)) } else { error.clone() };
+            body = body.child(div().text_color(p.danger).child(text));
+        }
+        body = body.child(self.history_core_choice(p, cx));
         let Some(recording) = &state.selected else {
             return body.child(div().text_color(p.text_dim).child("Open a saved history.vadb to view its flame graph. Keep source.json and image.elf beside it. To capture new history, enable instruction trace in Hardware Trace, run, then pause.")).into_any_element();
         };

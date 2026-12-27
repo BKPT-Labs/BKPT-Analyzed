@@ -50,7 +50,7 @@ impl Setup {
     /// Make a registered simulator the target. Bindings that only a probe has
     /// go; the simulator's one core is its default endpoint.
     pub fn select_simulator(&mut self, instance: &SimulatorInstance, arch: &str) -> Result<(), String> {
-        if !crate::TARGET_CHOICES.iter().any(|(choice, _, _)| *choice == arch) {
+        if !self.target_choices().iter().any(|choice| choice.architecture == arch) {
             return Err(format!("Unsupported architecture '{arch}'"));
         }
         self.switch_target_profile(true)?;

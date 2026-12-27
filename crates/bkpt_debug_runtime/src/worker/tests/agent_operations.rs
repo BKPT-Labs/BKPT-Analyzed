@@ -105,7 +105,7 @@ async fn uncertain_history_requires_reconciliation_before_rearming() {
     let mut worker = worker().await;
     let (connection, mut peer) = transport(None).await;
     worker.test_client = Some(connection.client.clone());
-    worker.state.view.history.cleanup_uncertain = true;
+    history_capture(&mut worker).cleanup_uncertain = true;
     let (request, result) = operation(&mut worker, "etm.arm", json!({"output":std::env::temp_dir().join("agent-history-fixture")}));
     worker.agent_execute(request).await;
     assert!(result.await.unwrap().unwrap_err().contains("cleanup is uncertain"));
@@ -176,8 +176,8 @@ async fn agent_history_start_binds_early_events_before_its_reply() {
     peer.send(json!({"type":"event","event":"etm_history","seq":"1","session_id":"session","scope":{"core_id":"ap0"},
         "result":{"stop_id":3,"stage":"captured","capture":output.join("snapshot-3"),"recording":null,"capture_ms":10,"error":null}})).await;
     event(&mut worker, &mut connection).await;
-    assert_eq!(worker.state.view.history.events.len(), 1);
-    assert_eq!(worker.state.view.history.events[0].stop_id, 3);
+    assert_eq!(history_capture(&mut worker).events.len(), 1);
+    assert_eq!(history_capture(&mut worker).events[0].stop_id, 3);
     peer.send(json!({"id":wire["id"],"ok":false,"error":{"code":"capture_failed","message":"Fixture captured evidence then failed"}})).await;
     finish(&mut worker).await;
     assert_eq!(result.await.unwrap().unwrap().outcome, "failed");
@@ -211,8 +211,8 @@ async fn resource_and_instruction_history_reads_update_the_shared_models() {
     peer.send(json!({"id":wire["id"],"ok":true,"session_id":"session","scope":{"core_id":"ap0"},"state_revision":7,"stop_id":3,"result":status})).await;
     finish(&mut worker).await;
     assert_eq!(result.await.unwrap().unwrap().outcome,"completed");
-    assert!(worker.state.view.history.status.as_ref().unwrap().owned);
-    assert_eq!(worker.state.view.history.context.as_ref().unwrap().role.0,"control");
+    assert!(history_capture(&mut worker).status.as_ref().unwrap().owned);
+    assert_eq!(history_capture(&mut worker).context.as_ref().unwrap().role.0,"control");
     assert!(worker.state.view.agent_resources["etm:control"].retained);
     assert!(worker.state.view.agent_resources["etm:control"].created_by.is_none());
     connection.close().await;
