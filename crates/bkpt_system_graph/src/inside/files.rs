@@ -1321,10 +1321,10 @@ mod tests {
         assert_eq!(ready.cards(MCU).first().context("the files")?.meta, "14 files · 3 declarations");
         let sheet = ready.sheet(&all_files(MCU)).context("the files")?;
         let titles: Vec<&str> = sheet.cards.iter().skip(14).map(|card| card.title.as_str()).collect();
-        assert_eq!((titles, sheet.bands.last().map(String::as_str)), (vec!["to Service_IO/J6", "Outside the graph"], Some(OTHER_MODULES)));
+        assert_eq!((titles, sheet.bands.last().map(String::as_str)), (vec!["to Service_IO/J6", "Not in the graph"], Some(OTHER_MODULES)));
         let joined: Vec<(usize, usize, &str)> =
             sheet.links.iter().map(|link| (link.from, link.to, link.labels.first().map_or("", String::as_str))).collect();
-        assert_eq!(joined, [(0, 1, "2 possible calls"), (0, 14, "2 possible calls"), (0, 15, "1 possible call")]);
+        assert_eq!(joined, [(0, 1, "2 calls"), (0, 14, "2 calls"), (0, 15, "1 call")]);
         let away = sheet.cards.get(14).context("the other module")?;
         assert_eq!((away.leads.as_deref(), away.has_inside), (Some("root/Service_IO/J6"), false), "its file is on its own layer");
         assert_eq!(sheet.left_out, ["Not indexed by bkpt-code: 1 file", "2 links drawn for a selected card only"]);
@@ -1581,11 +1581,43 @@ mod tests {
         let all = ["src/a.c", "src/pins.c", "src/other.c"].map(|path| declared(Kind::Function, path, "run", (1, 9)));
         let code = Code::new(all.to_vec(), vec![call(0, 1), call(0, 2)], HashMap::new(), Spelling::default());
         let atlas = Atlas::of(made_layers(&links, &assembly, &code), Some(Arc::new(code)));
-        assert_eq!(titles(&atlas, MCU), ["a.c", "to root/Service_IO/J6", "Outside the graph"]);
+        assert_eq!(titles(&atlas, MCU), ["a.c", "to root/Service_IO/J6", "Not in the graph"]);
         let away = atlas.cards(MCU).get(1).context("the other module")?;
-        assert_eq!((away.leads.as_deref(), away.meta.as_str()), (Some("root/Service_IO/J6"), "1 possible call"));
+        assert_eq!((away.leads.as_deref(), away.meta.as_str()), (Some("root/Service_IO/J6"), "1 call"));
         assert!(atlas.cards(MCU).first().is_some_and(|card| card.facts.iter().any(|fact| fact.text == "To root/Service_IO/J6")));
         assert_eq!(titles(&atlas, "root/Service_IO/J6"), ["pins.c"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_layer_is_of_files_also_beside_the_modules_they_call_and_in_folders_or_parts() -> Result<()> {
+        use super::super::code::{Kind, tests::{call, declared}};
+        let assembly = assembly()?;
+        let of = |paths: &[String], far: usize| -> Result<Atlas> {
+            let links = paths.iter().enumerate().map(|(at, path)| link(&format!("l{at}"), MCU, "implements", path));
+            let links = files(&links_file(links.collect())?, &assembly);
+            let mut all: Vec<_> = paths.iter().map(|path| declared(Kind::Function, path, "run", (1, 9))).collect();
+            let own = all.len() as u32;
+            all.extend((0..far).map(|at| declared(Kind::Function, &format!("lib/f{at:03}.c"), "far", (1, 9))));
+            let calls = (0..far as u32).map(|at| call(0, own + at)).collect();
+            let code = Code::new(all, calls, HashMap::new(), Spelling::default());
+            Ok(Atlas::of(made_layers(&links, &assembly, &code), Some(Arc::new(code))))
+        };
+        let paths = |count: usize| (0..count).map(|at| format!("src/d{}/f{at:03}.c", at % 3)).collect::<Vec<_>>();
+        let few = of(&paths(3), 2)?;
+        assert_eq!(titles(&few, MCU).last().map(String::as_str), Some("Not in the graph"));
+        assert!(few.is_of_files(MCU));
+        let first = below(MCU, &few.cards(MCU).first().context("a file")?.stop);
+        assert!(!few.is_of_files(&first) && !few.is_of_files("root") && !Atlas::default().is_of_files(MCU));
+
+        let many = of(&paths(200), MOST_TOGETHER + 1)?;
+        let held = many.sheet(&all_files(MCU)).context("the files")?;
+        assert!(held.cards.iter().any(|card| matches!(card.stop, Stop::Folder { .. })), "too many to stand there one by one");
+        assert!(many.is_of_files(MCU) && many.is_of_files(&all_files(MCU)));
+        let below_all = held.cards.iter().filter(|card| card.has_inside).map(|card| below(&all_files(MCU), &card.stop));
+        for layer in below_all.collect::<Vec<_>>() {
+            assert!(many.is_of_files(&layer), "{layer}");
+        }
         Ok(())
     }
 

@@ -242,6 +242,7 @@ fn canvas_element(
         .cursor_crosshair()
         .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
             let delta = event.delta.pixel_delta(px(20.));
+            let turned = super::wheel_sensitivity(cx).zoomed_by(f32::from(delta.y));
             let state = map_view(this);
             if event.modifiers.shift {
                 state.pan += delta;
@@ -249,7 +250,7 @@ fn canvas_element(
                 (state.zoom, state.pan) = zoomed(
                     state.zoom,
                     state.pan,
-                    (f32::from(delta.y) * 0.003).exp(),
+                    (turned * 0.003).exp(),
                     event.position,
                     state.bounds.get().center(),
                 );

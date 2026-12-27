@@ -4405,12 +4405,13 @@ impl Detail {
             rows.push(row(true, "About calls".to_owned(), String::new(), None));
             rows.push(row(false, inside::OF_CALLS.to_owned(), String::new(), None));
         }
+        let module = pick.is_none() && !inside::is_inside(&card.instance);
         Self {
             kicker: kicker.into(),
             title: name.into(),
             sub: sub.into(),
-            recorded: None,
-            icon_target: None,
+            recorded: card.recorded.clone().filter(|_| module).map(SharedString::from),
+            icon_target: module.then(|| card.instance.clone()),
             open,
             jump: None,
             rows,
@@ -5978,7 +5979,7 @@ pub(super) fn render(
                         .text_size(t(11.))
                         .text_color(p.text_dim)
                         .child(card.title.clone());
-                    if overview.sheet {
+                    if inside::is_inside(&card.instance) {
                         return name.child(title);
                     }
                     name.child(route::with_menu(
@@ -7122,7 +7123,7 @@ pub(super) fn selection(
 /// several picks or a pick that is not a module have none.
 pub(super) fn context_subject(card: &Card, overview: &Overview, picks: &[Pick]) -> Option<String> {
     match picks {
-        [] => (!card.group && card.sheet.is_none()).then(|| card.instance.clone()),
+        [] => (!card.group && !inside::is_inside(&card.instance)).then(|| card.instance.clone()),
         [Pick::Module(index)] => match &overview.leaf {
             Some(leaf) => leaf.reaches.get(*index).map(|reach| reach.id.to_string()),
             None => card
@@ -7517,6 +7518,7 @@ pub(super) fn shell(
                                 if turned == 0. {
                                     return;
                                 }
+                                let turned = super::wheel_sensitivity(cx).zoomed_by(turned);
                                 cx.stop_propagation();
                                 let pan = zoom_pan.clone();
                                 zoomer
@@ -8000,7 +8002,7 @@ mod tests {
         };
         assert_eq!((nets.heading, nets.pills.len(), nets.more.as_deref()), ("Shared nets", 2, None));
         assert_eq!(points.heading, "On this layer");
-        assert_eq!(points.pills.last().map(|(label, dashed)| (label.as_ref(), *dashed)), Some(("6 points not connected", false)));
+        assert_eq!(points.pills.last().map(|(label, dashed)| (label.as_ref(), *dashed)), Some(("6 connections not wired", false)));
         assert!(nets.top < points.top && points.top + 24. < overview.plan.frame.h);
         Ok(())
     }
@@ -8145,7 +8147,7 @@ mod tests {
                 "To x1 · card",
                 "To x2 · card",
                 "Shared nets",
-                "Points on this layer wired only here"
+                "Connections on this layer wired only here"
             ]
         );
         assert!(detail.row_of(contact(&card, "UART2_TX")?).is_some());
@@ -8503,7 +8505,7 @@ mod tests {
         assert_eq!(drawn.unwired.iter().copied().map(Some).collect::<Vec<_>>(), [named("in"), named("out")]);
         let row = drawn.rows_in_frame().pop().context("the counted points")?;
         let pills: Vec<&str> = row.pills.iter().map(|(label, _)| label.as_ref()).collect();
-        assert_eq!(pills, ["3 points on one-way arrows", "2 points not connected outside"]);
+        assert_eq!(pills, ["3 connections on arrows", "2 connections not wired"]);
         assert_eq!(named("bytes").and_then(|wire| drawn.pick_of(wire)), Some(Pick::Points { wired: true }));
         assert_eq!(drawn.leaf.as_ref().map(|leaf| leaf.reaches.len()), Some(1), "the wire keeps its group");
         Ok(())
@@ -9436,7 +9438,7 @@ mod tests {
         assert_eq!(report["bands"][3], json!({"kind": "other", "number": null, "label": "Other", "modules": ["spare"]}));
         assert_eq!(report["grid"], false);
         let disk = &drawn.plan.blocks[module(&card, "disk")?];
-        assert_eq!(disk.meta.as_ref(), "store · 0 points");
+        assert_eq!(disk.meta.as_ref(), "store");
         assert_labels_clear(&drawn);
         assert_lines_clear(&drawn);
         Ok(())

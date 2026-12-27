@@ -918,9 +918,9 @@ pub(super) mod tests {
         let code = Code::new(all, vec![call(0, 1), used, call(0, 1), call(2, 2), call(1, 3), call(0, 3), call(0, 9)], HashMap::new(), Spelling::default());
         let atlas = atlas(&code, "a.c");
         let sheet = atlas.sheet(&file("a.c")).context("the file")?;
-        assert_eq!(joined(sheet), [("run", "stop", "1 possible call")]);
+        assert_eq!(joined(sheet), [("run", "stop", "1 call")]);
         assert_eq!(sheet.loops, [(2, "may call itself".to_owned())]);
-        assert_eq!(sheet.left_out, ["2 possible calls to outside this layer"]);
+        assert_eq!(sheet.left_out, ["2 calls to outside this layer"]);
         Ok(())
     }
 
@@ -1120,10 +1120,10 @@ pub(super) mod tests {
         let last = sheet.cards.last().context("the last part")?;
         assert!(sheet.cards.len() <= MOST_CARDS && titles(sheet).contains(&"Constants and macros"));
         assert_eq!((last.title.as_str(), last.meta.as_str(), last.has_inside), ("lines 1751 to 1999", "25 declarations", true));
-        assert_eq!(joined(sheet).last(), Some(&("f001", "lines 1751 to 1999", "1 possible call")));
+        assert_eq!(joined(sheet).last(), Some(&("f001", "lines 1751 to 1999", "1 call")));
         let part = below(&file("a.c"), &last.stop);
         let inside = atlas.sheet(&part).context("the last part's layer")?;
-        assert_eq!((inside.cards.len(), joined(inside)), (25, vec![("f198", "f199", "1 possible call")]));
+        assert_eq!((inside.cards.len(), joined(inside)), (25, vec![("f198", "f199", "1 call")]));
         let every = sheet.cards.iter().filter(|card| matches!(card.stop, Stop::Symbol { .. })).count();
         let parts = sheet.cards.iter().filter_map(|card| atlas.sheet(&below(&file("a.c"), &card.stop))).map(|part| part.cards.len());
         assert_eq!(every + parts.sum::<usize>(), 200, "nothing is dropped");

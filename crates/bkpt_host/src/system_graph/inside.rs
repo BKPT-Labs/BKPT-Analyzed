@@ -20,6 +20,7 @@ use gpui::{App, AppContext as _, Context, Entity, EntityId, Subscription, Task};
 use language::{Buffer, BufferEvent};
 use project::{PathChange, buffer_store::BufferStoreEvent};
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Weak},
@@ -205,7 +206,64 @@ pub(super) struct Source {
 impl Source {
     /// The layer that holds the card of `layer`.
     pub(super) fn parent<'a>(&'a self, layer: &'a str) -> Option<&'a str> {
-        parent(layer).or_else(|| self.topology.parent(layer))
+        let Some(around) = parent(layer) else { return self.topology.parent(layer) };
+        Some(self.shown_by(around).unwrap_or(around))
+    }
+
+    /// The layer of all files of `module`, where the module has nothing else
+    /// but diagrams drawn from them. Its own layer shows them itself then: a
+    /// lone card for them would be a stop on the way where there is nothing to
+    /// see.
+    pub(super) fn files_of(&self, module: &str) -> Option<String> {
+        let cards = self.atlas.cards(module);
+        let alone = cards.iter().all(|card| matches!(card.stop, Stop::Files | Stop::Diagram { .. }));
+        if !alone || !cards.iter().any(|card| card.stop == Stop::Files) {
+            return None;
+        }
+        let holds_none = self.topology.children(module).is_empty() && self.topology.hidden_children(module).is_empty();
+        let files = below(module, &Stop::Files);
+        let shown = holds_none && self.assembly.scene(module)?.contacts.is_empty() && self.atlas.sheet(&files).is_some();
+        shown.then_some(files)
+    }
+
+    /// The key of what `layer` shows: its own, or the one of its files.
+    pub(super) fn drawn_from<'a>(&self, layer: &'a str) -> Cow<'a, str> {
+        self.files_of(layer).map_or(Cow::Borrowed(layer), Cow::Owned)
+    }
+
+    /// Whether `layer` shows files, or something inside one.
+    pub(super) fn shows_files(&self, layer: &str) -> bool {
+        self.atlas.shows_files(&self.drawn_from(layer))
+    }
+
+    /// What to know of the layer or the card `id` besides what it lists.
+    pub(super) fn notes(&self, id: &str) -> Vec<String> {
+        self.atlas.notes(&self.drawn_from(id))
+    }
+
+    /// The module whose own layer shows what `layer` holds.
+    pub(super) fn shown_by<'a>(&self, layer: &'a str) -> Option<&'a str> {
+        parent(layer).filter(|module| self.files_of(module).as_deref() == Some(layer))
+    }
+
+    /// Whether `layer` is drawn from a sheet and not from the modules in it.
+    pub(super) fn is_sheet(&self, layer: &str) -> bool {
+        is_inside(layer) || self.files_of(layer).is_some()
+    }
+
+    /// Whether files are all that `layer` holds, each a card with its name on
+    /// it, so that a list of their names says nothing more.
+    pub(super) fn is_of_files(&self, layer: &str) -> bool {
+        self.atlas.is_of_files(layer)
+            && self.topology.children(layer).is_empty()
+            && self.topology.hidden_children(layer).is_empty()
+            && self.assembly.scene(layer).is_none_or(|scene| scene.contacts.is_empty())
+    }
+
+    /// Another number whenever `layer` shows something else.
+    pub(super) fn stamp(&self, layer: &str) -> u64 {
+        let own = self.atlas.stamp(layer);
+        self.files_of(layer).map_or(own, |files| own.rotate_left(1) ^ self.atlas.stamp(&files))
     }
 
     /// Whether there still is such a layer.
@@ -220,6 +278,9 @@ impl Source {
         let route = self.topology.path(module)?;
         let mut stops = parse(id).map(|(_, stops)| stops).unwrap_or_default();
         self.atlas.trim(module, &mut stops);
+        if self.shown_by(&key(module, &stops)).is_some() {
+            stops.clear();
+        }
         Some((route, stops))
     }
 }
@@ -608,6 +669,84 @@ mod tests {
 
     fn first_file() -> Stop {
         Stop::File { path: "src/f00.c".to_owned() }
+    }
+
+    /// The module with this many files linked to it and nothing else.
+    fn of_files(count: usize, contacts: usize) -> Result<Source> {
+        let mut assembly = assembly()?;
+        let definition = assembly.instances.iter().find(|instance| instance.id == MODULE).context("the module")?.definition.clone();
+        let scene = assembly.scenes.iter_mut().find(|scene| scene.id == definition).context("its definition")?;
+        scene.contacts.truncate(contacts);
+        let topology = Arc::new(Topology::new(&assembly));
+        Ok(Source { assembly: Arc::new(assembly), topology, atlas: Arc::new(linked(count, &["run"])?.1) })
+    }
+
+    #[test]
+    fn a_module_that_shows_its_many_files_asks_for_the_index_and_says_how_it_does() -> Result<()> {
+        let mut source = of_files(20, 0)?;
+        assert!(source.shows_files(MODULE) && source.notes(MODULE).is_empty());
+        source.atlas = Arc::new(source.atlas.marked(&Stage::Indexing, std::iter::empty()));
+        assert_eq!(source.notes(MODULE), ["Updating the declarations"]);
+        assert!(of_files(3, 0)?.shows_files(MODULE));
+        assert!(!of_files(20, 2)?.shows_files(MODULE), "it shows one card for them all");
+        Ok(())
+    }
+
+    #[test]
+    fn a_module_with_hidden_modules_keeps_its_own_layer_and_its_list() -> Result<()> {
+        let mut source = of_files(3, 0)?;
+        let root = source.assembly.root.clone();
+        let inner = source.topology.children(&root).to_vec();
+        let hide = Op::Hide(inner.into_iter().map(view_file::Target::Occurrence).collect());
+        let view = view_file::apply(&view_file::ViewFile::default(), &source.assembly, &[root.clone()], hide);
+        let view = view.map_err(|error| anyhow::anyhow!("{error}"))?;
+        source.topology = Arc::new(Topology::viewed(&source.assembly, &view, false));
+        let card = |key: &str| source.atlas.cards(MODULE).iter().find(|card| below(MODULE, &card.stop) == key).cloned();
+        let file = card(&below(MODULE, &first_file())).context("a file")?;
+        source.atlas = Arc::new(Atlas::new(HashMap::from([(root.clone(), vec![(*file).clone()])]), HashMap::new()));
+        assert!(source.topology.children(&root).is_empty() && !source.topology.hidden_children(&root).is_empty());
+        assert!(source.atlas.is_of_files(&root) && !source.is_of_files(&root));
+        Ok(())
+    }
+
+    #[test]
+    fn a_module_with_nothing_but_many_files_shows_them_itself_and_not_one_card_for_all() -> Result<()> {
+        let source = of_files(20, 0)?;
+        let files = below(MODULE, &Stop::Files);
+        assert_eq!(source.atlas.cards(MODULE).len(), 1, "one card for all");
+        assert_eq!(source.files_of(MODULE), Some(files.clone()));
+        assert!(source.is_sheet(MODULE) && source.is_of_files(MODULE) && source.is_of_files(&files));
+        // There is one way in and the same one out, with no stop between.
+        let file = below(&files, &Stop::File { path: "src/f00.c".to_owned() });
+        assert_eq!((source.parent(&file), source.parent(MODULE)), (Some(MODULE), source.topology.parent(MODULE)));
+        assert_eq!(source.way(&files), source.way(MODULE));
+        assert_eq!(source.way(&file).map(|(_, stops)| stops.len()), Some(2));
+        assert_eq!((source.shown_by(&files), source.shown_by(&file), source.shown_by(MODULE)), (Some(MODULE), None, None));
+        assert!(!source.is_of_files(&file), "it holds what the file declares");
+        Ok(())
+    }
+
+    #[test]
+    fn a_module_with_connections_or_few_files_keeps_its_own_layer() -> Result<()> {
+        let files = below(MODULE, &Stop::Files);
+        let connected = of_files(20, 2)?;
+        assert_eq!((connected.files_of(MODULE), connected.is_of_files(MODULE)), (None, false), "a list names its connections");
+        assert!(connected.is_of_files(&files), "the card for all files holds only them");
+        assert_eq!(connected.parent(&below(&files, &Stop::File { path: "src/f00.c".to_owned() })), Some(files.as_str()));
+        let few = of_files(3, 0)?;
+        assert_eq!((few.files_of(MODULE), few.is_of_files(MODULE)), (None, true), "each has its card there already");
+        Ok(())
+    }
+
+    #[test]
+    fn a_layer_of_files_is_another_one_once_one_of_them_changes() -> Result<()> {
+        let source = of_files(20, 0)?;
+        let mut later = source.clone();
+        assert_eq!(source.stamp(MODULE), later.stamp(MODULE));
+        later.atlas = Arc::new(source.atlas.marked(&Stage::Ready, ["src/f07.c"].into_iter()));
+        assert_ne!(source.stamp(&below(MODULE, &Stop::Files)), later.stamp(&below(MODULE, &Stop::Files)));
+        assert_ne!(source.stamp(MODULE), later.stamp(MODULE));
+        Ok(())
     }
 
     #[test]

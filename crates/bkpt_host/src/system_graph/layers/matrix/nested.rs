@@ -49,7 +49,7 @@ impl Laid {
 
     /// Whether it is layer `id` as the graph and the atlas are now.
     fn states(&self, source: &Source, id: &str) -> bool {
-        self.of_graph(source) && self.stamp == source.atlas.stamp(id)
+        self.of_graph(source) && self.stamp == source.stamp(id)
     }
 
     fn of_graph(&self, source: &Source) -> bool {
@@ -151,7 +151,7 @@ impl Cache {
                     .into_iter()
                     .map(|id| {
                         let laid = lay_out(&source, &id, reviewed, aspect);
-                        let stamp = source.atlas.stamp(&id);
+                        let stamp = source.stamp(&id);
                         (id, stamp, laid)
                     })
                     .collect::<Vec<_>>()

@@ -188,6 +188,15 @@ impl State {
         if child.opens() { Some(child.id.clone()) } else { child.inside.as_ref()?.leads.clone() }
     }
 
+    /// What the card `module` has inside, for a step of the wheel.
+    pub(super) fn inside_of(&self, source: &Source, module: &str, editing: bool) -> nest::Inside {
+        match self.layer_of(module).filter(|_| !self.child(module).is_some_and(|child| child.is_last(editing))) {
+            None => nest::Inside::Nothing,
+            Some(layer) if source.is_of_files(&layer) => nest::Inside::Files,
+            Some(_) => nest::Inside::Layer,
+        }
+    }
+
     /// The raised card at `pointer`, also one on its way back.
     fn raised_at(&self, pointer: Point<Pixels>) -> Option<&Raised> {
         self.raised.iter().rev().find(|raised| raised.bounds.contains(&pointer))
@@ -198,6 +207,15 @@ impl State {
         let overview = self.overview.as_ref()?;
         let point = self.drawn?.point((f32::from(pointer.x), f32::from(pointer.y)), f32::from(sp(1.)));
         overview.key(overview.box_at(point)?)
+    }
+
+    /// Whether the card `module` is at `pointer` when it is raised.
+    pub(super) fn rises_at(&self, module: &str, pointer: Point<Pixels>) -> bool {
+        let Some(way) = self.way(module, (0., 0.)) else { return false };
+        let (place, card) = (way.at(Stage::Raised).place, way.fitting.card);
+        let scale = place.zoom * f32::from(sp(1.));
+        let corner = point(px(place.at.0 + card.x * scale), px(place.at.1 + card.y * scale));
+        Bounds::new(corner, size(px(card.w * scale), px(card.h * scale))).contains(&pointer)
     }
 
     /// The card seen at `pointer`: a raised one covers the picture.
@@ -374,14 +392,13 @@ pub(super) fn pressed(view: &mut SystemGraphView, clicks: usize) -> bool {
     *named
 }
 
-/// Opens the layer of the card `module` with `goal` selected in it. A card
-/// that is drawn closer grows into its layer first.
+/// Opens the layer of the card `module` with `goal` selected in it. The card
+/// grows into its layer first where that one is laid out.
 pub(super) fn open(view: &mut SystemGraphView, module: &str, goal: Option<Goal>, cx: &mut Context<SystemGraphView>) {
     let Some(source) = view.assembly.clone().map(|assembly| view.source(&assembly)) else { return };
     let state = &mut view.layer_canvas.matrix;
     let ready = state.child(module).is_some_and(Child::opens)
-        && state.nested.latest(module, &source, super::aspect(state.viewport)).is_some()
-        && state.drawn_out().is_some_and(|raised| raised.module == module);
+        && state.nested.latest(module, &source, super::aspect(state.viewport)).is_some();
     if !ready {
         arrive(view, module, goal, cx);
         return;
@@ -682,8 +699,9 @@ mod tests {
         view_file::tests::assembly,
     };
     use super::super::nested::{Laid, lay_out};
-    use super::{Goal, about, counts, names};
+    use super::{Goal, State, about, counts, names, sp};
     use anyhow::{Context as _, Result};
+    use gpui::{point, px, size};
     use std::{collections::HashMap, rc::Rc, sync::Arc};
 
     fn laid(source: &Source, id: &str) -> Result<Laid> {
@@ -775,6 +793,62 @@ mod tests {
             assert_eq!(matches!(name.goal, Some(Goal::Card(_))), child.holds_cards(), "{}", child.title);
         }
         assert!(matches!(listed.last().and_then(|name| name.goal.as_ref()), Some(Goal::File(_, place)) if place.path == "notes.md"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_layer_of_many_files_lies_in_the_card_of_its_module_and_each_file_in_it() -> Result<()> {
+        let mut assembly = assembly()?;
+        let topology = Topology::new(&assembly);
+        let root = assembly.root.clone();
+        let leaf = topology.children(&root).iter().find(|id| topology.children(id).is_empty()).context("a leaf")?.clone();
+        let definition = assembly.instances.iter().find(|instance| instance.id == leaf).context("it")?.definition.clone();
+        assembly.scenes.iter_mut().filter(|scene| scene.id == definition).for_each(|scene| scene.contacts.clear());
+        let topology = Arc::new(Topology::new(&assembly));
+        let all = below(&leaf, &Stop::Files);
+        let sheet = super::super::Sheet {
+            title: "Files".to_owned(),
+            bands: vec!["implements".to_owned()],
+            cards: ["a.c", "b.c", "c.c"].map(|path| SheetCard { band: Some(0), ..file(path, true) }).to_vec(),
+            ..Default::default()
+        };
+        let one = SheetCard { stop: Stop::Files, ..file("Files", true) };
+        let drawn = SheetCard { stop: Stop::Diagram { id: "states".to_owned() }, apart: "Diagrams".to_owned(), ..file("States", true) };
+        let atlas = Atlas::new(HashMap::from([(leaf.clone(), vec![one, drawn])]), HashMap::from([(all.clone(), sheet)]));
+        let source = Source { assembly: Arc::new(assembly), topology, atlas: Arc::new(atlas) };
+
+        let (outer, inner) = (laid(&source, &root)?, laid(&source, &leaf)?);
+        let ids: Vec<&str> = inner.card.children.iter().map(|child| child.id.as_str()).collect();
+        let of_file = |path: &str| below(&all, &Stop::File { path: path.to_owned() });
+        let states = below(&leaf, &Stop::Diagram { id: "states".to_owned() });
+        assert_eq!(ids, [of_file("a.c"), of_file("b.c"), of_file("c.c"), states], "and what was drawn from them");
+        assert_ne!(inner.card.title, "Files", "it keeps the name of the module");
+        assert!(outer.nest(&leaf, inner.overview.size()).is_some());
+        for id in ids {
+            assert_eq!(source.parent(id), Some(leaf.as_str()));
+            assert!(inner.nest(id, (400., 300.)).is_some(), "a step out of {id} finds its card");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_out_of_a_card_finds_it_under_the_pointer_or_not() -> Result<()> {
+        let assembly = Arc::new(assembly()?);
+        let topology = Arc::new(Topology::new(&assembly));
+        let source = Source { assembly: assembly.clone(), topology, atlas: Arc::default() };
+        let outer = laid(&source, &assembly.root)?;
+        let mut state = State { viewport: size(px(1200.), px(800.)), ..State::default() };
+        (state.card, state.overview) = (Some(outer.card.clone()), Some(outer.overview.clone()));
+        let rest = state.at_rest().context("a place at rest")?;
+        let drawn = state.put(rest);
+        let unit = f32::from(sp(1.));
+        for (slot, child) in outer.card.children.iter().enumerate() {
+            let card = outer.overview.card_rect(slot).context("its card")?;
+            let at = |x: f32, y: f32| point(px(drawn.at.0 + x * drawn.zoom * unit), px(drawn.at.1 + y * drawn.zoom * unit));
+            assert!(state.rises_at(&child.id, at(card.x + card.w / 2., card.y + card.h / 2.)), "{}", child.id);
+            assert!(!state.rises_at(&child.id, at(card.x + card.w * 4., card.y + card.h * 4.)), "{}", child.id);
+        }
+        assert!(!state.rises_at("root/gone", point(px(600.), px(400.))));
         Ok(())
     }
 

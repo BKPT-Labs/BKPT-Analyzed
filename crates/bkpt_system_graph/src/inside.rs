@@ -1036,6 +1036,22 @@ impl Atlas {
         }
     }
 
+    /// Whether `layer` is a layer of files: they are what it holds, beside
+    /// what was drawn from them and the modules their calls lead to.
+    pub fn is_of_files(&self, layer: &str) -> bool {
+        let sheet = self.sheet(layer).into_iter().flat_map(|sheet| &sheet.cards);
+        let mut files = false;
+        for card in sheet.chain(self.cards(layer).iter().map(Arc::as_ref)) {
+            match &card.stop {
+                Stop::Files | Stop::Folder { .. } | Stop::File { .. } => files = true,
+                Stop::Part { .. } => files |= self.is_of_files(&below(layer, &card.stop)),
+                Stop::Module { .. } | Stop::Diagram { .. } => {}
+                Stop::Symbol { .. } | Stop::Chip { .. } | Stop::Kind { .. } | Stop::Record { .. } | Stop::Node { .. } => return false,
+            }
+        }
+        files
+    }
+
     /// The card of `module` that a chat calls `item`, as `words` does.
     pub fn called(&self, module: &str, item: &str) -> Option<String> {
         let cards = self.known.called.get(module)?;

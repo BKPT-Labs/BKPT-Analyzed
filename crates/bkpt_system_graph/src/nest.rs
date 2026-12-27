@@ -145,25 +145,37 @@ pub enum Stage {
     Open,
 }
 
+/// What a card has inside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inside {
+    /// No layer: it is a last stop.
+    Nothing,
+    /// A layer of files, each a card with its name on it. A list of those
+    /// names first would only say the same twice.
+    Files,
+    Layer,
+}
+
 impl Stage {
     /// The stage a step of the wheel leads to from here, which is over the
-    /// card; None where there is no further one. In the card of a `last` stop
-    /// there is no layer. A card in its seat is under the pointer already.
-    pub fn closer(self, last: bool) -> Option<Self> {
+    /// card; None where there is no further one. A card in its seat is under
+    /// the pointer already.
+    pub fn closer(self, inside: Inside) -> Option<Self> {
         match self {
+            Self::Seat | Self::Raised if inside == Inside::Files => Some(Self::Open),
             Self::Seat | Self::Raised => Some(Self::Closer),
-            Self::Closer => (!last).then_some(Self::Open),
+            Self::Closer => (inside != Inside::Nothing).then_some(Self::Open),
             Self::Open => None,
         }
     }
 
     /// The same the other way. Where the card is no further out than the
     /// pointer raises it, the step is not for the card.
-    pub fn back(self) -> Option<Self> {
+    pub fn back(self, inside: Inside) -> Option<Self> {
         match self {
             Self::Seat | Self::Raised => None,
-            Self::Closer => Some(Self::Raised),
-            Self::Open => Some(Self::Closer),
+            Self::Open if inside != Inside::Files => Some(Self::Closer),
+            Self::Closer | Self::Open => Some(Self::Raised),
         }
     }
 
@@ -237,9 +249,59 @@ const SAME_TURN: Duration = Duration::from_millis(160);
 /// How soon after another a notch of the wheel is one of a wheel that spins
 /// on, or not of a wheel but of a touchpad, which sends many small turns.
 const NOTCH: Duration = Duration::from_millis(25);
-/// The lines a wheel without notches, or a finger on a touchpad, turns for a
-/// step.
-const SWIPE: f32 = 0.5;
+
+/// How much of a turn of the wheel it takes to zoom, from 1 to 5, the most
+/// sensitive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sensitivity(u8);
+
+/// What a turn of the wheel does at a sensitivity.
+struct Pace {
+    /// The notches of a wheel that make a step.
+    notches: u8,
+    /// How long after a step nothing makes another. For as long as the card
+    /// moves, what one flick of the finger turns is one step.
+    rest: Duration,
+    /// The lines a wheel without notches, or a finger on a touchpad, turns
+    /// for a step.
+    swipe: f32,
+    /// How much of the turn a picture zooms by.
+    zoom: f32,
+}
+
+impl Default for Sensitivity {
+    fn default() -> Self {
+        Self(3)
+    }
+}
+
+impl Sensitivity {
+    pub const ALL: [Self; 5] = [Self(1), Self(2), Self(3), Self(4), Self(5)];
+
+    pub fn new(number: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|sensitivity| sensitivity.0 == number)
+    }
+
+    pub fn number(self) -> u8 {
+        self.0
+    }
+
+    /// `lines` of a turn as a picture zooms by them.
+    pub fn zoomed_by(self, lines: f32) -> f32 {
+        lines * self.pace().zoom
+    }
+
+    fn pace(self) -> Pace {
+        let (notches, rest, swipe, zoom) = match self.0 {
+            1 => (3, 300, 2., 0.3),
+            2 => (2, 300, 1.2, 0.45),
+            3 => (1, 240, 0.8, 0.65),
+            4 => (1, 120, 0.6, 0.85),
+            _ => (1, 0, 0.5, 1.),
+        };
+        Pace { notches, rest: Duration::from_millis(rest), swipe, zoom }
+    }
+}
 
 /// What a turn of the wheel is worth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,8 +314,9 @@ pub enum Turned {
     Step,
 }
 
-/// Follows a wheel or a touchpad and tells its steps: each notch of a wheel is
-/// one, and each swipe over a touchpad, however far it goes.
+/// Follows a wheel or a touchpad and tells its steps: a notch of a wheel is
+/// one, or as many as its sensitivity asks for, and each swipe over a
+/// touchpad, however far it goes.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Turn {
     closer: bool,
@@ -263,27 +326,39 @@ pub struct Turn {
     over: bool,
     /// Only what is no notch of its own is over.
     but_notches: bool,
+    /// The notches since the last step, however long ago each was: turned
+    /// slowly, a wheel still gets there.
+    notches: u8,
+    stepped_at: Option<Instant>,
 }
 
 impl Turn {
     /// The wheel turned by `lines`, more than 0 to come closer. `coarse` is
     /// what a wheel with notches sends.
-    pub fn take(&mut self, lines: f32, coarse: bool, now: Instant) -> Turned {
-        let closer = lines > 0.;
+    pub fn take(&mut self, lines: f32, coarse: bool, sensitivity: Sensitivity, now: Instant) -> Turned {
+        let (closer, pace) = (lines > 0., sensitivity.pace());
         let since = self.last.map(|last| now.saturating_duration_since(last));
-        let goes_on = closer == self.closer && since.is_some_and(|since| since < SAME_TURN);
+        let same_way = closer == self.closer;
+        let goes_on = same_way && since.is_some_and(|since| since < SAME_TURN);
         if !goes_on {
-            *self = Self { closer, ..Self::default() };
+            let notches = if same_way { self.notches } else { 0 };
+            *self = Self { closer, notches, stepped_at: self.stepped_at.filter(|_| same_way), ..Self::default() };
         }
         self.last = Some(now);
-        let whole = lines.abs() >= 1. && (lines - lines.round()).abs() < 1e-3;
-        let notch = coarse && whole && (!goes_on || since.is_some_and(|since| since >= NOTCH));
-        if self.over && !(notch && self.but_notches) {
+        let whole = coarse && lines.abs() >= 1. && (lines - lines.round()).abs() < 1e-3;
+        let notch = whole && (!goes_on || since.is_some_and(|since| since >= NOTCH));
+        let rests = self.stepped_at.is_some_and(|at| now.saturating_duration_since(at) < pace.rest);
+        if self.over && !(notch && !rests && self.but_notches) {
             return Turned::Over;
         }
         self.lines += lines.abs();
-        if notch || !self.stepped && self.lines >= SWIPE {
-            self.stepped = true;
+        if rests {
+            return Turned::Part;
+        }
+        self.notches = self.notches.saturating_add(u8::from(whole));
+        let enough = if whole { self.notches >= pace.notches } else { self.lines >= pace.swipe };
+        if enough && (notch || !self.stepped) {
+            (self.stepped, self.stepped_at, self.notches) = (true, Some(now), 0);
             return Turned::Step;
         }
         Turned::Part
@@ -590,33 +665,91 @@ mod tests {
     #[test]
     fn each_step_of_the_wheel_leads_to_the_next_of_four_stages_and_back_the_same_way() {
         let mut way = vec![Stage::Raised];
-        while let Some(next) = way.last().and_then(|stage| stage.closer(false)) {
+        while let Some(next) = way.last().and_then(|stage| stage.closer(Inside::Layer)) {
             way.push(next);
         }
         assert_eq!(way, [Stage::Raised, Stage::Closer, Stage::Open]);
         let mut back = vec![Stage::Open];
-        while let Some(next) = back.last().and_then(|stage| stage.back()) {
+        while let Some(next) = back.last().and_then(|stage| stage.back(Inside::Layer)) {
             back.push(next);
         }
         way.reverse();
         assert_eq!(back, way);
         // The pointer that is on a card has raised it, or is about to.
-        assert_eq!(Stage::Seat.closer(false), Some(Stage::Closer));
-        assert_eq!(Stage::Seat.back(), None);
+        assert_eq!(Stage::Seat.closer(Inside::Layer), Some(Stage::Closer));
+        assert_eq!(Stage::Seat.back(Inside::Layer), None);
+    }
+
+    #[test]
+    fn a_card_of_files_opens_without_a_list_of_the_same_names_and_goes_back_the_same_way() {
+        for stage in [Stage::Seat, Stage::Raised] {
+            assert_eq!(stage.closer(Inside::Files), Some(Stage::Open));
+            assert_eq!(stage.back(Inside::Files), None);
+        }
+        assert_eq!(Stage::Open.closer(Inside::Files), None);
+        assert_eq!(Stage::Open.back(Inside::Files), Some(Stage::Raised));
+        // One that lists its names because it held something else until now.
+        assert_eq!(Stage::Closer.closer(Inside::Files), Some(Stage::Open));
+        assert_eq!(Stage::Closer.back(Inside::Files), Some(Stage::Raised));
     }
 
     #[test]
     fn the_card_of_a_last_stop_comes_closer_and_opens_nothing() {
-        assert_eq!(Stage::Raised.closer(true), Some(Stage::Closer));
-        assert_eq!(Stage::Closer.closer(true), None);
-        assert_eq!(Stage::Closer.back(), Some(Stage::Raised));
+        assert_eq!(Stage::Raised.closer(Inside::Nothing), Some(Stage::Closer));
+        assert_eq!(Stage::Closer.closer(Inside::Nothing), None);
+        assert_eq!(Stage::Closer.back(Inside::Nothing), Some(Stage::Raised));
     }
 
+    const MOST: Sensitivity = Sensitivity(5);
+
     /// The steps a wheel or a touchpad makes that turns by `lines` at each of
-    /// these times, in milliseconds.
+    /// these times, in milliseconds, where it is the most sensitive.
     fn steps(turns: &[(u64, f32)], coarse: bool) -> usize {
+        steps_at(MOST, turns, coarse)
+    }
+
+    fn steps_at(sensitivity: Sensitivity, turns: &[(u64, f32)], coarse: bool) -> usize {
         let (start, mut turn) = (Instant::now(), Turn::default());
-        turns.iter().filter(|(at, lines)| turn.take(*lines, coarse, start + Duration::from_millis(*at)) == Turned::Step).count()
+        let step = |(at, lines): &&(u64, f32)| turn.take(*lines, coarse, sensitivity, start + Duration::from_millis(*at)) == Turned::Step;
+        turns.iter().filter(step).count()
+    }
+
+    #[test]
+    fn one_flick_of_a_wheel_is_one_step_unless_it_is_set_to_be_more_sensitive() {
+        let notches = |count: u64, apart: u64| (0..count).map(|at| (at * apart, 3.)).collect::<Vec<_>>();
+        let at_each = |turns: &[(u64, f32)]| Sensitivity::ALL.map(|sensitivity| steps_at(sensitivity, turns, true));
+        assert_eq!(at_each(&notches(1, 0)), [0, 0, 1, 1, 1]);
+        assert_eq!(at_each(&notches(4, 50)), [1, 1, 1, 2, 4], "a flick");
+        // One notch after another, each on its own.
+        assert_eq!(at_each(&notches(6, 400)), [2, 3, 6, 6, 6]);
+        assert_eq!(at_each(&notches(6, 5000)), [2, 3, 6, 6, 6], "however slowly");
+        // A wheel that spins freely sends its notches faster than a finger can.
+        assert_eq!(at_each(&notches(2, 8)), [0, 1, 1, 1, 1]);
+        assert_eq!(at_each(&notches(3, 8)), [1; 5]);
+        // A rest is over for the other way: it takes back what was too much.
+        let back = [(0, 3.), (60, -3.)];
+        assert_eq!(at_each(&back), [0, 0, 2, 2, 2]);
+        for turns in [notches(4, 50), notches(6, 400), notches(12, 90), notches(100, 8)] {
+            assert!(at_each(&turns).windows(2).all(|pair| pair[0] <= pair[1]), "{turns:?}");
+        }
+    }
+
+    #[test]
+    fn a_swipe_is_a_step_at_every_sensitivity_and_takes_a_longer_one_at_a_lower() {
+        let swipe = |lines: f32| (0..40).map(|at| (at * 11, lines / 40.)).collect::<Vec<(u64, f32)>>();
+        let at_each = |lines: f32| Sensitivity::ALL.map(|sensitivity| steps_at(sensitivity, &swipe(lines), true));
+        assert_eq!(at_each(8.), [1; 5]);
+        assert_eq!(at_each(1.), [0, 0, 1, 1, 1]);
+        assert_eq!(at_each(0.55), [0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn a_picture_zooms_by_more_of_a_turn_the_more_sensitive_the_wheel_is() {
+        let lines = Sensitivity::ALL.map(|sensitivity| sensitivity.zoomed_by(3.));
+        assert!(lines[0] > 0. && lines[4] == 3. && lines.windows(2).all(|pair| pair[0] < pair[1]), "{lines:?}");
+        assert_eq!(Sensitivity::default().zoomed_by(-3.), -Sensitivity::default().zoomed_by(3.));
+        assert_eq!(Sensitivity::ALL.map(Sensitivity::number), [1, 2, 3, 4, 5]);
+        assert_eq!([0, 3, 6].map(Sensitivity::new), [None, Some(Sensitivity::default()), None]);
     }
 
     #[test]
@@ -646,14 +779,14 @@ mod tests {
     fn a_turn_that_has_done_what_it_was_for_does_nothing_more() {
         let (start, mut turn) = (Instant::now(), Turn::default());
         let at = |milliseconds: u64| start + Duration::from_millis(milliseconds);
-        assert_eq!(turn.take(3., true, at(0)), Turned::Step);
+        assert_eq!(turn.take(3., true, MOST, at(0)), Turned::Step);
         turn.end();
         for time in [60, 200, 340] {
-            assert_eq!(turn.take(3., true, at(time)), Turned::Over);
+            assert_eq!(turn.take(3., true, MOST, at(time)), Turned::Over);
         }
-        assert_eq!(turn.take(-3., true, at(380)), Turned::Step, "the other way is another turn");
+        assert_eq!(turn.take(-3., true, MOST, at(380)), Turned::Step, "the other way is another turn");
         turn.end();
-        assert_eq!(turn.take(-3., true, at(700)), Turned::Step, "and so is one after a rest");
+        assert_eq!(turn.take(-3., true, MOST, at(700)), Turned::Step, "and so is one after a rest");
     }
 
     #[test]
@@ -662,15 +795,15 @@ mod tests {
         let at = |milliseconds: u64| start + Duration::from_millis(milliseconds);
         let mut wheel = Turn::default();
         for time in [0, 60, 160, 260] {
-            assert_eq!(wheel.take(-3., true, at(time)), Turned::Step, "{time}");
+            assert_eq!(wheel.take(-3., true, MOST, at(time)), Turned::Step, "{time}");
             wheel.end_step();
         }
-        assert_eq!(wheel.take(-3., true, at(268)), Turned::Over, "a wheel that spins on");
+        assert_eq!(wheel.take(-3., true, MOST, at(268)), Turned::Over, "a wheel that spins on");
         let mut swipe = Turn::default();
-        assert_eq!(swipe.take(-0.6, true, at(0)), Turned::Step);
+        assert_eq!(swipe.take(-0.6, true, MOST, at(0)), Turned::Step);
         swipe.end_step();
         for time in [11, 40, 90] {
-            assert_eq!(swipe.take(-0.6, true, at(time)), Turned::Over, "{time}");
+            assert_eq!(swipe.take(-0.6, true, MOST, at(time)), Turned::Over, "{time}");
         }
     }
 

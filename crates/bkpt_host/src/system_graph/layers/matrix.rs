@@ -12,6 +12,7 @@ use super::super::{
 };
 use super::{NodeId, SystemGraphView, escaped};
 use super::super::chat_panel::{ContextChip, Subject};
+use db::kvp::KeyValueStore;
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, Sizable,
@@ -226,8 +227,9 @@ pub(super) struct State {
     /// A change of layer waiting for its new layer to be laid out before it
     /// moves.
     arrival: Option<Arrival>,
-    /// A step of the wheel led to the change.
-    stepped: bool,
+    /// A step of the wheel led out of a layer that holds this, with the
+    /// pointer there.
+    stepped: Option<(nest::Inside, Point<Pixels>)>,
     /// The cards drawn out of the picture, the last on top.
     raised: Vec<raised::Raised>,
     /// The module the pointer is on, and the wait before its card rises.
@@ -490,7 +492,7 @@ fn drag_split(
 /// rebuilds the layer without changing what it shows.
 /// What the detail pane offers to edit by hand for what is picked.
 fn hand_edit(assembly: &Assembly, card: &Card, overview: &blocks::Overview, picks: &[blocks::Pick]) -> Option<blocks::HandEdit> {
-    if card.sheet.is_some() {
+    if inside::is_inside(&card.instance) {
         return None;
     }
     match picks {
@@ -871,7 +873,9 @@ struct Card {
     children: Vec<Child>,
     /// How many of the children are modules and groups.
     modules: usize,
-    /// A layer below a module: `instance` is its key.
+    /// What it is drawn from where that is not the modules in it: a layer
+    /// below a module, whose key is `instance` then, or the files of a module
+    /// that has nothing else.
     sheet: Option<Arc<Sheet>>,
     group: bool,
     hidden: bool,
@@ -890,7 +894,23 @@ impl Card {
             let sheet = known.cloned().or_else(|| Some(Arc::new(source.atlas.unread(id)?)))?;
             return Some(Self::from_sheet(id, &sheet));
         }
-        Some(Self::from_assembly(&source.assembly, id, &source.topology)?.with_cards(&source.atlas))
+        let card = Self::from_assembly(&source.assembly, id, &source.topology)?.with_cards(&source.atlas);
+        let files = source.files_of(id).and_then(|files| Some((source.atlas.sheet(&files)?, files)));
+        Some(match files {
+            Some((sheet, files)) => card.with_files(&files, sheet),
+            None => card,
+        })
+    }
+
+    /// Shows the files in `sheet`, the layer `key`, in place of the one card
+    /// for them all. What was drawn from them stays beside them.
+    fn with_files(mut self, key: &str, sheet: &Arc<Sheet>) -> Self {
+        let own = std::mem::take(&mut self.children).into_iter();
+        let drawn = own.filter(|child| child.inside.as_ref().is_some_and(|card| card.stop != inside::Stop::Files));
+        self.children = sheet.cards.iter().map(|card| Child::of(key, Arc::new(card.clone()))).chain(drawn).collect();
+        self.stages = sheet.bands.clone();
+        self.sheet = Some(sheet.clone());
+        self
     }
 
     /// The layer below a module that `key` names.
@@ -1091,14 +1111,15 @@ fn with_part(chip: ContextChip, atlas: &Atlas) -> ContextChip {
 /// The way from the module down to the open layer below it, each layer of
 /// it a button.
 fn trail(source: &Source, layer: &str, p: Palette, cx: &mut Context<SystemGraphView>) -> Div {
-    let mut layers: Vec<&str> = std::iter::successors(Some(layer), |layer| inside::parent(layer)).collect();
+    let around = |layer: &&str| source.parent(layer).filter(|_| inside::is_inside(layer)).map(str::to_owned);
+    let mut layers: Vec<String> = std::iter::successors(Some(layer.to_owned()), |layer| around(&layer.as_str())).collect();
     layers.reverse();
     let last = layers.len().saturating_sub(1);
     let mut row = div().min_w_0().overflow_hidden().flex().items_baseline().gap(sp(6.)).text_size(sp(14.));
     for (index, layer) in layers.into_iter().enumerate() {
-        let title = match source.atlas.sheet(layer) {
+        let title = match source.atlas.sheet(&layer) {
             Some(sheet) => sheet.title.clone(),
-            None => source.topology.layer_label(layer).to_owned(),
+            None => source.topology.layer_label(&layer).to_owned(),
         };
         if index == last {
             return row.child(
@@ -1112,7 +1133,6 @@ fn trail(source: &Source, layer: &str, p: Palette, cx: &mut Context<SystemGraphV
                     .child(title),
             );
         }
-        let layer = layer.to_owned();
         row = row
             .child(
                 div()
@@ -1530,7 +1550,7 @@ impl State {
 
     /// Whether what it drew last is not what `source` says now.
     fn outdated(&self, source: &Source) -> bool {
-        self.revision.as_ptr() != Arc::as_ptr(&source.topology) || self.stamp != source.atlas.stamp(&self.instance)
+        self.revision.as_ptr() != Arc::as_ptr(&source.topology) || self.stamp != source.stamp(&self.instance)
     }
 
     /// Sends the picture to `place`, or to where it rests fitted.
@@ -1570,7 +1590,7 @@ fn settle(
     let arrival = state.arrival.take();
     // The layer a step of the wheel leads to can still be on its way.
     let waits = arrival.is_none() && open.is_some_and(|open| open != state.instance);
-    let stepped = !waits && std::mem::take(&mut state.stepped);
+    let stepped = if waits { None } else { state.stepped.take() };
     let open = nest::Stage::Open.look();
     let Some((overview, rest)) = state.overview.clone().zip(state.at_rest()) else {
         (state.motion, state.drawn, state.framed) = (None, None, None);
@@ -1617,10 +1637,14 @@ fn settle(
                     .and_then(|(card, before)| nest::Nest::new(card, before.overview.front()));
                 if let Some((lies, nest)) = arrival.lies.zip(nest) {
                     let from = nest::Lies { place: nest.outward(lies.place, unit), ..lies };
-                    let (stage, kind, length) = if stepped {
-                        (nest::Stage::Closer, Moving::Glide, nest::STEP)
-                    } else {
-                        (nest::Stage::Seat, Moving::Zoom, from.place.travel(base))
+                    let back = stepped.and_then(|(inside, pointer)| Some((nest::Stage::Open.back(inside)?, pointer)));
+                    let (stage, kind, length) = match back {
+                        // The pointer raises a card, and it can be elsewhere.
+                        Some((nest::Stage::Raised, pointer)) if !state.rises_at(&arrival.from, pointer) => {
+                            (nest::Stage::Seat, Moving::Glide, nest::STEP)
+                        }
+                        Some((stage, _)) => (stage, Moving::Glide, nest::STEP),
+                        None => (nest::Stage::Seat, Moving::Zoom, from.place.travel(base)),
                     };
                     let moving = (!still).then(|| motion(kind, (from, arrival.look), None, length, cx));
                     state.raised.push(raised::Raised::new(arrival.from, stage, from, arrival.look, moving));
@@ -1742,6 +1766,65 @@ pub(super) fn scrolled(view: &mut SystemGraphView, delta: Point<Pixels>, cx: &mu
     cx.notify();
 }
 
+/// How sensitive the wheel is, the same in every window.
+struct WheelSensitivity(nest::Sensitivity);
+
+impl Global for WheelSensitivity {}
+
+const WHEEL_SENSITIVITY: &str = "bkpt.system_graph.wheel_sensitivity";
+
+/// How sensitive the engineer set the wheel to be, also the last time Studio
+/// ran.
+pub(super) fn wheel_sensitivity(cx: &mut App) -> nest::Sensitivity {
+    if let Some(chosen) = cx.try_global::<WheelSensitivity>() {
+        return chosen.0;
+    }
+    let sensitivity = stored_sensitivity(cx);
+    cx.set_global(WheelSensitivity(sensitivity));
+    sensitivity
+}
+
+fn stored_sensitivity(cx: &App) -> nest::Sensitivity {
+    let stored = KeyValueStore::global(cx).read_kvp(WHEEL_SENSITIVITY).log_err().flatten();
+    stored.and_then(|number| nest::Sensitivity::new(number.parse().ok()?)).unwrap_or_default()
+}
+
+fn set_wheel_sensitivity(sensitivity: nest::Sensitivity, cx: &mut App) -> Task<anyhow::Result<()>> {
+    cx.set_global(WheelSensitivity(sensitivity));
+    cx.refresh_windows();
+    let store = KeyValueStore::global(cx);
+    cx.background_spawn(async move { store.write_kvp(WHEEL_SENSITIVITY.to_owned(), sensitivity.number().to_string()).await })
+}
+
+/// What a turn of the wheel does at `sensitivity`, in a few words.
+fn sensitivity_words(sensitivity: nest::Sensitivity) -> &'static str {
+    match sensitivity.number() {
+        1 => "1   Three notches a step",
+        2 => "2   Two notches a step",
+        3 => "3   One flick a step (default)",
+        4 => "4   A long flick is more than one step",
+        _ => "5   Every notch is a step",
+    }
+}
+
+fn sensitivity_menu(disabled: bool, cx: &mut Context<SystemGraphView>) -> impl IntoElement {
+    let chosen = wheel_sensitivity(cx);
+    Button::new("system-wheel-sensitivity")
+        .small()
+        .ghost()
+        .label(format!("Zoom sensitivity {}", chosen.number()))
+        .debug_selector(|| "system-wheel-sensitivity".into())
+        .disabled(disabled)
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            // A tooltip on the button would cover the menu.
+            let menu = menu.label("How far to turn the wheel for a step of the zoom, in every graph");
+            nest::Sensitivity::ALL.into_iter().fold(menu, |menu, sensitivity| {
+                let item = PopupMenuItem::new(sensitivity_words(sensitivity)).checked(sensitivity == chosen);
+                menu.item(item.on_click(move |_, _, cx| set_wheel_sensitivity(sensitivity, cx).detach_and_log_err(cx)))
+            })
+        })
+}
+
 /// A step of the wheel over a card leads to the next stage of its way into its
 /// own layer, and one the other way back, from the open layer to the one
 /// around it too. Beside the cards, or anywhere if `whole`, the wheel zooms the
@@ -1758,8 +1841,9 @@ pub(super) fn wheel(
         return;
     };
     let (source, open, editing) = (view.source(&assembly), view.open_layer(), view.edit_mode());
+    let sensitivity = wheel_sensitivity(cx);
     let state = &mut view.layer_canvas.matrix;
-    let (closer, turned) = (lines > 0., state.turn.take(lines, coarse, Instant::now()));
+    let (closer, turned) = (lines > 0., state.turn.take(lines, coarse, sensitivity, Instant::now()));
     // Between a change of layer or graph and the frame that draws it, what
     // the pointer is over is not known. A layer that waits to be laid out
     // again is drawn as it was, and answers as that.
@@ -1779,8 +1863,8 @@ pub(super) fn wheel(
         if turned != nest::Turned::Step {
             return;
         }
-        let last = state.layer_of(&module).is_none() || state.child(&module).is_some_and(|child| child.is_last(editing));
-        let next = if closer { stage.closer(last) } else { stage.back() };
+        let inside = state.inside_of(&source, &module, editing);
+        let next = if closer { stage.closer(inside) } else { stage.back(inside) };
         match next {
             Some(nest::Stage::Open) => raised::open(view, &module, None, cx),
             Some(nest::Stage::Raised) => {
@@ -1802,7 +1886,7 @@ pub(super) fn wheel(
     if closer && state.motion.as_ref().is_some_and(|motion| motion.to.is_none()) {
         return;
     }
-    let factor = blocks::WHEEL_STEP.powf(lines);
+    let factor = blocks::WHEEL_STEP.powf(sensitivity.zoomed_by(lines));
     let onward = |to: &nest::Place| if closer { to.zoom >= drawn.zoom } else { to.zoom <= drawn.zoom };
     let gliding = state.motion.as_ref().filter(|motion| motion.kind == Moving::Glide);
     let from = gliding.and_then(|motion| motion.to).filter(onward).unwrap_or(drawn);
@@ -1816,8 +1900,15 @@ pub(super) fn wheel(
             state.turn.end();
             cx.notify();
         } else if turned == nest::Turned::Step {
-            state.stepped = true;
-            state.turn.end_step();
+            if source.is_of_files(&state.instance) {
+                // Its card is back where the pointer raises it: what still
+                // comes of this turn is not meant for the picture.
+                state.stepped = Some((nest::Inside::Files, pointer));
+                state.turn.end();
+            } else {
+                state.stepped = Some((nest::Inside::Layer, pointer));
+                state.turn.end_step();
+            }
             enter(view, &around, cx);
         }
         return;
@@ -2118,6 +2209,11 @@ pub(super) fn render(
     cx: &mut Context<SystemGraphView>,
 ) -> AnyElement {
     let source = view.source(assembly);
+    if view.open_layer().is_some_and(|layer| source.shown_by(&layer).is_some()) {
+        // The module of these files lost what else it had, and shows them
+        // itself now.
+        view.inside.leave();
+    }
     let Some((route, stops)) = still_open(view, &source) else {
         return render_layer(view, assembly, source, instance, window, cx);
     };
@@ -2135,7 +2231,7 @@ pub(super) fn render(
 /// still laid out or its text read. A layer below a module can hold more than
 /// one frame has time for.
 fn still_open(view: &SystemGraphView, source: &Source) -> Option<(Vec<String>, Vec<inside::Stop>)> {
-    let layer = view.open_layer().filter(|layer| inside::is_inside(layer))?;
+    let layer = view.open_layer().filter(|layer| source.is_sheet(layer))?;
     let state = &view.layer_canvas.matrix;
     let shown = matches!(state.mode, None | Some(Mode::Diagram)) && state.overview.is_some() && measured(state.viewport);
     if !shown || state.instance == layer || state.nested.latest(&layer, source, aspect(state.viewport)).is_some() {
@@ -2164,7 +2260,8 @@ fn render_layer(
         view.inside.leave();
     }
     // `instance` is the module the open layer belongs to.
-    let layers = view.open_layers();
+    let mut layers = view.open_layers();
+    layers.retain(|layer| source.shown_by(layer).is_none());
     let layer = view.open_layer().unwrap_or_else(|| instance.to_owned());
     let layer = layer.as_str();
     let pending = view.pending_marks();
@@ -2217,7 +2314,7 @@ fn render_layer(
     }
     // A layer below a module is laid out in the background, and shows as it
     // was until then.
-    let sheet = inside::is_inside(layer);
+    let sheet = source.is_sheet(layer);
     let late = sheet
         && state.instance == layer
         && state.overview.is_some()
@@ -2308,7 +2405,7 @@ fn render_layer(
         }
         (state.stamp, state.revision) = match &laid {
             Some(laid) => laid.made_from(),
-            None => (source.atlas.stamp(layer), Arc::downgrade(&topology)),
+            None => (source.stamp(layer), Arc::downgrade(&topology)),
         };
         state.overview = laid.map(|laid| laid.overview.clone());
         if !restated {
@@ -2418,7 +2515,8 @@ fn render_layer(
     // The picture is only worked out for a layer that shows it.
     let diagram = if available && mode == Mode::Diagram {
         // Of a text that is still to be read there is only a word to draw.
-        if state.overview.is_none() && (!sheet || source.atlas.sheet(layer).is_none() || source.atlas.awaits_text(layer)) {
+        let from = source.drawn_from(layer);
+        if state.overview.is_none() && (!sheet || source.atlas.sheet(&from).is_none() || source.atlas.awaits_text(&from)) {
             state.overview = nested::overview(&source, &plain, !generated, aspect).map(Rc::new);
         }
         state.overview.clone()
@@ -2471,7 +2569,7 @@ fn render_layer(
         _ => None,
     };
     let missing = module.map(|module| source.atlas.without_catalog(module).to_vec()).unwrap_or_default();
-    let notes = [picked.map(|id| source.atlas.notes(id)).unwrap_or_default(), missing];
+    let notes = [picked.map(|id| source.notes(id)).unwrap_or_default(), missing];
     let detail = diagram.as_ref().map(|overview| {
         if let Some((shown, noted, detail)) = &state.detail
             && shown.as_slice() == &*picks
@@ -2492,7 +2590,7 @@ fn render_layer(
     if routing || diagram.is_none() {
         // A change of layer made while the Diagram is not shown is over by
         // the time it is shown again.
-        (state.arrival, state.stepped) = (None, false);
+        (state.arrival, state.stepped) = (None, None);
         state.raised.clear();
         state.pointed = None;
     }
@@ -2543,7 +2641,7 @@ fn render_layer(
         // listed on its card, and not with a look at the modules.
         let state = &view.layer_canvas.matrix;
         let listed = state.drawn_out().and_then(|raised| state.layer_of(&raised.module));
-        let files = |layer: &str| source.atlas.shows_files(layer);
+        let files = |layer: &str| source.shows_files(layer);
         if files(layer) || listed.as_deref().is_some_and(files) {
             view.want_code(cx);
         }
@@ -2737,6 +2835,7 @@ fn render_layer(
                     cx.notify();
                 })),
         );
+        views = views.child(sensitivity_menu(!pictured, cx));
         let has_connections = diagram.is_some() || routing;
         let labels = Button::new("system-connection-labels")
             .small()
@@ -2894,7 +2993,7 @@ fn render_layer(
     let flow_panel = flow_shown.and_then(|(_, status)| {
         flow_action.map(|action| flow_details::panel(action, status, p, &detail_scroll, cx))
     });
-    let metadata = if card.sheet.is_some() {
+    let metadata = if inside::is_inside(layer) {
         format!("Inside {}", topology.layer_label(instance))
     } else if card.group {
         format!(
@@ -2929,7 +3028,7 @@ fn render_layer(
             }) as Rc<dyn Fn(&str) -> ContextChip>
         });
     let without_catalog = source.atlas.without_catalog(layer);
-    let mut left_out = source.atlas.notes(layer);
+    let mut left_out = source.notes(layer);
     left_out.extend_from_slice(without_catalog);
     left_out.extend(card.sheet.iter().flat_map(|sheet| sheet.left_out.iter().cloned()));
     // The open layer's name and counts are part of its picture and sit
@@ -2986,7 +3085,7 @@ fn render_layer(
                     .on_click(cx.listener(move |view, _, window, cx| open_place(view, &place, window, cx))),
             )
         })
-        .when(view.code_failed() && source.atlas.shows_files(layer), |row| {
+        .when(view.code_failed() && source.shows_files(layer), |row| {
             row.child(
                 Button::new("system-code-retry")
                     .small()
@@ -3100,7 +3199,7 @@ fn render_layer(
             view.layer_canvas.matrix.found_bundles = None;
         }
 
-        let (hand, hand_blocker) = if plain.sheet.is_some() {
+        let (hand, hand_blocker) = if inside::is_inside(layer) {
             let edits = view.edit_mode() && picks.is_empty();
             (edits.then(|| blocks::HandEdit::Layer(instance.to_owned())), Some("Structure is edited on the module's layer."))
         } else {
@@ -3633,6 +3732,18 @@ mod tests {
             let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
             assert!(assets.join(drawing_icon(kind)).is_file(), "{kind:?} has its icon");
         }
+    }
+
+    #[gpui::test]
+    async fn the_wheel_is_as_sensitive_as_it_was_set_last_in_every_window_and_the_next_run(cx: &mut gpui::TestAppContext) -> Result<()> {
+        use super::{nest::Sensitivity, set_wheel_sensitivity, stored_sensitivity, wheel_sensitivity};
+        assert_eq!(cx.update(wheel_sensitivity), Sensitivity::default());
+        for sensitivity in Sensitivity::ALL {
+            cx.update(|cx| set_wheel_sensitivity(sensitivity, cx)).await?;
+            assert_eq!(cx.update(wheel_sensitivity), sensitivity);
+            assert_eq!(cx.update(|cx| stored_sensitivity(cx)), sensitivity, "kept for the next run");
+        }
+        Ok(())
     }
 
     #[test]
