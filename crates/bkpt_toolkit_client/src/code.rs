@@ -5,7 +5,7 @@ use bkpt_protocol::code::*;
 use futures::{
     AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, future::Either, io::BufReader,
 };
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{collections::VecDeque, path::Path, process::Stdio, time::Duration};
 
 /// Why the service answers nothing more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +41,20 @@ pub struct CodeClient {
     next_id: u64,
     healthy: bool,
     revision: u64,
+    /// The commands the service has beyond those of its protocol version.
+    commands: Vec<String>,
 }
+
+/// What reading saved files again led to.
+#[derive(Debug, Default)]
+pub struct Reloaded {
+    /// The graph is another one when this is.
+    pub revision: u64,
+    pub coverage: Option<Coverage>,
+    /// The files that were not taken, and why. They keep their last facts.
+    pub refused: Vec<OmittedFile>,
+}
+
 impl CodeClient {
     pub async fn start(executable: &Path) -> Result<Self> {
         Self::launch(executable, true).await
@@ -103,21 +116,18 @@ impl CodeClient {
             next_id: 0,
             healthy: true,
             revision: 0,
+            commands: Vec::new(),
         };
-        ensure!(
-            matches!(
-                client
-                    .request(Command::Hello)
-                    .await
-                    .with_context(|| format!(
-                        "Cannot connect to {}. Choose a bkpt-code build compatible with this app (protocol {CODE_PROTOCOL_VERSION}) in Indexer",
-                        executable.display()
-                    ))?
-                    .result,
-                Some(Output::Hello { .. })
-            ),
-            "Selected executable is not a compatible BKPT code service"
-        );
+        let hello = client.request(Command::Hello).await.with_context(|| {
+            format!(
+                "Cannot connect to {}. Choose a bkpt-code build compatible with this app (protocol {CODE_PROTOCOL_VERSION}) in Indexer",
+                executable.display()
+            )
+        })?;
+        let Some(Output::Hello { commands, .. }) = hello.result else {
+            anyhow::bail!("Selected executable is not a compatible BKPT code service");
+        };
+        client.commands = commands;
         Ok(client)
     }
     /// One request at a time. Timeout/cancellation poisons this connection;
@@ -182,6 +192,51 @@ impl CodeClient {
         self.healthy = true;
         self.revision = response.revision;
         Ok(response)
+    }
+
+    /// Reads the saved files `paths` again. The service makes its graph once
+    /// for all of them when it can, and else once for each. That is also done
+    /// when it takes none of them, so that one does not cost the others theirs.
+    pub async fn reload(&mut self, paths: Vec<String>, version: u64) -> Result<Reloaded> {
+        let mut reloaded = Reloaded::default();
+        let together = self.commands.iter().any(|command| command == RELOAD_MANY);
+        let each = |paths: Vec<String>| paths.into_iter().map(|path| vec![path]);
+        let mut requests: VecDeque<Vec<String>> = if together {
+            VecDeque::from([paths])
+        } else {
+            each(paths).collect()
+        };
+        while let Some(paths) = requests.pop_front() {
+            let command = match paths.as_slice() {
+                [path] => Command::Reload {
+                    path: path.clone(),
+                    version,
+                },
+                _ => Command::ReloadMany {
+                    paths: paths.clone(),
+                    version,
+                },
+            };
+            let response = self.request(command).await?;
+            reloaded.revision = response.revision;
+            match (response.result, response.error) {
+                (Some(Output::Status { coverage }), _) => reloaded.coverage = Some(coverage),
+                (Some(Output::Reloaded { coverage, refused }), _) => {
+                    reloaded.coverage = Some(coverage);
+                    reloaded.refused.extend(refused);
+                }
+                _ if paths.len() > 1 => requests.extend(each(paths)),
+                (_, error) => {
+                    let reason = error.unwrap_or_else(|| "Unexpected answer".to_owned());
+                    let refused = paths.into_iter().map(|path| OmittedFile {
+                        path,
+                        reason: reason.clone(),
+                    });
+                    reloaded.refused.extend(refused);
+                }
+            }
+        }
+        Ok(reloaded)
     }
 
     pub async fn update(&mut self, path: String, version: u64, text: String) -> Result<Response> {

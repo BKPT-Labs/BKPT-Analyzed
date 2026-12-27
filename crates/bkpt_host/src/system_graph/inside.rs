@@ -224,6 +224,12 @@ impl Source {
     }
 }
 
+/// The whole path of the file `buffer` is of.
+fn file_of(buffer: &Entity<Buffer>, cx: &App) -> Option<PathBuf> {
+    let file = project::File::from_dyn(buffer.read(cx).file())?;
+    Some(file.worktree.read(cx).absolutize(&file.path))
+}
+
 /// Everything read and worked out off the UI thread for one atlas.
 struct Read {
     atlas: Atlas,
@@ -412,17 +418,23 @@ impl SystemGraphView {
         .detach();
     }
 
+    /// An editor wrote the linked file `file` as a whole, so nothing more is
+    /// waited for.
+    fn linked_file_saved(&mut self, file: &Path, cx: &mut Context<Self>) {
+        let Some(path) = self.inside.watched.path(file).cloned() else { return };
+        self.inside.touched.add([path]);
+        self.inside.revision = self.inside.revision.wrapping_add(1);
+        self.code_saved(file, cx);
+        cx.notify();
+    }
+
     /// Works out which linked files have edits that are not on disk, when a
     /// buffer was opened, closed or changed its state.
     fn refresh_unsaved(&mut self, cx: &mut Context<Self>) {
         if !std::mem::take(&mut self.inside.buffers_changed) {
             return;
         }
-        let path_of = |buffer: &Entity<Buffer>, cx: &Context<Self>| {
-            let file = project::File::from_dyn(buffer.read(cx).file())?;
-            let path = file.worktree.read(cx).absolutize(&file.path);
-            self.inside.watched.path(&path).cloned()
-        };
+        let path_of = |buffer: &Entity<Buffer>, cx: &Context<Self>| self.inside.watched.path(&file_of(buffer, cx)?).cloned();
         let open: Vec<(Entity<Buffer>, String)> = self
             .project
             .read(cx)
@@ -436,10 +448,15 @@ impl SystemGraphView {
         self.inside.unsaved = open.iter().filter(|(buffer, _)| buffer.read(cx).is_dirty()).map(|(_, path)| path.clone()).collect();
         for (buffer, _) in open {
             self.inside.buffers.entry(buffer.entity_id()).or_insert_with(|| {
-                cx.subscribe(&buffer, |this, _, event, cx| {
+                cx.subscribe(&buffer, |this, buffer, event, cx| {
                     if matches!(event, BufferEvent::DirtyChanged | BufferEvent::Saved | BufferEvent::Reloaded) {
                         this.inside.buffers_changed = true;
                         cx.notify();
+                    }
+                    if matches!(event, BufferEvent::Saved)
+                        && let Some(file) = file_of(&buffer, cx)
+                    {
+                        this.linked_file_saved(&file, cx);
                     }
                 })
             });

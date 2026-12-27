@@ -24,9 +24,13 @@ use std::{
 };
 use util::ResultExt as _;
 
-/// Files are indexed again when none changed for this long.
+/// Files that change on disk are indexed again when none changed for this
+/// long: a build or another branch writes many, and some more than once.
 const SETTLED: Duration = Duration::from_millis(750);
-/// More changed files than this are cheaper to read as a new index.
+/// An editor saved a file as a whole. This is for the others saved with it.
+const SAVED: Duration = Duration::from_millis(50);
+/// More changed files than this are read as a new index: a service that can not
+/// take them together makes its graph once for each.
 const MOST_RELOADED: usize = 64;
 const MOST_ROOTS: usize = 256;
 /// What one graph may take of Studio's memory. bkpt-code itself holds more.
@@ -105,6 +109,10 @@ pub(in super::super) struct Index {
     changed: BTreeSet<String>,
     again: bool,
     settling: Option<Task<()>>,
+    /// The ones of them that an editor saved. They need not wait until what
+    /// others write settled.
+    saved: BTreeSet<String>,
+    saving: Option<Task<()>>,
     wake: Option<UnboundedSender<()>>,
     following: Option<Task<()>>,
 }
@@ -132,7 +140,7 @@ impl Index {
     }
 
     fn due(&self) -> bool {
-        self.moved() || self.again || !self.changed.is_empty()
+        self.moved() || self.again || !self.changed.is_empty() || !self.saved.is_empty()
     }
 
     /// Ends the process and forgets what was to do. What it found stays, and
@@ -146,23 +154,46 @@ impl Index {
     fn change(&mut self, paths: impl IntoIterator<Item = String>) {
         if !self.again {
             self.changed.extend(paths);
-            self.again = self.changed.len() > MOST_RELOADED;
+            self.again = self.changed.len() + self.saved.len() > MOST_RELOADED;
         }
         if self.again {
             self.changed.clear();
+            self.saved.clear();
         }
+    }
+
+    /// Remembers that an editor saved a file.
+    fn save(&mut self, path: String) {
+        self.changed.remove(&path);
+        if self.changed.is_empty() && !self.again {
+            self.settling = None;
+        }
+        self.saved.insert(path);
+        self.change(None);
     }
 
     /// The next run, when there is something to do and the files settled. A
     /// run that failed can have left anything out, so all is read again.
     fn next_run(&mut self) -> Option<Run> {
-        if !self.wanted || !self.due() || self.settling.is_some() || self.scope.folders.is_empty() {
+        if !self.wanted || !self.due() || self.saving.is_some() || self.scope.folders.is_empty() {
             return None;
         }
         let whole = self.again || self.moved() || self.trouble.is_some();
+        if self.settling.is_some() && (whole || self.saved.is_empty()) {
+            return None;
+        }
+        let mut changed = std::mem::take(&mut self.saved);
+        if self.settling.is_none() {
+            changed.append(&mut self.changed);
+        }
         self.asked = Some(self.scope.clone());
         (self.again, self.running) = (false, true);
-        Some(Run { scope: self.scope.clone(), changed: std::mem::take(&mut self.changed), whole })
+        Some(Run { scope: self.scope.clone(), changed, whole })
+    }
+
+    /// The files turned out to be as they were.
+    fn found_the_same(&mut self) {
+        (self.running, self.trouble) = (false, None);
     }
 
     fn ran(&mut self, made: Result<Code>) {
@@ -193,6 +224,9 @@ struct Worker {
     client: Option<CodeClient>,
     /// A later version of a file must have a higher number.
     version: u64,
+    /// The revision of the graph that was fetched last, unless a file of it
+    /// was another one when its lines were read.
+    revision: Option<u64>,
     coverage: Coverage,
     /// The folders and the files bkpt-code did not take, and why.
     refused: BTreeMap<String, String>,
@@ -210,7 +244,8 @@ struct Written {
 }
 
 impl Worker {
-    async fn run(&mut self, run: &Run) -> Result<Code> {
+    /// Gives nothing when the graph is the one of the last run.
+    async fn run(&mut self, run: &Run) -> Result<Option<Code>> {
         let mut whole = run.whole;
         if self.client.as_ref().is_none_or(|client| !client.healthy()) {
             self.client = None;
@@ -228,10 +263,16 @@ impl Worker {
                     None => self.indexed.remove(path),
                 };
             }
-            self.reload(&run.scope, &run.changed).await?;
+            let refused = self.refused.clone();
+            let revision = self.reload(&run.scope, &run.changed).await?;
+            if self.revision == Some(revision) && self.refused == refused {
+                return Ok(None);
+            }
         }
-        let (nodes, edges) = self.graph().await?;
-        Ok(self.code(&run.scope, nodes, edges))
+        self.revision = None;
+        let (nodes, edges, revision) = self.graph().await?;
+        self.revision = Some(revision);
+        Ok(Some(self.code(&run.scope, nodes, edges)))
     }
 
     fn client(&mut self) -> Result<&mut CodeClient> {
@@ -260,28 +301,24 @@ impl Worker {
         }
     }
 
-    async fn reload(&mut self, scope: &Scope, changed: &BTreeSet<String>) -> Result<()> {
-        for path in changed {
-            self.version += 1;
-            let command = Command::Reload { path: path.clone(), version: self.version };
-            let response = self.client()?.request(command).await?;
-            let shown = scope.shown(path);
-            if let Some(shown) = shown {
-                self.refused.remove(shown);
-            }
-            match (response.result, response.error) {
-                (Some(Output::Status { coverage }), _) => self.coverage = coverage,
-                // The index left it out for a reason that still holds.
-                (_, Some(error)) if error.starts_with("Document is outside") || error.starts_with("Document is ignored") => {}
-                // Of a file no layer shows, nobody would read why.
-                (_, Some(error)) => self.refused.extend(shown.map(|shown| (shown.clone(), error))),
-                _ => {}
-            }
+    /// Gives the revision the graph has then.
+    async fn reload(&mut self, scope: &Scope, changed: &BTreeSet<String>) -> Result<u64> {
+        self.version += 1;
+        let version = self.version;
+        let reloaded = self.client()?.reload(changed.iter().cloned().collect(), version).await?;
+        self.coverage = reloaded.coverage.unwrap_or_else(|| std::mem::take(&mut self.coverage));
+        for shown in changed.iter().filter_map(|path| scope.shown(path)) {
+            self.refused.remove(shown);
         }
-        Ok(())
+        // The index left some out for a reason that still holds. Of a file no
+        // layer shows, nobody would read why.
+        let left_out = |reason: &str| reason.starts_with("Document is outside") || reason.starts_with("Document is ignored");
+        let refused = reloaded.refused.into_iter().filter(|file| !left_out(&file.reason));
+        self.refused.extend(refused.filter_map(|file| Some((scope.shown(&file.path)?.clone(), file.reason))));
+        Ok(reloaded.revision)
     }
 
-    async fn graph(&mut self) -> Result<(Vec<code::GraphNode>, Vec<code::GraphEdge>)> {
+    async fn graph(&mut self) -> Result<(Vec<code::GraphNode>, Vec<code::GraphEdge>, u64)> {
         let (mut nodes, mut edges) = (Vec::new(), Vec::new());
         let mut revision = None;
         loop {
@@ -299,7 +336,7 @@ impl Worker {
             nodes.extend(more_nodes);
             edges.extend(more_edges);
             if nodes.len() >= node_total && edges.len() >= edge_total {
-                return Ok((nodes, edges));
+                return Ok((nodes, edges, page.revision));
             }
             ensure!(moved, "bkpt-code sent only a part of its graph");
         }
@@ -357,7 +394,10 @@ impl Worker {
         self.written.retain(|path, _| of_file.contains_key(path.as_str()));
         for (path, mut declared) in of_file {
             let file = scope.root.join(path);
-            let Some(before) = stat(&file) else { continue };
+            let Some(before) = stat(&file) else {
+                self.revision = None;
+                continue;
+            };
             let kept = self.written.get(path).filter(|(of, _)| *of == before);
             if let Some((_, written)) = kept {
                 for declared in declared {
@@ -366,10 +406,15 @@ impl Worker {
                 }
                 continue;
             }
-            let Some(text) = std::fs::read(&file).log_err() else { continue };
+            let Some(text) = std::fs::read(&file).log_err() else {
+                self.revision = None;
+                continue;
+            };
             // Lines of another version of the file would stand for the wrong
-            // declaration.
-            let same = before.0.is_some() && self.indexed.get(path) == Some(&before) && stat(&file) == Some(before);
+            // declaration. Of a file that was refused the index has the old
+            // ones.
+            let read = before.0.is_some() && self.indexed.get(path) == Some(&before) && stat(&file) == Some(before);
+            let same = read && !self.refused.contains_key(path);
             let text = String::from_utf8_lossy(&text);
             let lines: Vec<&str> = text.lines().collect();
             let mut written = HashMap::new();
@@ -382,6 +427,9 @@ impl Worker {
             }
             if same {
                 self.written.insert(path.to_owned(), (before, written));
+            }
+            if !read {
+                self.revision = None;
             }
         }
     }
@@ -497,23 +545,33 @@ impl SystemGraphView {
     /// Files changed on disk, also ones that no link names.
     pub(super) fn code_changed<'a>(&mut self, paths: impl Iterator<Item = &'a Path>, cx: &mut Context<Self>) {
         let index = &mut self.inside.index;
-        if !index.wanted {
-            return;
-        }
         let changed: Vec<String> = paths.filter_map(|path| index.scope.relative(path)).collect();
-        if changed.is_empty() {
+        if !index.wanted || changed.is_empty() {
             return;
         }
         index.change(changed);
-        index.settling = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SETTLED).await;
+        index.settling = Some(Self::follow_code_after(SETTLED, |index| index.settling = None, cx));
+        cx.notify();
+    }
+
+    /// Indexes a file again that an editor wrote to disk.
+    pub(super) fn code_saved(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let index = &mut self.inside.index;
+        let Some(path) = index.scope.relative(path).filter(|_| index.wanted) else { return };
+        index.save(path);
+        index.saving = Some(Self::follow_code_after(SAVED, |index| index.saving = None, cx));
+        cx.notify();
+    }
+
+    fn follow_code_after(wait: Duration, waited: impl FnOnce(&mut Index) + 'static, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
             this.update(cx, |this, cx| {
-                this.inside.index.settling = None;
+                waited(&mut this.inside.index);
                 this.follow_code(cx);
             })
             .log_err();
-        }));
-        cx.notify();
+        })
     }
 
     /// Wakes the task that runs the index, or starts it.
@@ -531,8 +589,11 @@ impl SystemGraphView {
         index.following = Some(cx.spawn(async move |this, cx| follow(this, woken, cx).await));
     }
 
-    fn set_code(&mut self, made: Result<Code>, cx: &mut Context<Self>) {
-        self.inside.index.ran(made);
+    fn set_code(&mut self, made: Result<Option<Code>>, cx: &mut Context<Self>) {
+        match made.transpose() {
+            Some(made) => self.inside.index.ran(made),
+            None => self.inside.index.found_the_same(),
+        }
         cx.notify();
     }
 }
@@ -649,6 +710,129 @@ mod tests {
         assert!(index.code.is_some());
         index.wanted = true;
         assert!(index.next_run().is_some_and(|run| run.whole), "nothing followed the files meanwhile");
+    }
+
+    #[test]
+    fn files_that_turn_out_the_same_leave_the_code_as_it_was() {
+        let mut index = index();
+        index.next_run();
+        index.ran(Ok(Code::default()));
+        let code = index.known().0;
+        index.change(["src/a.c".to_owned()]);
+        assert!(index.next_run().is_some());
+        index.found_the_same();
+        let (same, stage) = index.known();
+        assert_eq!(stage, Stage::Ready);
+        assert!(code.zip(same).is_some_and(|(code, same)| Arc::ptr_eq(&code, &same)), "no layer is made again");
+    }
+
+    #[test]
+    fn a_save_in_an_editor_does_not_wait_for_what_others_write() {
+        let mut index = index();
+        let files = |run: Option<Run>| run.map(|run| (run.whole, run.changed.into_iter().collect::<Vec<_>>()));
+        let settling = || Some(Task::ready(()));
+        let of = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        index.next_run();
+        index.ran(Ok(Code::default()));
+        index.change(of(&["built.c", "saved.c"]));
+        index.settling = settling();
+        index.save("saved.c".to_owned());
+        index.saving = settling();
+        assert!(index.next_run().is_none(), "others may be saved with it");
+        index.saving = None;
+        assert_eq!(files(index.next_run()), Some((false, of(&["saved.c"]))));
+        index.ran(Ok(Code::default()));
+        assert_eq!(index.known().1, Stage::Indexing, "the other one is still to come");
+        assert!(index.next_run().is_none());
+        index.settling = None;
+        assert_eq!(files(index.next_run()), Some((false, of(&["built.c"]))));
+        index.ran(Ok(Code::default()));
+
+        index.change(of(&["saved.c"]));
+        index.settling = settling();
+        index.save("saved.c".to_owned());
+        assert!(index.settling.is_none(), "nothing else is written");
+        assert_eq!(files(index.next_run()), Some((false, of(&["saved.c"]))));
+        index.ran(Err(anyhow!("No")));
+
+        index.change(of(&["built.c"]));
+        index.settling = settling();
+        index.save("saved.c".to_owned());
+        assert!(index.next_run().is_none(), "a run of all files reads that one too");
+        index.settling = None;
+        assert_eq!(files(index.next_run()).map(|(whole, _)| whole), Some(true));
+        index.ran(Ok(Code::default()));
+        (0..=MOST_RELOADED).for_each(|at| index.save(format!("{at}.c")));
+        assert!(index.saved.is_empty() && index.next_run().is_some_and(|run| run.whole));
+    }
+
+    #[test]
+    fn a_refused_file_shows_no_lines_of_the_text_the_index_did_not_take() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("a.c");
+        std::fs::write(&file, "int b(void)\n{\n}\n")?;
+        let scope = Scope::new(folder.path(), ["a.c"].into_iter(), Spelling::default());
+        let mut worker = Worker { revision: Some(7), ..Worker::default() };
+        worker.indexed.extend(stat(&file).map(|stat| ("a.c".to_owned(), stat)));
+        let mut block = |worker: &mut Worker| {
+            let mut declarations = [Declaration {
+                id: "b".to_owned(),
+                name: "b".to_owned(),
+                kind: Kind::Function,
+                path: "a.c".to_owned(),
+                first_line: 1,
+                last_line: 3,
+                signature: String::new(),
+                block: None,
+                unresolved: 0,
+                indirect: 0,
+            }];
+            worker.sign(&scope, &mut declarations);
+            let [declared] = declarations;
+            declared.block
+        };
+        worker.refused.insert("a.c".to_owned(), "Graph limit reached".to_owned());
+        assert!(block(&mut worker).is_none());
+        assert_eq!(worker.revision, Some(7), "another look finds the same");
+        worker.refused.clear();
+        assert!(block(&mut worker).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_graph_is_fetched_again_while_a_file_is_not_the_one_that_was_indexed() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("a.c");
+        std::fs::write(&file, "int b(void);\n")?;
+        let scope = Scope::new(folder.path(), ["a.c"].into_iter(), Spelling::default());
+        let mut worker = Worker::default();
+        let mut revision = |indexed: Option<Stat>| {
+            worker.indexed = indexed.map(|stat| ("a.c".to_owned(), stat)).into_iter().collect();
+            worker.revision = Some(7);
+            let symbol = code::Symbol {
+                id: "b".to_owned(),
+                name: "b".to_owned(),
+                kind: SymbolKind::Function,
+                path: "a.c".to_owned(),
+                start_line: 1,
+                end_line: 1,
+                direct_callers: 0,
+                direct_dependents: 0,
+                changed: false,
+            };
+            let boundary = code::CallBoundary::default();
+            let node = code::GraphNode { symbol, snapshots: code::CURRENT, baseline_boundary: boundary.clone(), current_boundary: boundary };
+            worker.code(&scope, vec![node], Vec::new());
+            worker.revision
+        };
+        let first = stat(&file);
+        assert_eq!(revision(first), Some(7));
+        std::fs::write(&file, "int a, b(void);\n")?;
+        assert_eq!(revision(first), None, "it was written between the index and here");
+        assert_eq!(revision(stat(&file)), Some(7));
+        std::fs::remove_file(&file)?;
+        assert_eq!(revision(first), None);
+        Ok(())
     }
 
     #[test]

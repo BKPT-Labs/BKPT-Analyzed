@@ -69,3 +69,43 @@ fn oversized_local_request_does_not_poison_live_client_and_stop_releases_process
         std::fs::remove_file(path).unwrap();
     });
 }
+
+#[test]
+fn files_are_reloaded_together_when_the_service_can_and_else_one_by_one() {
+    let paths = || ["a.c", "away.c", "b.c"].map(str::to_owned).to_vec();
+    for (mode, requests) in [("together", 1), ("valid", 3)] {
+        let (_directory, path) = executable(mode);
+        smol::block_on(async {
+            let mut client = CodeClient::start(&path).await.unwrap();
+            let reloaded = client.reload(paths(), 1).await.unwrap();
+            assert_eq!(reloaded.revision, requests, "{mode}");
+            assert!(reloaded.coverage.is_some());
+            let refused: Vec<_> = reloaded
+                .refused
+                .iter()
+                .map(|file| (file.path.as_str(), file.reason.as_str()))
+                .collect();
+            assert_eq!(refused, [("away.c", "No")], "{mode}");
+        });
+    }
+    let (_directory, path) = executable("together");
+    smol::block_on(async {
+        let mut client = CodeClient::start(&path).await.unwrap();
+        let reloaded = client
+            .reload(vec!["a.c".into(), "huge.c".into()], 1)
+            .await
+            .unwrap();
+        let refused: Vec<_> = reloaded
+            .refused
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(
+            refused,
+            ["huge.c"],
+            "it does not cost the other one its place"
+        );
+        assert_eq!(reloaded.revision, 3, "both, and then each");
+        assert!(reloaded.coverage.is_some() && client.healthy());
+    });
+}

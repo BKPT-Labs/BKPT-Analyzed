@@ -8,6 +8,8 @@ mod agent;
 pub use agent::*;
 
 pub const CODE_PROTOCOL_VERSION: u32 = 5;
+/// Listed by Hello when the service takes ReloadMany.
+pub const RELOAD_MANY: &str = "reload_many";
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 /// Disk parsing is independent of the JSON frame limit. Large unsaved buffers use chunks.
@@ -116,6 +118,12 @@ pub enum Command {
         path: String,
         version: u64,
     },
+    /// Reload of several files as one revision, so the graph is made once for all
+    /// of them. Hello lists it when the service knows it.
+    ReloadMany {
+        paths: Vec<String>,
+        version: u64,
+    },
     /// Assemble one bounded UTF-8 document without exceeding the frame limit.
     UpdateChunk {
         path: String,
@@ -169,6 +177,10 @@ pub struct Response {
 pub enum Output {
     Hello {
         version: String,
+        /// The commands this service knows beyond the ones every service of its
+        /// protocol version has. A client uses them only when they are listed.
+        #[serde(default)]
+        commands: Vec<String>,
     },
     Inventory {
         directories: Vec<ScopeDirectory>,
@@ -184,6 +196,11 @@ pub enum Output {
     ChunkAccepted,
     Status {
         coverage: Coverage,
+    },
+    /// The files of a ReloadMany that were not taken keep their last facts.
+    Reloaded {
+        coverage: Coverage,
+        refused: Vec<OmittedFile>,
     },
     Diagnostics {
         coverage: Coverage,
