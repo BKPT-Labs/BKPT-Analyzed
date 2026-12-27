@@ -13,7 +13,7 @@ use super::super::super::context_panel;
 use super::super::super::explorer::Found;
 use super::super::super::node_chat;
 use super::super::super::test_points::{Markers, MenuChoice, with_test_point_menu, with_test_point_menu_or};
-use super::{Card, Child, Edge, Entry, Split, enter, inside_chip, nest, nested, open_card, open_place, page::{self, Page}, raised, route, tiers};
+use super::{Card, Child, Edge, Entry, Points, Split, counted, enter, inside_chip, nest, nested, open_card, open_place, page::{self, Page}, raised, route, tiers};
 pub(super) use super::tiers::Rect;
 use super::{diagram::Kind, drill::ZOOM, tiers::{chain_end, depths, neighbours}};
 use gpui::{prelude::*, *};
@@ -39,11 +39,6 @@ pub(super) const GAP: (f32, f32) = (104., 44.);
 const ROW_GAP: (f32, f32) = (28., 20.);
 /// The icon before the name of a diagram, as large as the text of the name.
 pub(super) const DRAWING_ICON: f32 = 12.;
-
-/// How many cards an area of this size can show open at once.
-pub(super) fn most_open(area: (f32, f32), unit: f32) -> usize {
-    nest::most_open(area, (CARD.0 + ROW_GAP.0, CARD.1 + ROW_GAP.1), unit)
-}
 
 const PAD: f32 = 36.;
 const HEAD: f32 = 58.;
@@ -92,8 +87,20 @@ pub(super) enum Pick {
     Points { wired: bool },
 }
 
+/// Before the place of a box that has no id of its own. No id holds it.
+const NO_ID: char = '\u{1d}';
+/// The lines the name of a raised card takes at most.
+const MOST_TITLE_LINES: usize = 2;
+
+/// How tall a line of the names on a card at `zoom` is.
+fn name_line(zoom: f32) -> Pixels {
+    sp(17. * nest::text_zoom(zoom))
+}
+
 /// What the picture currently emphasizes.
 pub(super) struct Shown {
+    /// Edit mode is on.
+    pub(super) editing: bool,
     /// The open layer's name and counts, drawn above the picture.
     pub(super) caption: AnyElement,
     pub(super) labels_hidden: bool,
@@ -123,9 +130,9 @@ pub(super) struct Shown {
     pub(super) markers: Markers,
     /// What is linked to the module the side panel is about.
     pub(super) context: Option<context_panel::Panel>,
-    /// How many links each module of this layer has, once the layer's
-    /// context arrived.
-    pub(super) link_counts: Option<Rc<HashMap<String, u64>>>,
+    /// Which modules have links, and what counts the files they lead to: one
+    /// file can have several.
+    pub(super) file_counts: Option<(Rc<HashMap<String, u64>>, Arc<inside::Atlas>)>,
     /// The engineer hid the detail pane; the picture takes its width.
     pub(super) detail_hidden: bool,
     /// Where modules, wires and linked files are drawn, for the chat.
@@ -157,7 +164,8 @@ pub(super) struct Shown {
     pub(super) ask: Option<Rc<dyn Fn(&str) -> ContextChip>>,
     /// The chat box open on a node, if one is.
     pub(super) chat: Option<node_chat::Shown>,
-    /// The layers inside the cards of this one, as far as they are laid out.
+    /// The layers inside the raised cards of this one, as far as they are laid
+    /// out.
     pub(super) layers: nested::Layers,
     /// The layer around this one, while it shows.
     pub(super) around: Option<nested::Around>,
@@ -264,7 +272,7 @@ fn connect_panel(connect: &super::super::super::ConnectShown, p: Palette, cx: &m
                     .ghost()
                     .debug_selector(|| "system-edit-connect-kind".into())
                     .label(if connect.flow { "Signal flow, one way" } else { "Wire" })
-                    .tooltip("A wire by default; the other choice is a signal that flows one way, from the first point")
+                    .tooltip("A wire by default; the other choice is a signal that flows one way, from the first end")
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_connect_kind(cx))),
             )
             .child(
@@ -406,8 +414,8 @@ fn edit_controls(hand: &HandEdit, blocker: Option<&'static str>, radius: f32, cx
             let module = id.clone();
             row = row.child(button(
                 "system-edit-add-point".into(),
-                "Add point\u{2026}".into(),
-                "Add a point to this module by hand",
+                "Add pin or connection\u{2026}".into(),
+                "Add a pin or a connection to this module by hand",
                 cx,
                 Rc::new(move |view, window, cx| view.start_naming(super::super::super::Purpose::AddPoint(module.clone()), window, cx)),
             ));
@@ -415,7 +423,7 @@ fn edit_controls(hand: &HandEdit, blocker: Option<&'static str>, radius: f32, cx
             row = row.child(button(
                 "system-edit-connect".into(),
                 "Connect\u{2026}".into(),
-                "Wire a point of this module to a point of another module by hand",
+                "Wire a pin or connection of this module to one of another module by hand",
                 cx,
                 Rc::new(move |view, window, cx| view.start_connecting(module.clone(), None, window, cx)),
             ));
@@ -423,7 +431,7 @@ fn edit_controls(hand: &HandEdit, blocker: Option<&'static str>, radius: f32, cx
                 row = row.child(button(
                     "system-edit-remove".into(),
                     "Remove module".into(),
-                    "Remove this module added by hand, with its points and wires",
+                    "Remove this module added by hand, with everything on it and its wires",
                     cx,
                     Rc::new(move |view, _, cx| {
                         let seen = view.picture_seen();
@@ -1342,6 +1350,8 @@ pub(super) struct Overview {
     link_badges: Vec<Option<Badge>>,
     /// It is a layer below a module: every card of it is inside that module.
     sheet: bool,
+    /// What the points of the layer are called.
+    points: Points,
     /// The labels of the links from a card of a sheet to itself.
     loops: Vec<(usize, SharedString)>,
     plan: Plan,
@@ -2298,23 +2308,29 @@ impl Plan {
 
 /// The line under a module's name: what is inside it, or for a group how
 /// many modules it holds, and whether the view hides it.
-fn block_meta(child: &Child) -> String {
-    let mut meta = if let Some(card) = &child.inside {
-        card.meta.clone()
+pub(super) fn block_meta(child: &Child) -> String {
+    let mut parts: Vec<String> = child.kind.iter().cloned().collect();
+    if let Some(card) = &child.inside {
+        parts.push(card.meta.clone());
     } else if child.group {
-        format!("Your group · {} modules", child.children)
-    } else if child.children > 0 {
-        format!("{} layers inside · {} points", child.children, child.nodes)
+        parts.push(format!("Your group · {} modules", child.children));
     } else {
-        format!("{} points", child.nodes)
-    };
-    if let Some(kind) = &child.kind {
-        meta = if meta.is_empty() { kind.clone() } else { format!("{kind} · {meta}") };
+        parts.extend((child.children > 0).then(|| format!("{} inside", counted(child.children, "layer", "layers"))));
+        parts.extend((child.contacts > 0).then(|| child.points.counted(child.contacts)));
     }
-    if child.hidden {
-        meta.push_str(" · Hidden");
+    parts.extend(child.hidden.then(|| "Hidden".to_owned()));
+    parts.retain(|part| !part.is_empty());
+    parts.join(" · ")
+}
+
+/// The same in two: the kind of module it is, and what a raised card says
+/// again among its words.
+fn meta_parts(child: Option<&Child>, meta: &SharedString) -> (SharedString, SharedString) {
+    let kind = child.filter(|child| child.inside.is_none()).and_then(|child| child.kind.as_ref());
+    match kind.and_then(|kind| Some((kind, meta.strip_prefix(kind.as_str())?))) {
+        Some((kind, rest)) => (kind.clone().into(), rest.to_owned().into()),
+        None => (meta.clone(), SharedString::default()),
     }
-    meta
 }
 
 impl Overview {
@@ -2329,6 +2345,7 @@ impl Overview {
     ) -> Self {
         let mut overview = Self {
             excluded,
+            points: card.points,
             ..Self::default()
         };
         let above: SharedString = topology.layer_label(parent).to_owned().into();
@@ -2475,7 +2492,7 @@ impl Overview {
                     },
                     kind: match peer {
                         Some(_) => format!("Peer in {above}").into(),
-                        None if key == own => "Points of the layer above".into(),
+                        None if key == own => "The layer above".into(),
                         None => "Leaves the layer above".into(),
                     },
                     beyond: key == beyond,
@@ -2499,6 +2516,7 @@ impl Overview {
     pub(super) fn new(card: &Card, topology: &Topology, excluded: Option<usize>, aspect: f32) -> Self {
         let mut overview = Self {
             excluded,
+            points: card.points,
             ..Self::default()
         };
         let mut pairs: BTreeMap<[usize; 2], Vec<usize>> = BTreeMap::new();
@@ -2957,35 +2975,44 @@ impl Overview {
         self.leaf.is_some()
     }
 
-    /// Whether the picture shows something that is inside: a card with this
-    /// layer in it, or a zoom into it, has something to show.
-    pub(super) fn shows_inside(&self) -> bool {
+    /// Whether the picture shows something that is inside, and not only where
+    /// its points go.
+    #[cfg(test)]
+    fn shows_inside(&self) -> bool {
         !self.is_leaf() || !self.plan.cards.is_empty()
     }
 
-    /// How tall the card in slot `slot` must be at `zoom` to show `words`
-    /// besides what it shows anyway.
-    pub(super) fn height_with(&self, slot: usize, zoom: f32, words: &raised::Words, window: &Window) -> Pixels {
+    /// How tall the box `place` is at `zoom` down to the line under its name.
+    fn header(&self, place: usize, zoom: f32, window: &Window) -> Pixels {
         let control = |value: f32| sp(value * nest::text_zoom(zoom));
-        let text = words.line * words.lines as f32;
-        let block = self.child(slot);
-        if words.below {
-            return sp(block.map_or(0., |block| block.rect.h) * zoom) + text + control(CARD_PAD.1);
-        }
         let line = |size: f32| {
             window.text_style().line_height.to_pixels(sp(nest::text_size(size, zoom)).into(), window.rem_size())
         };
-        let mut height = control(CARD_PAD.1 * 2.) + px(2.) + line(12.) * words.title as f32 + control(3.) + line(10.);
-        if block.is_some_and(|block| !block.nets.is_empty() || block.more > 0) {
-            height += control(3.) + line(9.) + px(2.);
-        }
-        height + control(3.) + text
+        control(CARD_PAD.1 * 2.) + px(2.) + line(12.) * self.title_lines(place, zoom, window) as f32 + control(3.) + line(10.)
     }
 
-    /// The lines the name of the module in card slot `slot` takes at `zoom`,
-    /// two where it does not fit on one beside the card's controls.
-    pub(super) fn title_lines(&self, slot: usize, zoom: f32, window: &Window) -> usize {
-        let Some(block) = self.child(slot) else {
+    /// How tall the box `place` must be at `zoom` to show `words` besides what
+    /// it shows anyway.
+    pub(super) fn height_with(&self, place: usize, zoom: f32, words: &raised::Words, window: &Window) -> Pixels {
+        let control = |value: f32| sp(value * nest::text_zoom(zoom));
+        let mut height = self.header(place, zoom, window);
+        if self.block(place).is_some_and(|block| !block.nets.is_empty() || block.more > 0) {
+            let line = window.text_style().line_height.to_pixels(sp(nest::text_size(9., zoom)).into(), window.rem_size());
+            height += control(3.) + line + px(2.);
+        }
+        let lines = words.lines + usize::from(!words.counts.is_empty());
+        height + control(3.) + words.line * lines as f32
+    }
+
+    /// The same for a list of so many names.
+    pub(super) fn height_listing(&self, place: usize, zoom: f32, names: usize, window: &Window) -> Pixels {
+        self.header(place, zoom, window) + sp(3. * nest::text_zoom(zoom)) + name_line(zoom) * names as f32
+    }
+
+    /// The lines the name of the box `place` takes at `zoom`, two where it
+    /// does not fit on one beside the card's controls.
+    fn title_lines(&self, place: usize, zoom: f32, window: &Window) -> usize {
+        let Some(block) = self.block(place) else {
             return 1;
         };
         let run = TextRun {
@@ -3000,7 +3027,7 @@ impl Overview {
         let controls = CARD_PAD.0 * 2. + icon + if block.badge.is_some() { 66. } else { 44. };
         let room = sp(block.rect.w * zoom) - sp(controls * nest::text_zoom(zoom));
         let title = window.text_system().shape_line(block.title.clone(), sp(nest::text_size(12., zoom)), &[run], None);
-        if title.width > room { 2 } else { 1 }
+        if title.width > room { MOST_TITLE_LINES } else { 1 }
     }
 
     /// How many of the layer's children are among the plan's blocks: none on
@@ -3034,15 +3061,75 @@ impl Overview {
         self.child(slot).map(|block| block.rect)
     }
 
-    /// The card slot of the child drawn at a picture point.
-    pub(super) fn module_at(&self, (x, y): (f32, f32)) -> Option<usize> {
+    /// Which of all boxes is drawn at a picture point.
+    pub(super) fn box_at(&self, (x, y): (f32, f32)) -> Option<usize> {
         let over = |rect: &Rect| x >= rect.x && x < rect.right() && y >= rect.y && y < rect.y + rect.h;
-        self.boxes().find_map(|(slot, block)| slot.filter(|_| over(&block.rect)))
+        self.boxes().position(|(_, block)| over(&block.rect))
     }
 
-    /// The ids of the children drawn within `seen`.
-    pub(super) fn modules_in(&self, seen: Rect) -> impl Iterator<Item = &str> {
-        self.boxes().filter(move |(slot, block)| slot.is_some() && seen.overlaps(&block.rect, 0.)).map(|(_, block)| block.id.as_ref())
+    /// The card slot of the child drawn there.
+    #[cfg(test)]
+    fn module_at(&self, point: (f32, f32)) -> Option<usize> {
+        self.boxes().nth(self.box_at(point)?)?.0
+    }
+
+    fn block(&self, place: usize) -> Option<&Block> {
+        self.boxes().nth(place).map(|(_, block)| block)
+    }
+
+    /// Where the box `place` is drawn.
+    pub(super) fn rect_of(&self, place: usize) -> Option<Rect> {
+        self.block(place).map(|block| block.rect)
+    }
+
+    /// What tells the box `place` from the others: the id of the child it
+    /// shows, or for one that shows none a name that is no id. Such a box has
+    /// the id of the module it leads to, and more than one can have the same.
+    pub(super) fn key(&self, place: usize) -> Option<String> {
+        let (slot, block) = self.boxes().nth(place)?;
+        Some(if slot.is_some() { block.id.to_string() } else { format!("{NO_ID}{place}") })
+    }
+
+    /// The box that `key` calls so.
+    pub(super) fn place_named(&self, key: &str) -> Option<usize> {
+        match key.strip_prefix(NO_ID) {
+            Some(place) => place.parse().ok().filter(|place| self.boxes().nth(*place).is_some_and(|(slot, _)| slot.is_none())),
+            None => self.boxes().position(|(slot, block)| slot.is_some() && block.id.as_ref() == key),
+        }
+    }
+
+    /// The points of a leaf in its box `place`, each with where it goes.
+    pub(super) fn pins_to(&self, place: usize) -> impl Iterator<Item = (usize, SharedString)> {
+        let reach = self.leaf.as_ref().and_then(|leaf| leaf.reaches.get(place));
+        reach.into_iter().flat_map(|reach| reach.bundle.wires.iter().copied().zip(reach.far.iter().cloned()))
+    }
+
+    /// What the box `place` of a leaf says of where its points go.
+    pub(super) fn box_words(&self, place: usize) -> (String, String) {
+        let reach = self.leaf.as_ref().and_then(|leaf| leaf.reaches.get(place));
+        reach.map_or_else(Default::default, |reach| {
+            (format!("Goes to {}. {}", reach.title, reach.kind), self.points.counted(reach.bundle.wires.len()))
+        })
+    }
+
+    /// Where each of the first `count` points of a leaf goes.
+    pub(super) fn pins(&self, count: usize) -> Vec<SharedString> {
+        let mut goes = vec![SharedString::default(); count];
+        let mut say = |wire: usize, words: String| {
+            if let Some(goes) = goes.get_mut(wire) {
+                *goes = words.into();
+            }
+        };
+        let Some(leaf) = &self.leaf else { return goes };
+        for (net, peers) in self.nets.iter().zip(&leaf.net_peers) {
+            net.wires.iter().for_each(|wire| say(*wire, format!("to {}", peers.join(", "))));
+        }
+        for reach in &leaf.reaches {
+            reach.bundle.wires.iter().for_each(|wire| say(*wire, format!("to {}", reach.title)));
+        }
+        leaf.flowing.iter().for_each(|(wire, far)| say(*wire, far.to_string()));
+        self.hidden_only.iter().for_each(|wire| say(*wire, "to a hidden module".to_owned()));
+        goes
     }
 
     /// How wide its boxes are drawn; None when it has none.
@@ -3060,7 +3147,7 @@ impl Overview {
         self.boxes().enumerate().filter(|(_, (_, block))| seen.overlaps(&block.rect, 0.)).map(|(place, (slot, block))| {
             let module = nested::PaintedModule {
                 id: &block.id,
-                home: block.home(),
+                home: slot.map(|_| block.home()),
                 rect: block.rect,
                 title: &block.title,
                 meta: &block.meta,
@@ -3233,9 +3320,16 @@ impl Overview {
         Some(match &self.leaf {
             // A leaf's wired points are the groups themselves. No group shows
             // the ones that only one-way flows join.
-            Some(leaf) => ("On this module", [(true, leaf.flowing.len(), "on one-way arrows"), (false, unwired, "not connected outside")]),
-            None => ("On this layer", [(true, self.wired.len(), "connected to modules"), (false, unwired, "not connected")]),
+            Some(leaf) => ("On this module", [(true, leaf.flowing.len(), "on arrows"), (false, unwired, "not wired")]),
+            None => ("On this layer", [(true, self.wired.len(), "wired inside"), (false, unwired, "not wired")]),
         })
+    }
+
+    /// The layer a double click on the label at `pick` opens: beside a module
+    /// with nothing inside stand the parts its connections go to.
+    fn leads(&self, pick: Pick) -> Option<&str> {
+        let Pick::Module(index) = pick else { return None };
+        Some(self.leaf.as_ref()?.reaches.get(index)?.id.as_ref())
     }
 
     /// The points `Pick::Points` stands for.
@@ -3265,11 +3359,14 @@ impl Overview {
         if let Some((heading, counts)) = self.counted_points() {
             let counts = counts.into_iter().filter(|(_, total, _)| *total > 0);
             let picks = counts.clone().map(|(wired, _, _)| Pick::Points { wired }).collect();
-            let mut pills: Vec<(SharedString, bool)> = counts.map(|(_, total, text)| (format!("{total} points {text}").into(), false)).collect();
+            let mut pills: Vec<(SharedString, bool)> = counts.map(|(_, total, text)| (format!("{} {text}", self.points.counted(total)).into(), false)).collect();
             if !self.hidden_only.is_empty() {
                 pills.push((format!("{} to hidden modules", self.hidden_only.len()).into(), true));
             }
-            rows.push(RowInFrame { top: self.plan.frame.h - 40., heading, pills, picks, more: None });
+            // All points of a leaf can be in its groups, with none to count.
+            if !pills.is_empty() {
+                rows.push(RowInFrame { top: self.plan.frame.h - 40., heading, pills, picks, more: None });
+            }
         }
         rows
     }
@@ -3598,9 +3695,9 @@ impl Overview {
             ),
             Pick::Points { wired } => (
                 if wired {
-                    "Connected points".to_owned()
+                    format!("{} wired to modules", self.points.title())
                 } else {
-                    "Points not connected".to_owned()
+                    format!("{} not wired", self.points.title())
                 },
                 "on this layer",
             ),
@@ -3750,7 +3847,8 @@ impl Detail {
             Some(Pick::Module(index)) if leaf.reaches.get(index).is_some() => {
                 let reach = &leaf.reaches[index];
                 rows.push(head(format!(
-                    "Points on this module ({})",
+                    "{} on this module ({})",
+                    card.points.title(),
                     reach.bundle.wires.len()
                 )));
                 for (wire, far) in reach.bundle.wires.iter().zip(&reach.far) {
@@ -3768,7 +3866,7 @@ impl Detail {
             }
             Some(Pick::Net(index)) if overview.nets.get(index).is_some() => {
                 let net = &overview.nets[index];
-                rows.push(head(format!("Points on this module ({})", net.wires.len())));
+                rows.push(head(format!("{} on this module ({})", card.points.title(), net.wires.len())));
                 for wire in &net.wires {
                     rows.extend(point(
                         *wire,
@@ -3802,26 +3900,26 @@ impl Detail {
                 )
             }
             Some(Pick::Points { wired: true }) => {
-                rows.push(head(format!("Points ({})", leaf.flowing.len())));
+                rows.push(head(format!("{} ({})", card.points.title(), leaf.flowing.len())));
                 for (wire, far) in &leaf.flowing {
                     rows.extend(point(*wire, far.clone()));
                 }
                 (
                     "On this module".into(),
                     "On one-way arrows".into(),
-                    "Where the arrows of these points lead".into(),
+                    format!("Where the arrows of these {} lead", card.points.many()).into(),
                     None,
                 )
             }
             Some(Pick::Points { wired: false }) => {
-                rows.push(head(format!("Points ({})", overview.unwired.len())));
+                rows.push(head(format!("{} ({})", card.points.title(), overview.unwired.len())));
                 for wire in &overview.unwired {
                     rows.extend(point(*wire, SharedString::default()));
                 }
                 (
                     "On this module".into(),
                     "Not wired outside".into(),
-                    "No recorded wire from these points leaves this module".into(),
+                    format!("No recorded wire from these {} leaves this module", card.points.many()).into(),
                     None,
                 )
             }
@@ -3829,7 +3927,8 @@ impl Detail {
                 let cards = card_rows(card);
                 if !leaf.reaches.is_empty() || cards.is_empty() && leaf.flowing.is_empty() {
                     rows.push(head(format!(
-                        "Where its points go ({})",
+                        "Where its {} go ({})",
+                        card.points.many(),
                         leaf.reaches.len()
                     )));
                 }
@@ -3860,7 +3959,7 @@ impl Detail {
                     }
                 }
                 if !overview.unwired.is_empty() || !leaf.flowing.is_empty() {
-                    rows.push(head("Points on this module".into()));
+                    rows.push(head(format!("{} on this module", card.points.title())));
                 }
                 if !leaf.flowing.is_empty() {
                     rows.push(item(
@@ -4302,6 +4401,10 @@ impl Detail {
             let note = sheet.map(|sheet| sheet.note.clone()).filter(|note| !note.is_empty());
             ("This layer".to_owned(), card.title.clone(), note.unwrap_or_else(|| count(card.children.len())))
         };
+        if sheet.is_some_and(|sheet| sheet.calls) && !rows.is_empty() {
+            rows.push(row(true, "About calls".to_owned(), String::new(), None));
+            rows.push(row(false, inside::OF_CALLS.to_owned(), String::new(), None));
+        }
         Self {
             kicker: kicker.into(),
             title: name.into(),
@@ -4430,7 +4533,7 @@ impl Detail {
                     .map(|(_, wire)| *wire)
                     .collect();
                 if !local.is_empty() {
-                    head(&mut rows, "Points on this layer wired only here".into());
+                    head(&mut rows, format!("{} on this layer wired only here", card.points.title()));
                     wires(&mut rows, &local);
                 }
                 if rows.is_empty() {
@@ -4443,10 +4546,10 @@ impl Detail {
                         format!(
                             "{} inside · {}",
                             count(child.children, "layer"),
-                            count(child.nodes, "point")
+                            child.points.counted(child.contacts)
                         )
                     } else {
-                        format!("Leaf · {}", count(child.nodes, "point"))
+                        format!("Leaf · {}", child.points.counted(child.contacts))
                     },
                     Some(slot),
                 )
@@ -4576,7 +4679,7 @@ impl Detail {
                 } else {
                     &overview.unwired
                 };
-                head(&mut rows, format!("Points ({})", listed.len()));
+                head(&mut rows, format!("{} ({})", card.points.title(), listed.len()));
                 for wire in listed {
                     if let Some(entry) = card.contacts.get(*wire) {
                         item(&mut rows, entry.title.clone(), "", Some(Go::Wire(*wire)));
@@ -4590,9 +4693,9 @@ impl Detail {
                         "Not wired to a module".to_owned()
                     },
                     if wired {
-                        "This layer's own points that reach a module inside".to_owned()
+                        format!("This layer's own {} that reach a module inside", card.points.many())
                     } else {
-                        "No recorded wire from these points to a module inside".to_owned()
+                        format!("No recorded wire from these {} to a module inside", card.points.many())
                     },
                     None,
                 )
@@ -4608,7 +4711,7 @@ impl Detail {
                     item(
                         &mut rows,
                         child.title.clone(),
-                        &count(child.nodes, "point"),
+                        &child.points.counted(child.contacts),
                         Some(Go::Pick(Pick::Module(slot))),
                     );
                 }
@@ -4681,7 +4784,7 @@ impl Detail {
                     }
                 }
                 if !overview.wired.is_empty() || !overview.unwired.is_empty() {
-                    head(&mut rows, "Points on this layer".into());
+                    head(&mut rows, format!("{} on this layer", card.points.title()));
                     for (wired, listed) in [(true, &overview.wired), (false, &overview.unwired)] {
                         if !listed.is_empty() {
                             item(
@@ -5160,7 +5263,9 @@ pub(super) struct Face<'a> {
     pub(super) selector: SharedString,
     pub(super) size: (f32, f32),
     pub(super) title: SharedString,
-    pub(super) meta: SharedString,
+    /// The line under the name, and what follows on it as far as
+    /// `look.rest` goes.
+    pub(super) meta: (SharedString, SharedString),
     pub(super) nets: &'a [SharedString],
     pub(super) more: usize,
     /// It is something inside a module, and `nets` is what it says of itself.
@@ -5192,10 +5297,14 @@ pub(super) struct Face<'a> {
     /// Something on the module or inside it waits for review.
     pub(super) pending: bool,
     pub(super) change: Option<&'static str>,
-    /// How far the card has given way to the layer inside it.
-    pub(super) shown: nest::Disclosure,
+    /// What of the card shows.
+    pub(super) look: nest::Look,
+    /// The lines its name can take.
+    pub(super) title_lines: usize,
     /// What a raised card says about its module.
     pub(super) words: Option<raised::Words>,
+    /// The names of what is inside it, once it is drawn closer.
+    pub(super) names: Option<AnyElement>,
 }
 
 /// The amber dot of a module, layer or node with a proposal waiting for
@@ -5374,6 +5483,18 @@ fn card_of(face: Face, controls: Vec<AnyElement>, zoom: f32, p: Palette) -> Stat
         Tone::Idle => idle_edge(face.ghost, p),
         Tone::Dim => p.border_strong,
     };
+    // The name of a card that is drawn out has its line to itself.
+    let state = (changed || face.pending).then(|| {
+        let ink = if p.kind == super::ThemeKind::Light { p.text } else { p.warn };
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(c(4.))
+            .children(face.change.map(|text| div().text_color(ink).text_size(t(10.)).child(text)))
+            .when(face.pending, |row| row.child(pending_dot(pending_id, c(7.), p)))
+    });
+    let (on_name, on_line) = if face.title_lines > 1 { (None, state) } else { (state, None) };
     div()
         .id(face.id)
         .debug_selector(move || selector.to_string())
@@ -5387,7 +5508,7 @@ fn card_of(face: Face, controls: Vec<AnyElement>, zoom: f32, p: Palette) -> Stat
         .gap(c(3.))
         .rounded(c(4.))
         .border_1()
-        .when(face.words.is_some(), |el| el.overflow_hidden())
+        .when(face.words.is_some() || face.names.is_some(), |el| el.overflow_hidden())
         .when(face.dashed || tone == Tone::Chain, |el| el.border_dashed())
         .when(tone == Tone::Between || (changed && tone == Tone::Selected), |el| el.border_2())
         .border_color(edge)
@@ -5409,10 +5530,7 @@ fn card_of(face: Face, controls: Vec<AnyElement>, zoom: f32, p: Palette) -> Stat
                     div()
                         .flex_1()
                         .min_w_0()
-                        .map(|el| match &face.words {
-                            Some(words) if words.title > 1 => el.line_clamp(words.title),
-                            _ => el.truncate(),
-                        })
+                        .map(|el| if face.title_lines > 1 { el.line_clamp(face.title_lines) } else { el.truncate() })
                         .font_weight(FontWeight::SEMIBOLD)
                         .when(quiet, |el| el.text_color(idle_name(p)))
                         .text_size(t(12.))
@@ -5420,13 +5538,12 @@ fn card_of(face: Face, controls: Vec<AnyElement>, zoom: f32, p: Palette) -> Stat
                         .child(face.title),
                 )
                 .children(mark)
-                .when_some(face.change, |row, text| row.child(div().text_color(if p.kind == super::ThemeKind::Light { p.text } else { p.warn }).text_size(t(10.)).child(text)))
-                .when(face.pending, |row| row.child(pending_dot(pending_id, c(7.), p)))
+                .children(on_name)
                 // They may be taller than the name, whose line stays as it is:
                 // the lines under it lie as in a painted card, and end in it.
                 .children(controls.into_iter().map(|control| div().flex_none().h(t(12.)).flex().items_center().child(control))),
         )
-        .when(roomy && face.shown.summary.max(face.shown.note) > 0., |el| {
+        .when(roomy, |el| {
             // The count shares the meta line, so it appears without
             // moving anything when the layer's context arrives.
             el.child(
@@ -5435,34 +5552,124 @@ fn card_of(face: Face, controls: Vec<AnyElement>, zoom: f32, p: Palette) -> Stat
                     .items_center()
                     .gap(c(4.))
                     .min_w_0()
-                    .opacity(face.shown.summary.max(face.shown.note))
+                    .flex_none()
+                    .opacity(face.look.line)
                     .text_size(t(10.))
                     .text_color(p.text_dim)
-                    .child(div().flex_1().min_w_0().truncate().child(face.meta))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .child(div().min_w_0().truncate().child(face.meta.0))
+                            .when(!face.meta.1.is_empty(), |el| {
+                                el.child(div().flex_1().min_w_0().truncate().opacity(face.look.rest).child(face.meta.1))
+                            }),
+                    )
+                    .children(on_line)
                     .when_some(face.mark, |line, (mark, ink)| {
-                        line.child(div().flex_none().text_color(ink).child(mark))
+                        // How many files a module has is among its words.
+                        let shown = if face.inside { 1. } else { face.look.rest };
+                        line.child(div().flex_none().text_color(ink).opacity(shown).child(mark))
                     }),
             )
-            .when(face.shown.summary > 0. && !(face.nets.is_empty() && face.more == 0), |el| {
-                el.child(badges.debug_selector(move || labels_selector.clone()).opacity(face.shown.summary))
+            .when(face.look.nets > 0. && !(face.nets.is_empty() && face.more == 0), |el| {
+                el.child(badges.debug_selector(move || labels_selector.clone()).flex_none().opacity(face.look.nets))
             })
         })
         .when_some(face.words, |el, words| {
             el.child(
                 div()
                     .flex_none()
-                    .when(words.below, |el| el.absolute().left(c(CARD_PAD.0)).bottom(c(CARD_PAD.1)))
                     .w(words.width)
-                    .h(words.line * words.lines as f32)
                     .opacity(words.shown)
                     .text_size(words.size)
                     .line_height(words.line)
-                    .text_color(p.text)
-                    .line_clamp(words.lines)
-                    .text_ellipsis()
-                    .child(words.text),
+                    .when(words.lines > 0, |el| {
+                        let text = div().h(words.line * words.lines as f32).line_clamp(words.lines).text_ellipsis();
+                        el.child(text.text_color(p.text).child(words.text))
+                    })
+                    .when(!words.counts.is_empty(), |el| {
+                        el.child(div().h(words.line).truncate().text_color(p.text_dim).child(words.counts))
+                    }),
             )
         })
+        .when_some(face.names, |el, names| {
+            el.child(div().flex_1().min_h_0().w_full().opacity(face.look.names).child(names))
+        })
+}
+
+const SCROLLBAR: Pixels = px(12.);
+
+/// The names of what is inside the card `module`, as many as it has room for.
+/// The wheel draws the card on, so the list moves by its scrollbar alone.
+fn name_list(
+    module: String,
+    rows: Rc<[raised::Name]>,
+    scroll: &UniformListScrollHandle,
+    (zoom, live): (f32, bool),
+    cx: &mut Context<SystemGraphView>,
+) -> AnyElement {
+    let count = rows.len();
+    let list = uniform_list(
+        "system-block-names",
+        count,
+        cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+            let p = current_palette(cx);
+            let c = |value: f32| sp(value * nest::text_zoom(zoom));
+            let t = |value: f32| sp(nest::text_size(value, zoom));
+            let row = |index: usize| {
+                let name = rows.get(index)?;
+                let line = div()
+                    .id(("system-block-name", index))
+                    .debug_selector(move || format!("system-block-name-{index}"))
+                    .h(name_line(zoom))
+                    .w_full()
+                    .pl(c(4.))
+                    // The scrollbar lies over the end of the rows.
+                    .pr(c(4.) + SCROLLBAR)
+                    .flex()
+                    .items_center()
+                    .gap(c(8.))
+                    .rounded(c(3.))
+                    .child(div().flex_1().min_w_0().truncate().text_size(t(11.)).text_color(p.text).child(name.title.clone()))
+                    .child(div().flex_none().max_w(relative(0.5)).truncate().text_size(t(9.5)).text_color(p.text_dim).child(name.note.clone()));
+                Some(match name.goal.clone().filter(|_| live) {
+                    Some(goal) => {
+                        let module = module.clone();
+                        line.cursor_pointer().hover(|el| el.bg(p.surface_hover)).on_click(cx.listener(move |view, _, window, cx| {
+                            cx.stop_propagation();
+                            match &goal {
+                                raised::Goal::File(stop, place) => view.open_place_of(stop.clone(), place.clone(), window, cx),
+                                goal => {
+                                    view.layer_canvas.matrix.named = true;
+                                    raised::open(view, &module, Some(goal.clone()), cx);
+                                }
+                            }
+                        }))
+                    }
+                    None => line,
+                })
+            };
+            range.filter_map(row).map(IntoElement::into_any_element).collect::<Vec<_>>()
+        }),
+    )
+    .track_scroll(scroll)
+    .size_full();
+    div()
+        .id("system-block-names-area")
+        .debug_selector(|| "system-block-names".into())
+        .relative()
+        .size_full()
+        .child(list)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .on_mouse_down(MouseButton::Left, |_, _, _| refuse_pan())
+                .child(Scrollbar::vertical(scroll).id("system-block-names-scrollbar").scrollbar_show(ScrollbarShow::Always)),
+        )
+        .into_any_element()
 }
 
 pub(super) fn render(
@@ -5476,6 +5683,7 @@ pub(super) fn render(
 ) -> AnyElement {
     let p = current_palette(cx);
     let Shown {
+        editing,
         caption,
         labels_hidden,
         drag,
@@ -5490,7 +5698,7 @@ pub(super) fn render(
         side,
         markers,
         context,
-        link_counts,
+        file_counts,
         detail_hidden,
         shapes,
         radius,
@@ -5841,7 +6049,7 @@ pub(super) fn render(
     let mut over = Vec::with_capacity(raised.len());
     for (place, (slot, block)) in overview.boxes().enumerate() {
         let pick = block.pick(slot, place);
-        let up = raised.iter().position(|up| Some(up.slot) == slot);
+        let up = raised.iter().position(|up| up.at == place);
         let up = up.and_then(|order| Some((order, raised.get(order)?)));
         if up.is_none() && !in_sight(sight, &block.rect) {
             continue;
@@ -5863,53 +6071,60 @@ pub(super) fn render(
         let tall = up.map_or(scale * block.rect.h, |(_, up)| up.bounds.size.height);
         let found_here = found.as_ref().is_some_and(|(found, _)| found.modules.contains(block.id.as_ref()))
             || is_lit(pick);
-        let inside = painter.inner(slot, &block.id).cloned();
-        let opened = up.map_or_else(|| nest::disclosure(drawn_zoom, inside.is_some()), |(_, up)| up.disclosure);
-        let tint = up.map_or_else(|| opened.tint(), |(_, up)| up.tint);
+        let look = up.map_or_else(|| nest::Stage::Seat.look(), |(_, up)| up.look);
+        let tint = look.tint;
         let tone = searched(
             detail.between.shade(overview.tone(&picks, pick), pick),
             searching,
             found_here,
         );
         let faint = if tone == Tone::Dim || block.hidden { 0.45 } else { 1. };
-        let inside = inside
-            .filter(|_| opened.inside > 0.)
-            .and_then(|inside| {
-                let level = if up.is_some() { Level::Raised } else { Level::Layer };
-                nested::Painter { level, ..painter.clone() }.inside(inside, block.rect, drawn_zoom, opened.inside * faint)
-            });
+        let inside = up.filter(|_| look.inside > 0.).and_then(|(_, up)| {
+            let laid = painter.layers.get(&up.module)?.clone();
+            nested::Painter { level: Level::Raised, ..painter.clone() }.inside(laid, block.rect, drawn_zoom, look.inside * faint)
+        });
+        let names = up.and_then(|(_, up)| {
+            let (rows, scroll) = up.names.as_ref()?;
+            Some(name_list(up.module.clone(), rows.clone(), scroll, (drawn_zoom, up.closer), cx))
+        });
         let module = face(
             Face {
                 id: ("system-block", place).into(),
                 selector: block.selector.clone(),
                 size: (block.rect.w, tall / scale),
                 title: block.title.clone(),
-                meta: block.meta.clone(),
+                meta: meta_parts(slot.and_then(|slot| card.children.get(slot)), &block.meta),
                 nets: &block.nets,
                 more: block.more,
                 inside: block.inside.is_some(),
                 diagram: block.diagram(),
                 tint,
                 tone,
-                shown: opened,
+                look,
+                title_lines: if up.is_some() { MOST_TITLE_LINES } else { 1 },
                 words: up.and_then(|(_, up)| up.words.clone()),
+                names,
                 dashed: block.group || block.planned || block.ghost,
                 ghost: block.ghost,
                 italic: block.renamed,
                 dim: block.hidden,
                 mark: match &block.inside {
                     Some(card) => card.state.label().map(|label| (label.into(), state_ink(card.state, p))),
-                    None => link_counts
+                    None => file_counts
                         .as_ref()
-                        .and_then(|counts| counts.get(block.id.as_ref()))
-                        .filter(|count| **count > 0)
-                        .map(|count| (format!("{count} linked").into(), p.accent)),
+                        .filter(|(links, _)| links.contains_key(block.id.as_ref()))
+                        .map(|(_, atlas)| atlas.linked_files(&block.id))
+                        .filter(|count| *count > 0)
+                        .map(|count| (counted(count, "file", "files").into(), p.accent)),
                 },
                 badge: block.badge.clone(),
                 radius,
                 pending: pending.contains(home),
-                change: block.change(&changes, &changed).or_else(|| affected.contains_key(&pick).then_some("Wire Δ")),
-                open: block.inside.as_ref().is_none_or(|card| card.has_inside || card.leads.is_some() || card.place.is_some()).then(|| {
+                change: slot.and_then(|_| block.change(&changes, &changed)).or_else(|| affected.contains_key(&pick).then_some("Wire Δ")),
+                open: slot.and_then(|slot| card.children.get(slot)).is_some_and(|child| match &child.inside {
+                    Some(card) => card.has_inside || card.leads.is_some() || card.place.is_some(),
+                    None => !child.is_last(editing),
+                }).then(|| {
                     let id = block.id.to_string();
                     let opener: Opener = Rc::new(move |view, window, cx| open_card(view, &id, window, cx));
                     (
@@ -5967,11 +6182,15 @@ pub(super) fn render(
             continue;
         }
         let module = module.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-            if event.click_count() > 1 {
-                cx.stop_propagation();
-                open_card(this, &select_id, window, cx);
-            } else {
+            if event.click_count() < 2 {
                 click(this, pick, event, cx);
+                return;
+            }
+            cx.stop_propagation();
+            // There is nothing inside a box of points, and the module they go
+            // to is another box.
+            if slot.is_some() {
+                open_card(this, &select_id, window, cx);
             }
         }));
         let (press_drag, press_pan) = (drag.clone(), pan.clone());
@@ -5983,10 +6202,9 @@ pub(super) fn render(
         let placed = div().absolute().left(corner.x).top(corner.y).when(backed, |el| el.rounded(c(4.)).bg(ground)).when(up.is_some(), |el| {
             // It covers the picture under it, which would otherwise answer
             // the pointer too.
+            let ground = div().absolute().inset_0().rounded(sp(4. * nest::text_zoom(drawn_zoom))).bg(p.bg).shadow_lg();
             el.occlude()
-                .rounded(sp(4. * nest::text_zoom(drawn_zoom)))
-                .bg(p.bg)
-                .shadow_lg()
+                .child(ground.opacity(look.frame))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |view, event: &MouseDownEvent, _, cx| press(view, event, &press_drag, &press_pan, cx)),
@@ -6026,7 +6244,7 @@ pub(super) fn render(
         let placed = placed
             .child(recorder_at(level, &shapes, ShapeKey::Module(home.to_owned()), c(4.), tint))
             .children(of_file.map(|path| recorder_at(level, &shapes, ShapeKey::File(path.to_owned()), c(4.), tint)))
-            .child(module)
+            .child(if look.frame < 1. { div().opacity(look.frame).child(module).into_any_element() } else { module })
             .children(inside)
             .into_any_element();
         match up {
@@ -6057,6 +6275,7 @@ pub(super) fn render(
             edge = p.accent;
         }
         let target = chip.pick;
+        let leads = overview.leads(target).map(str::to_owned);
         let wires: &[usize] = match chip.pick {
             Pick::Link(index) => overview.links.get(index).map(|link| link.bundle.wires.as_slice()),
             Pick::Net(index) => overview.nets.get(index).map(|net| net.wires.as_slice()),
@@ -6100,7 +6319,13 @@ pub(super) fn render(
                 .cursor_pointer()
                 .hover(|el| el.border_color(p.accent))
                 .tooltip(ui::Tooltip::text(chip.tip.clone()))
-                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| click(this, target, event, cx)))
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| match &leads {
+                    Some(part) if event.click_count() > 1 => {
+                        cx.stop_propagation();
+                        enter(this, part, cx);
+                    }
+                    _ => click(this, target, event, cx),
+                }))
                 .child(
                     div()
                         .max_w_full()
@@ -6211,7 +6436,8 @@ pub(super) fn render(
         sheet = sheet.child(strip);
     }
 
-    if let Some((heading, counts)) = overview.counted_points() {
+    let counted = overview.counted_points();
+    if let Some((heading, counts)) = counted.filter(|(_, counts)| !overview.hidden_only.is_empty() || counts.iter().any(|(_, total, _)| *total > 0)) {
         let mut strip = div()
             .absolute()
             .left(z(frame.x + 14.))
@@ -6239,7 +6465,7 @@ pub(super) fn render(
                             "system-block-points-{}",
                             if wired { "wired" } else { "unwired" }
                         ),
-                        format!("{total} points {text}"),
+                        format!("{} {text}", overview.points.counted(total)),
                         searched(overview.tone(&picks, target), searching, is_lit(target)),
                         false,
                         nest::text_zoom(zoom),
@@ -7202,6 +7428,16 @@ pub(super) fn shell(
                                     pointed.update(cx, |view, cx| raised::point_at(view, pointer, cx)).log_err();
                                 });
                             }
+                            let (picture, pointed) = (hitbox.clone(), zoomer.clone());
+                            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                                if phase != DispatchPhase::Capture || event.button != MouseButton::Left || !picture.should_handle_scroll(window) {
+                                    return;
+                                }
+                                let second = pointed.update(cx, |view, _| raised::pressed(view, event.click_count));
+                                if second.log_err().is_some_and(|second| second) {
+                                    cx.stop_propagation();
+                                }
+                            });
                             // The window sees the pointer also outside the picture,
                             // so a drag keeps going until the button comes up.
                             let (move_drag, move_pan) = (drag.clone(), zoom_pan.clone());
@@ -7266,7 +7502,8 @@ pub(super) fn shell(
                                             if event.modifiers.shift || turned.x.abs() > turned.y.abs() {
                                                 super::scrolled(view, turned, cx);
                                             } else {
-                                                super::wheel(view, pointer, f32::from(turned.y) / 40., event.modifiers.secondary(cx), cx);
+                                                let lines = (f32::from(turned.y) / 40., matches!(event.delta, ScrollDelta::Lines(_)));
+                                                super::wheel(view, pointer, lines, event.modifiers.secondary(cx), cx);
                                             }
                                         })
                                         .log_err();
@@ -7532,6 +7769,21 @@ mod tests {
             Some(excluded(assembly, &topology, layer)),
         );
         Ok((card, overview))
+    }
+
+    #[test]
+    fn a_part_beside_a_module_opens_its_own_layer_and_a_label_on_a_line_none() -> Result<()> {
+        let assembly = gateway(vec![wire(("board", "J_UP"), ("rack", "UPLINK")), wire(("board", "J_UP"), ("cm", "SPARE"))])?;
+        let (_, inside) = leaf(&assembly, "cm", "board")?;
+        let opens: Vec<_> = inside.plan.chips.iter().map(|chip| (chip.label.as_ref(), inside.leads(chip.pick))).collect();
+        assert!(opens.contains(&("x1 \u{b7} card", Some("x1"))) && opens.contains(&("board", Some("board"))), "{opens:?}");
+        assert!(opens.iter().all(|(_, layer)| layer.is_some()));
+        assert!(inside.rows_in_frame().iter().all(|row| !row.pills.is_empty()), "no heading stands over nothing");
+        let mut boxes = inside.painted_modules(&inside.plan.frame, &[]).map(|(_, module)| (module.id, module.home));
+        assert!(boxes.any(|(id, home)| id == "board" && home.is_none()), "a change on the board is no change of the points that go there");
+        let (_, around) = overview(&assembly, "board")?;
+        assert!(!around.plan.chips.is_empty() && around.plan.chips.iter().all(|chip| around.leads(chip.pick).is_none()));
+        Ok(())
     }
 
     #[test]
@@ -9424,7 +9676,7 @@ mod tests {
                     selector: "card".into(),
                     size: CARD,
                     title: "alarm_evaluate".into(),
-                    meta: "function \u{b7} lines 62 to 69".into(),
+                    meta: ("function".into(), " \u{b7} lines 62 to 69".into()),
                     nets: &nets,
                     more: 1,
                     inside: true,
@@ -9442,8 +9694,10 @@ mod tests {
                     radius: 3.,
                     pending: true,
                     change: Some("Δ"),
-                    shown: nest::disclosure(1., true),
+                    look: nest::Stage::Seat.look(),
+                    title_lines: 1,
                     words: None,
+                    names: None,
                 };
                 card_of(face, vec![opens_mark(self.zoom, p).into_any_element()], self.zoom, p)
             }
@@ -9824,6 +10078,63 @@ mod tests {
                 assert_eq!(listed.rows.iter().filter(|row| matches!(row.go, Some(Go::Pick(Pick::Card(_))))).count(), count);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn every_box_of_a_picture_is_found_by_its_key() -> Result<()> {
+        // Two groups of points lead to the same board.
+        let wired = gateway(Vec::new())?;
+        let (plain, _) = leaf(&wired, "cm", "board")?;
+        let cards = vec![sheet_card("a.c", None), sheet_card("b.c", None)];
+        let atlas = inside::Atlas::new(HashMap::from([("cm".to_owned(), cards)]), HashMap::new());
+        let drawn = Overview::leaf(&plain.with_cards(&atlas), &wired, &Topology::new(&wired), "board", None);
+        let (_, board) = overview(&wired, "board")?;
+        for picture in [&drawn, &board] {
+            let count = picture.boxes().count();
+            let keys: Vec<String> = (0..count).filter_map(|place| picture.key(place)).collect();
+            assert_eq!(keys.iter().collect::<HashSet<_>>().len(), count);
+            assert!(keys.iter().enumerate().all(|(place, key)| picture.place_named(key) == Some(place)));
+            assert!(picture.key(count).is_none());
+        }
+        let modules = drawn.leaf.as_ref().map_or(0, |leaf| leaf.reaches.len());
+        assert!(modules > 0 && (0..modules).all(|place| drawn.pins_to(place).count() > 0));
+        assert!(board.place_named(&drawn.key(0).context("a box of points")?).is_none(), "no module is called so");
+        Ok(())
+    }
+
+    #[test]
+    fn a_raised_card_leaves_out_of_its_line_what_its_words_say_again() -> Result<()> {
+        use super::{block_meta, meta_parts};
+        let assembly = gateway(Vec::new())?;
+        let topology = Topology::new(&assembly);
+        let card = Card::from_assembly(&assembly, "board", &topology).context("the board")?;
+        let mut child = card.children.first().context("a module")?.clone();
+        child.kind = Some("chip".to_owned());
+        child.hidden = true;
+        let line = SharedString::from(block_meta(&child));
+        let (kind, rest) = meta_parts(Some(&child), &line);
+        assert_eq!(kind, "chip");
+        assert!(rest.starts_with(" \u{b7} ") && rest.ends_with("Hidden"), "{rest}");
+        assert_eq!(format!("{kind}{rest}"), line.as_ref(), "at rest nothing of the line is missing");
+        // Without a kind the whole line stays, or it would be empty.
+        child.kind = None;
+        let line = SharedString::from(block_meta(&child));
+        assert_eq!(meta_parts(Some(&child), &line), (line, SharedString::default()));
+        Ok(())
+    }
+
+    #[test]
+    fn the_points_of_a_chip_are_its_pins() -> Result<()> {
+        let assembly = gateway(Vec::new())?;
+        let topology = Topology::new(&assembly);
+        let chip = inside::SheetCard { stop: inside::Stop::Chip { route: "st".to_owned(), target: "mcu".to_owned() }, ..sheet_card("mcu", None) };
+        let atlas = inside::Atlas::new(HashMap::from([("cm".to_owned(), vec![chip])]), HashMap::new());
+        let card = Card::from_assembly(&assembly, "board", &topology).context("the board")?.with_cards(&atlas);
+        let says = |id: &str| card.children.iter().find(|child| child.id == id).map(super::block_meta).context("a module");
+        let count = |id: &str| assembly.scene(id).map(|scene| scene.contacts.len()).context("a scene");
+        assert_eq!(says("cm")?, format!("{} pins", count("cm")?));
+        assert_eq!(says("ot")?, format!("{} connections", count("ot")?));
         Ok(())
     }
 

@@ -2,7 +2,7 @@
 //! The files linked to each module, as the layers below it show them.
 
 use super::{
-    Below, Contents, Fact, FactLink, Line, Place, STEP, Sheet, SheetCard, SheetLink, Spelling, State, Stop, below,
+    OF_CALLS, Below, Contents, Fact, FactLink, Line, Place, STEP, Sheet, SheetCard, SheetLink, Spelling, State, Stop, below,
     code::{Code, Count, Layering, Stage, declarations},
     described, file_name, key, last, parent, parse, stamped, words,
 };
@@ -40,7 +40,7 @@ const OTHER_ROLES: &str = "Other roles";
 const OTHER_MODULES: &str = "Other modules";
 /// The parts of a layer for calls to files of no module, and for the calls
 /// to the modules past the most.
-const OUTSIDE: &str = "outside";
+pub(super) const NOT_LINKED: &str = "files not in the graph";
 const REST: &str = "rest";
 
 /// One link of the links file to a project file.
@@ -328,6 +328,8 @@ pub struct Layers {
     pub(super) without: HashMap<String, Vec<String>>,
     /// The part each card of a chip is about, by its key.
     pub(super) parts: HashMap<String, String>,
+    /// How many files are linked to each module.
+    pub(super) linked: HashMap<String, usize>,
 }
 
 impl Layers {
@@ -439,6 +441,7 @@ pub fn layers(links: &[FileLink], found: &[Found], assembly: &Assembly, known: O
     let mut made = Layers { indexed, spelling: known.spelling, ..Layers::default() };
     let mut already = Made::default();
     for (module, files) in &own {
+        made.linked.insert((*module).to_owned(), files.len());
         let planned = around(module).any(|module| not_built.contains(module));
         let mut maker = Maker { planned, known, owners: &owners, layer_of: &layer_of, made: &mut made, already: &mut already };
         let module = *module;
@@ -539,6 +542,9 @@ struct Leaving<'a> {
     calls: usize,
     /// How many of them each file makes.
     files: BTreeMap<&'a str, usize>,
+    /// The files of none that they lead to, each with how many of them each
+    /// file makes.
+    called: BTreeMap<&'a str, BTreeMap<&'a str, usize>>,
 }
 
 /// What joins the cards of a layer of files.
@@ -577,13 +583,18 @@ impl<'a> Maker<'a> {
         let slots: HashMap<String, usize> = paths.collect();
         for (slot, path) in cards.iter().enumerate().flat_map(|(slot, paths)| paths.iter().map(move |path| (slot, *path))) {
             for relation in code.of_file(path).iter().flat_map(|at| code.outward(*at)) {
-                let Some(target) = code.get(relation.to).map(|target| spelling.key(&target.path)) else { continue };
+                let Some(called) = code.get(relation.to).map(|target| target.path.as_str()) else { continue };
+                let target = spelling.key(called);
                 match slots.get(&target) {
                     Some(to) if *to != slot => joined.links.entry((slot, *to)).or_default().add(relation.call),
                     None if relation.call => {
-                        let leaving = joined.leaving.entry((slot, self.owners.get(&target).copied())).or_default();
+                        let owner = self.owners.get(&target).copied();
+                        let leaving = joined.leaving.entry((slot, owner)).or_default();
                         leaving.calls += 1;
                         *leaving.files.entry(path).or_default() += 1;
+                        if owner.is_none() {
+                            *leaving.called.entry(called).or_default().entry(path).or_default() += 1;
+                        }
                     }
                     _ => {}
                 }
@@ -595,9 +606,10 @@ impl<'a> Maker<'a> {
     /// The files on a leaf stand under its points without lines, so each
     /// card lists what joins it to the others. The cards for other modules
     /// stand after them.
-    fn calls_of_a_leaf(&self, module: &str, files: &[Linked], mut cards: Vec<SheetCard>) -> Vec<SheetCard> {
+    fn calls_of_a_leaf(&mut self, module: &str, files: &[Linked], mut cards: Vec<SheetCard>) -> Vec<SheetCard> {
         let groups: Vec<Vec<&str>> = files.iter().map(|file| vec![file.path]).collect();
         let Joined { links, leaving } = self.joined(&groups);
+        let callers: HashSet<usize> = links.keys().map(|(from, _)| *from).chain(leaving.keys().map(|(from, _)| *from)).collect();
         for ((from, to), count) in links {
             let Some((name, stop)) = cards.get(to).map(|card| (card.title.clone(), card.stop.clone())) else { continue };
             if let Some(card) = cards.get_mut(from) {
@@ -610,25 +622,41 @@ impl<'a> Maker<'a> {
             }
         }
         let mut all = Sheet { cards, ..Sheet::default() };
-        self.other_modules(leaving, None, &mut all);
+        self.other_modules(module, leaving, None, &mut all);
+        // They are on the layer of the module, which says nothing of calls.
+        for (at, card) in all.cards.iter_mut().enumerate() {
+            if at >= files.len() || callers.contains(&at) {
+                card.facts.push(line(OF_CALLS));
+            }
+        }
         all.cards
     }
 
     fn leaving_fact(&self, to: Option<&str>, calls: usize) -> Fact {
-        let text = to.map_or_else(|| "To files of no module".to_owned(), |to| format!("To {}", (self.known.name)(to)));
+        let text = to.map_or_else(|| "To files not in the graph".to_owned(), |to| format!("To {}", (self.known.name)(to)));
         let opens = to.and_then(|to| self.layer_of.get(to)).cloned();
         Fact { text, note: Count::of_calls(calls).words(), opens, link: None }
     }
 
-    /// The cards for the modules that calls from `cards` lead to, the most
-    /// called first, with the lines to them.
-    fn other_modules(&self, leaving: BTreeMap<(usize, Option<&'a str>), Leaving<'a>>, band: Option<usize>, sheet: &mut Sheet) {
+    /// The cards on `layer` for the modules that calls from its other cards
+    /// lead to, the most called first, with the lines to them.
+    fn other_modules<'f>(
+        &mut self,
+        layer: &str,
+        leaving: BTreeMap<(usize, Option<&'f str>), Leaving<'f>>,
+        band: Option<usize>,
+        sheet: &mut Sheet,
+    ) {
         let mut modules: BTreeMap<Option<&str>, (Leaving, BTreeMap<usize, usize>)> = BTreeMap::new();
         for ((slot, module), leaving) in leaving {
             let (all, slots) = modules.entry(module).or_default();
             all.calls += leaving.calls;
             for (file, calls) in leaving.files {
                 *all.files.entry(file).or_default() += calls;
+            }
+            for (called, from) in leaving.called {
+                let all = all.called.entry(called).or_default();
+                from.into_iter().for_each(|(file, calls)| *all.entry(file).or_default() += calls);
             }
             slots.insert(slot, leaving.calls);
         }
@@ -638,23 +666,37 @@ impl<'a> Maker<'a> {
         let mut modules: Vec<_> = modules.into_iter().collect();
         modules.sort_by_key(|(module, (leaving, _))| (module.is_none(), std::cmp::Reverse(leaving.calls)));
         let words = |calls: usize| Count::of_calls(calls).words();
-        let past = if modules.len() > MOST_MODULES { modules.split_off(MOST_MODULES - 1) } else { Vec::new() };
-        for (module, (leaving, slots)) in modules {
+        // The files no module links always have their card: only there can
+        // they be opened.
+        let unlinked = modules.pop_if(|(module, _)| module.is_none());
+        let room = MOST_MODULES - usize::from(unlinked.is_some());
+        let past = if modules.len() > room { modules.split_off(room - 1) } else { Vec::new() };
+        for (module, (leaving, slots)) in modules.into_iter().chain(unlinked) {
             let mut files: Vec<(&str, usize)> = leaving.files.into_iter().collect();
             files.sort_by_key(|(_, calls)| std::cmp::Reverse(*calls));
             let from = files.iter().map(|(file, calls)| Fact { text: format!("From {}", file_name(file)), note: words(*calls), ..Fact::default() });
             let (stop, title) = match module {
                 Some(module) => (Stop::Module { id: module.to_owned() }, format!("to {}", (self.known.name)(module))),
-                None => (Stop::Part { name: OUTSIDE.to_owned() }, "Outside the graph".to_owned()),
+                None => (Stop::Part { name: NOT_LINKED.to_owned() }, "Not in the graph".to_owned()),
             };
+            let called = counted(leaving.called.len(), "file");
+            if module.is_none() {
+                let mut left_out = vec!["Only the folders that hold linked files are read".to_owned()];
+                left_out.extend(self.known.code.iter().flat_map(|code| code.notes().iter().cloned()));
+                self.not_linked(below(layer, &stop), title.clone(), &left_out, leaving.called.into_iter().collect());
+            }
             let card = sheet.cards.len();
             sheet.links.extend(slots.into_iter().map(|(slot, calls)| SheetLink { line: Line::Selected, ..Count::of_calls(calls).link(slot, card) }));
             sheet.cards.push(SheetCard {
-                meta: words(leaving.calls),
+                meta: match module {
+                    Some(_) => words(leaving.calls),
+                    None => format!("{called} \u{b7} {}", words(leaving.calls)),
+                },
                 band,
+                has_inside: module.is_none(),
                 about: match module {
                     Some(_) => format!("{} from {} of this module", words(leaving.calls), counted(files.len(), "file")),
-                    None => format!("{} from {} to files no module links", words(leaving.calls), counted(files.len(), "file")),
+                    None => format!("{called} that this module calls and no module of the graph links"),
                 },
                 leads: module.and_then(|module| self.layer_of.get(module)).cloned(),
                 facts: from.collect(),
@@ -670,6 +712,47 @@ impl<'a> Maker<'a> {
                 ..SheetCard::named(Stop::Part { name: REST.to_owned() }, format!("to {} more", counted(past.len(), "module")))
             });
         }
+    }
+
+    /// The layer `key` of the files that are called and that no module links,
+    /// each with how many of the calls each file makes. More than fit stand in
+    /// parts. `left_out` says which files are not looked for.
+    fn not_linked(&mut self, key: String, title: String, left_out: &[String], mut files: Vec<(&str, BTreeMap<&str, usize>)>) {
+        let share = share(files.len());
+        let calls = |from: &BTreeMap<&str, usize>| from.values().sum::<usize>();
+        let words = |calls: usize| Count::of_calls(calls).words();
+        if share == 1 {
+            files.sort_by_key(|(_, from)| std::cmp::Reverse(calls(from)));
+        }
+        let note = format!("{} no module links", counted(files.len(), "file"));
+        let mut sheet = Sheet { title, note, calls: true, left_out: left_out.to_vec(), ..Sheet::default() };
+        for (index, part) in files.chunks(share).enumerate() {
+            sheet.cards.push(match part {
+                [(path, from)] if share == 1 => {
+                    let mut facts = vec![line(*path), line("No module of this graph links it")];
+                    facts.extend(from.iter().map(|(file, calls)| Fact {
+                        text: format!("From {}", file_name(file)),
+                        note: words(*calls),
+                        ..Fact::default()
+                    }));
+                    let place = Place { path: (*path).to_owned(), line: None, symbol: None };
+                    let meta = [words(calls(from)), folder_name(folder(path))].join(" \u{b7} ");
+                    SheetCard { meta, place: Some(place), facts, ..SheetCard::named(Stop::File { path: (*path).to_owned() }, file_name(path).to_owned()) }
+                }
+                _ => {
+                    let title = ends(part.iter().map(|(path, _)| file_name(path).to_owned()));
+                    let stop = Stop::Part { name: (index + 1).to_string() };
+                    self.not_linked(below(&key, &stop), title.clone(), left_out, part.to_vec());
+                    SheetCard { meta: counted(part.len(), "file"), has_inside: true, ..SheetCard::named(stop, title) }
+                }
+            });
+        }
+        self.made.sheets.insert(key, sheet);
+    }
+
+    /// Whether the index knows something of `files`, and with that their calls.
+    fn reads(&self, files: &[&Linked]) -> bool {
+        self.known.code.is_some_and(|code| files.iter().any(|file| !code.of_file(file.path).is_empty()))
     }
 
     /// What a layer of `files` leaves out.
@@ -944,6 +1027,7 @@ impl<'a> Maker<'a> {
             cards,
             links: links.into_iter().map(|((from, to), count)| count.link(from, to)).collect(),
             left_out,
+            calls: self.reads(files),
             ..Sheet::default()
         };
         sheet.thin();
@@ -1013,11 +1097,12 @@ impl<'a> Maker<'a> {
             bands: bands.iter().map(|(role, _)| (*role).to_owned()).collect(),
             cards,
             links: links.into_iter().map(|((from, to), count)| count.link(from, to)).collect(),
+            calls: self.reads(&every),
             left_out: self.left_out(&every),
             ..Sheet::default()
         };
         if !leaving.is_empty() {
-            self.other_modules(leaving, Some(sheet.bands.len()), &mut sheet);
+            self.other_modules(&layer, leaving, Some(sheet.bands.len()), &mut sheet);
             sheet.bands.push(OTHER_MODULES.to_owned());
         }
         sheet.thin();
@@ -1422,6 +1507,68 @@ mod tests {
         assert_eq!(many.sheet(&all_files(MCU)).context("the files")?.cards.len(), 3);
         assert_eq!((sheet.cards.len(), sheet.title.as_str()), (MOST_TOGETHER, "part064 to part127"));
         assert_eq!(opened(&many, &part, 0)?.1.cards.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_files_no_module_links_are_listed_in_a_layer_of_their_own() -> Result<()> {
+        use super::super::code::{Kind, tests::{call, declared}};
+        let assembly = assembly()?;
+        let of = |count: u32| -> Result<Atlas> {
+            let links = files(&links_file(vec![link("a", MCU, "implements", "src/a.c")])?, &assembly);
+            let mut all = vec![declared(Kind::Function, "src/a.c", "run", (1, 9)), declared(Kind::Function, "src/a.c", "stop", (11, 19))];
+            all.extend((0..count).map(|at| declared(Kind::Function, &format!("lib/f{at:03}.c"), "far", (1, 9))));
+            let mut calls: Vec<_> = (0..count).map(|at| call(0, at + 2)).collect();
+            calls.push(call(1, 3));
+            let code = Code::new(all, calls, HashMap::new(), Spelling::default());
+            Ok(Atlas::of(made_layers(&links, &assembly, &code), Some(Arc::new(code))))
+        };
+        let atlas = of(2)?;
+        let card = atlas.cards(MCU).last().context("a card for them")?.clone();
+        assert_eq!((card.title.as_str(), card.meta.as_str(), card.has_inside), ("Not in the graph", "2 files \u{b7} 3 calls", true));
+        let key = below(MCU, &card.stop);
+        let sheet = atlas.sheet(&key).context("its layer")?;
+        let shown: Vec<_> = sheet.cards.iter().map(|card| (card.title.as_str(), card.meta.as_str())).collect();
+        assert_eq!(shown, [("f001.c", "2 calls \u{b7} lib"), ("f000.c", "1 call \u{b7} lib")], "the most called first");
+        let opens = |card: &SheetCard| !card.has_inside && !card.has_text && card.place.as_ref().is_some_and(|place| place.path.starts_with("lib/"));
+        assert!(sheet.calls && sheet.cards.iter().all(opens), "each opens in the editor");
+        assert_eq!(sheet.left_out, ["Only the folders that hold linked files are read"]);
+
+        let many = of(MOST_TOGETHER as u32 + 1)?;
+        let parts = many.sheet(&key).context("the parts")?;
+        let inner = parts.cards.iter().map(|part| many.sheet(&below(&key, &part.stop)).map_or(0, |sheet| sheet.cards.len()));
+        assert_eq!((parts.cards.len(), inner.sum::<usize>()), (2, MOST_TOGETHER + 1), "nothing is dropped");
+        Ok(())
+    }
+
+    #[test]
+    fn the_files_no_module_links_keep_their_card_beside_any_number_of_modules() -> Result<()> {
+        use super::super::code::{Kind, tests::{call, declared}};
+        let assembly = assembly()?;
+        let of = |modules: u32| -> Result<Sheet> {
+            let names: Vec<String> = (0..modules).map(|at| format!("root/other{at:02}")).collect();
+            let paths: Vec<String> = (0..modules).map(|at| format!("src/m{at:02}.c")).collect();
+            let mut links = files(&links_file(vec![link("a", MCU, "implements", "src/a.c")])?, &assembly);
+            let own = links.first().context("its own file")?.clone();
+            links.extend(names.iter().zip(&paths).map(|(name, path)| FileLink { id: name.clone(), modules: vec![name.clone()], path: path.clone(), ..own.clone() }));
+            let mut all = vec![declared(Kind::Function, "src/a.c", "run", (1, 9)), declared(Kind::Function, "lib/far.c", "far", (1, 9))];
+            all.extend(paths.iter().map(|path| declared(Kind::Function, path, "near", (1, 9))));
+            let calls = (0..=modules).map(|at| call(0, at + 1)).collect();
+            let code = Code::new(all, calls, HashMap::new(), Spelling::default());
+            let atlas = Atlas::of(made_layers(&links, &assembly, &code), Some(Arc::new(code)));
+            Ok(Sheet { cards: atlas.cards(MCU).iter().map(|card| card.as_ref().clone()).collect(), ..Sheet::default() })
+        };
+        for modules in [1, MOST_MODULES as u32 - 1, MOST_MODULES as u32, 40] {
+            let sheet = of(modules)?;
+            let beside = sheet.cards.get(1..).context("the cards beside the file")?;
+            assert!(beside.len() <= MOST_MODULES, "{modules}: {} cards", beside.len());
+            let unlinked = beside.iter().find(|card| card.title == "Not in the graph").context("their card")?;
+            assert!(unlinked.has_inside, "{modules}");
+            let named = beside.iter().filter(|card| matches!(card.stop, Stop::Module { .. })).count();
+            let rest = beside.iter().filter(|card| matches!(&card.stop, Stop::Part { name } if name == REST));
+            let past = rest.flat_map(|card| &card.facts).filter(|fact| fact.text.starts_with("To ")).count();
+            assert_eq!(named + past, modules as usize, "every module is named");
+        }
         Ok(())
     }
 

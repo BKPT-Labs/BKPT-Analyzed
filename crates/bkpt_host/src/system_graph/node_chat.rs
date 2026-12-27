@@ -2,6 +2,7 @@
 
 //! The chat box of one node. Its chat button dims the graph, grows the node
 //! and opens a box whose message starts a new agent thread about that node.
+//! Inside the node the same box is a field under the picture of its layer.
 
 use super::{
     SystemGraphView,
@@ -11,10 +12,12 @@ use gpui::{prelude::*, *};
 use gpui_component::{
     Sizable,
     button::{Button, ButtonVariants},
-    input::{Enter, Escape, Input, InputState},
+    input::{Enter, Escape, Input, InputState, Position},
 };
 use std::{
     cell::Cell,
+    collections::HashMap,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -33,15 +36,26 @@ const BOX_WIDTH: f32 = 340.;
 const BOX_ROOM: f32 = 150.;
 const GAP: f32 = 6.;
 const EDGE: f32 = 8.;
-/// Nodes whose unsent words are kept; the oldest go first.
-const MAX_UNSENT: usize = 8;
+/// The room of the field under a layer. It grows over the picture, which
+/// stays where it is while the engineer writes.
+const FIELD_HEIGHT: f32 = 36.;
+const FIELD_WIDTH: f32 = 760.;
+/// Nodes whose unsent words are kept; the oldest go first. Every layer has a
+/// field, so that a walk through a design can leave words in many.
+const MAX_UNSENT: usize = 64;
 
 #[derive(Default)]
 pub(super) struct State {
     open: Option<NodeChat>,
+    /// The field under the open layer, in each window that shows one.
+    fields: Vec<Field>,
     /// Words boxes closed with, unsent, oldest first. The next box on such
-    /// a node starts with them.
+    /// a node starts with them, and so does the field inside it.
     unsent: Vec<Unsent>,
+    /// The design all of these are of, and what was unsent in the ones that
+    /// were open before: another one can have modules of the same names.
+    design: Option<PathBuf>,
+    elsewhere: HashMap<PathBuf, Vec<Unsent>>,
     /// What had the keyboard when the last message left its box. If that
     /// message fails, its box takes the keyboard again only from there.
     sent_focus: Option<FocusHandle>,
@@ -66,7 +80,38 @@ struct NodeChat {
     drawn: Rc<Cell<bool>>,
 }
 
+/// The chat field of the layer a window shows.
+struct Field {
+    chip: ContextChip,
+    window: AnyWindowHandle,
+    input: Entity<InputState>,
+    error: Option<SharedString>,
+}
+
 impl State {
+    /// Puts the words written about the design before this one aside, and
+    /// brings back those about this one.
+    fn turn_to(&mut self, design: &Path) {
+        let left = std::mem::take(&mut self.unsent);
+        if let Some(before) = self.design.replace(design.to_path_buf())
+            && !left.is_empty()
+        {
+            self.elsewhere.insert(before, left);
+        }
+        self.unsent = self.elsewhere.remove(design).unwrap_or_default();
+    }
+
+    /// Where words about something of `design` wait, when another design than
+    /// that is open.
+    fn waiting_in(&mut self, design: Option<&Path>) -> Option<&mut Vec<Unsent>> {
+        let design = design.filter(|design| self.design.as_deref() != Some(*design))?;
+        Some(self.elsewhere.entry(design.to_path_buf()).or_default())
+    }
+
+    fn field(&self, window: &Window) -> Option<&Field> {
+        self.fields.iter().find(|field| field.window == window.window_handle())
+    }
+
     fn in_window(&self, window: &Window) -> Option<&NodeChat> {
         self.open.as_ref().filter(|chat| chat.window == window.window_handle())
     }
@@ -77,6 +122,13 @@ struct Unsent {
     key: String,
     text: String,
     error: Option<SharedString>,
+}
+
+fn asks_about(chip: &ContextChip) -> String {
+    match &chip.title {
+        Some(title) => format!("Ask about {title} in {}", chip.name),
+        None => format!("Ask about {}", chip.label),
+    }
 }
 
 /// What a box closing with `text` leaves for the next box on its node:
@@ -91,6 +143,32 @@ fn keep(all: &mut Vec<Unsent>, unsent: Unsent) {
     all.push(unsent);
     if all.len() > MAX_UNSENT {
         all.remove(0);
+    }
+}
+
+/// What was not sent, and after it what the engineer wrote since.
+fn with_since(text: &str, since: &str) -> String {
+    if since.trim().is_empty() { text.to_owned() } else { format!("{text}\n{since}") }
+}
+
+/// Puts `unsent` with the kept words, after those of its node that wait there.
+/// A box or a field takes what waits when it opens, so that they come from
+/// another window or from a message that failed meanwhile.
+fn keep_with(all: &mut Vec<Unsent>, mut unsent: Unsent) {
+    if let Some(waiting) = take(all, &unsent.key) {
+        if waiting.text != unsent.text {
+            unsent.text = with_since(&waiting.text, &unsent.text);
+        }
+        unsent.error = unsent.error.or(waiting.error);
+    }
+    keep(all, unsent);
+}
+
+/// Puts the words of a message that was not sent back with the kept ones.
+fn give_back(all: &mut Vec<Unsent>, key: &str, text: &str, error: SharedString) {
+    let since = take(all, key).map(|unsent| unsent.text).unwrap_or_default();
+    if let Some(unsent) = kept(key, &with_since(text, &since), Some(error)) {
+        keep(all, unsent);
     }
 }
 
@@ -204,7 +282,7 @@ impl SystemGraphView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let placeholder = format!("Ask about {}", chip.label);
+        let placeholder = asks_about(&chip);
         let input = cx.new(|cx| {
             InputState::new(window, cx).auto_grow(1, 6).placeholder(placeholder).default_value(text.to_owned())
         });
@@ -215,7 +293,8 @@ impl SystemGraphView {
                 Some(replaced) => replaced.focus_before.clone(),
                 None => window.focused(cx),
             };
-            input.update(cx, |state, cx| state.focus(window, cx));
+            // After the words it opened with, which the engineer goes on from.
+            input.update(cx, |state, cx| state.set_cursor_position(Position::new(u32::MAX, u32::MAX), window, cx));
         }
         if let Some(replaced) = replaced {
             self.keep_unsent(replaced, cx);
@@ -239,7 +318,7 @@ impl SystemGraphView {
     fn keep_unsent(&mut self, chat: NodeChat, cx: &App) -> Option<FocusHandle> {
         let text = chat.input.read(cx).value();
         if let Some(unsent) = kept(&chat.chip.key, text.as_ref(), chat.error) {
-            keep(&mut self.node_chat.unsent, unsent);
+            keep_with(&mut self.node_chat.unsent, unsent);
         }
         chat.focus_before
     }
@@ -266,11 +345,113 @@ impl SystemGraphView {
         cx.notify();
     }
 
+    /// The field under the open layer, which `chip` names as the chat button
+    /// on its card does.
+    pub(super) fn layer_chat(&mut self, chip: ContextChip, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let handle = window.window_handle();
+        match self.node_chat.fields.iter_mut().find(|field| field.window == handle && field.chip.key == chip.key) {
+            Some(field) if field.chip == chip => {}
+            Some(field) => {
+                let placeholder = asks_about(&chip);
+                field.chip = chip;
+                field.input.clone().update(cx, |input, cx| input.set_placeholder(placeholder, window, cx));
+            }
+            None => self.show_layer_chat(chip, window, cx),
+        }
+        let p = current_palette(cx);
+        let field = self.node_chat.field(window).map(|field| (field.input.clone(), field.error.clone()));
+        let radius = self.view_radius;
+        div()
+            .debug_selector(|| "system-layer-chat".into())
+            .relative()
+            .flex_none()
+            .w_full()
+            .max_w(sp(FIELD_WIDTH))
+            .mx_auto()
+            .h(sp(FIELD_HEIGHT))
+            .children(field.map(|(input, error)| {
+                div()
+                    .id("system-layer-chat-box")
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .w_full()
+                    .occlude()
+                    // As in the box on a node: before the input sees it.
+                    .capture_action(cx.listener({
+                        let input = input.clone();
+                        move |view, enter: &Enter, window, cx| {
+                            if !enter.secondary {
+                                cx.stop_propagation();
+                                view.send_chat(input.clone(), window, cx);
+                            }
+                        }
+                    }))
+                    .p(sp(4.))
+                    .flex()
+                    .flex_col()
+                    .gap(sp(4.))
+                    .rounded(sp(radius))
+                    .border_1()
+                    .border_color(if error.is_some() { p.danger } else { p.border })
+                    .bg(p.surface)
+                    .children(error.map(|error| {
+                        div()
+                            .debug_selector(|| "system-layer-chat-error".into())
+                            .px(sp(4.))
+                            .text_size(sp(11.))
+                            .text_color(p.danger)
+                            .child(error)
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(sp(6.))
+                            .child(div().flex_1().min_w_0().child(Input::new(&input).small().appearance(false)))
+                            .child(
+                                Button::new("system-layer-chat-send")
+                                    .small()
+                                    .label("Send")
+                                    .debug_selector(|| "system-layer-chat-send".into())
+                                    .tooltip("Starts a new agent thread about this layer (Enter)")
+                                    .on_click(cx.listener(move |view, _, window, cx| view.send_chat(input.clone(), window, cx))),
+                            ),
+                    )
+            }))
+            .into_any_element()
+    }
+
+    /// Another layer is open in `window`. The words for the one before wait
+    /// for the next box or field about it.
+    fn show_layer_chat(&mut self, chip: ContextChip, window: &mut Window, cx: &mut Context<Self>) {
+        let open = cx.windows();
+        let (left, kept_open): (Vec<Field>, Vec<Field>) = std::mem::take(&mut self.node_chat.fields)
+            .into_iter()
+            .partition(|field| field.window == window.window_handle() || !open.contains(&field.window));
+        self.node_chat.fields = kept_open;
+        for field in left {
+            self.keep_field(field, cx);
+        }
+        let (text, error) = take(&mut self.node_chat.unsent, &chip.key).map_or_else(Default::default, |unsent| (unsent.text, unsent.error));
+        let placeholder = asks_about(&chip);
+        let input = cx.new(|cx| InputState::new(window, cx).auto_grow(1, 6).placeholder(placeholder).default_value(text));
+        self.node_chat.fields.push(Field { chip, window: window.window_handle(), input, error });
+    }
+
     fn send_node_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(chat) = self.node_chat.in_window(window) else {
+        if let Some(chat) = self.node_chat.in_window(window) {
+            self.send_chat(chat.input.clone(), window, cx);
+        }
+    }
+
+    /// Sends the words in `input`, of the open box or of a layer's field.
+    fn send_chat(&mut self, input: Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) {
+        let of_box = self.node_chat.open.iter().map(|chat| (&chat.input, &chat.chip));
+        let mut all = of_box.chain(self.node_chat.fields.iter().map(|field| (&field.input, &field.chip)));
+        let Some(chip) = all.find(|(own, _)| **own == input).map(|(_, chip)| chip.clone()) else {
             return;
         };
-        let (input, chip) = (chat.input.clone(), chat.chip.clone());
         let text = input.read(cx).value().trim().to_owned();
         if text.is_empty() {
             return;
@@ -294,6 +475,12 @@ impl SystemGraphView {
 
     /// The message is on its way: the box closes and keeps nothing.
     fn node_chat_sent(&mut self, input: &Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = self.node_chat.fields.iter_mut().find(|field| &field.input == input) {
+            field.error = None;
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+            cx.notify();
+            return;
+        }
         let Some(chat) = self.node_chat.open.take_if(|chat| &chat.input == input) else {
             return;
         };
@@ -315,6 +502,11 @@ impl SystemGraphView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(field) = self.node_chat.fields.iter_mut().find(|field| &field.input == input) {
+            field.error = Some(error);
+            cx.notify();
+            return;
+        }
         let Some(chat) = self.node_chat.open.as_mut().filter(|chat| &chat.input == input) else {
             return;
         };
@@ -329,26 +521,46 @@ impl SystemGraphView {
     /// the graph `visible` and no other box open, its box opens again with
     /// the words and the reason, and takes the keyboard only if it is still
     /// where the box left it. Otherwise the words wait for the next box on
-    /// that node and the reason is shown with the view's other errors.
+    /// that node and the reason is shown with the view's other errors. They
+    /// wait in their own `design` where another one is open by now.
     pub(crate) fn node_chat_failed(
         &mut self,
-        chip: ContextChip,
+        (chip, design): (ContextChip, Option<PathBuf>),
         text: &str,
         error: String,
         visible: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(waiting) = self.node_chat.waiting_in(design.as_deref()) {
+            let name = design.as_deref().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
+            self.error = Some(not_sent(&format!("{} in {name}", chip.label), &error));
+            give_back(waiting, &chip.key, text, error.into());
+            cx.notify();
+            return;
+        }
+        let of_layer = |field: &&mut Field| field.window == window.window_handle() && field.chip.key == chip.key;
+        if let Some(field) = self.node_chat.fields.iter_mut().find(of_layer) {
+            let words = with_since(text, field.input.read(cx).value().as_ref());
+            field.error = Some(error.into());
+            field.input.clone().update(cx, |input, cx| input.set_value(words, window, cx));
+            cx.notify();
+            return;
+        }
         if visible && self.node_chat.open.is_none() {
             let take_keyboard = window.focused(cx) == self.node_chat.sent_focus;
-            self.show_node_chat(chip, None, text, Some(error.into()), take_keyboard, window, cx);
+            let since = take(&mut self.node_chat.unsent, &chip.key).map(|unsent| unsent.text).unwrap_or_default();
+            self.show_node_chat(chip, None, &with_since(text, &since), Some(error.into()), take_keyboard, window, cx);
             return;
         }
         self.error = Some(not_sent(&chip.label, &error));
-        if let Some(unsent) = kept(&chip.key, text, Some(error.into())) {
-            keep(&mut self.node_chat.unsent, unsent);
-        }
+        give_back(&mut self.node_chat.unsent, &chip.key, text, error.into());
         cx.notify();
+    }
+
+    /// The design that what is written now is about.
+    pub(super) fn chat_design(&self) -> Option<PathBuf> {
+        self.node_chat.design.clone()
     }
 
     pub(super) fn has_node_chat(&self) -> bool {
@@ -375,9 +587,37 @@ impl SystemGraphView {
         })
     }
 
-    pub(super) fn begin_node_chat_frame(&self, window: &Window) {
+    pub(super) fn begin_node_chat_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chats_of_design(window, cx);
         if let Some(chat) = self.node_chat.in_window(window) {
             chat.drawn.set(false);
+        }
+    }
+
+    /// Puts away what was written about another design than the open one, and
+    /// brings back what was about this one.
+    fn chats_of_design(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((design, _)) = self.document.source_identity() else { return };
+        if self.node_chat.design.as_deref() == Some(design) {
+            return;
+        }
+        let design = design.to_path_buf();
+        for field in std::mem::take(&mut self.node_chat.fields) {
+            self.keep_field(field, cx);
+        }
+        if let Some(chat) = self.node_chat.open.take() {
+            let had_keyboard = Self::has_keyboard(&chat, window, cx);
+            if let Some(before) = self.keep_unsent(chat, cx).filter(|_| had_keyboard) {
+                window.defer(cx, move |window, cx| before.focus(window, cx));
+            }
+        }
+        self.node_chat.turn_to(&design);
+    }
+
+    /// Keeps the words of a field that goes away.
+    fn keep_field(&mut self, field: Field, cx: &App) {
+        if let Some(unsent) = kept(&field.chip.key, field.input.read(cx).value().as_ref(), field.error) {
+            keep_with(&mut self.node_chat.unsent, unsent);
         }
     }
 
@@ -442,33 +682,52 @@ impl SystemGraphView {
                 })
             })
             .collect();
+        let fields: Vec<serde_json::Value> = self
+            .node_chat
+            .fields
+            .iter()
+            .map(|field| {
+                serde_json::json!({
+                    "key": field.chip.key,
+                    "label": field.chip.label.as_ref(),
+                    "text": field.input.read(cx).value().as_ref(),
+                    "error": field.error.as_ref().map(|error| error.to_string()),
+                })
+            })
+            .collect();
         match &self.node_chat.open {
             Some(chat) => serde_json::json!({
+                "fields": fields,
                 "key": chat.chip.key,
                 "label": chat.chip.label.as_ref(),
                 "text": chat.input.read(cx).value().as_ref(),
                 "error": chat.error.as_ref().map(|error| error.to_string()),
                 "unsent": unsent,
             }),
-            None => serde_json::json!({"key": null, "unsent": unsent, "view_error": self.error}),
+            None => serde_json::json!({"fields": fields, "key": null, "unsent": unsent, "view_error": self.error}),
         }
     }
 
     /// The `graph-chat node-box` automation hook: `text` replaces the words
     /// in the open box, then `submit` sends them as Enter does, or `close`
-    /// closes the box as Escape does.
+    /// closes the box as Escape does. With `field` they go to the field under
+    /// the open layer.
     pub(crate) fn automate_node_chat(
         &mut self,
         request: &serde_json::Value,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
-        let input = self.node_chat.in_window(window).ok_or("No node has its chat box open in this window")?.input.clone();
+        let input = if request["field"].as_bool().unwrap_or(false) {
+            self.node_chat.field(window).ok_or("No layer has a chat field in this window")?.input.clone()
+        } else {
+            self.node_chat.in_window(window).ok_or("No node has its chat box open in this window")?.input.clone()
+        };
         if let Some(text) = request["text"].as_str() {
             input.update(cx, |state, cx| state.set_value(text.to_owned(), window, cx));
         }
         if request["submit"].as_bool().unwrap_or(false) {
-            self.send_node_chat(window, cx);
+            self.send_chat(input, window, cx);
         } else if request["close"].as_bool().unwrap_or(false) {
             self.close_node_chat(window, cx);
         }
@@ -552,7 +811,7 @@ pub(super) fn focused(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_UNSENT, Spot, Unsent, eased, grown, keep, kept, placement, take};
+    use super::{MAX_UNSENT, Spot, Unsent, eased, give_back, grown, keep, keep_with, kept, placement, take};
     use gpui::{Bounds, point, px, size};
     use std::time::Duration;
 
@@ -625,6 +884,70 @@ mod tests {
             kept("module:a", "check the clock", None),
             Some(Unsent { key: "module:a".into(), text: "check the clock".into(), error: None })
         );
+    }
+
+    #[test]
+    fn a_field_asks_about_what_the_picture_shows_and_not_about_an_id() {
+        use super::{ContextChip, asks_about};
+        let chip = ContextChip::item("root/sensor".into(), "Sensor".into(), "src/adc.c adc_start#1".into());
+        assert_eq!(asks_about(&chip), "Ask about src/adc.c adc_start#1 in Sensor");
+        let titled = ContextChip { title: Some("adc_start".into()), ..chip };
+        assert_eq!(asks_about(&titled), "Ask about adc_start in Sensor");
+        assert_eq!(asks_about(&ContextChip::module("root/sensor".into(), "Sensor".into())), "Ask about Sensor");
+    }
+
+    #[test]
+    fn words_about_one_design_wait_for_it_while_another_is_open() {
+        use super::State;
+        use std::path::Path;
+        let (board, harness) = (Path::new("board.system.json"), Path::new("harness.system.json"));
+        // Every design has a root, so both chips have the same key.
+        let words = |text: &str| Unsent { key: "module:root".into(), text: text.into(), error: None };
+        let mut state = State::default();
+        state.turn_to(board);
+        keep(&mut state.unsent, words("where is the clock"));
+        state.turn_to(harness);
+        assert_eq!(take(&mut state.unsent, "module:root"), None, "nothing was written about this one");
+        keep(&mut state.unsent, words("which wire is ground"));
+        state.turn_to(board);
+        assert_eq!(state.unsent, [words("where is the clock")]);
+        state.turn_to(harness);
+        assert_eq!(state.unsent, [words("which wire is ground")]);
+    }
+
+    #[test]
+    fn a_message_that_fails_after_another_design_opened_waits_in_its_own() {
+        use super::{State, give_back};
+        use std::path::Path;
+        let (board, harness) = (Path::new("board.system.json"), Path::new("harness.system.json"));
+        let words = |text: &str| Unsent { key: "module:root".into(), text: text.into(), error: None };
+        let mut state = State::default();
+        state.turn_to(board);
+        assert!(state.waiting_in(Some(board)).is_none() && state.waiting_in(None).is_none(), "it is open");
+        keep(&mut state.unsent, words("and the reset"));
+        state.turn_to(harness);
+        keep(&mut state.unsent, words("which wire is ground"));
+        if let Some(waiting) = state.waiting_in(Some(board)) {
+            give_back(waiting, "module:root", "where is the clock", "No agent".into());
+        }
+        assert_eq!(state.unsent, [words("which wire is ground")], "the open one keeps its own words");
+        state.turn_to(board);
+        let back = Unsent { error: Some("No agent".into()), ..words("where is the clock\nand the reset") };
+        assert_eq!(state.unsent, [back]);
+    }
+
+    #[test]
+    fn words_that_wait_are_not_lost_to_those_of_another_window() {
+        let words = |text: &str| Unsent { key: "module:a".to_owned(), text: text.to_owned(), error: None };
+        let mut all = Vec::new();
+        keep_with(&mut all, words("where is the clock"));
+        keep_with(&mut all, words("where is the clock"));
+        assert_eq!(all, [words("where is the clock")], "both windows had the same words");
+        keep_with(&mut all, words("which wire is ground"));
+        assert_eq!(all, [words("where is the clock\nwhich wire is ground")]);
+        give_back(&mut all, "module:a", "how fast is it", "no agent".into());
+        let all: Vec<_> = all.iter().map(|unsent| unsent.text.as_str()).collect();
+        assert_eq!(all, ["how fast is it\nwhere is the clock\nwhich wire is ground"]);
     }
 
     #[test]

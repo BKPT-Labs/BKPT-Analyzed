@@ -2068,7 +2068,7 @@ pub(super) fn with_menu(
                     let module = node.clone();
                     items.push((
                         "system-menu-add-point",
-                        "Add a point\u{2026}".to_owned(),
+                        "Add a pin or connection\u{2026}".to_owned(),
                         Rc::new(move |view, window, cx| {
                             view.start_naming(Purpose::AddPoint(module.clone()), window, cx)
                         }),
@@ -2076,7 +2076,7 @@ pub(super) fn with_menu(
                     let module = node.clone();
                     items.push((
                         "system-menu-connect",
-                        "Connect a point\u{2026}".to_owned(),
+                        "Connect a pin or connection\u{2026}".to_owned(),
                         Rc::new(move |view, window, cx| view.start_connecting(module.clone(), None, window, cx)),
                     ));
                     if let Some(entry) = facts.entry.clone() {
@@ -2617,7 +2617,7 @@ pub(super) fn render(
                 selector: item.selector.clone(),
                 size: (placed.rect.w, placed.rect.h),
                 title: item.title.clone(),
-                meta: item.meta.clone(),
+                meta: (item.meta.clone(), SharedString::default()),
                 nets: &item.nets,
                 more: item.more,
                 inside: false,
@@ -2639,8 +2639,10 @@ pub(super) fn render(
                     opener,
                 )),
                 chat: None,
-                shown: nest::disclosure(zoom, false),
+                look: nest::Stage::Seat.look(),
+                title_lines: 1,
                 words: None,
+                names: None,
             },
             zoom,
             cx,

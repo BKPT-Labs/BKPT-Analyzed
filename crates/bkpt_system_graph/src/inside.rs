@@ -483,7 +483,13 @@ pub struct Sheet {
     pub place: Option<Place>,
     /// What is not drawn, in words.
     pub left_out: Vec<String>,
+    /// It shows calls the code index found.
+    pub calls: bool,
 }
+
+/// What to know of the calls the code index found.
+pub const OF_CALLS: &str =
+    "Calls are read from the source text: one through a pointer or a macro can be missing, and one found by its name alone can be wrong";
 
 impl Sheet {
     /// More lines than anybody can follow are left to the selected card, and
@@ -572,6 +578,7 @@ pub struct Known {
     spelling: Spelling,
     without: HashMap<String, Vec<String>>,
     parts: HashMap<String, String>,
+    linked: HashMap<String, usize>,
     /// The ids of the diagrams whose files are not what they were.
     stale: Vec<String>,
     /// The ids of all diagrams, the suggested ones first and then by name.
@@ -677,7 +684,7 @@ fn is_named(card: &SheetCard) -> bool {
 }
 
 impl Known {
-    fn new(Layers { cards, sheets, contents, indexed, spelling, without, parts }: Layers, code: Option<Arc<Code>>) -> Self {
+    fn new(Layers { cards, sheets, contents, indexed, spelling, without, parts, linked }: Layers, code: Option<Arc<Code>>) -> Self {
         let mut files: HashMap<String, Vec<String>> = HashMap::new();
         let mut called: HashMap<String, HashMap<String, String>> = HashMap::new();
         let (mut declared, mut stale, mut diagrams) = (Vec::new(), Vec::new(), Vec::new());
@@ -731,6 +738,7 @@ impl Known {
             spelling,
             without,
             parts,
+            linked,
             stale,
             diagrams: diagrams.into_iter().map(|(_, _, id)| id).collect(),
             cards: cards.into_iter().map(|(id, cards)| (id, (stamp(&cards), cards.into_iter().map(Arc::new).collect()))).collect(),
@@ -1019,7 +1027,11 @@ impl Atlas {
     /// Whether `layer` shows files, or something inside one.
     pub fn shows_files(&self, layer: &str) -> bool {
         match parse(layer) {
-            Some((_, stops)) => matches!(stops.first(), Some(Stop::Files | Stop::File { .. })),
+            Some((_, stops)) => match stops.first() {
+                Some(Stop::Files | Stop::File { .. }) => true,
+                Some(Stop::Part { name }) => name == files::NOT_LINKED,
+                _ => false,
+            },
             None => self.cards(layer).iter().any(|card| card.file().is_some()),
         }
     }
@@ -1060,6 +1072,17 @@ impl Atlas {
     pub fn lacks_catalog(&self, module: &str) -> bool {
         let unbound = |card: &Arc<SheetCard>| matches!(card.stop, Stop::Part { .. }) && !card.apart.is_empty();
         !self.without_catalog(module).is_empty() || self.cards(module).iter().any(unbound)
+    }
+
+    /// How many files are linked to `module` itself.
+    pub fn linked_files(&self, module: &str) -> usize {
+        self.known.linked.get(module).copied().unwrap_or_default()
+    }
+
+    /// Whether `module` is a chip, whose points are its pins: a catalog of one
+    /// is bound to it, or it is said that none is.
+    pub fn is_chip(&self, module: &str) -> bool {
+        self.lacks_catalog(module) || self.cards(module).iter().any(|card| matches!(card.stop, Stop::Chip { .. }))
     }
 
     /// The cards of the diagrams that are stale.

@@ -733,7 +733,12 @@ impl BkptHost {
                 let bounds = window
                     .debug_element_bounds(selector)
                     .ok_or("Control is not rendered")?;
-                let delta = request["pixels"].as_f64().ok_or("Missing scroll pixels")? as f32;
+                // `lines` is what a wheel with notches sends, `pixels` a touchpad.
+                let delta = match (request["lines"].as_f64(), request["pixels"].as_f64()) {
+                    (Some(lines), _) => ScrollDelta::Lines(point(0., lines as f32)),
+                    (None, Some(pixels)) => ScrollDelta::Pixels(point(px(0.), px(pixels as f32))),
+                    (None, None) => return Err("Missing scroll lines or pixels".into()),
+                };
                 let fraction = |key: &str| request[key].as_f64().unwrap_or(0.5).clamp(0., 1.) as f32;
                 let position = bounds.origin + point(bounds.size.width * fraction("x"), bounds.size.height * fraction("y"));
                 let mut modifiers = if request["secondary"].as_bool().unwrap_or(false) {
@@ -746,7 +751,7 @@ impl BkptHost {
                     window.simulate_input(
                         PlatformInput::Scroll(ScrollEvent {
                             position,
-                            delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                            delta,
                             modifiers,
                             ..Default::default()
                         }),

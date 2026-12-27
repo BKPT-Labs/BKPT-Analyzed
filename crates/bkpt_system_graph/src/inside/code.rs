@@ -2,7 +2,7 @@
 //! What the linked files declare and what refers to what in them, as the
 //! code index read it from their text, and the layers that show it. The
 //! index follows no pointer and expands no macro, so a call it found is a
-//! possible call and never more than that.
+//! possible call and never more than that, which `OF_CALLS` says with it.
 
 use super::{
     Beside, Block, Extract, Fact, Header, Line, Place, Sheet, SheetCard, SheetLink, Spelling, Stop, Text, below, file_name, parse,
@@ -209,7 +209,7 @@ impl Count {
             1 => Some(format!("1 {one}")),
             count => Some(format!("{count} {many}")),
         };
-        let parts = [of(self.calls, "possible call", "possible calls"), of(self.uses, "use", "uses")];
+        let parts = [of(self.calls, "call", "calls"), of(self.uses, "use", "uses")];
         parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
     }
 
@@ -472,8 +472,8 @@ impl Code {
         }
         let (calls, uses): (Vec<Relation>, Vec<Relation>) = self.inward(at).filter(|relation| relation.from != at).partition(|relation| relation.call);
         if declared.kind.callable() {
-            counts.push(format!("possible callers: {}", calls.len()));
-            counts.push(format!("possible calls: {}", self.outward(at).filter(|relation| relation.call && relation.to != at).count()));
+            counts.push(format!("callers: {}", calls.len()));
+            counts.push(format!("calls: {}", self.outward(at).filter(|relation| relation.call && relation.to != at).count()));
         }
         if !uses.is_empty() {
             counts.push(format!("other uses: {}", uses.len()));
@@ -498,7 +498,8 @@ impl Code {
         let (calls, uses): (Vec<Relation>, Vec<Relation>) = out.partition(|relation| relation.call);
         let calls: BTreeSet<u32> = calls.into_iter().map(|relation| shown(relation.to)).collect();
 
-        let words = if callable { ["Possible callers", "Possible calls"] } else { ["Used by", "Possible calls"] };
+        let words = if callable { ["Callers", "Callees"] } else { ["Used by", "Callees"] };
+        sheet.calls = true;
         if room {
             sheet.bands = words.map(str::to_owned).to_vec();
             let (sides, both) = self.sides(&callers, &calls);
@@ -506,7 +507,7 @@ impl Code {
                 for group in groups {
                     let twice = right == 0 && both.contains(&group.stop());
                     text.beside.push(Beside { card: sheet.cards.len(), right: right == 1, inward: right == 0, outward: right == 1 || twice, dashed: false });
-                    let said = if twice { "Possible caller, and possibly called".to_owned() } else { words.get(right).copied().unwrap_or_default().to_owned() };
+                    let said = if twice { "Caller and callee".to_owned() } else { words.get(right).copied().unwrap_or_default().to_owned() };
                     sheet.cards.push(SheetCard { band: Some(right), ..self.group_card(group, said, leads) });
                 }
             }
@@ -756,6 +757,7 @@ impl Layering<'_> {
                 }
             }
         }
+        sheet.calls = true;
         sheet.links.extend(pairs.into_iter().map(|((from, to), count)| count.link(from, to)));
         sheet.loops.extend(again.into_iter().map(|slot| (slot, "may call itself".to_owned())));
         if leaving.calls > 0 {
@@ -792,8 +794,8 @@ impl Layering<'_> {
         facts.push(Fact { text: declared.path.clone(), note: declared.lines(), ..Fact::default() });
         if declared.kind.callable() {
             let (callers, calls) = (code.inward(at).filter(|relation| relation.call), code.outward(at).filter(|relation| relation.call));
-            facts.push(Fact { text: "Possible callers".to_owned(), note: callers.count().to_string(), ..Fact::default() });
-            facts.push(Fact { text: "Possible calls".to_owned(), note: calls.count().to_string(), ..Fact::default() });
+            facts.push(Fact { text: "Callers".to_owned(), note: callers.count().to_string(), ..Fact::default() });
+            facts.push(Fact { text: "Calls".to_owned(), note: calls.count().to_string(), ..Fact::default() });
         }
         facts.extend(code.unknown(code.whole(at).into_iter()).map(line));
         facts.extend(code.listed(code.inner(at)));

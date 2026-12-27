@@ -638,9 +638,9 @@ impl SystemGraphView {
                 "Module name",
             ),
             Purpose::AddPoint(occurrence) => (
-                format!("Add a point on {}", topology.layer_label(occurrence)),
+                format!("Add a pin or connection on {}", topology.layer_label(occurrence)),
                 String::new(),
-                "Point name",
+                "Name, such as PA5 or VIN",
             ),
             Purpose::Dispute { relation, .. } => (
                 format!("Remove the recorded wire {relation} because"),
@@ -652,7 +652,7 @@ impl SystemGraphView {
             Purpose::NameRow { current: None, .. } => ("Name row".to_owned(), String::new(), "Row name"),
         };
         let second = matches!(purpose, Purpose::AddModule(_)).then(|| {
-            cx.new(|cx| InputState::new(window, cx).placeholder("First point (optional)"))
+            cx.new(|cx| InputState::new(window, cx).placeholder("First pin or connection (optional)"))
         });
         let adding = matches!(purpose, Purpose::AddModule(_) | Purpose::AddPoint(_));
         let editing = adding && self.edit_mode();
@@ -687,7 +687,7 @@ impl SystemGraphView {
 
     /// Starts connecting a point of `module` to another point by hand.
     pub(super) fn start_connecting(&mut self, module: String, from: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Type to narrow the points"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Type to narrow the list"));
         filter.focus_handle(cx).focus(window, cx);
         let filtering = cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
@@ -719,7 +719,7 @@ impl SystemGraphView {
         let name = |id: &str| topology.layer_label(id).to_owned();
         let (prompt, offered) = match (&connecting.from, &connecting.to) {
             (None, _) => (
-                format!("Connect from {}: choose its point", name(&connecting.start)),
+                format!("Connect from {}: choose a pin or connection", name(&connecting.start)),
                 Some(connecting.start.as_str()),
             ),
             (Some(from), None) => (
@@ -727,7 +727,7 @@ impl SystemGraphView {
                 None,
             ),
             (Some(from), Some(to)) => (
-                format!("Connect {} {} to a point of {}", name(&from.occurrence), from.contact, name(to)),
+                format!("Connect {} {} to a pin or connection of {}", name(&from.occurrence), from.contact, name(to)),
                 Some(to.as_str()),
             ),
         };
@@ -1233,7 +1233,7 @@ impl Render for SystemGraphView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.selection_draft = None;
         self.shapes.clear();
-        self.begin_node_chat_frame(window);
+        self.begin_node_chat_frame(window, cx);
         let view = self.render_view(window, cx);
         self.commit_selection(cx);
         ui::utils::WithRemSize::new(cx.theme().font_size)

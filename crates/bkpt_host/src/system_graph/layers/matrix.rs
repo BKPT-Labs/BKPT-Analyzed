@@ -226,16 +226,18 @@ pub(super) struct State {
     /// A change of layer waiting for its new layer to be laid out before it
     /// moves.
     arrival: Option<Arrival>,
-    /// What the turn of the wheel that led to the change goes on to.
-    landing: Option<Landing>,
+    /// A step of the wheel led to the change.
+    stepped: bool,
     /// The cards drawn out of the picture, the last on top.
     raised: Vec<raised::Raised>,
     /// The module the pointer is on, and the wait before its card rises.
     pointed: Option<String>,
     rising: Option<Task<()>>,
-    /// The way the wheel turned, and when it last did, after a turn that is
-    /// over: what still comes of the same turn does nothing more.
-    spent: Option<(bool, Instant)>,
+    /// How the wheel turns.
+    turn: nest::Turn,
+    /// The last press was on a name, whose layer opens. A second one right
+    /// after it is not meant for what lies there by then.
+    named: bool,
     /// Where the layers around the open one were left lying, by layer. One
     /// that is not here was fitted.
     bases: HashMap<String, nested::Left>,
@@ -243,16 +245,13 @@ pub(super) struct State {
     in_window: bool,
     /// Where the open layer was drawn last.
     drawn: Option<nest::Place>,
-    /// How many pixels taller than it has grown its card was drawn then in the
-    /// layer around it.
-    framed: f32,
+    /// What showed of its card then in the layer around it, and how many
+    /// pixels taller than it has grown that was; None while it rests.
+    framed: Option<(nest::Look, f32)>,
     entered: Entered,
     /// How the open layer lay in its card when the layer around it was last
     /// seen.
     fitting: Option<nest::Fitting>,
-    /// How tall its card is in the layer around it, once raised with its
-    /// words, in pixels, as the last frame measured it.
-    needed_around: f32,
     /// How far it was drawn past where its area can scroll it.
     slip: Point<Pixels>,
     /// The layers inside the cards of the open one and around it.
@@ -263,13 +262,12 @@ pub(super) struct State {
 }
 
 /// Another layer opened: how the two lie to each other, the layer that was
-/// open, and where it was drawn or, when its card opened, that card, which its
-/// words made `taller` than it has grown.
+/// open, and how it or, when its card opened, that card was drawn.
 struct Arrival {
     change: drill::Change,
     from: String,
-    place: Option<nest::Place>,
-    taller: f32,
+    lies: Option<nest::Lies>,
+    look: nest::Look,
 }
 
 /// The open layers whose card was selected in the layer around it when they
@@ -303,23 +301,13 @@ impl Entered {
     }
 }
 
-/// The wheel led from one layer into another.
-enum Landing {
-    /// The card opened. Its layer comes to rest, or stays as large as this
-    /// where the card was larger than that already.
-    Inside(Option<nest::Place>),
-    /// The open layer became a card again, still drawn out until its layer
-    /// has this zoom.
-    Around(f32),
-}
-
 /// The picture on its way from one place to another.
 struct Motion {
-    from: nest::Place,
+    from: nest::Lies,
+    /// What shows at the start of the card that moves.
+    look: nest::Look,
     /// None: to where the layer rests fitted.
     to: Option<nest::Place>,
-    /// How many pixels taller than it has grown the card is at the start.
-    taller: f32,
     kind: Moving,
     started: Instant,
     length: std::time::Duration,
@@ -331,16 +319,13 @@ struct Motion {
 enum Moving {
     /// Into another layer or back to fitted.
     Zoom,
-    /// The rest of a turn of the wheel.
+    /// After a turn of the wheel.
     Glide,
     /// Only fading in: the two layers do not lie in each other.
     Fade,
     /// A card rising under the pointer, or going back from there.
     Lift,
 }
-
-/// How soon after a turn of the wheel the next one is still the same turn.
-const SAME_TURN: std::time::Duration = std::time::Duration::from_millis(160);
 
 impl Motion {
     fn progress(&self, now: Instant) -> f32 {
@@ -546,7 +531,7 @@ struct LayerRow {
     id: String,
     title: SharedString,
     inside: usize,
-    /// Parts and points of the layer, as the detail pane counts them.
+    /// The points of the layer, as the detail pane counts them.
     points: usize,
     group: bool,
     hidden: bool,
@@ -601,7 +586,7 @@ fn layer_rows(
             points: if group {
                 0
             } else {
-                assembly.scene(&id).map_or(0, |scene| scene.parts.len() + scene.contacts.len())
+                assembly.scene(&id).map_or(0, |scene| scene.contacts.len())
             },
             group,
             hidden: topology.is_hidden(&id),
@@ -616,12 +601,60 @@ fn layer_rows(
     rows.into()
 }
 
+fn counted(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// What an engineer calls the points of a module.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Points {
+    Pins,
+    #[default]
+    Connections,
+}
+
+impl Points {
+    fn of(atlas: &Atlas, module: &str) -> Self {
+        if atlas.is_chip(module) { Self::Pins } else { Self::Connections }
+    }
+
+    fn one(self) -> &'static str {
+        match self {
+            Self::Pins => "pin",
+            Self::Connections => "connection",
+        }
+    }
+
+    fn many(self) -> &'static str {
+        match self {
+            Self::Pins => "pins",
+            Self::Connections => "connections",
+        }
+    }
+
+    /// As the first word of a line.
+    fn title(self) -> &'static str {
+        match self {
+            Self::Pins => "Pins",
+            Self::Connections => "Connections",
+        }
+    }
+
+    fn counted(self, count: usize) -> String {
+        counted(count, self.one(), self.many())
+    }
+}
+
 #[derive(Clone)]
 struct Child {
     id: String,
     title: String,
-    nodes: usize,
+    /// How many points it has, and what they are called.
+    contacts: usize,
+    points: Points,
     children: usize,
+    /// A module with nothing in it yet, not even a point or a file.
+    empty: bool,
     group: bool,
     hidden: bool,
     /// The recorded name of an occurrence the engineer renamed.
@@ -652,8 +685,10 @@ impl Child {
         Self {
             id: inside::below(layer, &card.stop),
             title: card.title.clone(),
-            nodes: 0,
+            contacts: 0,
+            points: Points::default(),
             children: 0,
+            empty: false,
             group: false,
             hidden: false,
             recorded: None,
@@ -669,6 +704,13 @@ impl Child {
     /// Whether a layer opens from its card.
     fn opens(&self) -> bool {
         self.inside.as_ref().is_none_or(|card| card.has_inside || card.has_text)
+    }
+
+    /// Whether the picture goes no further than its card. A module with nothing
+    /// in it opens in edit mode, to put something there, and otherwise only
+    /// from the lists.
+    fn is_last(&self, editing: bool) -> bool {
+        self.empty && !editing
     }
 
     /// Whether that layer shows more than text, which the editor shows too.
@@ -755,18 +797,15 @@ fn child_entry(
     mounts: &HashMap<&str, &str>,
 ) -> Option<Child> {
     let own = assembly.scene(id);
-    let nodes = if topology.group(id).is_some() {
-        0
-    } else {
-        let definition = own?;
-        definition.parts.len() + definition.contacts.len()
-    };
+    let contacts = if topology.group(id).is_some() { 0 } else { own?.contacts.len() };
     let stage = display.and_then(|display| display.stage_index(mounts.get(id)?));
     Some(Child {
         id: id.to_owned(),
         title: topology.layer_label(id).to_owned(),
-        nodes,
+        contacts,
+        points: Points::default(),
         children: topology.children(id).len(),
+        empty: false,
         group: topology.group(id).is_some(),
         hidden: topology.is_hidden(id),
         recorded: recorded_note(topology, id),
@@ -826,8 +865,8 @@ struct Card {
     description: String,
     position: usize,
     copies: usize,
-    nodes: usize,
     contacts: Vec<Entry>,
+    points: Points,
     /// The modules and groups in it, then what else its layer shows.
     children: Vec<Child>,
     /// How many of the children are modules and groups.
@@ -863,8 +902,8 @@ impl Card {
             description: String::new(),
             position: 1,
             copies: 1,
-            nodes: 0,
             contacts: Vec::new(),
+            points: Points::default(),
             children: sheet.cards.iter().map(|card| Child::of(key, Arc::new(card.clone()))).collect(),
             modules: 0,
             sheet: Some(sheet.clone()),
@@ -879,6 +918,11 @@ impl Card {
     /// Adds what the layer shows besides its modules.
     fn with_cards(mut self, atlas: &Atlas) -> Self {
         self.children.truncate(self.modules);
+        self.points = Points::of(atlas, &self.instance);
+        for child in &mut self.children {
+            child.points = Points::of(atlas, &child.id);
+            child.empty = child.contacts == 0 && child.children == 0 && atlas.cards(&child.id).is_empty();
+        }
         let cards = atlas.cards(&self.instance).iter().map(|card| Child::of(&self.instance, card.clone()));
         self.children.extend(cards.collect::<Vec<_>>());
         self
@@ -967,8 +1011,8 @@ impl Card {
             description: scene.basis.as_ref().unwrap_or(&assembly.basis).clone(),
             position,
             copies,
-            nodes: scene.parts.len() + scene.contacts.len(),
             contacts,
+            points: Points::default(),
             modules: children.len(),
             children,
             sheet: None,
@@ -1004,8 +1048,8 @@ impl Card {
             ),
             position: 1,
             copies: 1,
-            nodes: 0,
             contacts: crossing_entries(assembly, topology, node),
+            points: Points::default(),
             modules: children.len(),
             children,
             sheet: None,
@@ -1033,9 +1077,14 @@ fn with_part(chip: ContextChip, atlas: &Atlas) -> ContextChip {
     let card = atlas.called(instance, item);
     let card = card.as_deref();
     let of_part = card.and_then(|card| atlas.part(card)).map(|part| format!("part {part}"));
+    let title = card.and_then(|card| {
+        let layer = atlas.sheet(card).map(|sheet| sheet.title.as_str());
+        layer.or_else(|| atlas.card(card).map(|card| card.title.as_str()))
+    });
+    let title = title.map(|title| SharedString::from(title.to_owned()));
     match of_part.or_else(|| atlas.drawn_from(card?)) {
-        Some(more) => ContextChip::item(instance.clone(), format!("{} ({more})", chip.name), item.clone()),
-        None => chip,
+        Some(more) => ContextChip { title, ..ContextChip::item(instance.clone(), format!("{} ({more})", chip.name), item.clone()) },
+        None => ContextChip { title, ..chip },
     }
 }
 
@@ -1367,7 +1416,11 @@ fn enter(view: &mut SystemGraphView, id: &str, cx: &mut Context<SystemGraphView>
 /// Opens the card `id` of the open layer: the layer inside it, or where there
 /// is none, or only text, the one it leads to or its place in the editor.
 fn open_card(view: &mut SystemGraphView, id: &str, window: &mut Window, cx: &mut Context<SystemGraphView>) {
+    let editing = view.edit_mode();
     let card = view.layer_canvas.matrix.card.as_ref();
+    if card.is_some_and(|card| card.children.iter().any(|child| child.id == id && child.is_last(editing))) {
+        return;
+    }
     let closed = card.and_then(|card| card.children.iter().find(|child| child.id == id && !child.holds_cards()));
     let Some(closed) = closed.map(|child| child.inside.clone()) else {
         enter(view, id, cx);
@@ -1442,7 +1495,7 @@ const MOTION_GRACE: std::time::Duration = std::time::Duration::from_millis(60);
 
 fn motion(
     kind: Moving,
-    from: nest::Place,
+    (from, look): (nest::Lies, nest::Look),
     to: Option<nest::Place>,
     length: std::time::Duration,
     cx: &mut Context<SystemGraphView>,
@@ -1451,7 +1504,7 @@ fn motion(
         cx.background_executor().timer(length + MOTION_GRACE).await;
         this.update(cx, |_, cx| cx.notify()).log_err();
     });
-    Motion { from, to, taller: 0., kind, started: Instant::now(), length, _guard: guard }
+    Motion { from, look, to, kind, started: Instant::now(), length, _guard: guard }
 }
 
 impl State {
@@ -1480,19 +1533,6 @@ impl State {
         self.revision.as_ptr() != Arc::as_ptr(&source.topology) || self.stamp != source.atlas.stamp(&self.instance)
     }
 
-    /// Whether a layer opens from the card of `module`.
-    fn opens(&self, module: &str) -> bool {
-        let card = self.card.as_ref().and_then(|card| card.children.iter().find(|child| child.id == module));
-        card.is_some_and(Child::opens)
-    }
-
-    /// The layer of the diagram that `card` of a file's layer only leads to.
-    fn drawn_elsewhere(&self, card: &str) -> Option<String> {
-        let child = self.card.as_ref()?.children.iter().find(|child| child.id == card)?;
-        let card = child.inside.as_ref().filter(|card| matches!(card.stop, inside::Stop::Diagram { .. }) && !card.has_inside)?;
-        card.leads.clone()
-    }
-
     /// Sends the picture to `place`, or to where it rests fitted.
     fn send(&mut self, kind: Moving, to: Option<nest::Place>, cx: &mut Context<SystemGraphView>) {
         let to = to.map(|to| match &self.overview {
@@ -1509,7 +1549,8 @@ impl State {
             return;
         }
         let length = if kind == Moving::Glide { nest::GLIDE } else { from.travel(end) };
-        self.motion = Some(Motion { taller: self.framed, ..motion(kind, from, to, length, cx) });
+        let (look, taller) = self.framed.unwrap_or((nest::Stage::Open.look(), 0.));
+        self.motion = Some(motion(kind, (nest::Lies { place: from, taller }, look), to, length, cx));
     }
 }
 
@@ -1524,10 +1565,15 @@ fn settle(
     cx: &mut Context<SystemGraphView>,
 ) -> (nest::Place, f32) {
     let still = cx.reduce_motion();
+    let open = view.open_layer();
     let state = &mut view.layer_canvas.matrix;
-    let (arrival, landing) = (state.arrival.take(), state.landing.take());
+    let arrival = state.arrival.take();
+    // The layer a step of the wheel leads to can still be on its way.
+    let waits = arrival.is_none() && open.is_some_and(|open| open != state.instance);
+    let stepped = !waits && std::mem::take(&mut state.stepped);
+    let open = nest::Stage::Open.look();
     let Some((overview, rest)) = state.overview.clone().zip(state.at_rest()) else {
-        (state.motion, state.drawn) = (None, None);
+        (state.motion, state.drawn, state.framed) = (None, None, None);
         let zoom = state.zoom.unwrap_or(1.);
         state.shown_zoom = zoom;
         return (nest::Place { zoom, at: (0., 0.) }, 1.);
@@ -1540,27 +1586,22 @@ fn settle(
     {
         // It was laid out again on its way between its card and its rest. Its
         // card stays as it is, and it goes on from there.
-        let to = state.motion.take().map_or(state.zoom.map(|_| drawn), |motion| motion.to);
+        state.motion = None;
         state.drawn = Some(place);
-        let to = to.and_then(|to| before.moved_inside(&now, to, unit)).filter(|to| to.zoom < rest.zoom);
-        state.send(Moving::Glide, to, cx);
+        state.send(Moving::Glide, None, cx);
     }
     if let Some(arrival) = arrival {
         let before = state.nested.layers().get(&arrival.from).cloned();
         match arrival.change {
             drill::Change::Child => {
-                let from = arrival.place.zip(before).and_then(|(place, before)| Some(before.nest(&state.instance, overview.front())?.inward(place, unit)));
-                let to = match landing {
-                    Some(Landing::Inside(to)) => to.map(|to| state.put(to)),
-                    _ => None,
-                };
-                state.zoom = to.map(|to| to.zoom);
-                state.motion = from.filter(|_| !still).map(|from| {
-                    let moving = match landing {
-                        Some(_) => motion(Moving::Glide, from, to, nest::SETTLE, cx),
-                        None => motion(Moving::Zoom, from, None, from.travel(rest), cx),
-                    };
-                    Motion { taller: arrival.taller, ..moving }
+                let from = arrival.lies.zip(before).and_then(|(lies, before)| {
+                    let place = before.nest(&state.instance, overview.front())?.inward(lies.place, unit);
+                    Some(nest::Lies { place, ..lies })
+                });
+                state.zoom = None;
+                // A card that a step of the wheel opened is there already.
+                state.motion = from.filter(|_| !still && arrival.look != open).map(|from| {
+                    motion(Moving::Zoom, (from, arrival.look), None, from.place.travel(rest), cx)
                 });
             }
             // The layer that was open is a card of this one again, on its
@@ -1574,22 +1615,23 @@ fn settle(
                     .and_then(|slot| overview.card_rect(slot))
                     .zip(before)
                     .and_then(|(card, before)| nest::Nest::new(card, before.overview.front()));
-                if let Some((place, nest)) = arrival.place.zip(nest) {
-                    let from = nest.outward(place, unit);
-                    let (reach, moving) = match landing {
-                        Some(Landing::Around(zoom)) => (raised::Reach::Layer(zoom), motion(Moving::Glide, from, None, nest::GLIDE, cx)),
-                        _ => (raised::Reach::Seat, motion(Moving::Zoom, from, None, from.travel(base), cx)),
+                if let Some((lies, nest)) = arrival.lies.zip(nest) {
+                    let from = nest::Lies { place: nest.outward(lies.place, unit), ..lies };
+                    let (stage, kind, length) = if stepped {
+                        (nest::Stage::Closer, Moving::Glide, nest::STEP)
+                    } else {
+                        (nest::Stage::Seat, Moving::Zoom, from.place.travel(base))
                     };
-                    let moving = Motion { taller: arrival.taller, ..moving };
-                    state.raised.push(raised::Raised::new(arrival.from, reach, from, (!still).then_some(moving)));
+                    let moving = (!still).then(|| motion(kind, (from, arrival.look), None, length, cx));
+                    state.raised.push(raised::Raised::new(arrival.from, stage, from, arrival.look, moving));
                 } else if !still {
                     // A hidden module has no card here to go back to.
-                    state.motion = Some(motion(Moving::Fade, base, state.zoom.map(|_| base), drill::FADE, cx));
+                    state.motion = Some(motion(Moving::Fade, (still_at(base), open), state.zoom.map(|_| base), drill::FADE, cx));
                 }
             }
             drill::Change::Elsewhere | drill::Change::Same => {
                 if !still && source.holds(&arrival.from) {
-                    state.motion = Some(motion(Moving::Fade, rest, None, drill::FADE, cx));
+                    state.motion = Some(motion(Moving::Fade, (still_at(rest), open), None, drill::FADE, cx));
                 }
             }
         }
@@ -1600,18 +1642,23 @@ fn settle(
         None => rest,
     };
     let (mut place, mut shown) = (settled, 1.);
+    state.framed = None;
     if let Some(motion) = &state.motion {
         let to = motion.to.unwrap_or(rest);
         let progress = motion.progress(now);
         match motion.kind {
             Moving::Fade => shown = drill::DIM + (1. - drill::DIM) * progress,
-            Moving::Zoom | Moving::Glide | Moving::Lift => place = motion.from.toward(to, progress),
+            Moving::Zoom | Moving::Glide | Moving::Lift => {
+                let lies = motion.from.toward(still_at(to), progress);
+                place = lies.place;
+                state.framed = Some((motion.look.toward(open, progress), lies.taller));
+            }
         }
         if progress < 1. && !still {
             window.request_animation_frame();
         } else {
             (place, shown) = (to, 1.);
-            state.motion = None;
+            (state.motion, state.framed) = (None, None);
         }
     }
     let lies = state.put(place);
@@ -1626,10 +1673,16 @@ fn settle(
     (place, shown)
 }
 
+/// A picture or a card at `place` that is as tall as it has grown.
+fn still_at(place: nest::Place) -> nest::Lies {
+    nest::Lies { place, taller: 0. }
+}
+
 /// Ends a motion at once, where it was going.
 pub(super) fn finish_motion(view: &mut SystemGraphView, cx: &mut Context<SystemGraphView>) {
     let state = &mut view.layer_canvas.matrix;
     if let Some(motion) = state.motion.take() {
+        state.framed = None;
         if let Some(end) = motion.to.or_else(|| state.at_rest()) {
             state.put(end);
         }
@@ -1689,78 +1742,58 @@ pub(super) fn scrolled(view: &mut SystemGraphView, delta: Point<Pixels>, cx: &mu
     cx.notify();
 }
 
-/// A turn of the wheel over a module draws that module's card out of the
-/// picture, which stays where it is, until the module's layer opens. The
-/// other way puts the card back, or makes the open layer a card again.
-/// Beside the modules, or anywhere if `whole`, it zooms the whole picture
-/// about the pointer.
-pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: f32, whole: bool, cx: &mut Context<SystemGraphView>) {
-    let Some(assembly) = view.assembly.clone().filter(|_| turned != 0.) else {
+/// A step of the wheel over a card leads to the next stage of its way into its
+/// own layer, and one the other way back, from the open layer to the one
+/// around it too. Beside the cards, or anywhere if `whole`, the wheel zooms the
+/// whole picture about the pointer. `lines` and `coarse` as for
+/// `nest::Turn::take`.
+pub(super) fn wheel(
+    view: &mut SystemGraphView,
+    pointer: Point<Pixels>,
+    (lines, coarse): (f32, bool),
+    whole: bool,
+    cx: &mut Context<SystemGraphView>,
+) {
+    let Some(assembly) = view.assembly.clone().filter(|_| lines != 0.) else {
         return;
     };
-    let (source, open) = (view.source(&assembly), view.open_layer());
+    let (source, open, editing) = (view.source(&assembly), view.open_layer(), view.edit_mode());
     let state = &mut view.layer_canvas.matrix;
+    let (closer, turned) = (lines > 0., state.turn.take(lines, coarse, Instant::now()));
     // Between a change of layer or graph and the frame that draws it, what
-    // the pointer is over is not known.
-    if open.as_ref() != Some(&state.instance) || state.outdated(&source) {
+    // the pointer is over is not known. A layer that waits to be laid out
+    // again is drawn as it was, and answers as that.
+    let redrawn = state.revision.as_ptr() == Arc::as_ptr(&source.topology);
+    if turned == nest::Turned::Over || open.as_ref() != Some(&state.instance) || !redrawn {
         return;
     }
-    let (Some(overview), Some(drawn), Some(rest)) = (state.overview.clone(), state.drawn, state.at_rest()) else {
+    let (Some(drawn), Some(rest)) = (state.drawn, state.at_rest()) else {
         return;
     };
-    let (closer, now) = (turned > 0., Instant::now());
-    if state.spent.is_some_and(|(way, last)| way == closer && now.saturating_duration_since(last) < SAME_TURN) {
-        state.spent = Some((closer, now));
-        return;
-    }
-    state.spent = None;
-    let (unit, aspect, factor) = (f32::from(sp(1.)), aspect(state.viewport), blocks::WHEEL_STEP.powf(turned));
     if whole {
         state.put_back(cx);
     }
     let pointed = state.module_under(pointer).filter(|_| !whole);
-    let under = pointed.clone().filter(|module| state.opens(module));
-    let at = (f32::from(pointer.x), f32::from(pointer.y));
-    let out = state.drawn_out().map(|raised| raised.module.clone());
-    // There is no layer to draw such a card out to here, so the picture gets
-    // larger, and where another card would show its inside this one opens.
-    if closer
-        && out.is_none()
-        && nest::disclosure(drawn.zoom * factor, true).inside >= 1.
-        && let Some(layer) = pointed.and_then(|card| state.drawn_elsewhere(&card))
-    {
-        state.spent = Some((closer, now));
-        enter(view, &layer, cx);
-        return;
-    }
-    if let Some(module) = out.or_else(|| under.clone().filter(|_| closer)) {
-        let card = state.raised.iter().find(|raised| raised.module == module);
-        let (place, reach) = card.map_or((drawn, raised::Reach::Seat), |raised| (raised.place, raised.reach));
-        let Some((nest, course)) = state.course(&module, 0.) else {
-            // Its layer is still being laid out.
-            state.raise(&module, raised::Reach::Pointer, Moving::Lift, cx);
-            state.pointed = Some(module);
-            cx.notify();
+    let out = state.drawn_out().map(|raised| (raised.module.clone(), raised.stage));
+    if let Some((module, stage)) = out.or_else(|| Some((pointed.clone().filter(|_| closer)?, nest::Stage::Raised))) {
+        if turned != nest::Turned::Step {
             return;
-        };
-        let inner = nest.inward(place, unit);
-        let zoom = if let raised::Reach::Layer(zoom) = reach { nest::onward(inner.zoom, zoom, factor) } else { inner.zoom };
-        match course.turned(zoom, factor) {
-            nest::Turned::Out(zoom) => state.raise(&module, raised::Reach::Layer(zoom), Moving::Glide, cx),
-            nest::Turned::Back => {
-                let reach = if under.as_ref() == Some(&module) { raised::Reach::Pointer } else { raised::Reach::Seat };
-                state.raise(&module, reach, Moving::Lift, cx);
-                state.spent = Some((closer, now));
+        }
+        let last = state.layer_of(&module).is_none() || state.child(&module).is_some_and(|child| child.is_last(editing));
+        let next = if closer { stage.closer(last) } else { stage.back() };
+        match next {
+            Some(nest::Stage::Open) => raised::open(view, &module, None, cx),
+            Some(nest::Stage::Raised) => {
+                let stage = if pointed.as_ref() == Some(&module) { nest::Stage::Raised } else { nest::Stage::Seat };
+                state.raise(&module, stage, Moving::Glide, cx);
+                // What still comes of this turn is not meant for the picture.
+                state.turn.end();
             }
-            nest::Turned::Opens => {
-                if state.nested.current(&module, &source, aspect).is_some() {
-                    let larger = inner.zoom >= course.rest.zoom;
-                    state.landing = Some(Landing::Inside(larger.then(|| inner.zoomed(at, inner.zoom * factor))));
-                    state.spent = Some((closer, now));
-                    enter(view, &module, cx);
-                    return;
-                }
+            Some(stage) => {
+                state.raise(&module, stage, Moving::Glide, cx);
+                state.pointed = Some(module);
             }
+            None => {}
         }
         cx.notify();
         return;
@@ -1769,35 +1802,30 @@ pub(super) fn wheel(view: &mut SystemGraphView, pointer: Point<Pixels>, turned: 
     if closer && state.motion.as_ref().is_some_and(|motion| motion.to.is_none()) {
         return;
     }
-    let from = state
-        .motion
-        .as_ref()
-        .filter(|motion| motion.kind == Moving::Glide)
-        .and_then(|motion| motion.to)
-        .filter(|to| nest::onward(drawn.zoom, to.zoom, factor) == to.zoom)
-        .unwrap_or(drawn);
-    let (wanted, paced) = (from.zoom * factor, nest::paced(from.zoom, factor));
-    let needed = state.needed_around;
-    let around =
-        nested::outside(state.nested.layers(), &source, &state.instance, overview.front(), rest, &state.bases, state.viewport, |_, _, _| needed);
-    let around = around.filter(|around| state.nested.current(&around.parent, &source, aspect).is_some());
-    let to = match around {
-        Some(around) if !closer && wanted < rest.zoom => {
-            if around.course.closes(paced) {
-                state.landing = Some(Landing::Around(around.course.lands(paced)));
-                enter(view, &around.parent, cx);
-                return;
-            }
-            Some(from.reaching(around.course.closing, paced))
+    let factor = blocks::WHEEL_STEP.powf(lines);
+    let onward = |to: &nest::Place| if closer { to.zoom >= drawn.zoom } else { to.zoom <= drawn.zoom };
+    let gliding = state.motion.as_ref().filter(|motion| motion.kind == Moving::Glide);
+    let from = gliding.and_then(|motion| motion.to).filter(onward).unwrap_or(drawn);
+    let wanted = from.zoom * factor;
+    let around = source.parent(&state.instance).filter(|_| !closer && !whole).map(str::to_owned);
+    if let Some(around) = around.filter(|_| wanted <= rest.zoom) {
+        if from.zoom > rest.zoom * 1.001 {
+            // The layer comes to rest first, and goes back into its card with
+            // a turn of its own.
+            state.send(Moving::Glide, None, cx);
+            state.turn.end();
+            cx.notify();
+        } else if turned == nest::Turned::Step {
+            state.stepped = true;
+            state.turn.end_step();
+            enter(view, &around, cx);
         }
-        Some(_) if closer && from.zoom < rest.zoom * 0.999 => (paced < rest.zoom).then(|| from.reaching(rest, paced)),
-        _ => {
-            let limit = if closer { wanted.min(drill::ZOOM.1.max(from.zoom)) } else { wanted.max(drill::ZOOM.0.min(from.zoom)) };
-            Some(from.zoomed(at, limit))
-        }
-    };
-    if to != Some(from) {
-        state.send(Moving::Glide, to, cx);
+        return;
+    }
+    let limit = if closer { wanted.min(drill::ZOOM.1.max(from.zoom)) } else { wanted.max(drill::ZOOM.0.min(from.zoom)) };
+    let to = from.zoomed((f32::from(pointer.x), f32::from(pointer.y)), limit);
+    if to != from {
+        state.send(Moving::Glide, Some(to), cx);
         cx.notify();
     }
 }
@@ -2021,13 +2049,15 @@ fn deck_text(title: SharedString, line: String, pending: usize, strong: bool, fa
         )
 }
 
-/// The second line of a plane: the modules inside it, or for a module with
-/// none its points, in the words of the detail pane.
-fn inside_or_points(inside: usize, points: usize) -> String {
-    match (inside, points) {
-        (0, 1) => "1 point".to_owned(),
-        (0, points) => format!("{points} points"),
-        (inside, _) => format!("{inside} inside"),
+/// The line under a name in the list of layers: what is most telling of a
+/// layer with so much in it.
+fn row_words(inside: usize, contacts: usize, atlas: &Atlas, layer: &str) -> String {
+    let files = if inside == 0 && contacts == 0 { atlas.linked_files(layer) } else { 0 };
+    match (inside, contacts, files) {
+        (0, 0, 0) => "nothing inside".to_owned(),
+        (0, 0, files) => counted(files, "file", "files"),
+        (0, contacts, _) => Points::of(atlas, layer).counted(contacts),
+        (inside, ..) => format!("{inside} inside"),
     }
 }
 
@@ -2108,7 +2138,7 @@ fn still_open(view: &SystemGraphView, source: &Source) -> Option<(Vec<String>, V
     let layer = view.open_layer().filter(|layer| inside::is_inside(layer))?;
     let state = &view.layer_canvas.matrix;
     let shown = matches!(state.mode, None | Some(Mode::Diagram)) && state.overview.is_some() && measured(state.viewport);
-    if !shown || state.instance == layer || state.nested.current(&layer, source, aspect(state.viewport)).is_some() {
+    if !shown || state.instance == layer || state.nested.latest(&layer, source, aspect(state.viewport)).is_some() {
         return None;
     }
     if state.nested.has_none(&layer) && !source.atlas.awaits_text(&layer) {
@@ -2158,11 +2188,15 @@ fn render_layer(
     let arrival = (state.instance != layer && !state.instance.is_empty()).then(|| {
         let change = drill::change(&state.instance, layer, source.parent(&state.instance), source.parent(layer));
         let card = state.raised.iter().find(|raised| raised.module == layer);
-        let (place, taller) = match card {
-            Some(raised) => (Some(raised.place), raised.taller),
-            None => (state.drawn, if change == drill::Change::Parent { state.framed } else { 0. }),
+        let (lies, look) = match (card, state.framed) {
+            (Some(raised), _) => (Some(raised.lies), raised.look),
+            (None, Some((look, taller))) if change == drill::Change::Parent => (state.drawn.map(|place| nest::Lies { place, taller }), look),
+            (None, _) => {
+                let stage = if change == drill::Change::Parent { nest::Stage::Open } else { nest::Stage::Seat };
+                (state.drawn.map(still_at), stage.look())
+            }
         };
-        Arrival { change, from: state.instance.clone(), place, taller }
+        Arrival { change, from: state.instance.clone(), lies, look }
     });
     match &arrival {
         // Zooming out again finds this layer as it lies now.
@@ -2220,8 +2254,9 @@ fn render_layer(
                 stack_width: state.stack_width,
                 route_zoom: state.route_zoom,
                 nested: std::mem::take(&mut state.nested),
-                landing: state.landing.take(),
-                spent: state.spent,
+                stepped: state.stepped,
+                turn: state.turn,
+                named: state.named,
                 bases: std::mem::take(&mut state.bases),
                 in_window: state.in_window,
                 stack_scroll: state.stack_scroll.clone(),
@@ -2258,7 +2293,12 @@ fn render_layer(
                 route::leave(state);
             }
         }
-        let laid = state.nested.current(layer, &source, aspect(state.viewport)).cloned();
+        let mut laid = state.nested.current(layer, &source, aspect(state.viewport)).cloned();
+        if laid.is_none() && sheet && state.instance != layer && !state.nested.has_none(layer) {
+            // It opens as it was laid out last, and what is new since then
+            // takes its place as in any open layer.
+            laid = state.nested.latest(layer, &source, aspect(state.viewport)).cloned();
+        }
         state.card = match &laid {
             Some(laid) => Some(laid.card.clone()),
             None => Card::of(&source, layer).map(Rc::new),
@@ -2266,6 +2306,10 @@ fn render_layer(
         if let (Some(ids), Some(card)) = (state.carried.take(), state.card.as_ref()) {
             state.picks = ids.iter().filter_map(|id| card.pick(id)).collect();
         }
+        (state.stamp, state.revision) = match &laid {
+            Some(laid) => laid.made_from(),
+            None => (source.atlas.stamp(layer), Arc::downgrade(&topology)),
+        };
         state.overview = laid.map(|laid| laid.overview.clone());
         if !restated {
             // The open layer shows where it is in the list, with its inner
@@ -2287,8 +2331,6 @@ fn render_layer(
         }
         state.detail = None;
         state.instance = layer.into();
-        state.stamp = source.atlas.stamp(layer);
-        state.revision = Arc::downgrade(&topology);
     }
     if let Some(mut picks) = kept_picks {
         if modules_stay {
@@ -2450,7 +2492,7 @@ fn render_layer(
     if routing || diagram.is_none() {
         // A change of layer made while the Diagram is not shown is over by
         // the time it is shown again.
-        (state.arrival, state.landing) = (None, None);
+        (state.arrival, state.stepped) = (None, false);
         state.raised.clear();
         state.pointed = None;
     }
@@ -2467,47 +2509,27 @@ fn render_layer(
     let state = &mut view.layer_canvas.matrix;
     let (mut around, mut raised, mut behind, mut fade) = (None, Vec::new(), 1., fade);
     if let Some(overview) = diagram.as_ref().filter(|_| measured(viewport)) {
-        let (unit, area) = (f32::from(sp(1.)), area_of(viewport));
-        if let Some(rest) = state.at_rest() {
-            let pictured = overview.shows_inside();
-            let needed = &mut state.needed_around;
-            around = nested::outside(state.nested.layers(), &source, layer, overview.front(), rest, &state.bases, viewport, |laid, slot, zoom| {
-                *needed = raised::needed_around(&source, laid, (slot, layer), pictured, zoom, window);
-                *needed
-            })
-            .and_then(|outside| {
-                state.framed = match &state.motion {
-                    Some(motion) => {
-                        let to = motion.to.unwrap_or(rest);
-                        let framed = outside.course.framed(to.zoom);
-                        motion.taller + (framed - motion.taller) * motion.from.share(to, motion.progress(now))
-                    }
-                    None => outside.course.framed(place.zoom),
-                };
-                outside.around(place, state.framed, !pictured, unit)
-            });
+        if state.at_rest().is_some() {
+            let framed = state.framed.unwrap_or((nest::Stage::Open.look(), 0.));
+            around = nested::around(state.nested.layers(), &source, (layer, overview.front()), framed, &state.bases, viewport);
+            if around.is_some() {
+                fade *= framed.0.inside;
+            }
         }
         state.fitting = around.as_ref().and_then(|_| state.fitting(&source));
         if let Some(around) = &mut around {
-            fade *= around.shows;
             around.selected = state.entered.holds(layer);
         }
-        // The layers around this one are laid out before a zoom out reaches
-        // them, and the ones inside its cards before a card can show one.
+        // The layers around this one are laid out before a step out reaches
+        // them, and the ones inside the cards the pointer or a step is on
+        // before one opens.
         let mut wanted: Vec<String> = layers.iter().rev().skip(1).cloned().collect();
-        let nearing = state.motion.as_ref().and_then(|motion| motion.to).map_or(zoom, |to| to.zoom.max(zoom));
-        if nearing >= nest::PREPARE {
-            wanted.extend(overview.modules_in(nested::seen(place, area, unit)).map(str::to_owned));
-        }
-        if let Some(around) = &around {
-            wanted.extend(around.beside(area, unit).map(str::to_owned));
-        }
-        let near = state.awaited.iter().chain(&state.pointed).chain(state.raised.iter().map(|raised| &raised.module));
-        let near: Vec<String> = near.cloned().collect();
+        let near = state.pointed.iter().chain(state.raised.iter().map(|raised| &raised.module));
+        let near = near.filter_map(|module| state.layer_of(module));
+        let near: Vec<String> = state.awaited.iter().cloned().chain(near).collect();
         // Of the texts the open layer comes first, then what the pointer is on.
         let texts: Vec<String> = std::iter::once(layer.to_owned()).chain(near.iter().chain(&wanted).cloned()).collect();
-        // Those are drawn over the others.
-        let most = blocks::most_open(area, unit) + near.len() + 1;
+        let most = near.len() + 1;
         let first = std::iter::once(layer).chain(picked).chain(state.awaited.as_deref());
         let first: Vec<String> = first.map(str::to_owned).collect();
         wanted.extend(near);
@@ -2518,13 +2540,11 @@ fn render_layer(
         view.want_texts(texts, most, cx);
         (raised, behind) = raised::settle(view, &source, now, window, cx);
         // The index starts with the first layer that shows files, open or
-        // drawn in its card, and not with a look at the modules.
-        let shown = nest::disclosure(zoom, true).inside > 0.;
-        let shown = shown.then(|| overview.modules_in(nested::seen(place, area, unit)));
-        let drawn_out = raised.iter().filter(|raised| raised.disclosure.inside > 0.);
-        let drawn_out = drawn_out.filter_map(|raised| Some(plain.children.get(raised.slot)?.id.as_str()));
+        // listed on its card, and not with a look at the modules.
+        let state = &view.layer_canvas.matrix;
+        let listed = state.drawn_out().and_then(|raised| state.layer_of(&raised.module));
         let files = |layer: &str| source.atlas.shows_files(layer);
-        if files(layer) || shown.into_iter().flatten().chain(drawn_out).any(files) {
+        if files(layer) || listed.as_deref().is_some_and(files) {
             view.want_code(cx);
         }
     } else if sheet && mode == Mode::Diagram {
@@ -2576,7 +2596,12 @@ fn render_layer(
     let mut header_shown = false;
     let mut stats = match &card.sheet {
         Some(sheet) => sheet.note.clone(),
-        None => format!("{} nodes · {} layers · level {}", card.nodes, card.modules, view.route.len()),
+        None => {
+            let modules = (card.modules > 0).then(|| counted(card.modules, "layer", "layers"));
+            let points = (!card.contacts.is_empty()).then(|| Points::of(&source.atlas, &card.instance).counted(card.contacts.len()));
+            let parts = modules.into_iter().chain(points).chain([format!("level {}", view.route.len())]);
+            parts.collect::<Vec<_>>().join(" · ")
+        }
     };
     if card.copies > 1 {
         stats.push_str(&format!(" · instance {} of {}", card.position, card.copies));
@@ -2840,10 +2865,11 @@ fn render_layer(
         });
     }
     view.set_selection_draft(chips.into_iter().map(|chip| with_part(chip, &source.atlas)).collect());
-    let link_counts = diagram
+    let file_counts = diagram
         .as_ref()
         .filter(|_| plain.sheet.is_none())
-        .and_then(|_| view.context_link_counts(&plain.instance));
+        .and_then(|_| view.context_link_counts(&plain.instance))
+        .map(|links| (links, source.atlas.clone()));
     if let Some(row) = reveal_row {
         let above = context.as_ref().map_or(0, |context| context.rows.len());
         detail_scroll.scroll_to_item(row + above, ScrollStrategy::Nearest);
@@ -2893,6 +2919,15 @@ fn render_layer(
     } else {
         metadata
     };
+    let ask = (!super::super::chat_panel::ai_disabled(cx)
+            && super::super::chat_panel::chat_page(view, cx).is_some())
+        .then(|| {
+            let (topology, atlas) = (topology.clone(), source.atlas.clone());
+            Rc::new(move |id: &str| match inside::parse(id) {
+                Some((module, stops)) => with_part(inside_chip(module, topology.layer_label(module).to_owned(), &stops), &atlas),
+                None => ContextChip::module(id.to_owned(), topology.layer_label(id).to_owned()),
+            }) as Rc<dyn Fn(&str) -> ContextChip>
+        });
     let without_catalog = source.atlas.without_catalog(layer);
     let mut left_out = source.atlas.notes(layer);
     left_out.extend_from_slice(without_catalog);
@@ -3103,11 +3138,13 @@ fn render_layer(
             },
         };
         let intent = intent_element.and_then(|element| view.intent_shown(element, cx));
+        let editing = view.edit_mode();
         blocks::render(
             &plain,
             overview,
             detail,
             blocks::Shown {
+                editing,
                 caption,
                 labels_hidden,
                 drag: pan_drag.clone(),
@@ -3122,7 +3159,7 @@ fn render_layer(
                 side,
                 markers: view.test_point_markers(cx),
                 context,
-                link_counts,
+                file_counts,
                 detail_hidden,
                 shapes: view.shapes.clone(),
                 radius: view.view_radius,
@@ -3138,15 +3175,7 @@ fn render_layer(
                 affected,
                 change_controls,
                 flow_panel,
-                ask: (!super::super::chat_panel::ai_disabled(cx)
-                    && super::super::chat_panel::chat_page(view, cx).is_some())
-                .then(|| {
-                    let (topology, atlas) = (topology.clone(), source.atlas.clone());
-                    Rc::new(move |id: &str| match inside::parse(id) {
-                        Some((module, stops)) => with_part(inside_chip(module, topology.layer_label(module).to_owned(), &stops), &atlas),
-                        None => ContextChip::module(id.to_owned(), topology.layer_label(id).to_owned()),
-                    }) as Rc<dyn Fn(&str) -> ContextChip>
-                }),
+                ask: ask.clone(),
                 chat: view.node_chat_shown(window, cx),
                 layers: view.layer_canvas.matrix.nested.layers().clone(),
                 around,
@@ -3249,7 +3278,7 @@ fn render_layer(
         });
         main = main.child(
             legend("system-block-legend")
-                .child(if let Some(text) = text { if text.rows.is_empty() || !of_file { "drag to move" } else { "drag to move, double click a line to edit it" } } else if plain.sheet.is_some() { "point at a card for more, zoom into one that opens" } else if leaf { "dashed: what its points reach" } else if labels_hidden { "line: recorded connection" } else { "line: recorded wires, with the count" })
+                .child(if let Some(text) = text { if text.rows.is_empty() || !of_file { "drag to move" } else { "drag to move, double click a line to edit it" } } else if plain.sheet.is_some() { "point at a card for more, zoom into one that opens" } else if leaf { if plain.points == Points::Pins { "dashed: what its pins reach" } else { "dashed: what it connects to" } } else if labels_hidden { "line: recorded connection" } else { "line: recorded wires, with the count" })
                 .when(diagram.as_ref().is_some_and(|overview| overview.has_flows()), |row| row.child("→ one-way flow"))
                 .when(diagram.as_ref().is_some_and(|overview| overview.has_planned()), |row| row.child(
                     if plain.sheet.is_some() { "dashed: proposed or planned" } else { "dashed: planned, not built" }
@@ -3277,6 +3306,9 @@ fn render_layer(
         );
     }
     main = main.children(basis_line(&card.description, diagram.is_some(), p));
+    if let Some(ask) = ask.filter(|_| !routing) {
+        main = main.child(view.layer_chat(ask(&plain.instance), window, cx));
+    }
     let mut stack = div()
         .id("system-layer-stack")
         .debug_selector(|| "system-layer-stack".into())
@@ -3322,6 +3354,7 @@ fn render_layer(
     );
     {
         let listed = rows.clone();
+        let atlas = source.atlas.clone();
         let open: Rc<str> = instance.into();
         let ancestors: Rc<[String]> = view.route.iter().rev().skip(1).cloned().collect();
         // One empty row after the last plane leaves room for the part of it
@@ -3346,7 +3379,7 @@ fn render_layer(
                         let mut line = if row.group {
                             format!("your group · {}", row.inside)
                         } else {
-                            inside_or_points(row.inside, row.points)
+                            row_words(row.inside, row.points, &atlas, &row.id)
                         };
                         if row.hidden {
                             line.push_str(" · hidden");
@@ -3544,6 +3577,15 @@ mod tests {
     use super::{Card, Topology};
     use anyhow::Result;
 
+    #[test]
+    fn a_layer_with_nothing_wired_says_so_in_words_and_not_as_a_zero() {
+        use super::{inside::Atlas, row_words};
+        let atlas = Atlas::default();
+        assert_eq!(row_words(0, 0, &atlas, "root/parser"), "nothing inside");
+        assert_eq!(row_words(0, 1, &atlas, "root/parser"), "1 connection");
+        assert_eq!(row_words(3, 9, &atlas, "root/parser"), "3 inside");
+    }
+
     #[gpui::test]
     fn a_picture_has_the_same_room_whether_its_layer_names_a_basis_or_not(cx: &mut gpui::TestAppContext) {
         use super::{Palette, ThemeKind, basis_line};
@@ -3594,7 +3636,7 @@ mod tests {
     }
 
     #[test]
-    fn every_fill_of_a_card_fades_to_the_plain_color_as_the_card_opens() {
+    fn every_fill_of_a_card_fades_to_the_plain_color_as_the_card_comes_closer() {
         use super::{Palette, ThemeKind, changed_fill, drawing_fill, fill_of, nest, over, tinted};
         let apart = |one: gpui::Rgba, other: gpui::Rgba| (one.r - other.r).abs() + (one.g - other.g).abs() + (one.b - other.b).abs();
         for kind in [ThemeKind::Dark, ThemeKind::Graphite, ThemeKind::Light] {
@@ -3608,11 +3650,12 @@ mod tests {
                 // A raised card lies on the plain color, one in its picture on
                 // that of the layer.
                 for ground in [p.bg, p.surface] {
-                    let seen = |zoom: f32| over(tinted(fill, p.bg, nest::disclosure(zoom, true).tint()), ground);
-                    assert_eq!(seen(1.2), over(fill, ground), "closed it is as it was");
-                    let ways: Vec<f32> = [1.2, 1.44, 1.46, 1.48, 1.5, 1.52].map(|zoom| apart(seen(zoom), p.bg)).to_vec();
+                    let (raised, closer) = (nest::Stage::Raised.look(), nest::Stage::Closer.look());
+                    let seen = |progress: f32| over(tinted(fill, p.bg, raised.toward(closer, progress).tint), ground);
+                    assert_eq!(seen(0.), over(fill, ground), "raised it is as it was");
+                    let ways: Vec<f32> = [0., 0.1, 0.2, 0.3, 0.4].map(|progress| apart(seen(progress), p.bg)).to_vec();
                     assert!(ways.windows(2).all(|pair| pair[1] < pair[0]), "{kind:?}: {ways:?}");
-                    assert!(apart(seen(1.55), p.bg) < 1e-5, "{kind:?}: plain before its inside is fully there");
+                    assert!(apart(seen(0.5), p.bg) < 1e-5, "{kind:?}: plain before the names on it can be read");
                 }
             }
         }

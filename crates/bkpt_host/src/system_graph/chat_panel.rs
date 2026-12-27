@@ -78,6 +78,9 @@ pub(crate) struct ContextChip {
     pub(crate) label: SharedString,
     /// The module's name, for pointer lines.
     pub(crate) name: String,
+    /// What the picture calls something inside the module. The label says it
+    /// as an agent looks it up.
+    pub(crate) title: Option<SharedString>,
     pub(crate) subject: Subject,
 }
 
@@ -87,6 +90,7 @@ impl ContextChip {
             key: format!("layer:{instance}"),
             label: format!("{name} (open layer)").into(),
             name,
+            title: None,
             subject: Subject::Layer { instance },
         }
     }
@@ -96,6 +100,7 @@ impl ContextChip {
             key: format!("module:{instance}"),
             label: name.clone().into(),
             name,
+            title: None,
             subject: Subject::Module { instance },
         }
     }
@@ -109,6 +114,7 @@ impl ContextChip {
             key: format!("pair:{}:{}:{}", first.0, second.0, via.as_deref().unwrap_or_default()),
             label: label.into(),
             name: format!("{} + {} link", first.1, second.1),
+            title: None,
             subject: Subject::Pair { instance: first.0, peer: second.0, via },
         }
     }
@@ -118,6 +124,7 @@ impl ContextChip {
             key: format!("contact:{instance}:{contact}"),
             label: format!("{name} {contact}").into(),
             name,
+            title: None,
             subject: Subject::Contact { instance, contact },
         }
     }
@@ -127,6 +134,7 @@ impl ContextChip {
             key: format!("item:{instance}:{item}"),
             label: format!("{item} in {name}").into(),
             name,
+            title: None,
             subject: Subject::Item { instance, item },
         }
     }
@@ -583,6 +591,8 @@ struct Chat {
     /// A node's chat box sends its one message from this chat. If that
     /// message does not reach the agent, it goes back to the box.
     asked: Option<Asked>,
+    /// The design that node is of. Another one can be open by then.
+    asked_of: Option<std::path::PathBuf>,
     _events: Option<Subscription>,
 }
 
@@ -618,6 +628,7 @@ impl Chat {
             error: None,
             archived: false,
             asked: None,
+            asked_of: None,
             _events: None,
         }
     }
@@ -1280,8 +1291,10 @@ impl ChatPanel {
         // Current also when the send is refused, so the next one takes this
         // empty chat again and no second one is made.
         self.current = position;
+        let design = self.graph.read(cx).chat_design();
         let chat = self.chats.get_mut(position).ok_or("No such chat")?;
         chat.asked = Some(asked);
+        chat.asked_of = design;
         let number = chat.number;
         let sent = self.send(number, text, chips, StartAgent::Selected, window, cx);
         if sent.is_err()
@@ -1512,7 +1525,7 @@ impl ChatPanel {
         let Some(chat) = self.chats.get_mut(position) else {
             return;
         };
-        let asked = chat.asked.take();
+        let (asked, design) = (chat.asked.take(), chat.asked_of.take());
         if let Some(handle) = chat.handle.take() {
             agent_bridge::discard(&handle, window, cx);
         }
@@ -1538,7 +1551,7 @@ impl ChatPanel {
         // The box comes back only where the engineer can see it.
         let visible = Workspace::for_window(window, cx)
             .is_some_and(|workspace| visible_graph(&workspace.downgrade(), cx).is_some());
-        self.graph.update(cx, |graph, cx| graph.node_chat_failed(chip, text, error, visible, window, cx));
+        self.graph.update(cx, |graph, cx| graph.node_chat_failed((chip, design), text, error, visible, window, cx));
     }
 
     fn thread_event(&mut self, number: usize, event: &AcpThreadEvent, cx: &mut Context<Self>) {
