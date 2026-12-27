@@ -1082,6 +1082,9 @@ struct Leaf {
     parent: SharedString,
     reaches: Vec<Reach>,
     net_peers: Vec<Vec<SharedString>>,
+    /// The points that no wire but a one-way flow joins to something else,
+    /// with where it leads.
+    flowing: Vec<(usize, SharedString)>,
 }
 
 struct Exit {
@@ -2361,6 +2364,7 @@ impl Overview {
         let mut listed: HashMap<usize, usize> = HashMap::new();
         let mut grouped: HashMap<Vec<usize>, usize> = HashMap::new();
         let mut net_peers = Vec::new();
+        let mut flowing = Vec::new();
         for (wire, entry) in card.contacts.iter().enumerate() {
             let NodeId::Contact(endpoint) = &entry.id else {
                 continue;
@@ -2377,9 +2381,19 @@ impl Overview {
                 .find(|member| member.instance == parent);
             let outside = topology.continues_outside(endpoint, parent);
             if peers.is_empty() && via.is_none() && !outside {
-                if hidden_peers
-                    .iter()
-                    .any(|id| *id != card.instance && topology.touches_child(endpoint, id))
+                // No wire joins it, but a one-way flow may.
+                let flows = topology.flow_reach(endpoint, parent);
+                if !flows.places.is_empty() {
+                    let far = |(place, onward): &(Option<String>, bool)| {
+                        let place = place.as_ref().map_or_else(|| format!("outside {above}"), |id| topology.layer_label(id).to_owned());
+                        format!("{} {place}", if *onward { "to" } else { "from" })
+                    };
+                    overview.wired.push(wire);
+                    flowing.push((wire, flows.places.iter().map(far).collect::<Vec<_>>().join(", ").into()));
+                } else if flows.hidden
+                    || hidden_peers
+                        .iter()
+                        .any(|id| *id != card.instance && topology.touches_child(endpoint, id))
                 {
                     overview.hidden_only.push(wire);
                 } else {
@@ -2474,6 +2488,7 @@ impl Overview {
             parent: above,
             reaches,
             net_peers,
+            flowing,
         });
         overview.plan = Plan::leaf(&overview, card).with_cards(&overview, card);
         overview
@@ -3215,11 +3230,21 @@ impl Overview {
             return None;
         }
         let unwired = self.unwired.len();
-        Some(match self.leaf {
-            // A leaf's wired points are the groups themselves.
-            Some(_) => ("On this module", [(true, 0, ""), (false, unwired, "not connected outside")]),
+        Some(match &self.leaf {
+            // A leaf's wired points are the groups themselves. No group shows
+            // the ones that only one-way flows join.
+            Some(leaf) => ("On this module", [(true, leaf.flowing.len(), "on one-way arrows"), (false, unwired, "not connected outside")]),
             None => ("On this layer", [(true, self.wired.len(), "connected to modules"), (false, unwired, "not connected")]),
         })
+    }
+
+    /// The points `Pick::Points` stands for.
+    fn points(&self, wired: bool) -> Vec<usize> {
+        match &self.leaf {
+            _ if !wired => self.unwired.clone(),
+            Some(leaf) => leaf.flowing.iter().map(|(wire, _)| *wire).collect(),
+            None => self.wired.clone(),
+        }
     }
 
     /// The rows in the frame as the open layer shows them.
@@ -3368,7 +3393,7 @@ impl Overview {
             for &(module, w) in &self.local {
                 bundle(Pick::Module(module), &[w], None);
             }
-            bundle(Pick::Points { wired: true }, &self.wired, None);
+            bundle(Pick::Points { wired: true }, &self.points(true), None);
             if let Some(leaf) = &self.leaf {
                 for (i, reach) in leaf.reaches.iter().enumerate() {
                     bundle(
@@ -3426,8 +3451,8 @@ impl Overview {
                 lit.insert(Pick::Module(module));
             }
         }
-        for (wired, points) in [(true, &self.wired), (false, &self.unwired)] {
-            if carries(points) {
+        for wired in [true, false] {
+            if carries(&self.points(wired)) {
                 lit.insert(Pick::Points { wired });
             }
         }
@@ -3487,6 +3512,9 @@ impl Overview {
         }
         if let Some((module, _)) = self.local.iter().find(|(_, local)| *local == wire) {
             return Some(Pick::Module(*module));
+        }
+        if self.leaf.as_ref().is_some_and(|leaf| leaf.flowing.iter().any(|(flowing, _)| *flowing == wire)) {
+            return Some(Pick::Points { wired: true });
         }
         self.unwired
             .contains(&wire)
@@ -3773,7 +3801,19 @@ impl Detail {
                     None,
                 )
             }
-            Some(Pick::Points { .. }) => {
+            Some(Pick::Points { wired: true }) => {
+                rows.push(head(format!("Points ({})", leaf.flowing.len())));
+                for (wire, far) in &leaf.flowing {
+                    rows.extend(point(*wire, far.clone()));
+                }
+                (
+                    "On this module".into(),
+                    "On one-way arrows".into(),
+                    "Where the arrows of these points lead".into(),
+                    None,
+                )
+            }
+            Some(Pick::Points { wired: false }) => {
                 rows.push(head(format!("Points ({})", overview.unwired.len())));
                 for wire in &overview.unwired {
                     rows.extend(point(*wire, SharedString::default()));
@@ -3787,7 +3827,7 @@ impl Detail {
             }
             _ => {
                 let cards = card_rows(card);
-                if !leaf.reaches.is_empty() || cards.is_empty() {
+                if !leaf.reaches.is_empty() || cards.is_empty() && leaf.flowing.is_empty() {
                     rows.push(head(format!(
                         "Where its points go ({})",
                         leaf.reaches.len()
@@ -3819,8 +3859,17 @@ impl Detail {
                         rows.extend(point(*wire, SharedString::default()));
                     }
                 }
-                if !overview.unwired.is_empty() {
+                if !overview.unwired.is_empty() || !leaf.flowing.is_empty() {
                     rows.push(head("Points on this module".into()));
+                }
+                if !leaf.flowing.is_empty() {
+                    rows.push(item(
+                        "On one-way arrows".into(),
+                        leaf.flowing.len().to_string().into(),
+                        Some(Go::Pick(Pick::Points { wired: true })),
+                    ));
+                }
+                if !overview.unwired.is_empty() {
                     rows.push(item(
                         "Not wired outside".into(),
                         overview.unwired.len().to_string().into(),
@@ -4891,12 +4940,7 @@ pub(super) fn candidates(
             }
         }
         Pick::Points { wired } => {
-            let wires = if wired {
-                &overview.wired
-            } else {
-                &overview.unwired
-            };
-            points.extend(wires.iter().filter_map(wire_end).cloned());
+            points.extend(overview.points(wired).iter().filter_map(wire_end).cloned());
         }
     }
     let mut seen = HashSet::new();
@@ -8176,6 +8220,41 @@ mod tests {
                 flow("f3", "top", ("c", "f3-out"), ("a", "f3-in"))
             ]
         }))?)?)
+    }
+
+    #[test]
+    fn a_point_that_only_a_one_way_flow_joins_is_connected_in_its_own_module() -> Result<()> {
+        // A flow from one point of a module to another leads nowhere else.
+        let mut projection = serde_json::to_value(flowing()?)?;
+        let point = |id: &str| json!({"id": id, "label": id, "signal": "", "at": [0, 0, 0], "kind": "net"});
+        for scene in projection["scenes"].as_array_mut().context("scenes")? {
+            if scene["id"] == "a" {
+                scene["contacts"].as_array_mut().context("contacts")?.extend([point("in"), point("out")]);
+            }
+        }
+        projection["connections"].as_array_mut().context("connections")?.push(json!({
+            "endpoints": [{"instance": "a", "contact": "in"}, {"instance": "a", "contact": "out"}],
+            "provenance": {"directed": true, "kind": "functional_transfer", "occurrence": "a", "relation": "own"}
+        }));
+        let assembly = Assembly::parse(&serde_json::to_vec(&projection)?)?;
+        let far = |layer: &str, parent: &str| -> Result<Vec<(String, String)>> {
+            let (card, drawn) = leaf(&assembly, layer, parent)?;
+            let detail = Detail::new(&card, &drawn, &[Pick::Points { wired: true }]);
+            Ok(detail.rows.iter().filter(|row| !row.head).map(|row| (row.name.to_string(), row.note.to_string())).collect())
+        };
+        let said = |rows: &[(&str, &str)]| rows.iter().map(|(name, note)| ((*name).to_owned(), (*note).to_owned())).collect::<Vec<_>>();
+        assert_eq!(far("a", "top")?, said(&[("bytes", "to b"), ("acks", "from b"), ("clock", "from c")]));
+        assert_eq!(far("b/worker", "b")?, said(&[("bytes", "from outside b")]));
+
+        let (card, drawn) = leaf(&assembly, "a", "top")?;
+        let named = |name: &str| card.contacts.iter().position(|entry| entry.title == name);
+        assert_eq!(drawn.unwired.iter().copied().map(Some).collect::<Vec<_>>(), [named("in"), named("out")]);
+        let row = drawn.rows_in_frame().pop().context("the counted points")?;
+        let pills: Vec<&str> = row.pills.iter().map(|(label, _)| label.as_ref()).collect();
+        assert_eq!(pills, ["3 points on one-way arrows", "2 points not connected outside"]);
+        assert_eq!(named("bytes").and_then(|wire| drawn.pick_of(wire)), Some(Pick::Points { wired: true }));
+        assert_eq!(drawn.leaf.as_ref().map(|leaf| leaf.reaches.len()), Some(1), "the wire keeps its group");
+        Ok(())
     }
 
     #[test]

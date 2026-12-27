@@ -217,6 +217,17 @@ impl Place {
     }
 }
 
+/// Where the one-way flows on one contact lead, as a layer around it sees
+/// them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FlowReach {
+    /// The child of the layer at the far end, or `None` for the outside of
+    /// the layer, and whether the flow goes there or comes from there.
+    pub places: Vec<(Option<String>, bool)>,
+    /// One leads to a child the layer does not list, such as a hidden one.
+    pub hidden: bool,
+}
+
 /// A flow as one layer sees it: from which child to which, as indexes into
 /// `children(layer)`; `None` is outside the layer's children.
 #[derive(Clone, Debug, PartialEq)]
@@ -932,6 +943,40 @@ impl Topology {
     /// Whether a one-way flow starts or ends at the contact.
     pub fn carries_flow(&self, endpoint: &Endpoint) -> bool {
         self.flows.iter().any(|flow| flow.hops.iter().any(|(from, to)| from == endpoint || to == endpoint))
+    }
+
+    /// Where the one-way flows on `endpoint` lead, seen from `layer`. One that
+    /// stays in the module of the contact leads nowhere.
+    pub fn flow_reach(&self, endpoint: &Endpoint, layer: &str) -> FlowReach {
+        let mut reach = FlowReach::default();
+        let (Some(range), Some(own)) = (self.interval(layer), self.intervals.get(endpoint.instance.as_str())) else {
+            return reach;
+        };
+        let children = self.children(layer);
+        let within = |end: &Endpoint| self.intervals.get(end.instance.as_str()).is_some_and(|at| own.contains(&at.start));
+        for flow in self.flows.iter().filter(|flow| flow.hops.iter().any(|(from, to)| from == endpoint || to == endpoint)) {
+            for (onward, terminals) in [(true, &flow.ends), (false, &flow.starts)] {
+                let mut next: HashMap<&Endpoint, Vec<&Endpoint>> = HashMap::new();
+                for (from, to) in &flow.hops {
+                    let (from, to) = if onward { (from, to) } else { (to, from) };
+                    next.entry(from).or_default().push(to);
+                }
+                let (mut seen, mut queue) = (HashSet::from([endpoint]), vec![endpoint]);
+                while let Some(at) = queue.pop() {
+                    // A cycle has no terminal: all of it is a far end.
+                    if !within(at) && (terminals.is_empty() || terminals.contains(at)) {
+                        match self.flow_place(children, &range, at) {
+                            Place::Unlisted => reach.hidden = true,
+                            place => reach.places.push((place.child().and_then(|slot| children.get(slot)).cloned(), onward)),
+                        }
+                    }
+                    queue.extend(next.get(at).into_iter().flatten().copied().filter(|end| seen.insert(*end)));
+                }
+            }
+        }
+        reach.places.sort_unstable();
+        reach.places.dedup();
+        reach
     }
 
     pub fn touches_child(&self, endpoint: &Endpoint, child: &str) -> bool {
