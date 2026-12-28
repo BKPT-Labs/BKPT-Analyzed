@@ -47,6 +47,8 @@ mod trace_setup;
 mod target_summary;
 pub use target_summary::{target_summary, TargetSummary, CaptureOperations};
 pub use bkpt_client::protocol::capabilities::Support as TargetSupport;
+pub use bkpt_client::protocol::dwt::{AppliedWatch, Function as WatchFunction};
+pub use bkpt_client::protocol::resources::Dwt as DataComparators;
 pub use trace_setup::trace_setup;
 mod trace_series;
 pub use hardware_trace::{CaptureMode,CounterName,TraceSettings,TraceChannels,ResourceSnapshot,HardwareBinding,HardwareValue};

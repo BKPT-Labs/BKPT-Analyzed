@@ -249,9 +249,6 @@ impl DebugWorkspace {
                     .child("Recording scan reached its limit; this list and size are incomplete."),
             );
         }
-        for error in &state.store.errors {
-            body = body.child(div().text_color(p.warn).child(error.clone()));
-        }
         body.into_any_element()
     }
     fn history_core_label(&self, role: &bkpt_debug_model::config::CoreRole) -> String {
@@ -296,6 +293,7 @@ impl DebugWorkspace {
                 .child(div().flex_1().text_ellipsis().child(if state.selected.as_ref().is_some_and(|recording| recording.continuous()) {
                     if state.follow { "Continuous · following".to_owned() } else { "Continuous · held for inspection".to_owned() }
                 } else { state.pending.clone().unwrap_or_default() }))
+                .children(self.log_mark(PanelKind::EtmHistory, None, p, cx))
                 .child(button("history-open-file", "Open recording…", p).on_click(
                     cx.listener(|this, _, _, cx| this.choose_history_recording(cx)),
                 ))
@@ -307,13 +305,6 @@ impl DebugWorkspace {
                     ),
                 ),
         );
-        if let Some(error) = &state.error {
-            body = body.child(div().text_color(p.danger).child(error.clone()));
-        }
-        for (role, error) in state.captures.iter().filter_map(|(role, capture)| Some((role, capture.error.as_ref()?))) {
-            let text = if state.captures.len() > 1 { format!("{}: {error}", self.history_core_label(role)) } else { error.clone() };
-            body = body.child(div().text_color(p.danger).child(text));
-        }
         body = body.child(self.history_core_choice(p, cx));
         let Some(recording) = &state.selected else {
             return body.child(div().text_color(p.text_dim).child("Open a saved history.vadb to view its flame graph. Keep source.json and image.elf beside it. To capture new history, enable instruction trace in Hardware Trace, run, then pause.")).into_any_element();
@@ -353,9 +344,6 @@ impl DebugWorkspace {
                     ""
                 }
             )));
-        if let Some(warning) = &summary.warning {
-            body = body.child(div().text_color(p.warn).child(warning.clone()));
-        }
         let health = recording
             .summary
             .health
@@ -373,7 +361,7 @@ impl DebugWorkspace {
             .collect::<Vec<_>>()
             .join(" · ");
         if !health.is_empty() {
-            body = body.child(div().text_color(p.warn).child(health));
+            body = body.child(div().text_color(p.text_dim).child(health));
         }
         if recording.window.is_some() {
             let graph = if let Some(graph) = &self.live.trace_ui.history.graph {

@@ -79,6 +79,7 @@ pub struct DebugWorkspace {
     pub(crate) code_sources: crate::code_sources::CodeSources,
     pub(crate) code_mode: crate::CodeMode,
     pub(crate) code_ratio: f32,
+    pub(crate) tab_strips: va_gpui_kit::tiling::TabStrips<PanelInstance>,
     #[cfg(feature = "automation")]
     pub(crate) tab_geometry: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<PanelKind, Bounds<Pixels>>>>,
     #[cfg(feature = "automation")]
@@ -142,6 +143,7 @@ impl Default for DebugWorkspace {
             code_sources: Default::default(),
             code_mode: crate::CodeMode::Source,
             code_ratio: 0.6,
+            tab_strips: Default::default(),
             #[cfg(feature = "automation")]
             tab_geometry: Default::default(),
             #[cfg(feature = "automation")]

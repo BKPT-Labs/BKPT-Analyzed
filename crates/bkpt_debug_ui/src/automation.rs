@@ -142,6 +142,9 @@ impl DebugWorkspace {
 
             "disassembly-state" => return Ok(json!(self.code_sources.disassembly.borrow().values().map(|view|view.read(cx).diagnostics()).collect::<Vec<_>>())),
             "events" => {
+                if let Some(log) = v["log"].as_bool() {
+                    self.live.events.tab = if log { crate::events::EventsTab::Log } else { crate::events::EventsTab::Target };
+                }
                 match text("operation") {
                     "clear" => self.clear_events(cx),
                     "filter" => {
@@ -153,8 +156,9 @@ impl DebugWorkspace {
                 }
                 self.filter_events();
                 cx.notify();
-                return Ok(json!({"retained":self.live.snapshot.events.len(),"evicted":self.live.snapshot.events.evicted,
-                    "revision":self.live.snapshot.events.revision,"shown":self.live.events.rows.len(),"selected":self.live.events.selected,"follow":self.live.events.follow,
+                let journal = if self.live.events.tab == crate::events::EventsTab::Log { &self.live.studio_log.journal } else { &self.live.snapshot.events };
+                return Ok(json!({"log":self.live.studio_log.snapshot(),"tab":format!("{:?}",self.live.events.tab),"retained":journal.len(),"evicted":journal.evicted,
+                    "revision":journal.revision,"shown":self.live.events.rows.len(),"selected":self.live.events.selected,"follow":self.live.events.follow,
                     "ids":v["includeIds"].as_bool().unwrap_or(false).then(|| self.live.events.rows.iter().map(|row|row.id).collect::<Vec<_>>()),
                     "rows":self.live.events.rows.iter().rev().take(100).map(|r|r.as_ref()).collect::<Vec<_>>()}));
             }
@@ -498,6 +502,8 @@ impl DebugWorkspace {
                 let inputs=self.live.trace_ui.acquisition.inputs.get(&role).ok_or("Unknown trace core")?.clone();
                 if let Some(value)=v[if pc {"cycles"} else {"ports"}].as_u64() {
                     inputs[usize::from(pc)].update(cx,|input,cx|input.set_value(value.to_string(),window,cx));
+                    let value=u32::try_from(value).map_err(|error|error.to_string())?;
+                    self.edit_capture(role.clone(),|channels| if pc {channels.pc_sample_cycles=value} else {channels.itm_ports=value},cx);
                 }
                 self.configure_capture(role,pc,v["enabled"].as_bool().unwrap_or(true),cx);
             },
@@ -528,7 +534,7 @@ impl DebugWorkspace {
                     if let Some(exceptions)=v["exceptions"].as_bool() {channels.exceptions=exceptions;}
                     if let Some(counters)=counters {channels.counters=counters;}
                 },cx);
-                if v["apply"].as_bool().unwrap_or(true) {self.apply_capture(role,cx);}
+                if v["apply"].as_bool().unwrap_or(true) {self.apply_whole_capture_form(role,cx);}
             },
             "trace-tab"=>{
                 self.live.trace_ui.acquisition.etm_tab=match text("tab") {
@@ -665,6 +671,7 @@ impl DebugWorkspace {
                 let health_count=s.capture_health.records().count();
                 snapshot["captureHealth"]=json!({"revision":s.capture_health.revision,"count":health_count,"truncated":health_count>256,"records":s.capture_health.records().take(256).collect::<Vec<_>>()});
                 snapshot["errorRevision"] = json!(s.error_revision);
+                snapshot["studioLog"] = self.live.studio_log.snapshot();
                 snapshot["errorBanner"] = json!(self.message_banner.visible(s, self.live.generation));
                 snapshot["peripherals"]=json!(s.peripherals.iter().map(|(id,c)|json!({"panel":id.0,"catalog":c.as_ref()})).collect::<Vec<_>>());
                 snapshot["symbols"]=json!(s.symbols.iter().map(|(id,c)|json!({"panel":id.0,"catalog":c})).collect::<Vec<_>>());
@@ -683,9 +690,10 @@ impl DebugWorkspace {
                 snapshot["traceChannels"]=json!(s.trace_channels);
                 snapshot["captureOperations"]=json!(s.capture_operations);
                 snapshot["captureSetup"]=json!(self.live.setup.as_ref().map(|setup|setup.session.cores.iter().map(|core| {
-                    json!({"role":core.role.0,"draft":self.capture_draft(&core.role),"status":self.capture_status(&core.role,false),
-                        "pcStatus":self.capture_status(&core.role,true),"fields":self.live.trace_ui.acquisition.inputs.get(&core.role).map(|inputs|inputs.each_ref().map(|input|input.read(cx).value().to_string())),
-                        "clocks":self.live.trace_ui.inputs.get(&core.role).map(|inputs|inputs.each_ref().map(|input|input.read(cx).value().to_string()))})
+                    let mut form = self.capture_form_snapshot(&core.role, cx);
+                    form["slots"] = json!(self.core_data_slots(&core.role));
+                    form["highlight"] = json!(self.live.trace_ui.highlight.as_ref().filter(|(role, _, _)| role == &core.role).map(|(_, image, name)| format!("{image}:{name}")));
+                    form
                 }).collect::<Vec<_>>()));
                 snapshot["tracePerformance"]=json!(self.perf.snapshot());
                 {let charts=self.live.trace_ui.charts.borrow();snapshot["charts"]=json!({"layout":charts.layout,"signals":charts.signals.values().map(|s|json!({"id":s.id,"key":s.key,"label":s.label,"clock":s.clock,"window":charts.window(s),"held":charts.is_held(&s.clock),"segments":s.segments.len(),"points":s.ring.borrow().len(),"readout":s.readout(&charts.styles.get(&s.id).cloned().unwrap_or_default(), charts.cursor.as_ref().filter(|(clock,_)|clock==&s.clock).map(|(_,time)|*time)),"style":charts.styles.get(&s.id).cloned().unwrap_or_default()})).collect::<Vec<_>>(),"message":charts.message,"span":charts.span,"ends":charts.ends,"retainedNs":charts.retained_durations(),"cursor":charts.cursor,"frozen":charts.holding_history()});}

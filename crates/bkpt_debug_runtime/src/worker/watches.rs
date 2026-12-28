@@ -173,10 +173,10 @@ impl Worker {
         let old_data_watches = hardware_rows(&old);
         let data_watches = hardware_rows(&intents);
         if matches!(channels.mode, CaptureMode::Sampling | CaptureMode::Probe) && !data_watches.is_empty() {
-            return Err("Switch to On-chip trace to capture data watches; Sampling captures PCs only.".into());
+            return Err("Switch to On-chip SWO trace to capture data watches. PC sampling captures PCs only.".into());
         }
         if channels.mode == CaptureMode::Off && data_watches.iter().any(|intent| !old_data_watches.contains(intent)) {
-            return Err("Switch to On-chip trace before adding or changing data watches.".into());
+            return Err("Switch to On-chip SWO trace before adding or changing data watches.".into());
         }
         let capture_changed = channels != previous.channels || requested_settings != previous.trace_settings;
         let settled = !publish_capture && capture_settled(&previous, &channels);
@@ -751,7 +751,7 @@ async fn replace_planned(
                 }
                 Err(error) if plan.allow_probe_fallback && safe_sampling_fallback(&error) => {
                     plan.probe = true;
-                    out.capture_reason = Some(format!("On-chip sampling was refused; using probe sampling: {error}"));
+                    out.capture_reason = Some(format!("PC sampling over SWO was refused, so the probe takes the samples: {error}"));
                 }
                 // A capture the target refuses leaves memory watches to start
                 // on their own; only an uncertain cleanup stops everything.

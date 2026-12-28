@@ -647,9 +647,16 @@ impl DebugWorkspace {
                 let root = bkpt_debug_runtime::launch::tool_path(&setup.root);
                 let ready_path = std::path::Path::new(&full_path).strip_prefix(&root)
                     .map(|path| path.display().to_string()).unwrap_or_else(|_| full_path.clone());
+                let nothing_chosen = if managed { built.is_none() } else {
+                    image.elf.starts_with("bkpt-build:") || (!found && image.elf == "build/app.elf")
+                };
+                // The dropdown below names the file. This line is for what the name does not say.
+                let named_below = idle && !nothing_chosen && !managed && found && mismatch.is_none();
+                let button_path = full_path.clone();
+                let chosen_file = ready_path.clone();
                 let mut firmware = div().flex().flex_col().gap(sp(4.)).border_t_1().border_color(p.border).pt(sp(8.))
                     .child(div().child(format!("{label}{}", if core.images.len() > 1 && core.primary_image == image.id { " · default symbols" } else { "" })))
-                    .child(div().id(SharedString::from(format!("firmware-path-{}-{}", core.role.0, image.id.0)))
+                    .when(!named_below, |firmware| firmware.child(div().id(SharedString::from(format!("firmware-path-{}-{}", core.role.0, image.id.0)))
                         .text_color(if warn { p.warn } else { p.text_dim }).truncate()
                         .child(if replay { recorded_firmware_label(&ready_path, observed) } else if let Some(error) = mismatch { error.clone() } else if managed && built.is_none() { "Build firmware to create this image".into() }
                             else if image.elf.starts_with("bkpt-build:") { "Choose an ELF file".into() }
@@ -658,7 +665,7 @@ impl DebugWorkspace {
                                 let source = if managed { "Build output" } else { "File" };
                                 format!("{source} · {ready_path}")
                             } else { format!("File not found: {}", image.elf) })
-                        .tooltip(move |window, cx| Tooltip::new(full_path.clone()).build(window, cx)));
+                        .tooltip(move |window, cx| Tooltip::new(full_path.clone()).build(window, cx))));
                 if idle {
                     let role = core.role.clone();
                     let image_id = image.id.clone();
@@ -687,7 +694,8 @@ impl DebugWorkspace {
                     }
                     let weak = cx.weak_entity();
                     firmware = firmware.child(Button::new(SharedString::from(format!("found-firmware-{}-{}", role.0, image_id.0)))
-                        .small().outline().label(if managed { "Override with file…" } else { "Choose ELF file…" }).dropdown_caret(true)
+                        .small().outline().label(if nothing_chosen { "Choose ELF file…".into() } else if managed { format!("Build output · {chosen_file}") } else { chosen_file })
+                        .max_w_full().tooltip(button_path).dropdown_caret(true)
                         .dropdown_menu(move |mut menu, _, _| {
                             for (candidate, label) in &candidates {
                                 let weak = weak.clone(); let role = role.clone(); let image = image_id.clone();
@@ -759,7 +767,12 @@ impl DebugWorkspace {
                 (None, None) => "Scan the device to identify its CPUs".into(),
                 _ => "Choose the CPU for this firmware".into(),
             });
-        row = row.child(div().text_color(if candidate.is_some() || (endpoint.is_some() && scan.is_none()) { p.text_dim } else { p.warn }).child(description));
+        let core_name = candidate.map(|candidate|
+            if scan.is_some_and(|scan| scan.attach_candidates.len() > 1) { format!("{} · {}", candidate.name, candidate.core_id) } else { candidate.name.clone() });
+        let named_below = idle && candidate.is_some() && scan.is_some_and(|scan| scan.attach_candidates.len() > 1);
+        if !named_below {
+            row = row.child(div().text_color(if candidate.is_some() || (endpoint.is_some() && scan.is_none()) { p.text_dim } else { p.warn }).child(description));
+        }
         if let Some(candidate) = candidate.filter(|candidate| !candidate.available) {
             row = row.child(div().text_color(p.warn).child(candidate.reason.clone().unwrap_or_else(|| "The selected CPU is unavailable. Check the Device section.".into())));
         }
@@ -773,7 +786,7 @@ impl DebugWorkspace {
                 if choices.is_empty() {
                     row = row.child(div().text_color(p.warn).child("No available CPU found. Check the Device section and scan again."));
                 } else {
-                    row = row.child(self.cpu_route_menu(core.role.clone(), "Choose CPU", choices, endpoint, cx));
+                    row = row.child(self.cpu_route_menu(core.role.clone(), "Choose CPU", choices, endpoint, core_name.clone(), cx));
                 }
             }
         } else if idle && !setup.scans_target() {
@@ -810,16 +823,22 @@ impl DebugWorkspace {
                             if let Err(error) = this.map_target_core(role.clone(), "default".into(), cx) { this.live.snapshot.record_error(error); cx.notify(); }
                         })));
                 }
-                row = row.child(self.cpu_route_menu(core.role.clone(), "Connection override", choices, endpoint, cx));
+                let chosen = match endpoint {
+                    Some("default") => Some("Automatic (probe default)".into()),
+                    Some(endpoint) => Some(core_name.unwrap_or_else(|| endpoint.to_owned())),
+                    None => None,
+                };
+                row = row.child(self.cpu_route_menu(core.role.clone(), "Connection override", choices, endpoint, chosen, cx));
             }
         }
         row
     }
 
-    fn cpu_route_menu(&self, role: bkpt_debug_model::config::CoreRole, label: &'static str, choices: Vec<(String, String)>, selected: Option<&str>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn cpu_route_menu(&self, role: bkpt_debug_model::config::CoreRole, label: &'static str, choices: Vec<(String, String)>, selected: Option<&str>, chosen: Option<String>, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = selected.map(str::to_owned);
         let weak = cx.weak_entity();
-        Button::new(SharedString::from(format!("cpu-choice-{}-{label}", role.0))).small().outline().label(label).dropdown_caret(true)
+        Button::new(SharedString::from(format!("cpu-choice-{}-{label}", role.0))).small().outline()
+            .label(chosen.unwrap_or_else(|| format!("{label}…"))).tooltip(label).max_w_full().dropdown_caret(true)
             .dropdown_menu(move |mut menu, _, _| {
                 for (endpoint, label) in &choices {
                     let weak = weak.clone(); let role = role.clone(); let endpoint = endpoint.clone();

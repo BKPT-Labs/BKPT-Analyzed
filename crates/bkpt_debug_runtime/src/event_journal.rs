@@ -97,6 +97,8 @@ impl EventJournal {
     pub fn rows(&self) -> impl Iterator<Item = &Arc<JournalEvent>> {
         self.chunks.iter().flat_map(|chunk| chunk.iter()).chain(self.tail.iter())
     }
+    /// The line that was added last, also when it has been cleared since.
+    pub fn last_id(&self) -> u64 { self.next_id - 1 }
     pub fn len(&self) -> usize { self.chunks.len() * CHUNK + self.tail.len() }
     pub fn clear(&mut self) {
         self.chunks.clear(); self.tail.clear(); self.evicted = 0;

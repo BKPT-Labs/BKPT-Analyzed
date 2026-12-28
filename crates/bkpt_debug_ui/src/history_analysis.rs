@@ -298,6 +298,7 @@ impl DebugWorkspace {
                                 .join(" / ")
                         )),
                 )
+                .children(self.log_mark(crate::PanelKind::EtmFunctions, None, p, cx))
                 .child(
                     button("history-analysis-refresh", "Refresh", p).on_click(cx.listener(
                         move |this, _, _, cx| {
@@ -307,13 +308,7 @@ impl DebugWorkspace {
                 ),
         );
         let error = self.live.snapshot.history.analysis_error.as_ref().or(self.live.snapshot.history.error.as_ref());
-        if let Some(error) = error {
-            header = header.child(div().text_color(p.danger).child(error.clone()));
-        }
         if let Some(data) = data {
-            for warning in &data.warnings {
-                header = header.child(div().text_color(p.warn).child(warning.clone()));
-            }
             if recording.continuous() {
                 header = header.child(div().text_color(p.text_dim).child(format!(
                     "Statistics snapshot · {}–{} · Refresh to update",

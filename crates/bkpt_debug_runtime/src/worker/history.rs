@@ -778,6 +778,10 @@ impl Worker {
             self.state.view.busy = None;
         }
         let was_hardware = self.state.view.history.pending.as_deref() == Some("Configuring capture");
+        if let Some(role) = self.state.view.history.pending_core.as_ref().filter(|_| was_hardware) {
+            // A trigger or a place of the record has comparators, so an older count is wrong.
+            self.state.view.resources.remove(role);
+        }
         let state = &mut self.state.view.history;
         let role = state.pending_core.take();
         state.pending = None;
@@ -1144,6 +1148,15 @@ mod tests {
         worker.history_command(C::Configure(Some(settings(Some(Cycles::AtLeast(16))))).on("worker")).await.unwrap();
         worker.history_command(C::Configure(Some(settings(None))).on("control")).await.unwrap();
         let mut armed = BTreeMap::new();
+        // What each core's comparators were used for before anything was recorded.
+        for role in ["control", "worker"] {
+            let role = m::config::CoreRole::from(role);
+            let context = worker.symbol_context(&role).unwrap();
+            worker.state.view.resources.insert(role, crate::ResourceSnapshot {
+                context, state_revision: 7, breakpoint_revision: 0, pending: false, resources: None, error: None,
+            });
+        }
+        let counted = |worker: &Worker| worker.state.view.resources.keys().map(|role| role.0.to_string()).collect::<Vec<_>>();
         for _ in 0..2 {
             worker.pump_history().await;
             let request = peer.request().await;
@@ -1155,6 +1168,7 @@ mod tests {
             let job = tokio::time::timeout(Duration::from_secs(3), worker.tasks.join_next()).await.unwrap().unwrap().unwrap();
             worker.finish(job);
             armed.insert(core, request["args"].clone());
+            assert_eq!(counted(&worker).len(), 2 - armed.len(), "Only the count of the core that has started is out of date");
         }
         assert_eq!(armed["ap3"]["settings"]["cycles"], 16);
         assert!(armed["ap0"].get("settings").is_none(), "Nothing chosen sends nothing, so an older Toolkit takes it too");

@@ -47,6 +47,8 @@ pub(crate) struct HistorySetupUi {
     restored: Option<(String, u64)>,
     discovered: BTreeSet<CoreRole>,
     expanded: BTreeSet<CoreRole>,
+    /// Fields whose text could not be used. Only they show a reason, so that it does not come while somebody types.
+    refused: BTreeSet<(CoreRole, Field)>,
 }
 
 /// A text field of the form. Its text and its setting are two forms of one value.
@@ -61,6 +63,22 @@ impl Field {
         Self::TimestampSpacing, Self::StartAt, Self::StopAt, Self::OnlyIn, Self::TriggerAt, Self::TriggerBytes,
         Self::KeepAfter, Self::TriggerLimit, Self::Registers,
     ];
+    /// The fields that one "Apply" uses together. What is not on the screen cannot be corrected, so it does not count.
+    fn card(self, settings: &HistorySettings) -> Vec<Self> {
+        let record = &settings.record;
+        match self {
+            Self::CoreClock | Self::KeepSeconds | Self::KeepMegabytes => if settings.continuous { vec![Self::CoreClock, Self::KeepSeconds, Self::KeepMegabytes] } else { vec![Self::CoreClock] },
+            Self::BufferStart | Self::BufferEnd => vec![Self::BufferStart, Self::BufferEnd],
+            Self::StartAt | Self::StopAt | Self::OnlyIn => vec![Self::StartAt, Self::StopAt, Self::OnlyIn],
+            Self::CycleSpacing | Self::TimestampSpacing => vec![Self::CycleSpacing, Self::TimestampSpacing],
+            Self::TriggerAt | Self::TriggerBytes | Self::KeepAfter | Self::TriggerLimit => {
+                let has_size = record.trigger.as_ref().is_some_and(|trigger| trigger.on != Access::Executes);
+                [(Self::TriggerAt, true), (Self::TriggerBytes, has_size), (Self::KeepAfter, true), (Self::TriggerLimit, settings.on_trigger)]
+                    .into_iter().filter(|(_, is_shown)| *is_shown).map(|(field, _)| field).collect()
+            }
+            Self::Registers => vec![Self::Registers],
+        }
+    }
     fn label(self) -> &'static str {
         match self {
             Self::CoreClock => "Core Hz (optional)",
@@ -308,10 +326,10 @@ impl DebugWorkspace {
                 input.set_value(field.read(&settings), window, cx);
                 input
             }))).collect();
-            for input in inputs.values() {
-                let role = role.clone();
+            for (field, input) in &inputs {
+                let (role, field) = (role.clone(), *field);
                 let subscription = cx.subscribe(input, move |this, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) { this.edit_history(&role, |_| {}, cx); }
+                    if matches!(event, InputEvent::PressEnter { .. }) { this.apply_history_fields(&role, field, cx); }
                 });
                 self.live.trace_ui.history.setup.subscriptions.push(subscription);
             }
@@ -358,21 +376,49 @@ impl DebugWorkspace {
             self.command(Command::History(CaptureCommand::Discover.on(role)), cx);
         }
     }
-    /// Save a change together with what stands in the fields, and use it at once if there is a session.
+    /// What the text of a field makes out of these settings.
+    fn write_history_field(&self, role: &CoreRole, field: Field, settings: &mut HistorySettings, cx: &App) -> Result<(), String> {
+        let Some(input) = self.live.trace_ui.history.setup.inputs.get(role).and_then(|inputs| inputs.get(&field)) else { return Ok(()) };
+        let reported = self.history_captures(role).and_then(|capture| capture.status.as_ref()).and_then(|status| status.native.settings.as_ref());
+        field.write(settings, &input.read(cx).value(), reported)
+    }
+    /// The text of this field is not the setting in use.
+    fn history_field_waits(&self, role: &CoreRole, field: Field, settings: &HistorySettings, cx: &App) -> bool {
+        let mut typed = settings.clone();
+        self.write_history_field(role, field, &mut typed, cx).is_err() || &typed != settings
+    }
+    /// Save a choice, and use it at once if there is a session. Text waits for its "Apply".
     pub(crate) fn edit_history(&mut self, role: &CoreRole, edit: impl FnOnce(&mut HistorySettings), cx: &mut Context<Self>) {
         let previous = self.history_settings(role);
         let mut settings = previous.clone();
         edit(&mut settings);
-        // Nobody has to correct a field to switch the recorder off.
-        let turns_off = previous.enabled && !settings.enabled;
-        let fields = self.live.trace_ui.history.setup.inputs.get(role).into_iter().flatten().filter(|_| !turns_off);
-        let reported = self.history_captures(role).and_then(|capture| capture.status.as_ref()).and_then(|status| status.native.settings.as_ref());
-        let written = fields.map(|(field, input)| field.write(&mut settings, &input.read(cx).value(), reported)).collect::<Result<Vec<_>, _>>();
-        if let Err(error) = written {
-            self.live.snapshot.record_error(error);
-        } else if settings != previous {
-            self.apply_history_settings(role, settings, cx);
+        // What stood in the fields of a choice before it was switched off counts again with it.
+        let mut fields = Vec::new();
+        if previous.record.cycles.is_none() { fields.push(Field::CycleSpacing); }
+        if previous.record.timestamps.is_none() { fields.push(Field::TimestampSpacing); }
+        if previous.record.trigger.is_none() { fields.extend([Field::TriggerAt, Field::TriggerBytes, Field::KeepAfter]); }
+        for field in fields {
+            let mut filled = settings.clone();
+            if self.write_history_field(role, field, &mut filled, cx).is_ok() { settings = filled; }
         }
+        if settings != previous { self.apply_history_settings(role, settings, cx); }
+        cx.notify();
+    }
+    /// Use the text of a card. A wrong one stays in its field, with its reason.
+    fn apply_history_fields(&mut self, role: &CoreRole, field: Field, cx: &mut Context<Self>) {
+        let previous = self.history_settings(role);
+        let mut settings = previous.clone();
+        let mut usable = true;
+        for field in field.card(&previous) {
+            let entry = (role.clone(), field);
+            if self.write_history_field(role, field, &mut settings, cx).is_ok() {
+                self.live.trace_ui.history.setup.refused.remove(&entry);
+            } else {
+                self.live.trace_ui.history.setup.refused.insert(entry);
+                usable = false;
+            }
+        }
+        if usable && settings != previous { self.apply_history_settings(role, settings, cx); }
         cx.notify();
     }
     /// Back to the common case, also for choices that this core or Toolkit does not take.
@@ -423,7 +469,9 @@ impl DebugWorkspace {
             let settings = self.history_settings(&core.role);
             let fields = self.live.trace_ui.history.setup.inputs.get(&core.role).into_iter().flatten()
                 .map(|(field, input)| (format!("{field:?}"), input.read(cx).value().to_string())).collect::<BTreeMap<_, _>>();
-            serde_json::json!({"role": core.role.0, "visible": self.core_feature_visible(Some(&core.role), "etm"),
+            let waiting = Field::ALL.into_iter().filter(|field| self.history_field_waits(&core.role, *field, &settings, cx))
+                .map(|field| format!("{field:?}")).collect::<Vec<_>>();
+            serde_json::json!({"role": core.role.0, "visible": self.core_feature_visible(Some(&core.role), "etm"), "waiting": waiting,
                 "summary": summary(&settings), "settings": settings, "fields": fields,
                 "expanded": self.live.trace_ui.history.setup.expanded.contains(&core.role)})
         }).collect::<Vec<_>>();
@@ -461,26 +509,28 @@ impl DebugWorkspace {
         if let Some(pending) = &state.pending {
             body = body.child(div().text_color(p.text_dim).child(pending.clone()));
         }
-        if let Some(error) = &state.error {
-            body = body.child(div().text_color(p.danger).child(error.clone()));
-        }
-        body.child(self.history_recordings(p, cx)).into_any_element()
+        body.children(self.log_mark(PanelKind::HardwareTrace, None, p, cx)).child(self.history_recordings(p, cx)).into_any_element()
     }
     fn history_field(&self, role: &CoreRole, field: Field, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let Some(input) = self.live.trace_ui.history.setup.inputs.get(role).and_then(|inputs| inputs.get(&field)) else {
             return div().into_any_element();
         };
         let selector = format!("history-field-{field:?}-{}", role.0);
-        let (target, edited) = (role.clone(), input.downgrade());
+        let reason = self.live.trace_ui.history.setup.refused.contains(&(role.clone(), field))
+            .then(|| self.write_history_field(role, field, &mut self.history_settings(role), cx).err()).flatten();
         div().debug_selector(move || selector).w(sp(field.width()))
-            // Buttons and check boxes take no focus, so a click on them would leave the text unused.
-            .on_mouse_down_out(cx.listener(move |this, _, window, cx| {
-                if edited.upgrade().is_some_and(|input| input.focus_handle(cx).is_focused(window)) {
-                    this.edit_history(&target, |_| {}, cx);
-                }
-            }))
             .child(div().text_color(p.text_faint).text_size(sp(10.)).child(field.label()))
-            .child(Input::new(input).small()).into_any_element()
+            .child(Input::new(input).small())
+            .when_some(reason, |line, reason| line.child(div().text_size(sp(10.)).text_color(p.danger).child(reason))).into_any_element()
+    }
+    /// The button that uses the text of a card, named by its first field.
+    fn history_apply(&self, role: &CoreRole, field: Field, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let settings = self.history_settings(role);
+        let waits = field.card(&settings).into_iter().any(|field| self.history_field_waits(role, field, &settings, cx));
+        let target = role.clone();
+        // The label of the fields has the same height.
+        div().pt(sp(16.)).child(crate::trace_capture::apply_button(format!("history-apply-{field:?}-{}", role.0), waits, p)
+            .on_click(cx.listener(move |this, _, _, cx| this.apply_history_fields(&target, field, cx)))).into_any_element()
     }
     fn history_toggle(&self, role: &CoreRole, id: &str, label: &'static str, on: bool, p: &Palette, cx: &mut Context<Self>,
         change: impl Fn(&mut HistorySettings) + 'static) -> AnyElement {
@@ -498,7 +548,8 @@ impl DebugWorkspace {
     fn history_core_form(&self, role: &CoreRole, label: &str, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let riscv = self.is_ntrace(role);
         let mut card = div().min_w_0().w_full().flex().flex_col().gap(sp(6.)).p(sp(8.)).border_1().border_color(p.border)
-            .child(div().text_color(p.text).child(format!("{label} · {}", role.0)));
+            .child(div().flex().items_center().gap(sp(6.)).text_color(p.text).child(format!("{label} · {}", role.0))
+                .children(self.log_mark(PanelKind::HardwareTrace, Some(role), p, cx)));
         if !self.core_feature_visible(Some(role), "etm") {
             return card.child(div().text_color(p.text_dim).child("This core has no instruction trace.")).into_any_element();
         }
@@ -523,7 +574,8 @@ impl DebugWorkspace {
         card = self.history_recorder_state(card, capture, while_running, core.is_some_and(|core| core.state == RunState::Running), p);
         let mut fields = vec![Field::CoreClock];
         if riscv && settings.continuous { fields.extend([Field::KeepSeconds, Field::KeepMegabytes]); }
-        card = card.child(div().flex().flex_wrap().gap(sp(6.)).children(fields.into_iter().map(|field| self.history_field(role, field, p, cx))));
+        card = card.child(div().flex().flex_wrap().items_start().gap(sp(6.)).children(fields.into_iter().map(|field| self.history_field(role, field, p, cx)))
+            .child(self.history_apply(role, Field::CoreClock, p, cx)));
         if settings.cpu_hz == 0 {
             card = card.child(div().text_color(p.text_faint).child(match self.trace_settings(role).cpu_hz {
                 0 if riscv && settings.continuous => "Enter Core Hz: a rolling history counts its seconds with it.".to_owned(),
@@ -551,16 +603,13 @@ impl DebugWorkspace {
             (false, _) => "Every halt captures pauses, breakpoints, faults, steps, and watchpoints.",
         }));
         if !riscv { card = card.child(self.history_details(role, &settings, capture, p, cx)); }
-        if let Some(error) = capture.and_then(|capture| capture.error.as_ref()) {
-            card = card.child(div().text_color(p.danger).child(error.clone()));
-        }
         for note in capture.iter().flat_map(|capture| &capture.notes) {
             card = card.child(div().text_color(p.text_dim).child(note.clone()));
         }
         for event in capture.iter().flat_map(|capture| capture.events.iter().rev().take(4)) {
-            card = card.child(div().text_ellipsis().text_color(if event.error.is_some() { p.warn } else { p.text_dim }).child(format!(
+            card = card.child(div().text_ellipsis().text_color(p.text_dim).child(format!(
                 "{} {} · {} · {} ms{}", if event.trigger == Some(true) { "Trigger after stop" } else { "Stop" }, event.stop_id, event.stage, event.capture_ms,
-                event.error.as_ref().map(|error| format!(" · {error}")).unwrap_or_default())));
+                if event.error.is_some() { " · failed, see the log" } else { "" })));
         }
         card.into_any_element()
     }
@@ -579,15 +628,12 @@ impl DebugWorkspace {
             return card.child(div().text_color(p.text_faint).child("Enable instruction trace to detect the target's trace sink and buffer."));
         };
         let native = &status.native;
-        card = card.child(div().text_color(if native.available { p.text_dim } else { p.warn }).child(format!(
+        card = card.child(div().text_color(p.text_dim).child(format!(
             "{} · {} · {} buffer · {} used{}", native.state, native.sink.kind,
             crate::history::bytes(native.buffer.capacity as u64), crate::history::bytes(native.buffer.bytes_used as u64),
             if native.buffer.wrapped { " · wrapped" } else { "" })));
-        if let Some(error) = &native.error {
-            card = card.child(div().text_color(p.warn).child(error.clone()));
-        }
         if status.owned && native.state == "off" {
-            card = card.child(div().text_color(p.warn).child("Capture stopped. Disable and enable instruction trace to retry."));
+            card = card.child(div().text_color(p.text).child("Capture stopped. Disable and enable instruction trace to retry."));
         }
         if native.policies.requires_elf_reservation {
             card = card.child(div().text_color(p.text_dim).child("ETR requires a buffer reserved by the loaded ELF. Use both boundary symbols, or leave both blank for the target defaults."));
@@ -622,12 +668,14 @@ impl DebugWorkspace {
         let refused = |name: &str| supports.and_then(|all| all.get(name)).and_then(refusal);
         let line = |text: String| div().text_size(sp(10.)).text_color(p.text_dim).child(text);
         let row = || div().flex().flex_wrap().items_end().gap(sp(6.));
+        let fields_row = || div().flex().flex_wrap().items_start().gap(sp(6.));
 
         let mut sinks = section("TRACE MEMORY", "Automatic takes the memory that this chip has for the trace. The ETR writes into the RAM of the chip and needs a buffer that the program keeps free.")
             .child(row().children([("sink-auto", "Automatic", Sink::Auto), ("sink-etf", "ETF", Sink::Etf), ("sink-etr", "ETR", Sink::Etr)].map(|(id, label, sink)|
                 self.history_choice(role, id, label, std::mem::discriminant(&settings.sink) == std::mem::discriminant(&sink), p, cx, move |settings| settings.sink = sink))));
         if !matches!(settings.sink, Sink::Etf) {
-            sinks = sinks.child(row().child(self.history_field(role, Field::BufferStart, p, cx)).child(self.history_field(role, Field::BufferEnd, p, cx)));
+            sinks = sinks.child(fields_row().child(self.history_field(role, Field::BufferStart, p, cx)).child(self.history_field(role, Field::BufferEnd, p, cx))
+                .child(self.history_apply(role, Field::BufferStart, p, cx)));
         }
         body = body.child(sinks);
         if status.is_some() && supports.is_none() {
@@ -644,7 +692,7 @@ impl DebugWorkspace {
             None => row().children([("only-all", "Everything", None), ("only-program", "Without interrupts", Some(Only::Program)), ("only-interrupts", "Only interrupts", Some(Only::Interrupts))].map(|(id, label, only)|
                 self.history_choice(role, id, label, record.only == only, p, cx, move |settings| settings.record.only = only))),
         });
-        let mut places = row();
+        let mut places = fields_row();
         let mut reasons = Vec::new();
         for (name, field) in [("start_at", Field::StartAt), ("stop_at", Field::StopAt), ("only_in", Field::OnlyIn)] {
             match refused(name) {
@@ -652,6 +700,7 @@ impl DebugWorkspace {
                 None => places = places.child(self.history_field(role, field, p, cx)),
             }
         }
+        if reasons.len() < 3 { places = places.child(self.history_apply(role, Field::StartAt, p, cx)); }
         what = what.child(places).children(reasons);
         let mut always = row();
         for (name, id, label, on, change) in [
@@ -678,9 +727,12 @@ impl DebugWorkspace {
                     |settings| settings.record.timestamps = settings.record.timestamps.is_none().then_some(Timestamps::On(true))))
                 .when(record.timestamps.is_some(), |row| row.child(self.history_field(role, Field::TimestampSpacing, p, cx))),
         });
+        if (record.cycles.is_some() && refused("cycles").is_none()) || (record.timestamps.is_some() && refused("timestamps").is_none()) {
+            times = times.child(div().flex().child(self.history_apply(role, Field::CycleSpacing, p, cx)));
+        }
         body = body.child(times);
 
-        let mut room = section("ROOM AND SPEED", "The return stack leaves out where a function returns to when that is no surprise, so more calls fit into the same memory. All branch targets needs more. When the trace gets too much, the core can wait a little instead of losing a part.");
+        let mut room = section("ROOM AND SPEED", "The return stack leaves out where a function returns to when that is no surprise, so more calls fit into the same memory. All branch targets needs more, and in a tight loop it can fill the trace without a place to start reading, so record only in the functions of interest with it. When the trace gets too much, the core can wait a little instead of losing a part.");
         let mut toggles = row();
         for (name, id, label, on, change) in [
             ("return_stack", "return-stack", "Return stack (longer history)", record.return_stack, (|settings| settings.record.return_stack ^= true) as fn(&mut HistorySettings)),
@@ -711,13 +763,12 @@ impl DebugWorkspace {
                         settings.record.trigger.get_or_insert_with(|| Trigger { on, at: String::new(), bytes: None, keep_after: None }).on = on;
                     }))));
             if let Some(current) = current {
-                trigger = trigger.child(row().child(self.history_field(role, Field::TriggerAt, p, cx))
-                    .when(current.on != Access::Executes, |row| row.child(self.history_field(role, Field::TriggerBytes, p, cx)))
-                    .child(self.history_field(role, Field::KeepAfter, p, cx))
-                    .child(self.history_toggle(role, "on-trigger", "Save the history", settings.on_trigger, p, cx, |settings| settings.on_trigger = !settings.on_trigger))
-                    .when(settings.on_trigger, |row| row.child(self.history_field(role, Field::TriggerLimit, p, cx))));
+                trigger = trigger.child(row()
+                        .child(self.history_toggle(role, "on-trigger", "Save the history", settings.on_trigger, p, cx, |settings| settings.on_trigger = !settings.on_trigger)))
+                    .child(fields_row().children(Field::TriggerAt.card(settings).into_iter().map(|field| self.history_field(role, field, p, cx)))
+                        .child(self.history_apply(role, Field::TriggerAt, p, cx)));
                 if current.at.trim().is_empty() {
-                    trigger = trigger.child(div().text_color(p.warn).child("Enter a place, variable or address. The trigger is off until then."));
+                    trigger = trigger.child(div().text_color(p.warn).child("Enter a place, variable or address and use Apply. The trigger is off until then."));
                 }
             }
         }
@@ -726,7 +777,7 @@ impl DebugWorkspace {
         let mut expert = section("EXPERT", "Registers have the names from the manual of the ETM and count more than the settings above. Taking over uses trace units that the program or another tool has left on.");
         expert = expert.child(match refused("registers") {
             Some(reason) => line(format!("ETM registers · {reason}")).into_any_element(),
-            None => self.history_field(role, Field::Registers, p, cx),
+            None => fields_row().child(self.history_field(role, Field::Registers, p, cx)).child(self.history_apply(role, Field::Registers, p, cx)).into_any_element(),
         });
         expert = expert.child(match refused("take_over") {
             Some(reason) => line(format!("Take over trace units that are in use · {reason}")).into_any_element(),
@@ -819,6 +870,54 @@ mod tests {
             workspace.remember_history_settings(&role, HistorySettings::default());
             workspace.apply_history_settings(&role, settings, cx);
             assert!(workspace.layout.is_active(history));
+        });
+    }
+    #[gpui::test]
+    fn a_choice_is_used_at_once_and_text_with_the_apply_of_its_card(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        cx.update(gpui_component::init);
+        let entity = cx.new(|_| crate::DebugWorkspace::new());
+        let role = entity.update(cx, |workspace, _| {
+            let setup = bkpt_debug_runtime::config::Setup::draft(std::env::temp_dir());
+            let role = setup.session.cores[0].role.clone();
+            workspace.live.setup = Some(setup);
+            role
+        });
+        let window = cx.add_empty_window();
+        let write = |window: &mut gpui::VisualTestContext, field: Field, text: &'static str| window.update(|window, cx| {
+            entity.update(cx, |workspace, cx| {
+                workspace.history_inputs(window, cx);
+                let input = workspace.live.trace_ui.history.setup.inputs[&role][&field].clone();
+                input.update(cx, |input, cx| input.set_value(text, window, cx));
+            });
+        });
+        write(window, Field::StartAt, "main");
+        write(window, Field::CoreClock, "4000");
+        entity.update(window, |workspace, cx| {
+            workspace.edit_history(&role, |settings| settings.record.return_stack = true, cx);
+            let settings = workspace.history_settings(&role);
+            assert!(settings.record.return_stack);
+            assert!(settings.record.start_at.is_empty() && settings.cpu_hz == 0, "Nobody has applied the text");
+            workspace.apply_history_fields(&role, Field::OnlyIn, cx);
+            let settings = workspace.history_settings(&role);
+            assert_eq!((settings.record.start_at.as_slice(), settings.cpu_hz), (["main".to_owned()].as_slice(), 0), "One card is not the others");
+            workspace.edit_history(&role, |settings| settings.record.trigger = Some(Trigger { on: Access::Writes, at: String::new(), bytes: None, keep_after: None }), cx);
+        });
+        write(window, Field::TriggerAt, "count");
+        write(window, Field::TriggerBytes, "two");
+        entity.update(window, |workspace, cx| {
+            workspace.apply_history_fields(&role, Field::TriggerAt, cx);
+            assert_eq!(workspace.history_settings(&role).record.trigger.unwrap().at, "", "A card is used as a whole or not at all");
+            assert_eq!(workspace.live.trace_ui.history.setup.refused.iter().map(|(_, field)| *field).collect::<Vec<_>>(), [Field::TriggerBytes]);
+            assert!(workspace.live.snapshot.error.is_none(), "The reason stands at the field");
+            // An instruction has no size, so its field goes away and must not hold back the others.
+            workspace.edit_history(&role, |settings| settings.record.trigger.as_mut().unwrap().on = Access::Executes, cx);
+            workspace.apply_history_fields(&role, Field::KeepAfter, cx);
+            assert_eq!(workspace.history_settings(&role).record.trigger.unwrap().at, "count");
+            // Off and on again: the place is still in its field.
+            workspace.edit_history(&role, |settings| settings.record.trigger = None, cx);
+            workspace.edit_history(&role, |settings| settings.record.trigger = Some(Trigger { on: Access::Reads, at: String::new(), bytes: None, keep_after: None }), cx);
+            assert_eq!(workspace.history_settings(&role).record.trigger.unwrap().at, "count");
         });
     }
     #[gpui::test]

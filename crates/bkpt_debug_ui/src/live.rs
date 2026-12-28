@@ -87,6 +87,7 @@ pub(crate) struct Live {
     pub followed_observation: Option<u64>,
     pub agent_feedback: crate::agent_activity::AgentFeedback,
     pub events: crate::events::EventsUi,
+    pub studio_log: crate::studio_log::StudioLog,
     pub trace_ui:crate::hardware_trace::TraceUi,
     pub symbol_requested: BTreeMap<m::PanelId, (bkpt_debug_runtime::SymbolContext, String)>,
     pub symbol_searches: BTreeMap<m::PanelId, Option<Task<()>>>,
@@ -350,6 +351,7 @@ impl DebugWorkspace {
                     }
                     if apply_live_update(&mut this.live.snapshot, &mut snapshot) {
                         this.perf.count(crate::perf::Counter::NotifySnapshot, 1);
+                        this.sync_studio_log();
                         this.notify_live_samples(cx);
                         return true;
                     }
@@ -478,6 +480,7 @@ impl DebugWorkspace {
                             .any(|kind| this.layout.is_open(kind.primary())) {
                         this.refresh_live_evidence(cx);
                     }
+                    this.sync_studio_log();
                     this.perf.count(crate::perf::Counter::NotifySnapshot, 1);
                     cx.notify();
                     true

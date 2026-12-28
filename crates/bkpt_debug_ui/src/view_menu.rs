@@ -102,8 +102,9 @@ impl DebugWorkspace {
     }
 
     pub(crate) fn target_feature_visible(&self, feature: &str) -> bool {
-        // Every core has a recorder of its own. Source navigation must not change admission.
-        if let Some(setup) = self.live.setup.as_ref().filter(|_| feature == "etm") {
+        // Every core has a recorder and a capture of its own, and these views show all of them.
+        // Source navigation must not change admission.
+        if let Some(setup) = self.live.setup.as_ref().filter(|_| matches!(feature, "etm" | "hardware_trace" | "swo_itm" | "pc_sampling")) {
             return setup.session.cores.iter().any(|core| self.core_feature_visible(Some(&core.role), feature));
         }
         let role = self.presentations.views.get(&PanelKind::Source)

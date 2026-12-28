@@ -13,7 +13,7 @@ impl TraceSettings {
     ) -> Result<Self, String> {
         if self.cpu_hz == 0 {
             return Err(
-                "Set the firmware's actual core clock in Hardware Trace, then Apply / start."
+                "Set the firmware's actual core clock in Hardware Trace, then press Apply."
                     .into(),
             );
         }

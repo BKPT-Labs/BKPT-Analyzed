@@ -83,6 +83,7 @@ impl crate::DebugWorkspace {
     ) -> Option<AnyElement> {
         self.message_banner
             .observe(&self.live.snapshot, self.live.generation);
+        self.sync_studio_log();
         let message = self
             .message_banner
             .visible(&self.live.snapshot, self.live.generation)?;
