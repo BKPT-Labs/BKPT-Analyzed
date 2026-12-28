@@ -69,7 +69,7 @@ impl Options {
     pub(crate) fn validate(&self) -> Result<()> {
         if !(1..=32).contains(&self.max_in_flight)
             || !(1..=1024).contains(&self.event_capacity)
-            || !(1..=64).contains(&self.sample_capacity)
+            || !(1..=1024).contains(&self.sample_capacity)
             || self.handshake_timeout.as_millis() == 0
             || self.handshake_timeout > Duration::from_secs(30)
             || self.reply_grace.is_zero()

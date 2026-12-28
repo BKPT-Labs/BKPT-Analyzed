@@ -166,6 +166,12 @@ struct Worker {
     #[cfg(test)]
     test_client: Option<Client>,
 }
+/// One sample too many for this queue leaves a hole in the numbered events and ends the session, and
+/// Toolkit sends all samples taken while a trace starts at once: 60 envelopes were seen on a board.
+fn client_options() -> Options {
+    Options { sample_capacity: 1024, ..Options::default() }
+}
+
 impl Worker {
     fn publish(&self) {
         self.publish_update(false);
@@ -267,7 +273,7 @@ impl Worker {
                 program: self.state.setup.engine()?,
                 working_directory: self.state.setup.root.clone(),
                 environment: BTreeMap::new(),
-                client: Options::default(),
+                client: client_options(),
                 cleanup_timeout: Duration::from_secs(10),
             })
             .await

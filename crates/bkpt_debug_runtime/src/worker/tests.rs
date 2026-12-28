@@ -122,9 +122,12 @@ async fn transport(exclude: Option<&str>) -> (Connection, Peer) {
     transport_directory(operations).await
 }
 async fn transport_directory(operations: Vec<Value>) -> (Connection, Peer) {
+    transport_with(operations, Options::default()).await
+}
+async fn transport_with(operations: Vec<Value>, options: Options) -> (Connection, Peer) {
     let (ours, peer) = tokio::io::duplex(p::MAX_MESSAGE_BYTES * 2);
     let (read, write) = tokio::io::split(ours);
-    let connecting = tokio::spawn(connect(read, write, Options::default()));
+    let connecting = tokio::spawn(connect(read, write, options));
     let (read, write) = tokio::io::split(peer);
     let mut peer = Peer {
         lines: BufReader::new(read).lines(),
@@ -134,6 +137,18 @@ async fn transport_directory(operations: Vec<Value>) -> (Connection, Peer) {
     let request = peer.request().await;
     peer.send(json!({"id":request["id"],"ok":true,"result":{"initialized":true,"capabilities":operations}})).await;
     (connecting.await.unwrap().unwrap(), peer)
+}
+#[tokio::test]
+async fn the_samples_of_a_starting_trace_fit_while_the_worker_is_busy() {
+    let (mut connection, mut peer) = transport_with(p::operations(), super::client_options()).await;
+    for sequence in 1..=200 {
+        peer.send(json!({"type":"event","event":"activity_samples","seq":sequence.to_string(),"session_id":"session","activity_id":"trace-1","samples":[]})).await;
+    }
+    peer.send(json!({"type":"event","event":"diagnostic","seq":"201","session_id":"session","source":"etm","message":"after them"})).await;
+    let after = tokio::time::timeout(Duration::from_secs(3), connection.events.recv()).await.unwrap().unwrap();
+    assert_eq!(after.sequence, 201);
+    assert_eq!(*connection.samples.lost.borrow(), 0);
+    for sequence in 1..=200 { assert_eq!(connection.samples.try_recv().unwrap().sequence, sequence); }
 }
 async fn worker() -> Worker {
     let mut state = fixture::state().await;
