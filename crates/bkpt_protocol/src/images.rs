@@ -25,11 +25,12 @@ pub struct ImageConfig {
     pub security: ImageSecurity,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+/// Empty for a core that is only watched and has no ELF.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImageSet {
     pub primary_image: String,
-    #[schemars(length(min = 1, max = 16))]
+    #[schemars(length(max = 16))]
     pub images: Vec<ImageConfig>,
 }
 
@@ -85,16 +86,17 @@ impl ImageSet {
         Ok(())
     }
 
-    /// Only call on a validated set.
-    pub fn primary(&self) -> &ImageConfig {
-        self.images
-            .iter()
-            .find(|i| i.id == self.primary_image)
-            .expect("validated image set")
+    /// None only for an empty set.
+    pub fn primary(&self) -> Option<&ImageConfig> {
+        self.images.iter().find(|i| i.id == self.primary_image)
     }
 }
 
 impl CoreConfig {
+    pub fn has_images(&self) -> bool {
+        self.elf.is_some() || !self.images.is_empty() || self.primary_image.is_some()
+    }
+
     pub fn image_set(&self) -> Result<ImageSet> {
         let set = match (&self.elf, self.images.is_empty(), &self.primary_image) {
             (Some(elf), true, None) => ImageSet::single(elf.clone()),
@@ -132,7 +134,7 @@ mod tests {
             {"id":"boot","elf":"boot.elf","security":"secure"}]});
         let cfg: CoreConfig = serde_json::from_value(value.clone()).unwrap();
         let set = cfg.image_set().unwrap();
-        assert_eq!(set.primary().elf, PathBuf::from("boot.elf"));
+        assert_eq!(set.primary().unwrap().elf, PathBuf::from("boot.elf"));
         for mutated in [
             {
                 let mut v = value.clone();

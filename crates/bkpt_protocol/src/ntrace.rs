@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Backend {
-    /// Toolkit `bkpt-ntrace`: the board's FTDI JTAG driven directly (MPSSE),
-    /// through the MDM V BSCAN tunnel. No vendor server or Python.
+    /// The board's FTDI JTAG driven directly (MPSSE), through the MDM V BSCAN
+    /// tunnel. No vendor server or Python.
     FtdiMpsse,
 }
 
@@ -17,8 +17,8 @@ pub enum Backend {
 #[serde(deny_unknown_fields)]
 pub struct Capture {
     pub backend: Backend,
-    /// Toolkit `bkpt-ntrace` executable. Default: `BKPT_NTRACE_TOOL`, then
-    /// beside this binary, then PATH.
+    /// The capture program. Default: `BKPT_NTRACE_TOOL`, then beside the
+    /// engine, then PATH.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<PathBuf>,
     /// FTDI base serial of the board (channel letter not included).

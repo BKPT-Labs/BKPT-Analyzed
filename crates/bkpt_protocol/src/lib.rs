@@ -67,10 +67,10 @@ pub struct DebugConfig {
     pub mode: AttachMode,
     pub on_attach: AttachState,
     pub after: CloseState,
-    /// Session-wide native interrupt masking; auto masks only during stepping.
+    /// Session-wide interrupt masking; auto masks only during stepping.
     #[serde(default)]
     pub mask_isr: MaskIsr,
-    /// Target architecture; selects the native owner and GDB. Cortex-M when
+    /// Target architecture; selects the GDB. Cortex-M when
     /// omitted, so existing configurations are unchanged.
     #[serde(default)]
     pub arch: Arch,
@@ -87,9 +87,34 @@ pub struct DebugConfig {
     /// Port zero requests a locally available consecutive endpoint range.
     #[serde(default)]
     pub port: u16,
+    /// How a launch and a restart reset the target. Omit it for the way that is known
+    /// for this chip. A chip that nobody has described is only reset with this, because
+    /// the reset can reach cores that are not part of this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset: Option<ResetChoice>,
+    /// Keep the memory of the chip on while its cores sleep. Without it, some chips give
+    /// wrong bytes and no error then. It changes registers that the program uses too, and
+    /// the chip can need more current. The capability `debug_during_sleep` of a core says
+    /// whether its chip needs it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub debug_during_sleep: bool,
     /// Opt-in per-connection evidence. Omit to create no session recording.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording: Option<SessionRecording>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResetChoice {
+    /// The name of the way: `system` is that of the chip, and `line` the reset line of the
+    /// probe. No core asks for that one, and it reaches the whole board.
+    #[schemars(length(min = 1, max = 64))]
+    pub method: String,
+    /// The ID of the core that asks the chip for the reset. With one core it can be
+    /// omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 128))]
+    pub core: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -121,6 +146,10 @@ pub enum AttachMode {
 #[serde(rename_all = "snake_case")]
 pub enum AttachState {
     Halt,
+    /// Leave every core as it is and only watch. No debugger is started, so nothing can
+    /// be stepped, and no breakpoint can be set. The ELF of a core can be omitted, and
+    /// then values are named by their address.
+    Keep,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -158,10 +187,10 @@ impl MaskIsr {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Arch {
-    /// Arm Cortex-M through `bkpt-gdbserver` (ST-LINK, J-Link).
+    /// Arm Cortex-M.
     #[default]
     CortexM,
-    /// RISC-V through `bkpt-riscv-server` (FTDI MPSSE JTAG).
+    /// RISC-V.
     Riscv,
 }
 impl Arch {
@@ -177,19 +206,84 @@ impl Arch {
 #[serde(deny_unknown_fields)]
 pub struct ProbeConfig {
     pub kind: ProbeKind,
+    /// Empty only for a simulator, or for a probe that `location` names.
     pub serial: String,
+    /// The place of the probe, as `probe.list` tells it, for one that has no serial or
+    /// the same as another one. Or `tcp:HOST:PORT` for a probe in a network, which no
+    /// list can show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 256))]
+    pub location: Option<String>,
+    /// The debug interface of a probe that has several, by its number. Without it, the
+    /// fastest one is taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<u32>,
+    /// How the probe talks to the chip: `swd` or `jtag`. Without it, SWD, and JTAG for a
+    /// RISC-V hart. The board has to connect the pins, and SWO has none of its own on JTAG.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<WireProtocol>,
+    /// Bits of the instruction register of every device on the JTAG chain, counted from
+    /// TDO. It is only needed when the chain does not show them, and the error then says
+    /// so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 1024), inner(range(min = 1, max = 1024)))]
+    pub jtag_chain: Option<Vec<u32>>,
+    /// The name that SEGGER has for the chip. Files can have it, and nothing needs it.
     #[serde(default)]
     pub device: Option<String>,
+    /// The folder of SEGGER's software, for a J-Link that works through it. Without it, the
+    /// usual places are searched.
     #[serde(default)]
     pub jlink_dir: Option<PathBuf>,
     #[serde(default)]
     pub speed_khz: Option<u32>,
     /// Board adapter for targets whose debug transport is not directly on
     /// the probe's JTAG pins (for example a soft core behind an FPGA TAP).
-    /// Detected by the native owner when omitted.
+    /// Detected when omitted, as far as the probe says what the board is. A bus
+    /// that only some designs of the board have is not used then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 64), regex(pattern = r"^[a-z0-9-]+$"))]
     pub board: Option<String>,
+}
+
+/// The wires between a probe and a chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum WireProtocol {
+    Swd,
+    Jtag,
+}
+
+impl ProbeConfig {
+    /// Whether the settings of the wires fit together.
+    pub fn check_wires(&self) -> Result<()> {
+        let Some(chain) = &self.jtag_chain else {
+            return Ok(());
+        };
+        let why = if self.protocol != Some(WireProtocol::Jtag) {
+            "probe.jtag_chain needs probe.protocol jtag"
+        } else if !(1..=1024).contains(&chain.len())
+            || chain.iter().any(|bits| !(1..=1024).contains(bits))
+        {
+            "probe.jtag_chain has one length for each device, from 1 to 1024 bits"
+        } else {
+            return Ok(());
+        };
+        Err(Error::new("bad_arguments", why))
+    }
+
+    /// One certain probe has to be meant.
+    pub fn is_pinned(&self) -> bool {
+        let is_clean = |text: &str, longest| {
+            !text.is_empty() && text.len() <= longest && !text.chars().any(char::is_control)
+        };
+        match &self.location {
+            Some(at) => {
+                is_clean(at, 256) && (self.serial.is_empty() || is_clean(&self.serial, 128))
+            }
+            None => is_clean(&self.serial, 128),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -197,10 +291,12 @@ pub struct ProbeConfig {
 pub enum ProbeKind {
     Stlink,
     Jlink,
-    /// FTDI MPSSE JTAG (FT2232H/FT4232H adapters and on-board bridges).
+    /// Probes with the protocol of Arm: DAPLink, MCU-Link and many others, also on boards.
+    Cmsisdap,
+    /// Cables and boards with an FTDI chip that has an MPSSE (FT2232H, FT4232H and others).
     Ftdi,
-    /// An external MCU simulator that serves GDB RSP and the side channels of
-    /// a native owner. Which simulator, and how it is run, comes from
+    /// An external MCU simulator that serves GDB RSP and side channels for memory,
+    /// profile and SWO. Which simulator, and how it is run, comes from
     /// `DebugConfig.simulator`; no probe serial is involved.
     Simulator,
 }
@@ -209,6 +305,7 @@ impl ProbeKind {
         match self {
             Self::Stlink => "stlink",
             Self::Jlink => "jlink",
+            Self::Cmsisdap => "cmsisdap",
             Self::Ftdi => "ftdi",
             Self::Simulator => "simulator",
         }
@@ -315,9 +412,9 @@ impl SimulatorConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CoreConfig {
-    /// Discovered AP/SCS identity, or `default` for one SDK-selected endpoint.
+    /// The place of the core, as `target.scan` tells it, or `default` for the only one.
     pub id: String,
-    /// Expected CPUID from discovery, verified by the native endpoint binding.
+    /// Expected CPUID from discovery. The core has to have it.
     /// One `default` endpoint may omit it (or give 0): the CPUID read from the
     /// attached core is then accepted and reported as this core's identity.
     #[serde(default)]
@@ -357,8 +454,9 @@ pub enum LaunchPolicy {
 #[serde(default, deny_unknown_fields)]
 pub struct Tools {
     pub gdb: Option<PathBuf>,
-    pub gdbserver: Option<PathBuf>,
-    pub probe: Option<PathBuf>,
+    /// The program that owns the probe, `bkpt-probe-host`. Without it the one that
+    /// `BKPT_PROBE_HOST` names is used, else the one beside the engine.
+    pub probe_host: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -440,11 +538,20 @@ pub fn hello() -> Value {
         "toolkit":env!("CARGO_PKG_VERSION"), "max_message_bytes":MAX_MESSAGE_BYTES})
 }
 
+/// Everything in one document. The schema of a result is in `results` only, and its
+/// operation points to it, so that the document stays below [`MAX_MESSAGE_BYTES`].
 pub fn schemas() -> Value {
+    let mut operations = operations();
+    for operation in &mut operations {
+        let name = operation["name"]
+            .as_str()
+            .expect("every operation has a name");
+        operation["result"] = json!({"$ref": format!("#/results/{name}")});
+    }
     json!({"request":schema_for!(Request),"debug_config":schema_for!(DebugConfig),
         "script":schema_for!(Script),"error":schema_for!(Error),"response":results::envelope_schema(),
         "hello":schema_for!(results::Hello),"events":results::event_schemas(),
-        "operations":operations(),"results":results::result_schemas()})
+        "operations":operations,"results":results::result_schemas()})
 }
 
 #[cfg(test)]

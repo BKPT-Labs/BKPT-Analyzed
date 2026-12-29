@@ -11,10 +11,6 @@ use std::{
 #[serde(rename_all = "camelCase")]
 pub struct LocalBindings {
     pub schema_version: u32,
-    /// Selecting a build configuration can hide other roles. A lone visible
-    /// role then needs an explicit binding to a single-endpoint probe.
-    #[serde(skip)]
-    pub has_inactive_cores: bool,
     #[serde(default)]
     pub cores: BTreeMap<CoreRole, CoreBinding>,
     #[serde(default)]
@@ -26,7 +22,6 @@ impl Default for LocalBindings {
     fn default() -> Self {
         Self {
             schema_version: 1,
-            has_inactive_cores: false,
             cores: BTreeMap::new(),
             hardware: Hardware::default(),
             extra: Extra::new(),
@@ -57,10 +52,6 @@ pub struct Hardware {
     pub engine: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub gdb: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub gdbserver: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub probe_tool: String,
     pub probe_kind: String,
     /// The registered simulator's id when `probe_kind` is `simulator`.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -71,7 +62,6 @@ pub struct Hardware {
     /// removed choice cannot come back from one.
     pub simulator_options: BTreeMap<String, bool>,
     pub serial: String,
-    pub device: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub jlink_dir: String,
     pub speed_khz: Option<u32>,
@@ -86,13 +76,10 @@ impl Default for Hardware {
             board: String::new(),
             engine: String::new(),
             gdb: String::new(),
-            gdbserver: String::new(),
-            probe_tool: String::new(),
             probe_kind: "stlink".into(),
             simulator: String::new(),
             simulator_options: BTreeMap::new(),
             serial: String::new(),
-            device: String::new(),
             jlink_dir: String::new(),
             speed_khz: None,
             leave_halted: true,
@@ -107,6 +94,8 @@ pub struct Setup {
     /// Host preference, never serialized into workspace bindings.
     pub app_toolkit: Option<PathBuf>,
     pub app_tools: crate::toolchain::ToolPaths,
+    /// From the running Toolkit. The debug worker keeps it current.
+    pub probes: crate::target_selection::ProbeFacts,
     /// Simulators registered on this computer; a host preference like `app_tools`.
     pub app_simulators: Vec<crate::app_settings::SimulatorInstance>,
     pub record_sessions: bool,
@@ -124,6 +113,7 @@ impl Setup {
             launch_artifacts: None,
             app_toolkit: None,
             app_tools: Default::default(),
+            probes: Default::default(),
             app_simulators: Vec::new(),
             record_sessions: false,
             record_full_stack_frames: false,
@@ -188,11 +178,6 @@ impl Setup {
             if self.session.core(role).is_none() {
                 return Err("The selected core is no longer configured".into());
             }
-            // Projecting away the other roles must not make an ambiguous
-            // J-Link binding look like a single-role project.
-            if let Some(reason) = self.jlink_endpoint_blocker(Some(role)) {
-                return Err(reason.into());
-            }
             selected.session.cores.retain(|c| &c.role == role);
             selected.local.cores.retain(|r, _| r == role);
             for breakpoint in &mut selected.session.breakpoints {
@@ -203,9 +188,8 @@ impl Setup {
                 .breakpoints
                 .retain(|b| !b.targets.is_empty());
         }
-        // Older single-core projects may have no local endpoint yet.
-        if role.is_some() || self.uses_jlink() {
-            selected.bind_default_endpoint();
+        if self.uses_simulator() {
+            selected.bind_simulated_core();
         }
         selected.effective_config()?;
         Ok(selected)
@@ -348,10 +332,7 @@ pub fn validate_bindings(config: &SessionConfig, local: &LocalBindings) -> Resul
     if [
         &h.engine,
         &h.gdb,
-        &h.gdbserver,
-        &h.probe_tool,
         &h.serial,
-        &h.device,
         &h.jlink_dir,
         &h.architecture,
         &h.board,

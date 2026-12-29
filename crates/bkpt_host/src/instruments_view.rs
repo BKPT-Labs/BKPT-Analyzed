@@ -635,6 +635,7 @@ pub(crate) struct InstrumentsView {
     error: Option<String>,
     /// A tile grip or tab is being dragged, so the tiles show drop zones.
     dragging: bool,
+    tab_strips: tiling::TabStrips<InstrumentTile>,
     /// The test point list, its own view so a watch reading never redraws it.
     list: Entity<TestPointList>,
     /// What this panel shows of the graph document, so a hover or a pan
@@ -713,6 +714,7 @@ impl InstrumentsView {
             typing: None,
             error: None,
             dragging: false,
+            tab_strips: Default::default(),
             list,
             shown,
             _subscriptions: subscriptions,
@@ -1320,7 +1322,7 @@ impl InstrumentsView {
         });
         let mut chrome = TileChrome::new(tile, TILE_CHROME, grip, body, p).bordered(false);
         if grouped {
-            chrome = chrome.tabs(items.iter().enumerate().map(|(index, item)| {
+            chrome = chrome.tabs(&self.tab_strips.follow(tile, item, active), items.iter().enumerate().map(|(index, item)| {
                 let id = id_of(item);
                 let snapshot = self.snapshot.instruments.iter().find(|instrument| instrument.id == id);
                 let look = snapshot.map(|instrument| {
@@ -2781,6 +2783,7 @@ mod tests {
                                 typing: None,
                                 error: None,
                                 dragging: false,
+                                tab_strips: Default::default(),
                                 list,
                                 shown: Shown { points: Rc::from([]), confirmed: Default::default(), conflict: None },
                             }

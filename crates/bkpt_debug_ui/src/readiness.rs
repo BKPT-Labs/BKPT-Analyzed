@@ -41,7 +41,7 @@ pub(crate) fn inspect_files(setup: &Setup) -> std::collections::BTreeMap<std::pa
     let mut paths = std::collections::BTreeSet::new();
     if let Some(path) = &setup.app_toolkit { paths.insert(path.clone()); }
     for simulator in &setup.app_simulators { paths.insert(simulator.executable.clone()); }
-    for tool in [&hardware.engine, &hardware.gdb, &hardware.gdbserver, &hardware.probe_tool] {
+    for tool in [&hardware.engine, &hardware.gdb] {
         if tool.contains(['/', '\\']) {
             let path = setup.path(tool);
             if cfg!(windows) && path.extension().is_none() { paths.insert(path.with_extension("exe")); }
@@ -181,7 +181,7 @@ pub(crate) fn checks(setup: &Setup, snapshot: &Snapshot, single_core: Option<&Co
         };
     }
 
-    let detected = snapshot.probes.iter().any(|p| p.kind == h.probe_kind && p.serial == h.serial);
+    let detected = snapshot.probes.iter().find(|p| p.kind == h.probe_kind && p.serial == h.serial);
     if setup.uses_simulator() {
         out.extend(simulator_checks(setup, &exists));
     } else {
@@ -200,27 +200,23 @@ pub(crate) fn checks(setup: &Setup, snapshot: &Snapshot, single_core: Option<&Co
                 check(TargetSection::Simulators, "Simulator", false, format!("Executable missing: {}", missing.join(", ")), "Edit the simulator in Tools > Simulators and fix its executable path")
             });
         }
-        let mut probe = if h.serial.trim().is_empty() {
+        out.push(if h.serial.trim().is_empty() {
             let detail = if snapshot.probes.is_empty() {
                 "No probe chosen; none detected yet".to_owned()
             } else {
                 format!("No probe chosen; {} detected", snapshot.probes.len())
             };
             check(TargetSection::Probe, "Probe", false, detail, "Refresh probes, then pick one from the list")
-        } else if let Some(reason) = setup.jlink_probe_blocker() {
-            check(TargetSection::Probe, "Probe", false, reason, reason)
         } else {
-            let state = if detected {
-                ""
-            } else if snapshot.probes.is_empty() {
-                " (not checked yet)"
-            } else {
-                " (not detected now)"
+            // What was wrong at the last look can be over by now, so it stops nobody.
+            let state = match detected.map(|probe| &probe.problem) {
+                Some(None) => String::new(),
+                Some(Some(problem)) => format!(" ({problem})"),
+                None if snapshot.probes.is_empty() => " (not checked yet)".into(),
+                None => " (not detected now)".into(),
             };
             check(TargetSection::Probe, "Probe", true, format!("{} · {}{state}", h.probe_kind, h.serial), "")
-        };
-        probe.required = setup.uses_jlink();
-        out.push(probe);
+        });
     }
 
     let tool = |label: &str, value: &str| -> (String, bool) {
@@ -237,32 +233,22 @@ pub(crate) fn checks(setup: &Setup, snapshot: &Snapshot, single_core: Option<&Co
     };
     let simulator = setup.uses_simulator();
     let (gdb, gdb_ok) = tool("gdb", &h.gdb);
-    let (server, server_ok) = tool("server", &h.gdbserver);
-    let (probe, probe_ok) = tool("probe tool", &h.probe_tool);
-    out.push(if simulator {
-        check(TargetSection::Tools, "Debug tools", gdb_ok, format!("{gdb} · the simulator is the debug server and probe"), "Choose the GDB path in Setup > Tools")
-    } else {
-        check(
-            TargetSection::Tools, "Debug tools",
-            gdb_ok && server_ok && probe_ok,
-            format!("{gdb} · {server} · {probe}"),
-            "Choose the tool paths in Setup > Tools",
-        )
-    });
+    let source = if simulator { "the simulator is the probe" } else { "probe host automatic" };
+    out.push(check(TargetSection::Tools, "Debug tools", gdb_ok, format!("{gdb} · {source}"), "Choose the GDB path in Setup > Tools"));
     if let Some(tools) = &files.tools {
         let resolved = match tools {
             Ok(tools) => {
                 let needed: Vec<(&str, &Option<std::path::PathBuf>)> = if simulator {
                     vec![("GDB", &tools.gdb)]
                 } else {
-                    vec![("GDB", &tools.gdb), ("debug server", &tools.gdbserver), ("probe tool", &tools.probe)]
+                    vec![("GDB", &tools.gdb), ("probe host", &tools.probe_host)]
                 };
                 let missing: Vec<_> = needed.into_iter().filter_map(|(name, path)| path.is_none().then_some(name)).collect();
                 if missing.is_empty() {
-                    let details = [("GDB", &tools.gdb), ("Server", &tools.gdbserver), ("Probe", &tools.probe)]
+                    let details = [("GDB", &tools.gdb), ("Probe host", &tools.probe_host)]
                         .into_iter().filter_map(|(label, path)| path.as_ref().map(|path| format!("{label}: {}", path.display())))
                         .collect::<Vec<_>>().join(" · ");
-                    let names = [&tools.gdb, &tools.gdbserver, &tools.probe].into_iter().flatten()
+                    let names = [&tools.gdb, &tools.probe_host].into_iter().flatten()
                         .filter_map(|path| path.file_name()).map(|name| name.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" · ");
                     let mut row = check(TargetSection::Tools, "Debug tools", true, names, "");
                     row.paths = Some(details);
@@ -290,7 +276,10 @@ pub(crate) fn checks(setup: &Setup, snapshot: &Snapshot, single_core: Option<&Co
             }
         }
     }
-    out.push(if !missing.is_empty() {
+    out.push(if snapshot.recorded_mode {
+        // The files of a recording are not the ones that this list has looked for.
+        check(TargetSection::Firmware, "Firmware image", true, "From the recording", "")
+    } else if !missing.is_empty() {
         check(
             TargetSection::Firmware, "Firmware image",
             false,
@@ -314,18 +303,6 @@ pub(crate) fn checks(setup: &Setup, snapshot: &Snapshot, single_core: Option<&Co
         check(TargetSection::Discovery, "Target discovered", true, connected.iter().map(|core| setup.session.core(&core.role).map(|configured| configured.label.clone()).unwrap_or_else(|| core.role.0.clone())).collect::<Vec<_>>().join(", "), "")
     } else if setup.uses_simulator() {
         check(TargetSection::Discovery, "Target discovered", false, "No scan needed: the simulator starts with the session", "Use Start or Attach")
-    } else if setup.local.hardware.architecture == "riscv" {
-        check(TargetSection::Discovery, "Target discovered", false, "No separate scan required", "Use Attach or Start to read the RISC-V target information")
-    } else if setup.uses_jlink() {
-        let inventory = snapshot.scan.as_ref().filter(|scan| {
-            scan.probe.kind == "jlink" && scan.probe.serial == setup.local.hardware.serial
-        });
-        check(TargetSection::Discovery, "Target discovered", inventory.is_some(),
-            inventory.map_or_else(|| "Optional for J-Link".to_owned(), |scan|
-                format!("{} ROM table{} · {} component{}", scan.topology.tables.len(),
-                    if scan.topology.tables.len() == 1 { "" } else { "s" }, scan.topology.components.len(),
-                    if scan.topology.components.len() == 1 { "" } else { "s" })),
-            "SEGGER selects the debug CPU during Attach or Start")
     } else if candidates.is_empty() {
         let detail = if snapshot.scan.is_some() {
             "The scan found no attachable core"
@@ -344,16 +321,9 @@ pub(crate) fn checks(setup: &Setup, snapshot: &Snapshot, single_core: Option<&Co
     });
 
     let endpoint = |role: &CoreRole| {
-        if setup.uses_jlink() {
-            return setup.jlink_endpoint_blocker(single_core).is_none().then(|| "default".to_owned());
-        }
-        if cores.len() == 1 && (simulator || h.architecture == "riscv")
-            && setup.local.cores.get(role).and_then(|binding| binding.endpoint.as_ref()).is_none() {
-            return Some("default".to_owned());
-        }
         let binding = setup.local.cores.get(role)?;
         let endpoint = binding.endpoint.as_deref()?;
-        if !setup.uses_simulator() && setup.local.hardware.architecture != "riscv" {
+        if !setup.uses_simulator() {
             if let Some(scan) = &snapshot.scan {
                 let resolved = bkpt_debug_runtime::discovery::scan_core(scan, endpoint, binding.cpuid)?;
                 if !scan.attach_candidates.iter().any(|candidate| candidate.core_id == resolved && candidate.available) {
@@ -370,8 +340,6 @@ pub(crate) fn checks(setup: &Setup, snapshot: &Snapshot, single_core: Option<&Co
         .collect();
     out.push(if cores.is_empty() {
         check(TargetSection::Cores, "CPU selection", false, "The project has no core", "Add firmware under CPUs & firmware")
-    } else if let Some(reason) = setup.jlink_endpoint_blocker(single_core) {
-        check(TargetSection::Cores, "CPU selection", false, reason, reason)
     } else if unmapped.is_empty() {
         let detail = cores
             .iter()
@@ -425,8 +393,7 @@ fn simulator_checks(setup: &Setup, exists: &dyn Fn(&std::path::Path) -> bool) ->
 
 /// What an agent does about a missing Setup step: a `bkpt_setup` operation
 /// when one covers it, otherwise what to ask the engineer.
-/// Never suggest connecting a probe that cannot perform a read-only scan.
-pub(crate) fn agent_next_step(section: Option<TargetSection>, simulated: bool, no_scan: bool) -> &'static str {
+pub(crate) fn agent_next_step(section: Option<TargetSection>, simulated: bool) -> &'static str {
     match section {
         None => "File checks are still running; run status again",
         Some(TargetSection::Toolkit) => "Ask the engineer to install the BKPT Toolkit component (Setup > Tools > BKPT Tools); the agent cannot install it",
@@ -435,9 +402,9 @@ pub(crate) fn agent_next_step(section: Option<TargetSection>, simulated: bool, n
         Some(TargetSection::Probe) if simulated => "The project targets a simulator. To use hardware, run bkpt_setup select_probe with probe_kind",
         Some(TargetSection::Probe) => "Run bkpt_setup probes, then bkpt_setup select_probe",
         Some(TargetSection::Firmware) => "Run bkpt_setup build for missing build outputs. For a missing file, ask the engineer to choose an ELF. Use follow_build only when asked to restore the build output.",
-        Some(TargetSection::Discovery) if simulated || no_scan => "",
+        Some(TargetSection::Discovery) if simulated => "",
         Some(TargetSection::Discovery) => "Run bkpt_setup scan to read the target's CPUs over the selected probe",
-        Some(TargetSection::Cores) if simulated || no_scan => "Ask the engineer to choose the core this session debugs in Setup > CPUs & firmware",
+        Some(TargetSection::Cores) if simulated => "Ask the engineer to choose the core this session debugs in Setup > CPUs & firmware",
         Some(TargetSection::Cores) => "Run bkpt_setup scan; it assigns a single-CPU target. With several CPUs, ask the engineer to choose the CPU for each firmware in Setup > CPUs & firmware",
         Some(TargetSection::Recorder) => "",
     }
@@ -457,12 +424,12 @@ pub(crate) fn ready(checks: &[Check]) -> bool {
 }
 
 /// Optional checks do not block a section.
-fn section_complete(section: TargetSection, checks: &[Check], simulated: bool, no_scan: bool) -> bool {
+fn section_complete(section: TargetSection, checks: &[Check], simulated: bool) -> bool {
     use TargetSection::*;
     match section {
         Recorder => true,
         Simulators if !simulated => true,
-        Discovery if simulated || no_scan => true,
+        Discovery if simulated => true,
         _ => {
             let mut related = checks.iter().filter(|check| check.section.is_some_and(|item| item.visible() == section)).peekable();
             related.peek().is_some() && related.all(|check| check.done)
@@ -484,7 +451,7 @@ impl DebugWorkspace {
             let fix = match check.section {
                 Some(TargetSection::Tools) if self.live.file_readiness.tools.as_ref()
                     .and_then(|result| result.as_ref().ok())
-                    .is_some_and(|tools| tools.gdb.is_some() && (tools.probe.is_none() || tools.gdbserver.is_none())) =>
+                    .is_some_and(|tools| tools.gdb.is_some() && tools.probe_host.is_none()) =>
                     Some((crate::workspace::ToolSection::Bkpt, "Toolkit paths…")),
                 Some(TargetSection::Tools) if matches!(&self.live.file_readiness.tools, Some(Ok(tools)) if tools.gdb.is_none()) => {
                     let label = match self.live.setup.as_ref().map(Setup::target_architecture) {
@@ -519,7 +486,7 @@ impl DebugWorkspace {
             if matches!(section, TargetSection::Simulators | TargetSection::Tools) { continue; }
             if simulated && section == TargetSection::Discovery { continue; }
             let attention = missing.is_some_and(|check| check.section.is_some_and(|step| step.visible() == section))
-                && !section_complete(section, checks, simulated, self.live.setup.as_ref().is_some_and(|setup| setup.target_scan_unavailable().is_some()));
+                && !section_complete(section, checks, simulated);
             let selector = format!("target-section-{}", section.id());
             let label = match section {
                 TargetSection::Probe if simulated => "Simulator",
@@ -589,7 +556,6 @@ impl DebugWorkspace {
                 "next": "Open Setup for this project folder in Studio"});
         };
         let simulated = setup.uses_simulator();
-        let no_scan = setup.uses_jlink() || setup.target_scan_unavailable().is_some();
         let draft = setup.has_draft_firmware();
         let mut firmware = Vec::new();
         let projected = self.next_launch_setup().and_then(|next| {
@@ -626,7 +592,7 @@ impl DebugWorkspace {
             None
         } else if needs_probe {
             Some("probes")
-        } else if !no_scan && !scanned && missing(TargetSection::Cores) {
+        } else if !scanned && missing(TargetSection::Cores) {
             Some("scan")
         } else {
             None
@@ -635,17 +601,13 @@ impl DebugWorkspace {
             let next = match check.section {
                 _ if check.done => "",
                 Some(TargetSection::Probe) if simulated => "Choose the simulator and MCU under Setup > Debug > Simulator",
-                Some(TargetSection::Probe) if !needs_probe && setup.uses_jlink() && setup.local.hardware.device.trim().is_empty() =>
-                    "Ask for the exact SEGGER device name and use bkpt_setup select_probe with that device and the selected serial",
-                Some(TargetSection::Probe) if !needs_probe && setup.uses_jlink() => check.hint,
-                Some(TargetSection::Cores) if setup.uses_jlink() => check.hint,
                 Some(TargetSection::Simulators) if !simulated => "",
                 Some(TargetSection::Discovery) if !missing(TargetSection::Cores) => "",
-                Some(TargetSection::Discovery) if !no_scan && scanned =>
+                Some(TargetSection::Discovery) if !simulated && scanned =>
                     "Check the Device Scan result in Setup > Debug > Target before retrying",
-                Some(TargetSection::Cores) if !no_scan && scanned =>
+                Some(TargetSection::Cores) if !simulated && scanned =>
                     "Ask the engineer to choose the CPU for each firmware in Setup > Debug > CPUs & firmware",
-                section => agent_next_step(section, simulated, no_scan),
+                section => agent_next_step(section, simulated),
             };
             let mut item = serde_json::json!({
                 "item": check.label, "ready": check.done,
@@ -656,7 +618,6 @@ impl DebugWorkspace {
             if check.section == Some(TargetSection::Probe) && !simulated {
                 item["attached_of_this_kind"] = attached.into();
                 item["probe_kind"] = setup.local.hardware.probe_kind.clone().into();
-                item["device"] = setup.local.hardware.device.clone().into();
             }
             item
         }).collect();
@@ -725,19 +686,25 @@ mod tests {
     }
 
     #[test]
-    fn risc_discovery_is_optional_until_attach_and_connected_cores_are_discovered() {
+    fn a_scan_is_optional_on_every_architecture_and_connected_cores_are_discovered() {
         use bkpt_debug_model::{CoreState, DebugSession, RunState};
         let mut setup = Setup::draft(std::env::temp_dir());
-        setup.local.hardware.architecture = "riscv".into();
         let mut snapshot = Snapshot::default();
+        for architecture in ["cortex-m", "riscv"] {
+            setup.local.hardware.architecture = architecture.into();
+            let before = checks(&setup, &snapshot, None);
+            let discovery = find(&before, "Target discovered");
+            assert!(!discovery.required && !discovery.done);
+            assert!(discovery.hint.contains("Connect & discover"));
+            assert!(!find(&before, "CPU selection").done, "Studio does not guess the core");
+        }
+        setup.local.cores.entry("application".into()).or_default().endpoint = Some("jtag:0/dtm/dm:0/hart:0".into());
         let before = checks(&setup, &snapshot, None);
-        let discovery = find(&before, "Target discovered");
-        assert!(!discovery.required && !discovery.done);
-        assert!(discovery.hint.contains("Use Attach or Start"));
+        assert!(find(&before, "CPU selection").done);
         assert_eq!(first_missing(&before).map(|check| check.label), Some("Firmware image"));
         let mut model = DebugSession::new(setup.session.clone()).unwrap();
         model.connect("risc-session".into(), 0, vec![CoreState {
-            role: "application".into(), endpoint: "hart0".into(), state: RunState::Halted,
+            role: "application".into(), endpoint: "jtag:0/dtm/dm:0/hart:0".into(), state: RunState::Halted,
             state_revision: 1, stop_id: 1, source_revision: 1,
             artifacts: [("app".into(), "test-build".into())].into(), capabilities: Default::default(),
         }]).unwrap();
@@ -754,7 +721,7 @@ mod tests {
         let setup = Setup::draft(std::env::temp_dir());
         let snapshot = Snapshot::default();
         let mut files = super::FileReadiness {
-            tools: Some(Ok(bkpt_debug_runtime::toolchain::Tools { gdb: None, gdbserver: None, probe: None })),
+            tools: Some(Ok(bkpt_debug_runtime::toolchain::Tools { gdb: None, probe_host: None })),
             engine: Some(Err("Toolkit not installed".into())),
             ..Default::default()
         };
@@ -764,7 +731,7 @@ mod tests {
         assert!(find(&checks, "Debug tools").hint.contains("External tools"));
         let executable = std::env::current_exe().unwrap();
         files.engine = Some(Ok(executable.clone()));
-        files.tools = Some(Ok(bkpt_debug_runtime::toolchain::Tools { gdb: Some(executable.clone()), gdbserver: Some(executable.clone()), probe: Some(executable) }));
+        files.tools = Some(Ok(bkpt_debug_runtime::toolchain::Tools { gdb: Some(executable.clone()), probe_host: Some(executable) }));
         let checks = super::checks(&setup, &snapshot, None, &files);
         assert!(find(&checks, "Toolkit").done);
         assert!(find(&checks, "Debug tools").done);
@@ -790,6 +757,15 @@ mod tests {
         let c = checks(&setup, &snapshot, None);
         let probe = find(&c, "Probe");
         assert!(probe.done && probe.detail.contains("not checked yet"), "{}", probe.detail);
+        let held = Snapshot {
+            probes: vec![serde_json::from_value(serde_json::json!({
+                "kind": "stlink", "serial": "0033", "version": "", "problem": "another program has it open",
+            })).unwrap()],
+            ..Default::default()
+        };
+        let probe = checks(&setup, &held, None);
+        let probe = find(&probe, "Probe");
+        assert!(probe.done && probe.detail.ends_with("(another program has it open)"), "{}", probe.detail);
         assert!(find(&c, "CPU selection").done);
         assert_eq!(first_missing(&c).map(|c| c.label), Some("Firmware image"));
         assert_eq!(blocker(&c).map(|c| c.label), Some("Firmware image"), "the image is required");
@@ -799,6 +775,10 @@ mod tests {
         setup.local.hardware.engine = "does/not/exist/bkpt".into();
         let c = checks(&setup, &snapshot, None);
         assert!(!find(&c, "Toolkit").done);
+
+        let recording = Snapshot { recorded_mode: true, ..Default::default() };
+        let firmware = checks(&setup, &recording, None);
+        assert!(find(&firmware, "Firmware image").done, "A recording brings its own images");
     }
 
     #[test]
@@ -809,11 +789,11 @@ mod tests {
             TargetSection::Toolkit, TargetSection::Probe, TargetSection::Simulators, TargetSection::Tools,
             TargetSection::Firmware, TargetSection::Discovery, TargetSection::Cores,
         ];
-        for (simulated, riscv) in [(false, false), (true, false), (false, true)] {
+        for simulated in [false, true] {
             for section in sections {
-                let next = agent_next_step(Some(section), simulated, riscv);
-                if section == TargetSection::Discovery && (simulated || riscv) {
-                    // Setup refuses a separate scan here; the session start reads the target.
+                let next = agent_next_step(Some(section), simulated);
+                if section == TargetSection::Discovery && simulated {
+                    // There is nothing to scan; the simulator starts with the session.
                     assert_eq!(next, "", "{section:?}");
                     continue;
                 }
@@ -822,50 +802,53 @@ mod tests {
                     "{section:?}: {next}"
                 );
                 assert!(!next.contains('\u{2014}'));
-                if simulated || riscv {
+                if simulated {
                     assert!(!next.contains("bkpt_setup scan"), "{section:?}: {next}");
                 }
             }
         }
-        assert!(agent_next_step(Some(TargetSection::Probe), false, false).contains("bkpt_setup probes, then bkpt_setup select_probe"));
-        assert!(agent_next_step(Some(TargetSection::Probe), true, false).contains("select_probe with probe_kind"));
-        assert!(agent_next_step(Some(TargetSection::Firmware), false, false).contains("follow_build"));
-        assert!(agent_next_step(Some(TargetSection::Cores), false, false).contains("bkpt_setup scan"));
-        assert!(agent_next_step(None, false, false).contains("run status again"));
+        assert!(agent_next_step(Some(TargetSection::Probe), false).contains("bkpt_setup probes, then bkpt_setup select_probe"));
+        assert!(agent_next_step(Some(TargetSection::Probe), true).contains("select_probe with probe_kind"));
+        assert!(agent_next_step(Some(TargetSection::Firmware), false).contains("follow_build"));
+        assert!(agent_next_step(Some(TargetSection::Cores), false).contains("bkpt_setup scan"));
+        assert!(agent_next_step(None, false).contains("run status again"));
 
         let setup = Setup::draft(std::env::temp_dir());
         let missing = checks(&setup, &Snapshot::default(), None);
         let probe = find(&missing, "Probe");
         assert!(!probe.done);
-        assert_eq!(agent_next_step(probe.section, setup.uses_simulator(), false), agent_next_step(Some(TargetSection::Probe), false, false));
+        assert_eq!(agent_next_step(probe.section, setup.uses_simulator()), agent_next_step(Some(TargetSection::Probe), false));
     }
 
-    /// Setup offers Attach, not a scan, for a RISC-V target with its probe
-    /// chosen, and nothing to scan for a simulator: status must not send the
-    /// agent to a scan Setup would refuse.
+    /// A simulator has nothing to scan: status must not send the agent to a
+    /// scan that Setup would refuse. Every probe target has one.
     #[test]
-    fn status_never_sends_the_agent_to_a_scan_setup_refuses() {
-        for riscv in [true, false] {
-            let mut setup = Setup::draft(std::env::temp_dir());
-            if riscv {
-                setup.local.hardware.architecture = "riscv".into();
-                setup.local.hardware.probe_kind = "ftdi".into();
-                setup.local.hardware.serial = "riscv-probe".into();
-            } else {
-                setup.local.hardware.probe_kind = bkpt_debug_runtime::SIMULATOR_KIND.into();
-                setup.local.hardware.simulator = "fixture".into();
-            }
+    fn status_sends_the_agent_to_a_scan_for_every_probe_and_never_for_a_simulator() {
+        let status_of = |setup: Setup| {
             let mut view = crate::DebugWorkspace::new();
             view.live.single_core = Some(setup.session.cores[0].role.clone());
             view.live.setup = Some(setup);
-            let status = view.agent_setup_status();
-            let next = status["next"].as_str().unwrap();
-            assert!(!next.contains("scan"), "riscv {riscv}: {status}");
-            let items = status["items"].as_array().unwrap();
-            let discovery = items.iter().find(|item| item["item"] == "Target discovered");
-            assert!(discovery.is_none_or(|item| item["next"] == ""), "riscv {riscv}: {status}");
-            let cores = items.iter().find(|item| item["item"] == "CPU selection").unwrap();
-            assert_eq!(cores["ready"], true, "the projection binds the one core as Attach does: {status}");
+            view.agent_setup_status()
+        };
+        let next_of = |status: &serde_json::Value, label: &str| status["items"].as_array().unwrap().iter()
+            .find(|item| item["item"] == label).map(|item| item["next"].as_str().unwrap().to_owned());
+
+        let mut setup = Setup::draft(std::env::temp_dir());
+        setup.local.hardware.probe_kind = bkpt_debug_runtime::SIMULATOR_KIND.into();
+        setup.local.hardware.simulator = "fixture".into();
+        let status = status_of(setup);
+        assert!(!status["next"].as_str().unwrap().contains("scan"), "{status}");
+        assert!(next_of(&status, "Target discovered").is_none_or(|next| next.is_empty()), "{status}");
+        assert_eq!(next_of(&status, "CPU selection").as_deref(), Some(""), "the projection binds the one core as Attach does: {status}");
+
+        for (architecture, kind, _) in bkpt_debug_runtime::TARGET_CHOICES {
+            let mut setup = Setup::draft(std::env::temp_dir());
+            setup.select_target(architecture, kind).unwrap();
+            setup.local.hardware.serial = "probe-1".into();
+            let status = status_of(setup);
+            for label in ["Target discovered", "CPU selection"] {
+                assert!(next_of(&status, label).unwrap().contains("bkpt_setup scan"), "{architecture} {kind}: {status}");
+            }
         }
     }
 
@@ -925,53 +908,42 @@ mod tests {
     }
 
     #[test]
-    fn jlink_saved_project_needs_no_scan_for_agent_or_attach() {
+    fn a_saved_jlink_project_needs_no_device_name_and_no_segger_folder() {
         let dir = tempfile::tempdir().unwrap();
         let mut setup = Setup::draft(dir.path().to_owned());
         setup.local.hardware.probe_kind = "jlink".into();
         setup.local.hardware.serial = "123456".into();
-        setup.local.hardware.device = "fixture".into();
+        setup.local.hardware.jlink_dir = "uninstalled".into();
+        setup.local.cores.entry("application".into()).or_default().endpoint = Some("default".into());
         setup.session.cores[0].images[0].elf = "firmware.elf".into();
         std::fs::write(dir.path().join("firmware.elf"), b"fixture").unwrap();
         let mut view = crate::DebugWorkspace::new();
         view.live.file_readiness.found = super::inspect_files(&setup);
         view.live.setup = Some(setup);
         let status = view.agent_setup_status();
-        assert!(status["next_debug_operation"].is_null(), "{status}");
         assert_eq!(status["ready_to_debug"], true, "{status}");
-        for item in status["items"].as_array().unwrap() {
-            assert!(!item["next"].as_str().unwrap().contains("scan"), "{item}");
-        }
+        assert!(status["next_debug_operation"].is_null(), "{status}");
         assert_eq!(view.target_scan_blocker(), None);
-        view.live.setup.as_mut().unwrap().local.hardware.serial.clear();
-        assert!(view.target_scan_blocker().unwrap().contains("Select a probe"));
-        view.live.setup.as_mut().unwrap().local.hardware.serial = "123456".into();
         let launch = view.configured_launch().unwrap();
         assert_eq!(launch.local.cores[&"application".into()].endpoint.as_deref(), Some("default"));
-        let mut bad_sdk = launch.clone();
-        bad_sdk.app_tools.jlink_directory = Some(dir.path().to_owned());
-        view.live.file_readiness.tools = Some(bad_sdk.tools());
+
+        view.live.setup.as_mut().unwrap().local.cores.clear();
         let status = view.agent_setup_status();
-        assert_eq!(status["ready_to_debug"], false, "{status}");
-        assert!(status.to_string().contains("SEGGER J-Link installation"));
-        view.live.file_readiness.tools = None;
-        view.live.setup.as_mut().unwrap().local.hardware.device.clear();
-        let status = view.agent_setup_status();
-        assert_eq!(status["ready_to_debug"], false, "{status}");
-        assert!(view.session_blocker().unwrap().contains("device"));
+        assert_eq!(status["next_debug_operation"], "scan", "{status}");
+        assert!(view.session_blocker().unwrap().contains("CPU selection"));
+        view.live.setup.as_mut().unwrap().local.hardware.serial.clear();
+        assert!(view.target_scan_blocker().unwrap().contains("Select a probe"));
     }
 
     #[test]
-    fn jlink_never_substitutes_the_sdk_cpu_for_an_explicit_access_port() {
+    fn every_role_of_a_jlink_project_starts_with_its_own_place_and_elf() {
         let dir = tempfile::tempdir().unwrap();
         let mut setup = Setup::draft(dir.path().to_owned());
         setup.local.hardware.probe_kind = "jlink".into();
         setup.local.hardware.serial = "123456".into();
-        setup.local.hardware.device = "fixture".into();
+        let places = [("west", "ap1:0xe000e000"), ("east", "ap0:0xe000e000")];
         setup.session.cores.push(setup.session.cores[0].clone());
-        for (core, (role, endpoint)) in setup.session.cores.iter_mut().zip([
-            ("west", "ap1:0xe000e000"), ("east", "ap0:0xe000e000"),
-        ]) {
+        for (core, (role, endpoint)) in setup.session.cores.iter_mut().zip(places) {
             core.role = role.into();
             core.label = role.into();
             core.images[0].elf = format!("{role}.elf");
@@ -986,38 +958,27 @@ mod tests {
             view.live.file_readiness.found = super::inspect_files(&setup);
             view.live.setup = Some(setup.clone());
             view.live.single_core = None;
-            assert!(view.configured_launch().unwrap_err().contains("one CPU"));
-            for role in ["east", "west"] {
+            assert_eq!(view.agent_setup_status()["ready_to_debug"], true);
+            let both = view.configured_launch().unwrap();
+            assert_eq!(both.session.cores.len(), 2);
+            for (role, endpoint) in places {
                 view.live.single_core = Some(role.into());
-                assert!(view.configured_launch().unwrap_err().contains("explicit endpoint"));
-                assert!(view.agent_setup_status()["next_debug_operation"].is_null());
+                let one = view.configured_launch().unwrap();
+                assert_eq!(one.session.cores.len(), 1);
+                for launch in [&one, &both] {
+                    let binding = &launch.local.cores[&role.into()];
+                    assert_eq!((binding.endpoint.as_deref(), binding.cpuid), (Some(endpoint), Some(0x410fc241)));
+                    assert_eq!(launch.session.core(&role.into()).unwrap().images[0].elf, format!("{role}.elf"));
+                }
             }
         }
-        for binding in setup.local.cores.values_mut() {
-            binding.endpoint = None;
-        }
+        setup.local.cores.get_mut(&"east".into()).unwrap().endpoint = None;
         view.live.setup = Some(setup);
         view.live.single_core = None;
-        assert!(view.configured_launch().unwrap_err().contains("one CPU"));
-        for role in ["east", "west"] {
-            view.live.single_core = Some(role.into());
-            assert!(view.configured_launch().unwrap_err().contains("override to default"));
-            let setup = view.live.setup.as_mut().unwrap();
-            setup.local.cores.get_mut(&role.into()).unwrap().endpoint = Some("default".into());
-            let launch = view.configured_launch().unwrap();
-            let binding = &launch.local.cores[&role.into()];
-            assert_eq!(binding.endpoint.as_deref(), Some("default"));
-            assert_eq!(binding.cpuid, Some(0x410fc241));
-            assert_eq!(launch.session.cores[0].images[0].elf, format!("{role}.elf"));
-            view.live.setup.as_mut().unwrap().local.cores.get_mut(&role.into()).unwrap().endpoint = None;
-        }
-        for binding in view.live.setup.as_mut().unwrap().local.cores.values_mut() {
-            binding.endpoint = Some("default".into());
-        }
-        for role in ["east", "west"] {
-            view.live.single_core = Some(role.into());
-            assert!(view.configured_launch().unwrap_err().contains("unique"));
-        }
+        let blocked = view.session_blocker().unwrap();
+        assert!(blocked.contains("CPU selection"), "{blocked}");
+        view.live.single_core = Some("west".into());
+        assert_eq!(view.session_blocker(), None, "The other core does not stop this one");
     }
 
     #[test]
@@ -1064,14 +1025,15 @@ mod tests {
         let row = |section, done| super::check(section, "item", done, "", "");
         let rows = [row(Firmware, true), row(Cores, false), row(Toolkit, true), row(Tools, false)];
         for section in [Firmware, Tools] {
-            assert!(!super::section_complete(section, &rows, false, false));
+            assert!(!super::section_complete(section, &rows, false));
         }
         for section in [Recorder, Simulators] {
-            assert!(super::section_complete(section, &rows, false, false));
+            assert!(super::section_complete(section, &rows, false));
         }
-        assert!(!super::section_complete(Simulators, &rows, true, false));
-        assert!(super::section_complete(Discovery, &rows, false, true));
-        assert!(super::section_complete(Firmware, &[row(Firmware, true), row(Cores, true)], false, false));
+        assert!(!super::section_complete(Simulators, &rows, true));
+        let discovery = [row(Discovery, false)];
+        assert!(super::section_complete(Discovery, &discovery, true) && !super::section_complete(Discovery, &discovery, false));
+        assert!(super::section_complete(Firmware, &[row(Firmware, true), row(Cores, true)], false));
     }
 
     #[test]

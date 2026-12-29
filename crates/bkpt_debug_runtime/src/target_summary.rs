@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Presentation of native observations. Capture admission remains in Toolkit.
 use bkpt_client::protocol::{
-    capabilities::{CapabilityReport, Support},
+    capabilities::{CapabilityReport, Evidence, Support},
     discovery::ScanResult,
 };
 use serde::Serialize;
@@ -167,7 +167,9 @@ fn summarize_scan(scan: &ScanResult, current: Option<&CapabilityReport>, operati
             if key == "etm" {
                 // Never promote a source component to capture support. Scan's
                 // capability includes receiver/backend/route qualification.
-                let cap = caps.and_then(|c| c.features.get(key)).filter(|c| c.state != Support::Unknown && c.code != "endpoint_unavailable")
+                // A limit of Toolkit itself says nothing about the chip.
+                let cap = caps.and_then(|c| c.features.get(key))
+                    .filter(|c| c.state != Support::Unknown && !(c.state == Support::Unsupported && matches!(c.evidence, Evidence::Toolkit)))
                     .or_else(|| scan.capabilities.cores.iter().find(|c| c.core_id == core.id).and_then(|c| c.features.get(key)));
                 return TargetFeature { label: label.into(), state: cap.map_or(Support::Unknown, |c| c.state.clone()), reason: cap.map_or_else(|| reason.into(), |c| c.reason.clone()) };
             }
@@ -220,7 +222,6 @@ impl crate::Snapshot {
     pub fn target_summary(
         &self,
         setup: Option<&crate::config::Setup>,
-        selected: Option<&bkpt_debug_model::config::CoreRole>,
     ) -> Option<TargetSummary> {
         let scan = self.scan.as_ref()?;
         let usage = if self.scan_restored && self.toolkit_identity.is_none() {
@@ -244,44 +245,28 @@ impl crate::Snapshot {
                 feature.state = Support::Unknown;
                 feature.reason = reason;
             };
-            let Some(setup) = setup.filter(|s| {
+            if !setup.is_some_and(|s| {
                 s.local.hardware.serial == scan.probe.serial
                     && s.local.hardware.probe_kind == scan.probe.kind
-            }) else {
+            }) {
                 // Implementation availability applies to every probe. Hardware
                 // evidence from another probe does not.
                 if self.capture_operations.etm {
                     unknown(feature, "Select the scanned probe to qualify this ETM capture path; these component observations belong to a different or unbound probe.".into());
                 }
                 continue;
-            };
+            }
             let connected = self.connection.as_ref().and_then(|c| {
-                (c.cores().len() == 1)
-                    .then(|| c.cores().values().next())
-                    .flatten()
+                c.cores().values().find(|connected| connected.endpoint == core.id
+                    || connected.endpoint == "default" && scan.topology.cores.len() == 1)
             });
-            let configured: Vec<_> = setup
-                .session
-                .cores
-                .iter()
-                .filter(|c| selected.is_none_or(|r| r == &c.role))
-                .collect();
-            let applicable = if let Some(connected) = connected {
-                connected.endpoint == "default" && connected.artifacts.len() == 1
-            } else if self.connection.is_none() && configured.len() == 1 {
-                configured[0].images.len() == 1
-                    && setup
-                        .local
-                        .cores
-                        .get(&configured[0].role)
-                        .is_some_and(|b| b.endpoint.as_deref() == Some("default"))
-            } else {
-                false
-            };
-            if !applicable || scan.topology.cores.len() != 1 {
-                if feature.state != Support::Unsupported {
-                    unknown(feature, "ETM capture currently requires one probe-selected default core and one ELF. This is an endpoint/image configuration limit, not evidence that the ETM hardware is absent.".into());
-                }
+            // The user still has to hear why this core records nothing.
+            let refusal = connected.and_then(|connected| self.target_capabilities.as_ref()?.cores.iter()
+                    .find(|core| core.core_id == connected.endpoint)?.features.get("etm"))
+                .filter(|etm| etm.state == bkpt_client::protocol::capabilities::Support::Unsupported
+                    && matches!(etm.evidence, Evidence::Toolkit));
+            if let Some(refusal) = refusal {
+                if feature.state != Support::Unsupported { unknown(feature, refusal.reason.clone()); }
                 continue;
             }
             // Operation support and source qualification do not depend on
@@ -289,12 +274,13 @@ impl crate::Snapshot {
             if !self.capture_operations.etm {
                 continue;
             }
-            let context = self.history.status_context.as_ref().filter(|context| {
+            let capture = connected.and_then(|connected| self.history.captures.get(&connected.role));
+            let context = capture.and_then(|capture| capture.status_context.as_ref()).filter(|context| {
                 context.session.is_some()
                     && context.current(self.connection.as_ref())
                     && connected.is_some_and(|c| c.role == context.role)
             });
-            let Some(status) = context.and(self.history.status.as_ref()) else {
+            let Some(status) = context.and(capture).and_then(|capture| capture.status.as_ref()) else {
                 continue;
             };
             let source = &status.native.source;
@@ -359,7 +345,7 @@ mod tests {
 
     fn etm_feature(snapshot: &crate::Snapshot, setup: &crate::config::Setup) -> TargetFeature {
         snapshot
-            .target_summary(Some(setup), None)
+            .target_summary(Some(setup))
             .unwrap()
             .cores
             .remove(0)
@@ -426,10 +412,10 @@ mod tests {
         let (mut snapshot, setup) = etm_fixture();
         snapshot.scan_restored = true;
         snapshot.capture_operations = CaptureOperations::default();
-        let report = snapshot.target_summary(Some(&setup), None).unwrap();
+        let report = snapshot.target_summary(Some(&setup)).unwrap();
         assert!(report.cores[0].features.iter().all(|feature| feature.state == Support::Unknown));
         snapshot.scan_restored = false;
-        let report = snapshot.target_summary(Some(&setup), None).unwrap();
+        let report = snapshot.target_summary(Some(&setup)).unwrap();
         assert!(report.cores[0].features.iter().all(|feature| feature.state == Support::Unsupported));
     }
 
@@ -467,6 +453,10 @@ mod tests {
         (snapshot, setup)
     }
 
+    fn capture(snapshot: &mut crate::Snapshot) -> &mut crate::HistoryCapture {
+        snapshot.history.captures.entry("application".into()).or_default()
+    }
+
     fn live_etm(snapshot: &mut crate::Snapshot, setup: &crate::config::Setup) {
         use bkpt_debug_model::{CoreState, DebugSession, RunState};
         let role = setup.session.cores[0].role.clone();
@@ -490,14 +480,15 @@ mod tests {
             )
             .unwrap();
         snapshot.connection = model.connection().cloned();
-        snapshot.history.context = Some(crate::SymbolContext {
+        capture(snapshot).context = Some(crate::SymbolContext {
             role,
             session: Some("session".into()),
             source_revision: Some(1),
             identities,
         });
-        snapshot.history.status_context = snapshot.history.context.clone();
-        snapshot.history.status = Some(serde_json::from_value(serde_json::json!({
+        let context = capture(snapshot).context.clone();
+        capture(snapshot).status_context = context;
+        capture(snapshot).status = Some(serde_json::from_value(serde_json::json!({
             "native":{"schema":1,"owned_cleanup":1,"state":"off","frozen":false,"available":true,"cleanup_pending":false,"error":null,
                 "sinks":{"etf":true,"etr":false},"catalog":{"rev":17,"row":"fixture","backend":"coresight-tmc"},
                 "source":{"architecture":"ETMv4","ap":0,"base":"0xe0041000","idr0":"0x080006e1","idr1":"0","idr2":"0"},
@@ -509,11 +500,63 @@ mod tests {
     }
 
     #[test]
+    fn two_cores_of_the_same_type_each_have_their_own_recorder() {
+        use bkpt_debug_model::{CoreState, DebugSession, RunState};
+        let (mut snapshot, mut setup) = etm_fixture();
+        let scan = snapshot.scan.as_mut().unwrap();
+        let mut twin = scan.topology.cores[0].clone();
+        (twin.id, twin.ap) = ("ap3:0xe000e000".into(), 3);
+        scan.topology.cores.push(twin);
+        let mut twin = scan.capabilities.cores[0].clone();
+        twin.core_id = "ap3:0xe000e000".into();
+        scan.capabilities.cores.push(twin);
+        let mut twin = scan.hardware.cores[0].clone();
+        twin.core_id = "ap3:0xe000e000".into();
+        scan.hardware.cores.push(twin);
+        let mut twin = setup.session.cores[0].clone();
+        twin.role = "radio".into();
+        live_etm(&mut snapshot, &setup);
+        let live = capture(&mut snapshot).clone();
+        setup.session.cores.push(twin);
+        for reversed in [false, true] {
+            if reversed { setup.session.cores.reverse(); }
+            let mut model = DebugSession::new(setup.session.clone()).unwrap();
+            model.connect("session".into(), 0, [("application", "ap3:0xe000e000"), ("radio", "ap0:0xe000e000")].map(|(role, endpoint)| CoreState {
+                role: role.into(), endpoint: endpoint.into(), state: RunState::Running, state_revision: 1, stop_id: 1, source_revision: 1,
+                artifacts: live.context.as_ref().unwrap().identities.clone(), capabilities: Default::default(),
+            }).into()).unwrap();
+            snapshot.connection = model.connection().cloned();
+            for (role, ap, works) in [("application", 3, true), ("radio", 0, false)] {
+                let mut capture = live.clone();
+                capture.context.as_mut().unwrap().role = role.into();
+                capture.status_context = capture.context.clone();
+                let native = &mut capture.status.as_mut().unwrap().native;
+                native.source.ap = ap;
+                native.available = works;
+                native.error = (!works).then(|| "no trace memory left".to_owned());
+                snapshot.history.captures.insert(role.into(), capture);
+            }
+            let etm = |snapshot: &crate::Snapshot, setup: &crate::config::Setup, index: usize| {
+                snapshot.target_summary(Some(setup)).unwrap().cores.remove(index).features.remove(7)
+            };
+            assert_eq!(etm(&snapshot, &setup, 1).state, Support::Supported, "ap3 is the core 'application'");
+            let refused = etm(&snapshot, &setup, 0);
+            assert!(refused.state != Support::Supported && refused.reason.contains("no trace memory left"), "{refused:?}");
+            // A limit of Toolkit itself keeps its own words and is no fact about the chip.
+            snapshot.target_capabilities = Some(serde_json::from_value(serde_json::json!({"target":{},"cores":[{"core_id":"ap3:0xe000e000",
+                "features":{"etm":{"state":"unsupported","code":"several_images","reason":"one ELF for now","evidence":"toolkit","operations":[]}}}]})).unwrap());
+            let limited = etm(&snapshot, &setup, 1);
+            assert!(limited.state == Support::Unknown && limited.reason == "one ELF for now", "{limited:?}");
+            snapshot.target_capabilities = None;
+        }
+    }
+
+    #[test]
     fn etm_requires_qualification_and_implementation_not_just_a_source() {
         let (mut snapshot, setup) = etm_fixture();
         assert_eq!(etm_feature(&snapshot, &setup).state, Support::Supported);
         assert!(
-            snapshot.history.status.is_none(),
+            capture(&mut snapshot).status.is_none(),
             "qualification needs no capture"
         );
         snapshot.capture_operations.etm = false;
@@ -529,14 +572,14 @@ mod tests {
         cap.reason =
             "No supported on-chip receiver backend; detected ETM-M4 source alone is insufficient"
                 .into();
-        let summary = snapshot.target_summary(Some(&setup), None).unwrap();
+        let summary = snapshot.target_summary(Some(&setup)).unwrap();
         assert_eq!(summary.cores[0].features[7].state, Support::Unsupported);
         assert!(summary.components.iter().any(|c| c.name == "ETM"));
         snapshot.scan.as_mut().unwrap().capabilities.cores.clear();
         assert_eq!(
             etm_feature(&snapshot, &setup).state,
             Support::Unknown,
-            "older Toolkit source-only evidence must not turn green"
+            "a source alone must not turn green"
         );
     }
 
@@ -551,7 +594,7 @@ mod tests {
         cap.reason = "No supported receiver backend in the matched catalog".into();
         live_etm(&mut snapshot, &setup);
         for source_ap in [0, -1] {
-            let native = &mut snapshot.history.status.as_mut().unwrap().native;
+            let native = &mut capture(&mut snapshot).status.as_mut().unwrap().native;
             native.available = false;
             native.source.ap = source_ap;
             native.error = Some("The matched catalog row has no ETM History policy".into());
@@ -562,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn etm_selection_limits_are_not_misreported_as_missing_hardware() {
+    fn etm_support_does_not_depend_on_how_many_cores_and_images_a_project_has() {
         let (snapshot, setup) = etm_fixture();
         for scenario in 0..4 {
             let mut setup = setup.clone();
@@ -585,12 +628,12 @@ mod tests {
                 _ => unreachable!(),
             }
             let feature = etm_feature(&snapshot, &setup);
-            assert_eq!(feature.state, Support::Unknown, "scenario {scenario}");
-            assert!(feature.reason.contains(if scenario == 3 {
-                "different or unbound probe"
+            if scenario == 3 {
+                assert_eq!(feature.state, Support::Unknown);
+                assert!(feature.reason.contains("different or unbound probe"));
             } else {
-                "configuration limit"
-            }));
+                assert_eq!(feature.state, Support::Supported, "scenario {scenario}");
+            }
         }
     }
 
@@ -634,14 +677,14 @@ mod tests {
         let (mut snapshot, setup) = etm_fixture();
         live_etm(&mut snapshot, &setup);
         assert_eq!(etm_feature(&snapshot, &setup).state, Support::Supported);
-        let native = &mut snapshot.history.status.as_mut().unwrap().native;
+        let native = &mut capture(&mut snapshot).status.as_mut().unwrap().native;
         native.available = false;
         native.error = Some("Sink access failed".into());
         let feature = etm_feature(&snapshot, &setup);
         assert_eq!(feature.state, Support::Unknown);
         assert!(feature.reason.contains("Sink access failed"));
         let mut unavailable_source = snapshot.clone();
-        let native = &mut unavailable_source.history.status.as_mut().unwrap().native;
+        let native = &mut capture(&mut unavailable_source).status.as_mut().unwrap().native;
         native.source.ap = -1;
         native.source.base = "0x00000000".into();
         native.error = Some("CoreSight ROM walk failed".into());
@@ -653,28 +696,24 @@ mod tests {
             let mut stale = snapshot.clone();
             match scenario {
                 0 => {
-                    stale.history.status_context.as_mut().unwrap().session =
+                    capture(&mut stale).status_context.as_mut().unwrap().session =
                         Some("old-session".into())
                 }
                 1 => {
-                    stale
-                        .history
-                        .status_context
+                    capture(&mut stale).status_context
                         .as_mut()
                         .unwrap()
                         .source_revision = Some(2)
                 }
                 2 => {
-                    stale
-                        .history
-                        .status_context
+                    capture(&mut stale).status_context
                         .as_mut()
                         .unwrap()
                         .identities
                         .insert("app".into(), "other-build".into());
                 }
-                3 => stale.history.status_context.as_mut().unwrap().role = "other-core".into(),
-                4 => stale.history.status.as_mut().unwrap().native.source.ap = 3,
+                3 => capture(&mut stale).status_context.as_mut().unwrap().role = "other-core".into(),
+                4 => capture(&mut stale).status.as_mut().unwrap().native.source.ap = 3,
                 _ => unreachable!(),
             }
             assert_eq!(
@@ -684,20 +723,19 @@ mod tests {
             );
         }
         snapshot.scan.as_mut().unwrap().capabilities.cores.clear();
-        snapshot.history.status.as_mut().unwrap().native.available = true;
+        capture(&mut snapshot).status.as_mut().unwrap().native.available = true;
         assert_eq!(
             etm_feature(&snapshot, &setup).state,
             Support::Supported,
             "current explicit discovery can qualify previously unknown evidence while off"
         );
-        snapshot
-            .history
-            .status_context
+        capture(&mut snapshot).status_context
             .as_mut()
             .unwrap()
             .source_revision = Some(2);
-        snapshot.history.context = snapshot.history.status_context.clone();
-        snapshot.history.context.as_mut().unwrap().source_revision = Some(1);
+        let context = capture(&mut snapshot).status_context.clone();
+        capture(&mut snapshot).context = context;
+        capture(&mut snapshot).context.as_mut().unwrap().source_revision = Some(1);
         assert_eq!(
             etm_feature(&snapshot, &setup).state,
             Support::Unknown,

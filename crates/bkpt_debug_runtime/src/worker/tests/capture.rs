@@ -488,6 +488,35 @@ async fn uncertain_trace_cleanup_blocks_probe_fallback_and_another_start() {
 }
 
 #[tokio::test]
+async fn a_running_core_takes_a_new_capture_only_when_toolkit_needs_no_halt() {
+    for (without_halt, starts) in [(&["hardware_trace", "swo_itm", "pc_sampling"][..], true), (&["hardware_trace", "pc_sampling"][..], false), (&[][..], false)] {
+        let mut worker = worker().await;
+        let (connection, mut peer) = transport(None).await;
+        worker.test_client = Some(connection.client.clone());
+        let mut running = fixture::status(0);
+        running.result.cores = ["ap0", "ap3"].map(|core| serde_json::from_value(fixture::core(core, true)).unwrap()).into();
+        worker.state.status(running).unwrap();
+        // The other core is the one that can do it all. That must not count for this one.
+        let features = |names: &[&str]| names.iter().map(|name| (name.to_string(), json!({"state":"supported","code":"available","reason":"",
+            "evidence":"native_scan","operations":["trace.start"],"while_running":true}))).collect::<serde_json::Map<_, _>>();
+        worker.state.view.target_capabilities = Some(serde_json::from_value(json!({"target":{},"cores":[
+            {"core_id":"ap3","features":features(&["hardware_trace", "swo_itm", "pc_sampling"])},
+            {"core_id":"ap0","features":features(without_halt)}]})).unwrap());
+        let asked = worker.command(Command::ConfigureCapture { role:"control".into(), settings:clocks(),
+            channels:TraceChannels { mode:CaptureMode::Probe, pc_sample_cycles:1024, ..Default::default() }, watches:vec![] }).await;
+        if starts {
+            asked.unwrap();
+            let request = peer.request().await;
+            assert_eq!(request["scope"]["core_id"], "ap0");
+        } else {
+            assert!(asked.unwrap_err().contains("Pause this core"));
+            assert!(tokio::time::timeout(Duration::from_millis(25), peer.lines.next_line()).await.is_err());
+        }
+        connection.close().await;
+    }
+}
+
+#[tokio::test]
 async fn profile_stop_cleanup_failure_keeps_owner_and_blocks_trace_start() {
     let mut worker = worker().await;
     let role: m::config::CoreRole = "control".into();

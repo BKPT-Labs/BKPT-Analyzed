@@ -15,7 +15,6 @@ enum Field {
     Board,
     ProbeKind,
     Serial,
-    Device,
     Speed,
     Endpoint(CoreRole),
     Cpuid(CoreRole),
@@ -83,7 +82,6 @@ impl SetupForm {
                 h.probe_kind.clone(),
             ),
             (Field::Serial, "Probe serial".into(), h.serial.clone()),
-            (Field::Device, "SEGGER device".into(), h.device.clone()),
             (
                 Field::Speed,
                 "Probe speed (kHz, blank for default)".into(),
@@ -185,7 +183,6 @@ impl SetupForm {
                 Field::Board => h.board = value,
                 Field::ProbeKind => h.probe_kind = value,
                 Field::Serial => h.serial = value,
-                Field::Device => h.device = value,
                 Field::Speed => {
                     h.speed_khz = if value.is_empty() {
                         None
@@ -401,14 +398,13 @@ impl Render for SetupForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = current_palette(cx);
         let architecture = self.entries.iter().find(|entry| matches!(entry.field, Field::Architecture)).map(|entry| entry.input.read(cx).value().to_string()).unwrap_or_default();
-        let kind = self.entries.iter().find(|entry| matches!(entry.field, Field::ProbeKind)).map(|entry| entry.input.read(cx).value().to_string()).unwrap_or_default();
         let mut body = div().flex().flex_col().gap(sp(14.)).text_size(sp(11.5))
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Firmware & peripherals"))
             .child(div().text_color(p.text_dim).child("Choose the ELF files for each CPU. Save applies these settings; it does not connect or program the device."));
         if self.advanced {
             body = body.child(div().font_weight(FontWeight::SEMIBOLD).child("Advanced probe settings"));
             for entry in &self.entries {
-                if matches!(entry.field, Field::Architecture | Field::Board | Field::ProbeKind | Field::Serial | Field::Speed) || (kind == "jlink" && matches!(entry.field, Field::Device)) {
+                if matches!(entry.field, Field::Architecture | Field::Board | Field::ProbeKind | Field::Serial | Field::Speed) {
                     body = body.child(Self::field(entry, entry.label.clone(), &p));
                 }
             }

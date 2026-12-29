@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{DebugEvent, DebugWorkspace};
-use bkpt_debug_runtime::TARGET_CHOICES;
 use gpui::{prelude::*, *};
 use gpui_component::{
     button::{Button, ButtonVariants},
@@ -157,6 +156,7 @@ impl DebugWorkspace {
                 selected = format!("{label} · {selected}");
             }
         }
+        let choices = setup.target_choices();
         let simulator = setup
             .uses_simulator()
             .then(|| setup.local.hardware.simulator.clone());
@@ -197,14 +197,14 @@ impl DebugWorkspace {
             )
             .when(compact, |button| button.tooltip(format!("Connection: {selected}")))
             .dropdown_menu(move |mut menu, _, _| {
-                for &(arch, probe, label) in TARGET_CHOICES {
+                for bkpt_debug_runtime::TargetChoice { architecture: arch, probe_kind: probe, label } in choices.clone() {
                     let weak = weak.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(label)
+                        PopupMenuItem::new(label.clone())
                             .checked(simulator.is_none() && label == selected)
                             .on_click(move |_, _, cx| {
                                 weak.update(cx, |this, cx| {
-                                    if let Err(reason) = this.select_architecture(arch, probe, cx) {
+                                    if let Err(reason) = this.select_architecture(&arch, &probe, cx) {
                                         this.live.snapshot.record_error(reason);
                                         cx.notify();
                                     }

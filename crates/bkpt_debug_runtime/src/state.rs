@@ -104,6 +104,13 @@ impl State {
         self.view.agent_policy = policy;
         self.view.toolkit_operations = std::sync::Arc::new(capabilities.operations().cloned().collect());
         self.view.toolkit_identity = None;
+        self.view.probe_facts = crate::ProbeFacts::new(capabilities.probes().to_vec());
+        self.setup.probes = self.view.probe_facts.clone();
+        if self.view.scan.is_none() {
+            // Whether a saved scan counts can depend on what Toolkit says about the probe.
+            self.view.scan = self.setup.restored_discovery();
+            self.view.scan_restored = self.view.scan.is_some();
+        }
         self.view.faults.clear();
         self.fault_stops.clear();
         self.view.agent_operations = std::sync::Arc::new(capabilities.operations()
@@ -277,6 +284,11 @@ impl State {
         self.recorder_event(event.sequence, &event.body);
         if let EventBody::Etm(history) = &event.body {
             self.view.history.event(history, self.model.connection());
+        }
+        if let EventBody::Diagnostic(note) = &event.body {
+            if let Some(scope) = note.scope.as_ref().filter(|_| note.source == "etm") {
+                self.view.history.note(&note.session_id, &scope.core_id, &note.message, self.model.connection());
+            }
         }
         match &event.body {
             EventBody::Core(e) => self.location(&e.core),

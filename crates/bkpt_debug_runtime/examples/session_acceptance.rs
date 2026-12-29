@@ -298,8 +298,6 @@ async fn main() {
         hardware: Hardware {
             engine: PathBuf::from(&args[1]).to_string_lossy().into(),
             gdb: string(config.tools.gdb),
-            gdbserver: string(config.tools.gdbserver),
-            probe_tool: string(config.tools.probe),
             serial: "fixture".into(),
             ..Default::default()
         },
@@ -308,8 +306,12 @@ async fn main() {
     let setup = Setup {
         launch_artifacts: None,
         app_toolkit: None,
-        app_tools: Default::default(),
+        app_tools: bkpt_debug_runtime::toolchain::ToolPaths {
+            native_directory: config.tools.probe_host.and_then(|host| Some(host.parent()?.to_owned())),
+            ..Default::default()
+        },
         app_simulators: Vec::new(),
+        probes: Default::default(),
         record_sessions: false,
         record_full_stack_frames: false,
         record_rtos_tasks: false,

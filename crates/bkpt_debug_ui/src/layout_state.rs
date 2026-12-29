@@ -96,6 +96,8 @@ pub struct WorkspaceLayout {
     #[serde(default)]
     history_settings: BTreeMap<String, bkpt_debug_runtime::HistorySettings>,
     #[serde(default)]
+    core_history_settings: BTreeMap<String, BTreeMap<CoreRole, bkpt_debug_runtime::HistorySettings>>,
+    #[serde(default)]
     history_view: crate::history_viewport::HistoryViewPreferences,
     #[serde(default)]
     trace_charts: BTreeMap<String, crate::trace_charts::SavedCharts>,
@@ -152,7 +154,8 @@ impl DebugWorkspace {
             symbol_watches: self.symbol_preferences.clone(),
             trace_settings: self.trace_preferences.clone(),
             capture_settings: self.capture_preferences.clone(),
-            history_settings: self.history_preferences.clone(),
+            history_settings: self.history_preferences.workspaces.clone(),
+            core_history_settings: self.history_preferences.cores.clone(),
             history_view: self.history_view_preferences,
             trace_charts: self.recordings.live_trace_ui.as_ref().unwrap_or(&self.live.trace_ui).charts.borrow().preferences(),
         }
@@ -183,8 +186,9 @@ impl DebugWorkspace {
         saved.symbol_watches.validate()?;
         saved.trace_settings.validate()?;
         saved.capture_settings.validate()?;
-        if saved.history_settings.len() > 128 { return Err("Too many saved history workspaces".into()); }
-        self.history_preferences = saved.history_settings;
+        let history = crate::history_setup::HistoryPreferences { workspaces: saved.history_settings, cores: saved.core_history_settings };
+        history.validate()?;
+        self.history_preferences = history;
         self.history_view_preferences = saved.history_view;
         if saved.trace_charts.len()>128 {return Err("Too many saved chart workspaces".into());}
         for charts in saved.trace_charts.values() {charts.validate()?;}

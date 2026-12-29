@@ -89,6 +89,9 @@ class CompanionSourceTests(unittest.TestCase):
             packager.mpl_dependencies(editor.replace('(2)', '(3)'), domain)
         with self.assertRaises(ValueError):
             packager.mpl_dependencies(editor, domain.replace('0.32.0', '0.33.0'))
+        # The probe host links an MPL crate of its own version. Its source ships too.
+        host = '<h3 id="MPL-2.0">License</h3>\n<ul><li data-package="serialport@4.10.1"></li></ul>'
+        self.assertIn(('serialport', '4.10.1'), packager.mpl_dependencies(editor, domain, host))
 
 
 class ViewAlyzerInstallerTests(unittest.TestCase):
@@ -574,7 +577,8 @@ with packager.candidate_output(packager.ROOT / 'dist/win/current') as stage:
             (package / 'licenses').mkdir(parents=True)
             (package / 'BUILD-INFO.json').write_text(json.dumps({'native': {'revision': 'pin-a'}}))
             (package / f'bkpt{suffix}').write_text('packaged')
-            (package / f'bkpt-gdbserver{suffix}').write_text('native')
+            (package / f'bkpt-probe-host{suffix}').write_text('packaged host')
+            (package / f'bkpt-capture{suffix}').write_text('native')
             (package / 'licenses' / 'notice.txt').write_text('notice')
             older = time.time() - 100
             os.utime(package / f'bkpt{suffix}', (older, older))
@@ -590,7 +594,7 @@ with packager.candidate_output(packager.ROOT / 'dist/win/current') as stage:
                 # A newer source build with the same Toolkit revision replaces the
                 # package's Toolkit; native helpers and notices come from the package.
                 self.assertEqual((bins / f'bkpt{suffix}').read_text(), 'source build')
-                self.assertEqual((bins / f'bkpt-gdbserver{suffix}').read_text(), 'native')
+                self.assertEqual((bins / f'bkpt-capture{suffix}').read_text(), 'native')
                 self.assertTrue((bins / 'licenses' / 'notice.txt').is_file())
                 (bins / 'stale.txt').write_text('left over')
                 current.return_value = 'pin-b'
@@ -623,6 +627,7 @@ with packager.candidate_output(packager.ROOT / 'dist/win/current') as stage:
             toolkit.mkdir()
             (toolkit / 'Cargo.toml').touch()
             package.mkdir()
+            (package / ('bkpt-probe-host.exe' if build_app.HOST == 'win' else 'bkpt-probe-host')).touch()
             info = {'native': {'revision': 'abc'}, 'toolkit': {'dirty': False}}
             manifest = package / 'BUILD-INFO.json'
             manifest.write_text(json.dumps(info))

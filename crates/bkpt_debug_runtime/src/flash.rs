@@ -164,7 +164,7 @@ impl FlashProfile {
             .filter(|(_, core)| core.endpoint.is_some() || core.cpuid.is_some())
             .map(|(role, core)| (role, &core.endpoint, core.cpuid))
             .collect();
-        let target = serde_json::to_vec(&(&hardware.architecture, &hardware.board, &hardware.device, endpoints))
+        let target = serde_json::to_vec(&(&hardware.architecture, &hardware.board, endpoints))
             .map_err(|error| error.to_string())?;
         let mut plan = FlashPlan {
             target_key: Sha256::digest(target).into(),

@@ -79,6 +79,7 @@ pub struct DebugWorkspace {
     pub(crate) code_sources: crate::code_sources::CodeSources,
     pub(crate) code_mode: crate::CodeMode,
     pub(crate) code_ratio: f32,
+    pub(crate) tab_strips: va_gpui_kit::tiling::TabStrips<PanelInstance>,
     #[cfg(feature = "automation")]
     pub(crate) tab_geometry: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<PanelKind, Bounds<Pixels>>>>,
     #[cfg(feature = "automation")]
@@ -90,7 +91,7 @@ pub struct DebugWorkspace {
     pub(crate) trace_preferences: crate::hardware_trace::TracePreferences,
     pub(crate) capture_preferences: crate::trace_capture::CapturePreferences,
     pub(crate) history_view_preferences: crate::history_viewport::HistoryViewPreferences,
-    pub(crate) history_preferences: std::collections::BTreeMap<String, bkpt_debug_runtime::HistorySettings>,
+    pub(crate) history_preferences: crate::history_setup::HistoryPreferences,
     pub(crate) symbol_preferences: crate::symbol_watches::SymbolPreferences,
     pub(crate) stack_input_errors: std::collections::BTreeMap<bkpt_debug_model::PanelId, String>,
     panel_error: Option<String>,
@@ -142,6 +143,7 @@ impl Default for DebugWorkspace {
             code_sources: Default::default(),
             code_mode: crate::CodeMode::Source,
             code_ratio: 0.6,
+            tab_strips: Default::default(),
             #[cfg(feature = "automation")]
             tab_geometry: Default::default(),
             #[cfg(feature = "automation")]

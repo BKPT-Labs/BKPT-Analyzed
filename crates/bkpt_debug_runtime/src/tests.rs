@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 fn setup() -> Setup {
-    Setup { launch_artifacts: None, app_toolkit: None, app_tools: Default::default(), app_simulators: Vec::new(), record_sessions: false, record_full_stack_frames: false, record_rtos_tasks: false, record_instruction_trace: false, root: std::env::temp_dir(), session: serde_json::from_value(json!({"schemaVersion":1,"cores":[
+    Setup { launch_artifacts: None, app_toolkit: None, app_tools: Default::default(), app_simulators: Vec::new(), probes: Default::default(), record_sessions: false, record_full_stack_frames: false, record_rtos_tasks: false, record_instruction_trace: false, root: std::env::temp_dir(), session: serde_json::from_value(json!({"schemaVersion":1,"cores":[
         {"role":"control","label":"Control","primaryImage":"app","images":[{"id":"boot","elf":"boot.elf"},{"id":"app","elf":"app.elf"}]},
         {"role":"worker","label":"Worker","primaryImage":"app","images":[{"id":"boot","elf":"peer/boot.elf"},{"id":"app","elf":"peer/app.elf"}]}]})).unwrap(),
         local: serde_json::from_value(json!({"schemaVersion":1,"cores":{"control":{"endpoint":"ap0"},"worker":{"endpoint":"ap3"}}})).unwrap() }
@@ -312,16 +312,24 @@ async fn malformed_success_and_late_failure_cannot_repaint_a_new_request() {
 }
 
 #[test]
-fn bindings_reject_ambiguous_endpoints_and_preserve_vendor_preferences() {
+fn saved_settings_that_nothing_uses_any_more_are_read_kept_and_never_sent() {
     let mut setup = setup();
-    setup.local.hardware.serial = "chosen".into();
-    setup.local.hardware.device = "saved-jlink-device".into();
-    assert!(setup.probe().unwrap().device.is_none());
-    setup.local.hardware.probe_kind = "jlink".into();
-    assert_eq!(
-        setup.probe().unwrap().device.as_deref(),
-        Some("saved-jlink-device")
-    );
+    let mut saved = serde_json::to_value(&setup.local).unwrap();
+    for (key, value) in [("probeKind", "jlink"), ("serial", "chosen"), ("device", "STM32H755ZI_M7"), ("gdbserver", "old-server")] {
+        saved["hardware"][key] = value.into();
+    }
+    setup.local = serde_json::from_value(saved.clone()).unwrap();
+    setup.effective_config().unwrap();
+    let probe = setup.probe().unwrap();
+    assert_eq!((probe.serial.as_str(), probe.device), ("chosen", None));
+    let again = serde_json::to_value(&setup.local).unwrap();
+    assert_eq!(again["hardware"]["device"], "STM32H755ZI_M7");
+    assert_eq!(again["hardware"]["gdbserver"], "old-server");
+}
+
+#[test]
+fn bindings_reject_ambiguous_endpoints() {
+    let mut setup = setup();
     setup
         .local
         .cores
