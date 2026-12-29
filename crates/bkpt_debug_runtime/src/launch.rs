@@ -569,7 +569,7 @@ mod tests {
         assert_eq!(core.images.len(), 1);
         assert_eq!(core.primary_image, target.image_id);
         let binding = &followed.local.cores[&core.role];
-        assert_eq!(binding.endpoint.as_deref(), Some("default"));
+        assert_eq!(binding.endpoint.as_deref(), Some("ap0:0xe000e000"));
         assert_eq!(binding.cpuid, scan.attach_candidates[0].cpuid);
         assert!(binding.image_paths[&core.primary_image].ends_with("example.elf"));
         assert_eq!(artifacts.apply(&followed).unwrap().effective_config().unwrap().cores.len(), 1);

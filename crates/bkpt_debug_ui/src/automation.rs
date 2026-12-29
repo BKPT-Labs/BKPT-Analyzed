@@ -685,7 +685,7 @@ impl DebugWorkspace {
                 snapshot["historyCode"]=self.history_code_snapshot(cx);
                 snapshot["historyGraphSweep"]=json!(self.live.trace_ui.history.sweep_frames);
                 snapshot["historyAnalysis"]=self.live.trace_ui.history.analysis.snapshot();
-                snapshot["targetDiscovery"]=json!(s.target_summary(self.live.setup.as_ref(),self.live.single_core.as_ref()));
+                snapshot["targetDiscovery"]=json!(s.target_summary(self.live.setup.as_ref()));
                 snapshot["traceSettings"]=json!(s.trace_settings);
                 snapshot["traceChannels"]=json!(s.trace_channels);
                 snapshot["captureOperations"]=json!(s.capture_operations);

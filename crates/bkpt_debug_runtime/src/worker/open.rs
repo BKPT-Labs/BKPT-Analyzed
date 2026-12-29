@@ -5,14 +5,13 @@ use crate::SessionMode;
 impl Worker {
     pub(super) async fn open(
         &mut self,
-        mut setup: Setup,
+        setup: Setup,
         mode: SessionMode,
     ) -> std::result::Result<(), String> {
         if self.state.model.connection().is_some() || self.state.view.busy.is_some() {
             return Err("Disconnect or wait before starting another session".into());
         }
         if self.state.view.phase == Phase::Failed { self.recover_failed_connection().await?; }
-        self.know_probe(&mut setup).await?;
         if let Some(artifacts) = setup.launch_artifacts.clone() {
             self.launch_setup = Some(std::sync::Arc::new(setup.clone()));
             self.launch_pending = true;
@@ -106,27 +105,13 @@ impl Worker {
         mode: SessionMode,
     ) -> std::result::Result<(), String> {
         self.launch_pending = false;
-        let mut result = match result.map_err(|error| crate::toolkit::open_error(error, &self.state.setup)) {
+        let result = match result.map_err(|error| crate::toolkit::open_error(error, &self.state.setup)) {
             Ok(result) => result, Err(error) => { self.launch_setup = None; return Err(error); }
         };
-        let inventory = result.result.discovery.take();
-        let discovery_error = result.result.discovery_error.take();
         let installed = result.result.breakpoints.clone();
         let effects = self.state.status(result)?;
         if self.state.model.connection().is_none() {
             return Err("Session ended while the connection was being established".into());
-        }
-        if self.state.setup.uses_jlink_library() {
-            self.state.view.scan_restored = false;
-            self.state.view.scan = None;
-            if let Some(error) = discovery_error {
-                self.state.view.record_error(format!("J-Link discovery failed: {error}"));
-            } else if let Some(scan) = inventory {
-                match crate::discovery::jlink_inventory(&self.state.setup, *scan) {
-                    Ok(scan) => self.state.view.scan = Some(scan),
-                    Err(error) => self.state.view.record_error(error),
-                }
-            }
         }
         // End preserves the last capture for inspection. Only an accepted new
         // session clears both function totals and the source gutter's line hits.

@@ -173,7 +173,7 @@ def add_tools(app, toolkit, licenses, firmware, inventory):
     resources = full / 'libexec/resources'
     bins = resources / 'bins'
     stage_studio_tools(toolkit, bins)
-    for name in ('BKPT-TOOLS-EULA.txt', 'rtt-target-LICENSE.txt', 'libusb-LGPL-2.1.txt'):
+    for name in ('BKPT-TOOLS-EULA.txt', 'rtt-target-LICENSE.txt'):
         dest = resources / 'licenses' / name
         if not dest.exists():
             dest.parent.mkdir(exist_ok=True)

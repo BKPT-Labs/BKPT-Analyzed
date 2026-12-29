@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Discovery preserves access paths and incomplete evidence, not guessed CPUs.
-use crate::{DebugConfig, Error, ProbeConfig, Result, Tools};
+use crate::{Arch, DebugConfig, Error, ProbeConfig, Result, Tools};
 use schemars::{schema_for, JsonSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -25,11 +25,16 @@ pub struct Scan {
     pub probe: ProbeConfig,
     #[serde(default)]
     pub tools: Tools,
+    /// What the chip has, when somebody knows it. Every core that shows itself is found
+    /// without it. `riscv` prefers JTAG, and it lets the scan ask the only device on the chain
+    /// for a debug module when no catalog knows that device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Arch>,
     #[serde(default)]
     #[schemars(length(max = 16))]
     pub elfs: Vec<ElfBinding>,
     /// Also read the DWT features of a core whose trace access is disabled
-    /// (DEMCR.TRCENA clear). The native scan enables it for that one read and
+    /// (DEMCR.TRCENA clear). The scan enables it for that one read and
     /// writes the exact prior DEMCR back, verified by readback: the only
     /// target write a scan can make, reported in `effects.target_writes`.
     #[serde(default)]
@@ -77,6 +82,9 @@ pub struct ProbeInfo {
     pub version: String,
     pub vid: Option<String>,
     pub pid: Option<String>,
+    /// Why it cannot be opened, when that shows without trying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 /// A probe family the engine could not enumerate on this host, with the reason
 /// (the tool is not packaged, its driver is not installed). The listed probes
@@ -167,7 +175,7 @@ impl Topology {
         let bad = || {
             Error::new(
                 "native_protocol_error",
-                "Malformed or inconsistent native core topology",
+                "Malformed or inconsistent core topology",
             )
         };
         if self.schema != 1

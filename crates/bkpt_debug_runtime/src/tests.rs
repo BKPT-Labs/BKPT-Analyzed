@@ -312,16 +312,24 @@ async fn malformed_success_and_late_failure_cannot_repaint_a_new_request() {
 }
 
 #[test]
-fn bindings_reject_ambiguous_endpoints_and_preserve_vendor_preferences() {
+fn saved_settings_that_nothing_uses_any_more_are_read_kept_and_never_sent() {
     let mut setup = setup();
-    setup.local.hardware.serial = "chosen".into();
-    setup.local.hardware.device = "saved-jlink-device".into();
-    assert!(setup.probe().unwrap().device.is_none());
-    setup.local.hardware.probe_kind = "jlink".into();
-    assert_eq!(
-        setup.probe().unwrap().device.as_deref(),
-        Some("saved-jlink-device")
-    );
+    let mut saved = serde_json::to_value(&setup.local).unwrap();
+    for (key, value) in [("probeKind", "jlink"), ("serial", "chosen"), ("device", "STM32H755ZI_M7"), ("gdbserver", "old-server")] {
+        saved["hardware"][key] = value.into();
+    }
+    setup.local = serde_json::from_value(saved.clone()).unwrap();
+    setup.effective_config().unwrap();
+    let probe = setup.probe().unwrap();
+    assert_eq!((probe.serial.as_str(), probe.device), ("chosen", None));
+    let again = serde_json::to_value(&setup.local).unwrap();
+    assert_eq!(again["hardware"]["device"], "STM32H755ZI_M7");
+    assert_eq!(again["hardware"]["gdbserver"], "old-server");
+}
+
+#[test]
+fn bindings_reject_ambiguous_endpoints() {
+    let mut setup = setup();
     setup
         .local
         .cores

@@ -253,18 +253,6 @@ impl Worker {
         self.prepare_configuration(setup).await?;
         self.ensure_transport("Starting Toolkit").await
     }
-    /// The rules for a J-Link depend on the Toolkit, so it has to run before they count.
-    async fn know_probe(&mut self, setup: &mut Setup) -> std::result::Result<(), String> {
-        if setup.rules_depend_on_toolkit() && self.client().is_err() {
-            let result = self.prepare(setup.clone()).await;
-            if self.state.view.busy.as_deref() == Some("Starting Toolkit") {
-                self.state.view.busy = None;
-            }
-            result?;
-        }
-        setup.probes = self.state.view.probe_facts.clone();
-        Ok(())
-    }
     async fn ensure_transport(&mut self, busy_label: &'static str) -> std::result::Result<Client, String> {
         if self.client().is_err() {
             self.state.view.busy = Some(busy_label.into());
@@ -697,17 +685,15 @@ impl Worker {
                 }
             }
             // A simulated target has no probes to list, and probe.list would still
-            // make the Toolkit resolve bkpt-probe; every caller (startup, save
+            // make the Toolkit resolve bkpt-probe-host; every caller (startup, save
             // retry, Find probes) only needs the configuration taken.
             Command::Discover(setup) if setup.uses_simulator() => {
                 self.prepare_configuration(setup).await?;
             }
             Command::Discover(setup) => {
                 let tools = setup.discovery_tools()?;
+                let jlink_dir = setup.jlink_directory();
                 let client = self.prepare(setup).await?;
-                // Without the library its folder does not matter, even if it is gone.
-                let setup = &self.state.setup;
-                let jlink_dir = setup.jlink_directory().filter(|_| setup.probes.need_jlink_library());
                 self.state.view.busy = Some("Finding probes".into());
                 self.tasks.spawn(async move {
                     Job::Probes(
@@ -756,16 +742,9 @@ impl Worker {
                     )
                 });
             }
-            Command::Scan(mut setup) => {
+            Command::Scan(setup) => {
                 self.recover_failed_connection().await?;
                 if self.debug_probe.is_some() { return Err("End the current probe operation before scanning".into()); }
-                self.know_probe(&mut setup).await?;
-                if setup.uses_jlink_library() {
-                    // Moving a probe between boards does not change its serial.
-                    // A failed rescan must not leave the previous CPU on screen.
-                    self.state.view.scan = None;
-                    self.state.view.scan_restored = false;
-                }
                 let args = setup.scan_request()?;
                 let probe=crate::flash::reserve_streaming_probe(&setup.local.hardware.probe_kind, &setup.local.hardware.serial,crate::flash::ProbeClient::Debug)?;
                 let client = self.prepare(setup).await?;
@@ -1141,14 +1120,6 @@ impl Worker {
     fn apply_scan(&mut self, scan: p::discovery::ScanResult) -> std::result::Result<(), String> {
         if self.state.model.connection().is_some() {
             return Err("Disconnect before applying target discovery".into());
-        }
-        if self.state.setup.uses_jlink_library() {
-            // The inventory describes MEM-APs. Only the SEGGER device selects
-            // the debug endpoint, so no role or project change is proposed.
-            self.state.view.scan = Some(crate::discovery::jlink_inventory(&self.state.setup, scan)?);
-            self.state.view.scan_restored = false;
-            self.state.view.discovered_setup = None;
-            return Ok(());
         }
         // A stale build preview must not prevent reporting newly observed CPUs.
         let mut discovery_setup = self.state.setup.clone();

@@ -5,6 +5,7 @@ use bkpt_client::protocol::discovery::ScanResult;
 use bkpt_debug_model::config::CoreRole;
 
 impl TraceSettings {
+    /// A trace clock of 0 stays when nobody has said what it is. The Toolkit chooses it then.
     pub fn resolve(
         &self,
         scan: Option<&ScanResult>,
@@ -26,21 +27,18 @@ impl TraceSettings {
                 })
                 .map(|c| &c.trace_policy);
             let ratio = policy.and_then(|p| p.swo_clock_multiplier.zip(p.swo_clock_divisor));
-            let Some((mul, div)) = ratio else {
-                return Err("Trace-source clock is unknown. Scan the target or enter Trace Hz in Hardware Trace.".into());
-            };
-            let hz = u64::from(self.cpu_hz) * u64::from(mul);
-            if div == 0 || hz % u64::from(div) != 0 {
-                return Err("The discovered trace clock ratio does not produce a whole frequency. Enter Trace Hz.".into());
+            if let Some((mul, div)) = ratio.filter(|(_, div)| *div != 0) {
+                let hz = u64::from(self.cpu_hz) * u64::from(mul) / u64::from(div);
+                resolved.trace_hz =
+                    u32::try_from(hz).map_err(|_| "Trace clock exceeds the supported range")?;
             }
-            resolved.trace_hz = u32::try_from(hz / u64::from(div))
-                .map_err(|_| "Trace clock exceeds the supported range")?;
         }
         let ceiling = scan.and_then(|s| s.hardware.probe_swo_max_hz);
         if resolved.swo_hz == 0 {
             let cap = ceiling.unwrap_or(2_000_000).min(10_000_000);
-            resolved.swo_hz = auto_swo(resolved.trace_hz, cap)
-                .ok_or("No achievable SWO rate for this trace clock; enter SWO Hz.")?;
+            let clock = if resolved.trace_hz == 0 { self.cpu_hz } else { resolved.trace_hz };
+            resolved.swo_hz = auto_swo(clock, cap)
+                .ok_or("This clock is too slow for a trace. Check the core clock in Hardware Trace.")?;
         }
         if ceiling.is_some_and(|limit| resolved.swo_hz > limit) {
             return Err(format!(
@@ -48,19 +46,19 @@ impl TraceSettings {
                 ceiling.unwrap()
             ));
         }
-        resolved.validate(true)?;
+        resolved.validate()?;
         Ok(resolved)
     }
 }
 
+/// A rate that divides the clock evenly when there is one, and otherwise the fastest one.
 fn auto_swo(trace_hz: u32, ceiling: u32) -> Option<u32> {
     if trace_hz == 0 || ceiling == 0 {
         return None;
     }
     let first = trace_hz.div_ceil(ceiling).max(1);
-    (first..=8192)
-        .find(|d| trace_hz % d == 0)
-        .map(|d| trace_hz / d)
+    let even = (first..=8192).find(|d| trace_hz % d == 0);
+    Some(trace_hz / even.unwrap_or(first)).filter(|rate| *rate != 0)
 }
 
 pub fn trace_setup(
@@ -76,17 +74,13 @@ pub fn trace_setup(
         .ok_or("Configure this core in Setup")?;
     // A simulator's SWO is a byte stream, not a pin clocked from a trace
     // source: no divider applies and the rate only labels throughput. The
-    // core clock still dates the ITM text. Its default endpoint never sends
-    // trace_hz; matching it to the rate keeps the shared check satisfied.
+    // core clock still dates the ITM text.
     if setup.uses_simulator() {
         let mut resolved = settings.clone();
         if resolved.swo_hz == 0 {
             resolved.swo_hz = 2_000_000;
         }
-        if resolved.trace_hz == 0 {
-            resolved.trace_hz = resolved.swo_hz;
-        }
-        resolved.validate(true)?;
+        resolved.validate()?;
         return Ok(resolved);
     }
     let scan = scan.filter(|s| {
@@ -94,9 +88,6 @@ pub fn trace_setup(
             && s.probe.serial == setup.local.hardware.serial
     });
     if settings.trace_hz == 0 {
-        if setup.uses_jlink_library() && settings.cpu_hz != 0 {
-            return Err("Enter the firmware's actual Trace Hz in Hardware Trace for J-Link.".into());
-        }
         if let Some(scan) = scan {
             if let Some(profile) = &scan.debug_profile {
                 let source = usize::try_from(profile.swo.clock_core)
@@ -140,17 +131,18 @@ mod tests {
         assert_eq!(auto_swo(170_000_000, 6_000_000), Some(5_312_500));
         assert_eq!(auto_swo(170_000_000, 2_000_000), Some(2_000_000));
         assert_eq!(auto_swo(0, 10_000_000), None);
+        // No divider fits evenly, and the Toolkit takes the next rate that the chip can send.
+        assert_eq!(auto_swo(63_999_979, 2_000_000), Some(1_999_999));
         assert!(TraceSettings::default()
             .resolve(None, "default", None)
             .unwrap_err()
             .contains("actual core clock"));
-        assert!(TraceSettings {
-            cpu_hz: 170_000_000,
-            ..Default::default()
-        }
-        .resolve(None, "default", None)
-        .unwrap_err()
-        .contains("unknown"));
+        let unknown = TraceSettings { cpu_hz: 170_000_000, ..Default::default() }
+            .resolve(None, "default", None)
+            .unwrap();
+        assert_eq!((unknown.trace_hz, unknown.swo_hz), (0, 2_000_000), "The Toolkit chooses the trace clock");
+        let uneven = TraceSettings { cpu_hz: 170_000_000, trace_hz: 170_000_000, swo_hz: 3_000_000 };
+        assert_eq!(uneven.resolve(None, "default", None).unwrap().swo_hz, 3_000_000);
         let resolved = TraceSettings {
             cpu_hz: 170_000_000,
             trace_hz: 170_000_000,
@@ -185,7 +177,7 @@ mod tests {
             &role,
         )
         .unwrap();
-        assert_eq!((resolved.cpu_hz, resolved.swo_hz), (16_000_000, 2_000_000));
+        assert_eq!((resolved.cpu_hz, resolved.trace_hz, resolved.swo_hz), (16_000_000, 0, 2_000_000));
         // No physical divider: a rate the core clock does not divide is fine.
         let resolved = trace_setup(
             &TraceSettings { cpu_hz: 16_000_000, swo_hz: 3_000_000, ..Default::default() },
@@ -195,7 +187,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved.swo_hz, 3_000_000);
-        assert!(resolved.validate(true).is_ok());
     }
 }
 
@@ -222,7 +213,7 @@ mod discovery_tests {
             .unwrap();
         assert_eq!(clocks.trace_hz, 85_000_000);
         assert_eq!(clocks.swo_hz, 8_500_000);
-        assert!(settings.resolve(Some(&scan), "other-core", None).is_err());
+        assert_eq!(settings.resolve(Some(&scan), "other-core", None).unwrap().trace_hz, 0, "Nothing is known about that core");
         let invalid = TraceSettings {
             cpu_hz: 170_000_000,
             trace_hz: 170_000_000,

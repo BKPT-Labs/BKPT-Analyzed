@@ -261,18 +261,18 @@ async fn released_processes_allow_explicit_retry_with_unconfirmed_target_cleanup
 }
 
 #[test]
-fn failed_usb_open_does_not_claim_another_owner_or_a_missing_probe() {
-    let error = Error {
-        code: "native_tool_failed".into(),
-        message: "ST-Link present but busy (another debugger?). Connect the probe and start again."
-            .into(),
+fn a_probe_that_cannot_be_opened_is_reported_in_the_words_of_toolkit() {
+    let reason = "ST-LINK 0033 cannot be opened: this user may not open /dev/bus/usb/001/004, a udev rule can allow it";
+    let message = crate::toolkit::connection_error(Error {
+        code: "probe_open_failed".into(),
+        message: reason.into(),
         outcome: Outcome::Rejected,
         remote: None,
-    };
-    let message = crate::toolkit::connection_error(error);
-    assert!(message.contains("could not be opened"));
-    assert!(message.contains("USB connection and driver"));
-    assert!(!message.contains("present but busy") && !message.contains("Connect the probe"));
+    });
+    assert!(message.contains(reason), "{message}");
+    for guess in ["busy", "another debugger", "Connect the probe"] {
+        assert!(!message.contains(guess), "Studio does not add a cause of its own: {message}");
+    }
 }
 
 #[tokio::test]

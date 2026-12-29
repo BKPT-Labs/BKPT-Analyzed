@@ -974,7 +974,7 @@ impl Worker {
         let Some(connection) = self.state.model.connection().filter(|connection| connection.cores().contains_key(role)) else {
             return false;
         };
-        // An older Toolkit gets its automatic requests while everything is halted.
+        // Without that report, the automatic requests wait until everything is halted.
         self.state.works_while_running(role, "etm") || connection.cores().iter().all(|(role, core)| {
             core.state == m::RunState::Halted && self.can_read_core(role).is_ok()
         })
@@ -1171,7 +1171,7 @@ mod tests {
             assert_eq!(counted(&worker).len(), 2 - armed.len(), "Only the count of the core that has started is out of date");
         }
         assert_eq!(armed["ap3"]["settings"]["cycles"], 16);
-        assert!(armed["ap0"].get("settings").is_none(), "Nothing chosen sends nothing, so an older Toolkit takes it too");
+        assert!(armed["ap0"].get("settings").is_none(), "Nothing chosen sends nothing, and the defaults of the recorder count");
         assert!(armed["ap0"].get("take_over").is_none());
         for (role, core) in [("control", "ap0"), ("worker", "ap3")] {
             let capture = &worker.state.view.history.captures[&m::config::CoreRole::from(role)];

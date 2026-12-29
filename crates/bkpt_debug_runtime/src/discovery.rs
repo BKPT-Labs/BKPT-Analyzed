@@ -12,7 +12,6 @@ struct SavedDiscovery {
     scanned_at_unix_ms: Option<u64>,
     architecture: String,
     board: String,
-    device: String,
     result: ScanResult,
 }
 
@@ -31,7 +30,6 @@ impl Setup {
                 .ok().and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok()),
             architecture: hardware.architecture.clone(),
             board: hardware.board.clone(),
-            device: hardware.device.clone(),
             result: scan.clone(),
         };
         self.local.extra.remove("targetDiscovery");
@@ -41,9 +39,6 @@ impl Setup {
     }
 
     pub fn restored_discovery(&self) -> Option<ScanResult> {
-        if self.uses_jlink_library() {
-            return None;
-        }
         let value = self.session.extra.get("targetDiscovery")
             .or_else(|| self.local.extra.get("targetDiscovery"))?;
         let saved: SavedDiscovery = match serde_json::from_value(value.clone()) {
@@ -60,7 +55,6 @@ impl Setup {
             || saved.result.probe.kind != hardware.probe_kind
             || saved.architecture != hardware.architecture
             || saved.board != hardware.board
-            || saved.device != hardware.device
         {
             return None;
         }
@@ -74,20 +68,7 @@ impl Setup {
     }
 }
 
-pub(crate) fn jlink_inventory(setup: &Setup, scan: ScanResult) -> Result<ScanResult, String> {
-    if !setup.uses_jlink_library() || scan.probe.kind != "jlink"
-        || scan.probe.serial != setup.local.hardware.serial
-        || scan.effects.target_writes || scan.effects.halt || scan.effects.reset
-        || scan.configuration.is_some() || scan.attach_candidates.iter().any(|core| core.available)
-    {
-        return Err("J-Link inventory does not match the selected probe or read-only scan.".into());
-    }
-    scan.topology.validate().and_then(|()| scan.hardware.validate(&scan.topology))
-        .map_err(|error| error.to_string())?;
-    Ok(scan)
-}
-
-/// Resolve the legacy single-core alias only when the observed path is unambiguous.
+/// `default` means the only core. It has a place as soon as a complete scan shows one core.
 pub fn scan_core<'a>(scan: &'a ScanResult, endpoint: &str, cpuid: Option<u32>) -> Option<&'a str> {
     if endpoint != "default" {
         return scan.attach_candidates.iter().find(|c| c.core_id == endpoint).map(|c| c.core_id.as_str());
@@ -99,7 +80,7 @@ pub fn scan_core<'a>(scan: &'a ScanResult, endpoint: &str, cpuid: Option<u32>) -
 }
 
 pub fn probe_selected_candidate<'a>(setup: &Setup, scan: &'a ScanResult) -> Option<&'a AttachCandidate> {
-    if !setup.scans_target()
+    if setup.uses_simulator()
         || scan.probe.serial != setup.local.hardware.serial
         || scan.probe.kind != setup.local.hardware.probe_kind
         || !scan.topology.complete_within_bounds
@@ -127,23 +108,22 @@ pub fn configure_discovered(setup: &Setup, scan: &ScanResult) -> Result<Setup, S
     ) {
         let binding = setup.local.cores.entry(core.role.clone()).or_default();
         if binding.endpoint.is_none() {
-            binding.endpoint = Some("default".into());
+            binding.endpoint = Some(candidate.core_id.clone());
             binding.cpuid = candidate.cpuid;
         }
     }
 
-    let mut candidates = scan.attach_candidates.clone();
-    if let Some(binding) = setup.local.cores.values().find(|b| b.endpoint.as_deref() == Some("default")) {
-        if let Some(id) = scan_core(scan, "default", binding.cpuid) {
-            if setup.local.cores.values().any(|b| b.endpoint.as_deref() == Some(id)) {
-                return Err("The default core and another configured role refer to the same discovered access path. Remove the duplicate core in Setup before attaching.".into());
-            }
-            if let Some(candidate) = candidates.iter_mut().find(|candidate| candidate.core_id == id) {
-                candidate.core_id = "default".into();
-            }
+    let place = setup.local.cores.values().find(|binding| binding.endpoint.as_deref() == Some("default"))
+        .and_then(|binding| scan_core(scan, "default", binding.cpuid));
+    if let Some(place) = place {
+        if setup.local.cores.values().any(|binding| binding.endpoint.as_deref() == Some(place)) {
+            return Err("The default core and another configured role refer to the same discovered access path. Remove the duplicate core in Setup before attaching.".into());
+        }
+        for binding in setup.local.cores.values_mut().filter(|binding| binding.endpoint.as_deref() == Some("default")) {
+            binding.endpoint = Some(place.to_owned());
         }
     }
-    configure_candidates(&setup, &candidates)
+    configure_candidates(&setup, &scan.attach_candidates)
 }
 
 fn configure_candidates(setup: &Setup, candidates: &[AttachCandidate]) -> Result<Setup, String> {
@@ -168,32 +148,6 @@ fn configure_candidates(setup: &Setup, candidates: &[AttachCandidate]) -> Result
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    #[test]
-    fn jlink_inventory_requires_a_matching_read_only_observation_and_never_grants_access() {
-        let mut setup = Setup::draft(std::env::temp_dir());
-        setup.select_target("cortex-m", "jlink").unwrap();
-        setup.local.hardware.serial = "12345".into();
-        let mut scan = scan_fixture();
-        scan.probe.kind = "jlink".into();
-        scan.probe.serial = "12345".into();
-        assert!(jlink_inventory(&setup, scan.clone()).is_err());
-        scan.effects.target_writes = false;
-        scan.attach_candidates[0].available = false;
-        let scan = jlink_inventory(&setup, scan).unwrap();
-        assert!(scan_core(&scan, "default", None).is_none());
-        for field in ["halt", "reset", "write", "route", "serial"] {
-            let mut other = scan.clone();
-            match field {
-                "halt" => other.effects.halt = true,
-                "reset" => other.effects.reset = true,
-                "write" => other.effects.target_writes = true,
-                "route" => other.attach_candidates[0].available = true,
-                _ => other.probe.serial = "23456".into(),
-            }
-            assert!(jlink_inventory(&setup, other).is_err(), "{field}");
-        }
-    }
-
     #[test]
     fn scanning_two_identical_cpus_never_assigns_project_roles_by_position_or_label() {
         let mut setup = Setup::draft(std::env::temp_dir().join("project"));
@@ -334,7 +288,7 @@ mod scan_regressions {
         let mut setup = Setup::draft(std::env::temp_dir());
         setup.local.hardware.serial = "fixture".into();
         setup.remember_discovery(&scan_fixture()).unwrap();
-        for field in ["serial", "probeKind", "architecture", "board", "device"] {
+        for field in ["serial", "probeKind", "architecture", "board"] {
             let mut changed = setup.clone();
             let mut hardware = serde_json::to_value(&changed.local.hardware).unwrap();
             hardware[field] = "different".into();
@@ -360,22 +314,20 @@ mod scan_regressions {
         assert_eq!(setup.restored_discovery().unwrap().hardware.probe_swo_max_hz, Some(6_000_000));
     }
     #[test]
-    fn new_single_core_draft_uses_the_probe_route_without_rewriting_saved_endpoints() {
+    fn the_only_core_gets_its_place_and_a_saved_place_stays() {
         let scan = scan_fixture();
         let mut setup = Setup::draft(std::env::temp_dir());
         setup.local.hardware.probe_kind = "stlink".into();
         setup.local.hardware.serial = "fixture".into();
         let mapped = configure_discovered(&setup, &scan).unwrap();
-        assert_eq!(mapped.local.cores.values().next().unwrap().endpoint.as_deref(), Some("default"));
+        assert_eq!(mapped.local.cores.values().next().unwrap().endpoint.as_deref(), Some("ap0:0xe000e000"));
         assert_eq!(mapped.session, setup.session);
         let mut recorder_edit = setup.clone();
         recorder_edit.set_recorder_enabled(false);
         let mapped_recorder = configure_discovered(&recorder_edit, &scan).unwrap();
         assert_eq!(mapped_recorder.local.cores, mapped.local.cores);
         assert!(!mapped_recorder.recorder_enabled());
-        let mut saved = mapped;
-        saved.local.cores.values_mut().next().unwrap().endpoint = Some(scan.attach_candidates[0].core_id.clone());
-        assert_eq!(configure_discovered(&saved, &scan).unwrap(), saved);
+        assert_eq!(configure_discovered(&mapped, &scan).unwrap(), mapped);
         let mut partial = scan.clone();
         partial.topology.complete_within_bounds = false;
         assert!(probe_selected_candidate(&setup, &partial).is_none());
@@ -389,12 +341,10 @@ mod scan_regressions {
         assert_eq!(scan_core(&multiple, "default", None), None);
         multiple.attach_candidates[1].cpuid = Some(42);
         assert_eq!(scan_core(&multiple, "default", scan.attach_candidates[0].cpuid), None);
-        setup.local.hardware.architecture = "riscv".into();
-        assert!(probe_selected_candidate(&setup, &scan).is_none());
     }
 
     #[test]
-    fn default_binding_preserves_role_images_and_svd_after_scan() {
+    fn a_saved_default_core_gets_its_place_and_keeps_role_images_and_svd() {
         let scan=scan_fixture();
         let mut setup=Setup::draft(std::env::temp_dir());
         setup.local.hardware.probe_kind="stlink".into();setup.local.hardware.serial="fixture".into();
@@ -403,10 +353,34 @@ mod scan_regressions {
         let mapped=configure_discovered(&setup,&scan).unwrap();
         assert_eq!(mapped.session,setup.session);
         assert_eq!(mapped.local.cores[&role].svd,setup.local.cores[&role].svd);
-        assert_eq!(mapped.local.cores[&role].endpoint.as_deref(),Some("default"));
+        assert_eq!(mapped.local.cores[&role].endpoint.as_deref(),Some("ap0:0xe000e000"));
         let mut ambiguous=scan.clone();ambiguous.attach_candidates.push(scan.attach_candidates[0].clone());
         ambiguous.attach_candidates[1].core_id="ap1:0xe000e000".into();
         assert_eq!(scan_core(&ambiguous,"default",scan.attach_candidates[0].cpuid),None);
+        assert_eq!(configure_discovered(&setup,&ambiguous).unwrap(),setup,"Toolkit says what it cannot tell apart, and the saved file stays");
+        let mut twin=setup.session.cores[0].clone();twin.role="radio".into();
+        setup.session.cores.push(twin);
+        setup.local.cores.insert("radio".into(),CoreBinding{endpoint:Some("ap0:0xe000e000".into()),..Default::default()});
+        assert!(configure_discovered(&setup,&scan).unwrap_err().contains("same discovered access path"));
+    }
+
+    #[test]
+    fn a_scanned_hart_becomes_the_place_of_the_only_core() {
+        let mut scan = scan_fixture();
+        let hart = "jtag:0/dtm/dm:0/hart:0";
+        scan.probe.kind = "jlink".into();
+        (scan.attach_candidates[0].core_id, scan.attach_candidates[0].cpuid) = (hart.into(), None);
+        for saved in [None, Some("default")] {
+            let mut setup = Setup::draft(std::env::temp_dir());
+            setup.select_target("riscv", "jlink").unwrap();
+            setup.local.hardware.serial = "fixture".into();
+            if let Some(saved) = saved {
+                setup.local.cores.entry("application".into()).or_default().endpoint = Some(saved.into());
+            }
+            let mapped = configure_discovered(&setup, &scan).unwrap();
+            let binding = &mapped.local.cores[&"application".into()];
+            assert_eq!((binding.endpoint.as_deref(), binding.cpuid), (Some(hart), None));
+        }
     }
 
     #[test]
@@ -419,7 +393,7 @@ mod scan_regressions {
         setup.local.cores.entry(role.clone()).or_default().svd = Some("device.svd".into());
         let mapped = configure_discovered(&setup, &scan).unwrap();
         assert_eq!(mapped.session, setup.session);
-        assert_eq!(mapped.local.cores[&role].endpoint.as_deref(), Some("default"));
+        assert_eq!(mapped.local.cores[&role].endpoint.as_deref(), Some("ap0:0xe000e000"));
         assert_eq!(mapped.local.cores[&role].svd.as_deref(), Some("device.svd"));
 
         let mut partial = scan.clone();

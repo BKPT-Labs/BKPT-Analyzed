@@ -273,19 +273,6 @@ impl DebugWorkspace {
                         })),
                     )),
             );
-            let failed = state.is_some_and(|state| state.request_error.is_some() || state.capture_error.is_some()
-                || (state.cleanup_uncertain && state.error.is_some()));
-            if failed && self.probe_selected_core_available()
-                && setup.local.cores.get(&role).and_then(|binding| binding.endpoint.as_deref()) != Some("default") {
-                let routing_role = role.clone();
-                card = card.child(div().flex().child(button(SharedString::from(format!("trace-core-routing-{}", role.0)), "Core routing in Setup…", p)
-                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("This session uses an explicit access path. If its trace route is unavailable, disconnect and choose Automatic there.").build(window, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.live.target_section = Some(crate::live_targets::TargetSection::Cores);
-                        this.live.advanced_core_connections.insert(routing_role.clone());
-                        this.reveal_panel(crate::PanelKind::Targets, cx);
-                    }))));
-            }
             card = card.child(self.data_slot_table(&role, p, cx));
             let mode = self.capture_draft(&role).mode;
             let data_watches = self.symbol_watch_intents(&role).iter().any(|watch| watch.enabled && watch.source.hardware());
@@ -299,8 +286,9 @@ impl DebugWorkspace {
                 let limit = self.live.snapshot.scan.as_ref().and_then(|scan| scan.hardware.probe_swo_max_hz)
                     .map(|limit| format!(" · the probe takes up to {limit} Hz")).unwrap_or_default();
                 clocks = clocks.child(match bkpt_debug_runtime::trace_setup(&requested, setup, self.live.snapshot.scan.as_ref(), &role) {
-                    Ok(used) => div().text_color(p.text_dim).child(format!("SWO {} Hz{} from a trace clock of {} Hz{limit}", used.swo_hz,
-                        if requested.swo_hz == 0 { " (chosen)" } else { "" }, used.trace_hz)),
+                    Ok(used) => div().text_color(p.text_dim).child(format!("SWO {} Hz{} from {}{limit}", used.swo_hz,
+                        if requested.swo_hz == 0 { " (chosen)" } else { "" },
+                        if used.trace_hz == 0 { "a trace clock that the Toolkit chooses".into() } else { format!("a trace clock of {} Hz", used.trace_hz) })),
                     Err(reason) if mode == CaptureMode::Sampling => div().text_color(p.text_dim).child(format!("{reason} Until then the probe takes the samples.")),
                     Err(reason) => div().text_color(p.warn).child(reason),
                 });

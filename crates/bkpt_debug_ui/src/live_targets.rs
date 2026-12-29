@@ -88,11 +88,6 @@ impl DebugWorkspace {
         cx.notify();
     }
 
-    pub(crate) fn probe_selected_core_available(&self) -> bool {
-        self.live.setup.as_ref().zip(self.live.snapshot.scan.as_ref())
-            .is_some_and(|(setup, scan)| bkpt_debug_runtime::discovery::probe_selected_candidate(setup, scan).is_some())
-    }
-
     pub(crate) fn map_target_core(&mut self, role: bkpt_debug_model::config::CoreRole, endpoint: String, cx: &mut Context<Self>) -> Result<(), String> {
         if self.recordings.active() || self.live.snapshot.connection.is_some() || self.live.snapshot.busy.is_some() || self.live.saving {
             return Err("Disconnect before changing a core access path.".into());
@@ -103,19 +98,10 @@ impl DebugWorkspace {
         if scan.probe.serial != setup.local.hardware.serial || scan.probe.kind != setup.local.hardware.probe_kind {
             return Err("The selected probe has changed. Connect & discover again.".into());
         }
-        let candidate = if endpoint == "default" {
-            bkpt_debug_runtime::discovery::probe_selected_candidate(setup, scan)
-        } else { scan.attach_candidates.iter().find(|candidate| candidate.available && candidate.core_id == endpoint) }
+        let candidate = scan.attach_candidates.iter().find(|candidate| candidate.available && candidate.core_id == endpoint)
             .ok_or("This core access path is not available in the current scan.")?;
-        let resolved = candidate.core_id.as_str();
-        if setup.local.cores.iter().any(|(other_role, binding)| other_role != &role
-            && binding.endpoint.as_deref() == Some("default")
-            && bkpt_debug_runtime::discovery::scan_core(scan, "default", binding.cpuid).is_none())
-        {
-            return Err("Choose a CPU for the unresolved automatic connection first.".into());
-        }
         if setup.local.cores.iter().any(|(other_role, binding)| other_role != &role && binding.endpoint.as_deref()
-            .and_then(|endpoint| bkpt_debug_runtime::discovery::scan_core(scan, endpoint, binding.cpuid)) == Some(resolved)) {
+            .and_then(|endpoint| bkpt_debug_runtime::discovery::scan_core(scan, endpoint, binding.cpuid)) == Some(candidate.core_id.as_str())) {
             return Err("Another logical core already uses this access path. Change that mapping first.".into());
         }
         let mut setup = setup.clone();
@@ -359,17 +345,6 @@ impl DebugWorkspace {
                 .child(button("advanced-probe-settings", "Advanced probe settings…", p)
                     .on_click(cx.listener(|this, _, window, cx| this.edit_hardware_settings(window, cx))));
         }
-        if setup.uses_jlink_library() {
-            let hardware = &setup.local.hardware;
-            let (color, message) = match setup.jlink_probe_blocker() {
-                Some(reason) => (p.warn, reason.to_owned()),
-                None => (p.text_dim, format!("SEGGER device {} · SWD {} kHz · Change in Advanced probe settings",
-                    hardware.device, hardware.speed_khz.unwrap_or(Setup::JLINK_DEFAULT_KHZ))),
-            };
-            body = body.child(div().text_color(color).child(message))
-                .child(div().text_color(p.text_dim).child(format!(
-                    "If {} is outside the standard installation, choose its folder in Tools > Debug & analysis > SEGGER J-Link installation.", Setup::JLINK_LIBRARY)));
-        }
         body = body.child(div().text_color(p.text_dim).child("Detected probes"));
         if idle {
             for probe in snapshot
@@ -378,6 +353,7 @@ impl DebugWorkspace {
                 .filter(|probe| probe.kind == setup.local.hardware.probe_kind)
             {
                 let probe = probe.clone();
+                let problem = probe.problem.clone();
                 let selected = probe.serial == setup.local.hardware.serial
                     && probe.kind == setup.local.hardware.probe_kind;
                 body = body.child(
@@ -399,6 +375,7 @@ impl DebugWorkspace {
                         }
                     })),
                 );
+                body = body.children(problem.map(|problem| div().pl(sp(8.)).text_color(p.warn).child(problem)));
             }
         }
         if snapshot.probes_truncated {
@@ -455,7 +432,7 @@ impl DebugWorkspace {
         } else {
             body = body.child(self.scan_target_control("targets-scan", p, cx));
         }
-        if snapshot.scan.is_some() && !setup.uses_jlink_library() {
+        if snapshot.scan.is_some() {
             body = body.child(self.core_choice("scan-session-cores", false, p, cx)).child(
                 button("targets-show-cores", "Choose firmware for these CPUs…", p).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -480,10 +457,6 @@ impl DebugWorkspace {
         }
         if snapshot.scan.is_some() {
             body = body.child(self.target_discovery(p, cx));
-        } else if setup.uses_jlink_library() && snapshot.connection.is_some() {
-            body = body.child(div().text_color(p.text_dim).child(
-                "No CoreSight inventory was returned for this session. After disconnecting, use Scan target to inspect the device."
-            ));
         }
         let capability_report = snapshot
             .target_capabilities
@@ -752,18 +725,12 @@ impl DebugWorkspace {
                 None => "Runs on the simulator · choose the MCU model under Simulator".into(),
             }));
         }
-        if setup.uses_jlink_library() {
-            let reason = setup.jlink_endpoint_blocker(self.live.single_core.as_ref());
-            return row.child(div().text_color(if reason.is_some() { p.warn } else { p.text_dim })
-                .child(reason.unwrap_or("J-Link uses the CPU selected by SEGGER during Attach or Start.")));
-        }
         let description = candidate.map(|candidate| {
             if scan.is_some_and(|scan| scan.attach_candidates.len() > 1) { format!("Runs on {} · {}", candidate.name, candidate.core_id) }
             else { format!("Runs on {}", candidate.name) }
         })
             .unwrap_or_else(|| match (endpoint, scan) {
                 (Some(_), None) => "CPU connection saved".into(),
-                (None, None) if !setup.scans_target() => "CPU detected at launch".into(),
                 (None, None) => "Scan the device to identify its CPUs".into(),
                 _ => "Choose the CPU for this firmware".into(),
             });
@@ -778,9 +745,8 @@ impl DebugWorkspace {
         }
         if let Some(scan) = scan {
             if idle && (candidate.is_none() || scan.attach_candidates.len() > 1) {
-                let automatic = self.probe_selected_core_available();
                 let choices = scan.attach_candidates.iter().filter(|candidate| candidate.available)
-                    .map(|candidate| (if automatic { "default".into() } else { candidate.core_id.clone() },
+                    .map(|candidate| (candidate.core_id.clone(),
                         if scan.attach_candidates.len() == 1 { candidate.name.clone() } else { format!("{} · {}", candidate.name, candidate.core_id) }))
                     .collect::<Vec<(String, String)>>();
                 if choices.is_empty() {
@@ -789,47 +755,21 @@ impl DebugWorkspace {
                     row = row.child(self.cpu_route_menu(core.role.clone(), "Choose CPU", choices, endpoint, core_name.clone(), cx));
                 }
             }
-        } else if idle && !setup.scans_target() {
-            row = row.child(div().text_color(p.text_dim).child("This target is identified when debugging starts. Multiple CPUs require explicit hart identifiers."))
-                .child(button(SharedString::from(format!("cpu-hardware-{}", core.role.0)), "Set CPU identifiers…", p)
-                    .on_click(cx.listener(|this, _, window, cx| this.edit_hardware_settings(window, cx))));
         }
         let role = core.role.clone();
         let advanced = self.live.advanced_core_connections.contains(&role);
         row = row.child(button(SharedString::from(format!("advanced-connection-{}", role.0)),
-            if advanced { "Hide connection details" } else if endpoint.is_some_and(|endpoint| endpoint != "default") { "Advanced connection · custom override…" } else { "Advanced connection…" }, p)
+            if advanced { "Hide connection details" } else { "Connection details…" }, p)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.live.advanced_core_connections.remove(&role) { this.live.advanced_core_connections.insert(role.clone()); }
                 cx.notify();
             })));
         if advanced {
             row = row.child(div().text_color(p.text_dim).child(match endpoint {
-                Some("default") => "Connection: Automatic (probe default)".into(),
-                Some(endpoint) => format!("Connection override: {endpoint}"),
+                Some("default") => "Connection: the only CPU that Toolkit finds".into(),
+                Some(endpoint) => format!("Connection: {endpoint}"),
                 None => "No connection selected".into(),
             }));
-            if self.probe_selected_core_available() && endpoint.is_some_and(|endpoint| endpoint != "default") {
-                row = row.child(div().text_color(p.warn).child("This explicit connection can limit trace features. Automatic uses the probe's default connection and trace setup."));
-            }
-            if let Some(scan) = scan.filter(|_| idle) {
-                let mut choices = Vec::new();
-                if self.probe_selected_core_available() { choices.push(("default".into(), "Automatic (recommended)".into())); }
-                choices.extend(scan.attach_candidates.iter().filter(|candidate| candidate.available)
-                    .map(|candidate| (candidate.core_id.clone(), format!("{} · {}", candidate.name, candidate.core_id))));
-                if endpoint.is_some_and(|endpoint| endpoint != "default") && self.probe_selected_core_available() {
-                    let role = core.role.clone();
-                    row = row.child(Button::new(SharedString::from(format!("default-route-{}", role.0))).small().outline().label("Use probe default")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Err(error) = this.map_target_core(role.clone(), "default".into(), cx) { this.live.snapshot.record_error(error); cx.notify(); }
-                        })));
-                }
-                let chosen = match endpoint {
-                    Some("default") => Some("Automatic (probe default)".into()),
-                    Some(endpoint) => Some(core_name.unwrap_or_else(|| endpoint.to_owned())),
-                    None => None,
-                };
-                row = row.child(self.cpu_route_menu(core.role.clone(), "Connection override", choices, endpoint, chosen, cx));
-            }
         }
         row
     }

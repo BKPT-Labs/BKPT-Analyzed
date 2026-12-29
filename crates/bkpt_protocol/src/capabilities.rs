@@ -52,16 +52,6 @@ pub struct ProbeSupport {
     pub kind: String,
     /// Values for `arch` of a configuration.
     pub architectures: Vec<String>,
-    /// `target.scan` finds the cores behind it.
-    pub scan: bool,
-    /// `target.scan` takes `trace_features`.
-    pub trace_scan: bool,
-    /// A session can name any core that a scan has found, and several at once. Otherwise it
-    /// has the one core `default`.
-    pub explicit_cores: bool,
-    /// It works through the library of its maker, which has to be installed, and a session
-    /// needs `probe.device`.
-    pub vendor_library: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

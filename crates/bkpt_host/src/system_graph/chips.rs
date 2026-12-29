@@ -26,7 +26,8 @@ pub(crate) struct Chip {
 }
 
 /// The chips of the build settings (`build.project.processors[].device`)
-/// and of the debug setup (`debug.sessionLocal.hardware.device`).
+/// and of the debug setup (`debug.sessionLocal.hardware.device`), which Setup
+/// no longer writes but keeps in files that have it.
 pub(crate) fn chips_from_settings(merged: &Map<String, Value>) -> Vec<Chip> {
     let processors = merged
         .get("build")

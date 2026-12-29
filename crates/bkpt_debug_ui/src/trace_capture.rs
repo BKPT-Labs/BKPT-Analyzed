@@ -1178,7 +1178,7 @@ impl DebugWorkspace {
                     .as_ref()
                     .and_then(|connection| connection.cores().get(role))
                     .map(|core| core.endpoint.as_str());
-                let summary = self.live.snapshot.target_summary(self.live.setup.as_ref(), self.live.single_core.as_ref())?;
+                let summary = self.live.snapshot.target_summary(self.live.setup.as_ref())?;
                 let single = summary.cores.len() == 1;
                 summary.cores.into_iter().find(|core| {
                     endpoint == Some(core.id.as_str())
@@ -1198,10 +1198,6 @@ impl DebugWorkspace {
                 }
                 Some(feature) => (
                     format!("Not yet determined: {}", feature.reason),
-                    p.text_dim,
-                ),
-                None if self.live.setup.as_ref().is_some_and(|setup| setup.uses_jlink_library()) => (
-                    "Scan target to check support.".into(),
                     p.text_dim,
                 ),
                 None => (

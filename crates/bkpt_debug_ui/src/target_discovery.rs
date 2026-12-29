@@ -30,7 +30,7 @@ impl DebugWorkspace {
         let Some(summary) = self
             .live
             .snapshot
-            .target_summary(Some(setup), self.live.single_core.as_ref())
+            .target_summary(Some(setup))
         else {
             return div().into_any_element();
         };
@@ -62,7 +62,6 @@ impl DebugWorkspace {
                 .iter()
                 .find(|candidate| candidate.core_id == core.id);
             let availability = match status {
-                _ if setup.uses_jlink_library() => "SEGGER selects the debug CPU",
                 Some(candidate) if candidate.available => "Identified",
                 Some(candidate) => candidate
                     .reason

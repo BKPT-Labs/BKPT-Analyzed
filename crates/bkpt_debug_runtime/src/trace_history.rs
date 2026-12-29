@@ -97,7 +97,7 @@ impl HistorySettings {
             spool_kb: None,
             keep_seconds: self.continuous.then_some(self.keep_seconds),
             keep_mb: self.continuous.then_some(self.keep_mb),
-            // Only a real choice is sent, so an older Toolkit still takes the rest.
+            // Only a real choice is sent. Without one, the defaults of the recorder count.
             settings: (self.record != etm::Settings::default()).then(|| self.record.clone()),
             take_over: self.take_over,
         }

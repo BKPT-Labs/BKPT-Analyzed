@@ -222,7 +222,6 @@ impl crate::Snapshot {
     pub fn target_summary(
         &self,
         setup: Option<&crate::config::Setup>,
-        selected: Option<&bkpt_debug_model::config::CoreRole>,
     ) -> Option<TargetSummary> {
         let scan = self.scan.as_ref()?;
         let usage = if self.scan_restored && self.toolkit_identity.is_none() {
@@ -246,28 +245,20 @@ impl crate::Snapshot {
                 feature.state = Support::Unknown;
                 feature.reason = reason;
             };
-            let Some(setup) = setup.filter(|s| {
+            if !setup.is_some_and(|s| {
                 s.local.hardware.serial == scan.probe.serial
                     && s.local.hardware.probe_kind == scan.probe.kind
-            }) else {
+            }) {
                 // Implementation availability applies to every probe. Hardware
                 // evidence from another probe does not.
                 if self.capture_operations.etm {
                     unknown(feature, "Select the scanned probe to qualify this ETM capture path; these component observations belong to a different or unbound probe.".into());
                 }
                 continue;
-            };
-            // With a Toolkit that can name every core, each one has a recorder of its own.
-            let names_cores = setup.probe_support().is_some_and(|probe| probe.explicit_cores);
+            }
             let connected = self.connection.as_ref().and_then(|c| {
-                if names_cores {
-                    c.cores().values().find(|connected| connected.endpoint == core.id
-                        || connected.endpoint == "default" && scan.topology.cores.len() == 1)
-                } else {
-                    (c.cores().len() == 1)
-                        .then(|| c.cores().values().next())
-                        .flatten()
-                }
+                c.cores().values().find(|connected| connected.endpoint == core.id
+                    || connected.endpoint == "default" && scan.topology.cores.len() == 1)
             });
             // The user still has to hear why this core records nothing.
             let refusal = connected.and_then(|connected| self.target_capabilities.as_ref()?.cores.iter()
@@ -277,33 +268,6 @@ impl crate::Snapshot {
             if let Some(refusal) = refusal {
                 if feature.state != Support::Unsupported { unknown(feature, refusal.reason.clone()); }
                 continue;
-            }
-            if !names_cores {
-                // An older Toolkit takes one core, which the probe picks, with one ELF.
-                let configured: Vec<_> = setup
-                    .session
-                    .cores
-                    .iter()
-                    .filter(|c| selected.is_none_or(|r| r == &c.role))
-                    .collect();
-                let applicable = if let Some(connected) = connected {
-                    connected.endpoint == "default" && connected.artifacts.len() == 1
-                } else if self.connection.is_none() && configured.len() == 1 {
-                    configured[0].images.len() == 1
-                        && setup
-                            .local
-                            .cores
-                            .get(&configured[0].role)
-                            .is_some_and(|b| b.endpoint.as_deref() == Some("default"))
-                } else {
-                    false
-                };
-                if !applicable || scan.topology.cores.len() != 1 {
-                    if feature.state != Support::Unsupported {
-                        unknown(feature, "This Toolkit records the instructions of one core that the probe picks, with one ELF. This is an endpoint/image configuration limit, not evidence that the ETM hardware is absent.".into());
-                    }
-                    continue;
-                }
             }
             // Operation support and source qualification do not depend on
             // capture totals, ownership, armed state or retained recordings.
@@ -381,7 +345,7 @@ mod tests {
 
     fn etm_feature(snapshot: &crate::Snapshot, setup: &crate::config::Setup) -> TargetFeature {
         snapshot
-            .target_summary(Some(setup), None)
+            .target_summary(Some(setup))
             .unwrap()
             .cores
             .remove(0)
@@ -448,10 +412,10 @@ mod tests {
         let (mut snapshot, setup) = etm_fixture();
         snapshot.scan_restored = true;
         snapshot.capture_operations = CaptureOperations::default();
-        let report = snapshot.target_summary(Some(&setup), None).unwrap();
+        let report = snapshot.target_summary(Some(&setup)).unwrap();
         assert!(report.cores[0].features.iter().all(|feature| feature.state == Support::Unknown));
         snapshot.scan_restored = false;
-        let report = snapshot.target_summary(Some(&setup), None).unwrap();
+        let report = snapshot.target_summary(Some(&setup)).unwrap();
         assert!(report.cores[0].features.iter().all(|feature| feature.state == Support::Unsupported));
     }
 
@@ -572,11 +536,8 @@ mod tests {
                 native.error = (!works).then(|| "no trace memory left".to_owned());
                 snapshot.history.captures.insert(role.into(), capture);
             }
-            setup.probes = crate::ProbeFacts::new(vec![bkpt_client::protocol::capabilities::ProbeSupport {
-                kind: "stlink".into(), architectures: vec!["cortex-m".into()], scan: true, trace_scan: true, explicit_cores: true, vendor_library: false,
-            }]);
             let etm = |snapshot: &crate::Snapshot, setup: &crate::config::Setup, index: usize| {
-                snapshot.target_summary(Some(setup), None).unwrap().cores.remove(index).features.remove(7)
+                snapshot.target_summary(Some(setup)).unwrap().cores.remove(index).features.remove(7)
             };
             assert_eq!(etm(&snapshot, &setup, 1).state, Support::Supported, "ap3 is the core 'application'");
             let refused = etm(&snapshot, &setup, 0);
@@ -587,9 +548,6 @@ mod tests {
             let limited = etm(&snapshot, &setup, 1);
             assert!(limited.state == Support::Unknown && limited.reason == "one ELF for now", "{limited:?}");
             snapshot.target_capabilities = None;
-            // An older Toolkit records the one core that the probe picks.
-            setup.probes = Default::default();
-            assert_eq!(etm(&snapshot, &setup, 1).state, Support::Unknown);
         }
     }
 
@@ -614,14 +572,14 @@ mod tests {
         cap.reason =
             "No supported on-chip receiver backend; detected ETM-M4 source alone is insufficient"
                 .into();
-        let summary = snapshot.target_summary(Some(&setup), None).unwrap();
+        let summary = snapshot.target_summary(Some(&setup)).unwrap();
         assert_eq!(summary.cores[0].features[7].state, Support::Unsupported);
         assert!(summary.components.iter().any(|c| c.name == "ETM"));
         snapshot.scan.as_mut().unwrap().capabilities.cores.clear();
         assert_eq!(
             etm_feature(&snapshot, &setup).state,
             Support::Unknown,
-            "older Toolkit source-only evidence must not turn green"
+            "a source alone must not turn green"
         );
     }
 
@@ -647,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn etm_selection_limits_are_not_misreported_as_missing_hardware() {
+    fn etm_support_does_not_depend_on_how_many_cores_and_images_a_project_has() {
         let (snapshot, setup) = etm_fixture();
         for scenario in 0..4 {
             let mut setup = setup.clone();
@@ -670,12 +628,12 @@ mod tests {
                 _ => unreachable!(),
             }
             let feature = etm_feature(&snapshot, &setup);
-            assert_eq!(feature.state, Support::Unknown, "scenario {scenario}");
-            assert!(feature.reason.contains(if scenario == 3 {
-                "different or unbound probe"
+            if scenario == 3 {
+                assert_eq!(feature.state, Support::Unknown);
+                assert!(feature.reason.contains("different or unbound probe"));
             } else {
-                "configuration limit"
-            }));
+                assert_eq!(feature.state, Support::Supported, "scenario {scenario}");
+            }
         }
     }
 

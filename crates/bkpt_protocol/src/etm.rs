@@ -68,12 +68,12 @@ pub struct Arm {
     #[serde(default)]
     #[schemars(range(max = 1048576))]
     pub keep_mb: Option<u32>,
-    /// Arm ETM with the new probe host only: what is recorded, and how much it tells.
+    /// Arm ETM: what is recorded, and how much it tells.
     /// `etm.discover` says for each setting whether this core has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<Settings>,
-    /// Arm ETM with the new probe host only: use trace units that the program or another
-    /// tool has left on. They are switched off first and stay off at the end.
+    /// Arm ETM: use trace units that the program or another tool has left on. They are
+    /// switched off first and stay off at the end.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub take_over: bool,
 }
@@ -277,9 +277,8 @@ pub struct SettingSupport {
     pub most: Option<u64>,
 }
 // Native.ntrace: RISC-V N-Trace facts (mode, timestamps, filters, stream
-// statistics) from the RISC-V owner; absent from the ETM owner's status.
-// Native.settings and .triggered: only from the new probe host. Triggered means that a
-// trigger has stopped the recorder since the last read.
+// statistics); absent for a Cortex-M core.
+// Native.triggered: a trigger has stopped the recorder since the last read.
 // AutoResult.trigger: true when a trigger has saved it and not a stop. Several of them can have
 // the same stop, because a trigger does not halt the core.
 records! {

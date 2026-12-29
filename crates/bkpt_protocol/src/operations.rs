@@ -336,7 +336,7 @@ pub struct TraceStart {
     #[schemars(range(max = 64))]
     pub timestamps: u32,
     /// Disable the collection timer and collect until stop. At a recording
-    /// limit saving stops and the live capture goes on; license limits apply.
+    /// limit saving stops and the live capture goes on.
     #[serde(default)]
     pub continuous: bool,
     /// Bounded duration; ignored when continuous is true.
@@ -727,7 +727,7 @@ pub struct Watchpoint {
     #[serde(default)]
     pub access: Access,
     /// GDB may read the watched location to report values. Consent is required
-    /// until memory-region/SVD access policies are part of the native engine.
+    /// until memory-region/SVD access policies are part of the engine.
     #[serde(default)]
     pub allow_side_effects: bool,
 }
@@ -818,7 +818,7 @@ directory!(
     (EtmQuery, "etm.query", crate::etm_query::Request, "engine", false, "none", "Query bounded retained ETM viewports, functions, invocation paths, coverage and frozen-image disassembly"),
     (EtmRead, "etm.read", crate::etm::Read, "engine", false, "none", "Read bounded historical calls or branch PCs with capture health and frozen attribution"),
     (SvdRegisters, "svd.registers", SvdRegisters, "engine", false, "none", "Browse a bounded page of SVD register metadata and sampling decisions without target access"),
-    (LicenseStatus, "license.status", Empty, "engine", false, "none", "Refresh the local licensed-access decision without opening hardware"),
+    (LicenseStatus, "license.status", Empty, "engine", false, "none", "Check the optional host license without opening hardware"),
     (Wait, "run.wait", Empty, "core", false, "none", "Wait for a halt, or return the current stop, without resuming, pausing or resetting execution"),
     (ContextOpen, "context.open", ContextOpen, "core", true, "inspect", "Open a read-only debugger on saved registers, such as a blocked RTOS task's"),
     (ContextClose, "context.close", ContextClose, "core", false, "none", "End a saved register context"),
@@ -922,7 +922,7 @@ directory!(
         "core",
         true,
         "none",
-        "Read the halted core's native FPB/DWT allocation ledger; requires native per-core resources support for explicit endpoints"
+        "Read which breakpoint and watchpoint comparators of the halted core are in use, and by whom"
     ),
     (
         Continue,
@@ -1129,7 +1129,7 @@ directory!(
         "core",
         true,
         "inspect",
-        "Read a cached or fresh native fault snapshot"
+        "Read what the halted core and its stack tell about a fault"
     ),
 );
 
