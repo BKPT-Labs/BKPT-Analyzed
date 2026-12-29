@@ -39,6 +39,10 @@ async fn current_contract_negotiates_architectures_boards_and_additive_operation
     let probe = p::ProbeConfig {
         kind: p::ProbeKind::Ftdi,
         serial: "base-serial".into(),
+        location: None,
+        interface: None,
+        protocol: None,
+        jtag_chain: None,
         device: None,
         jlink_dir: None,
         speed_khz: None,

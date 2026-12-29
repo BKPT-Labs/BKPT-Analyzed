@@ -8,7 +8,7 @@ use crate::{
     theme::{Palette, R_SM, UI_FONT, sp},
 };
 use gpui::{prelude::*, *};
-use std::{cell::Cell, rc::Rc};
+use std::{cell::{Cell, RefCell}, collections::BTreeMap, rc::Rc};
 
 /// A grip or tab being dragged. `owner` keeps the drag inside the view that
 /// started it; the item type keeps one tiling's items out of another's tiles.
@@ -210,6 +210,46 @@ pub fn close(button: Stateful<Div>) -> Stateful<Div> {
         .flex_shrink_0()
 }
 
+/// The scroll position of each tile's tab strip. In a narrow tile the tab of
+/// the shown item can be outside of the strip, and the tile then looks as if it
+/// showed the item whose tab is seen.
+pub struct TabStrips<T>(RefCell<BTreeMap<u64, (ScrollHandle, T, usize)>>);
+
+impl<T> Default for TabStrips<T> {
+    fn default() -> Self {
+        Self(RefCell::default())
+    }
+}
+
+impl<T: PartialEq> TabStrips<T> {
+    /// The strip of `tile`, with the tab at `index` in sight. It also stays there when the
+    /// tile gets narrower, but a strip that somebody scrolled away from it is left alone.
+    pub fn follow(&self, tile: u64, shown: T, index: usize) -> ScrollHandle {
+        let mut strips = self.0.borrow_mut();
+        let (scroll, follows) = match strips.remove(&tile) {
+            Some((scroll, last, at)) => {
+                let follows = last != shown || is_in_sight(&scroll, at);
+                (scroll, follows)
+            }
+            None => (ScrollHandle::new(), true),
+        };
+        if follows {
+            scroll.scroll_to_item(index);
+        }
+        strips.insert(tile, (scroll.clone(), shown, index));
+        scroll
+    }
+}
+
+fn is_in_sight(scroll: &ScrollHandle, index: usize) -> bool {
+    let Some(tab) = scroll.bounds_for_item(index) else {
+        return true;
+    };
+    let (strip, offset, rounding) = (scroll.bounds(), scroll.offset().x, px(1.));
+    let (left, right) = (tab.left() + offset, tab.right() + offset);
+    left >= strip.left() - rounding && (right <= strip.right() + rounding || left <= strip.left() + rounding)
+}
+
 /// Element names of one tiling's chrome; each element id is `(name, tile)`.
 #[derive(Clone, Copy)]
 pub struct ChromeNames {
@@ -267,7 +307,7 @@ impl TileChrome {
     }
 
     /// The tab group's tabs, in a strip that scrolls sideways.
-    pub fn tabs(mut self, tabs: impl IntoIterator<Item = impl IntoElement>) -> Self {
+    pub fn tabs(mut self, scroll: &ScrollHandle, tabs: impl IntoIterator<Item = impl IntoElement>) -> Self {
         self.header = self.header.child(
             div()
                 .id((self.names.tabs, self.tile))
@@ -276,6 +316,7 @@ impl TileChrome {
                 .h_full()
                 .flex()
                 .overflow_x_scroll()
+                .track_scroll(scroll)
                 .children(tabs),
         );
         self

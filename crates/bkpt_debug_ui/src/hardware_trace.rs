@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{workspace::button, DebugWorkspace};
 use bkpt_debug_model::{config::CoreRole, RunState};
-use bkpt_debug_runtime::{Command, TraceSettings};
+use bkpt_debug_runtime::{CaptureMode, Command, TraceSettings};
 use gpui::{prelude::*, *};
-use gpui_component::{
-    input::{Input, InputState},
-    Sizable,
-};
+use gpui_component::input::InputState;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use va_gpui_kit::theme::{sp, Palette, MONO_FONT};
@@ -34,6 +31,11 @@ pub(crate) struct TraceUi {
     pub charts: std::cell::RefCell<crate::trace_charts::Charts>,
     pub inputs: BTreeMap<CoreRole, [Entity<InputState>; 3]>,
     pub requested: BTreeMap<CoreRole, (String, u64, u64)>,
+    /// The data slots of the last halt with their session. A capture that starts drops the inventory.
+    pub slots: BTreeMap<CoreRole, (String, bkpt_debug_runtime::DataComparators)>,
+    /// The watch whose slot somebody has just asked for.
+    pub highlight: Option<(CoreRole, String, String)>,
+    pub scroll: ScrollHandle,
     #[cfg(feature = "automation")]
     pub benchmark: Option<Task<()>>,
 }
@@ -41,6 +43,8 @@ impl TraceUi {
     pub fn reset_session(&mut self) {
         self.acquisition.reset_session();
         self.requested.clear();
+        self.slots.clear();
+        self.highlight = None;
         let charts = self.charts.get_mut();
         charts.follow_live();
         charts.cursor = None;
@@ -94,6 +98,7 @@ impl DebugWorkspace {
                     input
                 })
             });
+            for input in &inputs { self.apply_with_enter(&role, crate::trace_capture::NumberCard::Clocks, input, cx); }
             self.live.trace_ui.inputs.insert(role, inputs);
         }
     }
@@ -105,6 +110,11 @@ impl DebugWorkspace {
             self.live.trace_ui.requested.clear();
             return;
         };
+        for (role, inventory) in &self.live.snapshot.resources {
+            if let Some(resources) = &inventory.resources {
+                self.live.trace_ui.slots.insert(role.clone(), (connection.session_id().to_owned(), resources.dwt.clone()));
+            }
+        }
         let roles: Vec<_> = connection
             .cores()
             .iter()
@@ -200,6 +210,8 @@ impl DebugWorkspace {
             .w_full()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.live.trace_ui.scroll)
+            .debug_selector(|| "hardware-trace-body".into())
             .p(sp(10.))
             .flex()
             .flex_col()
@@ -209,19 +221,15 @@ impl DebugWorkspace {
         let hardware_trace = self.target_feature_visible("hardware_trace");
         let instruction_trace = self.target_feature_visible("etm");
         let etm = instruction_trace && (self.live.trace_ui.acquisition.etm_tab || !hardware_trace);
-        let mut tabs = div().flex().gap(sp(8.)).border_b_1().border_color(p.border).pb(sp(6.));
-        for (selected, label, id) in [(false, "ITM & DWT", "trace-tab-dwt"), (true, "Instruction trace setup", "trace-tab-etm")] {
+        let mut tabs = div().flex().flex_wrap().gap(sp(8.)).border_b_1().border_color(p.border).pb(sp(6.));
+        for (selected, label, id) in [(false, "SWO & PC sampling", "trace-tab-dwt"), (true, "Instruction trace", "trace-tab-etm")] {
             if (selected && !instruction_trace) || (!selected && !hardware_trace) { continue; }
             tabs = tabs.child(button(id, label, p).when(etm == selected, |tab| tab.bg(p.surface_hover).text_color(p.accent))
-                .on_click(cx.listener(move |this, _, _, cx| { this.live.trace_ui.acquisition.etm_tab = selected; cx.notify(); })));
-        }
-        if !etm {
-            tabs = tabs.child(crate::trace_capture::trace_help("dwt-help",
-                "DWT observes CPU access at the exact address. DMA and writes through other registers can be invisible. Halt watchpoints and data trace share slots. Pause to configure, then continue to capture."));
+                .on_click(cx.listener(move |this, _, _, cx| { this.live.trace_ui.acquisition.etm_tab = selected; this.discover_history(cx); cx.notify(); })));
         }
         body = body.child(tabs);
         if etm {
-            return body.child(self.history_controls(p, cx)).into_any_element();
+            return body.child(self.history_setup(p, cx)).into_any_element();
         }
         let Some(setup) = &self.live.setup else {
             return body
@@ -253,10 +261,11 @@ impl DebugWorkspace {
                     .items_center()
                     .gap(sp(8.))
                     .child(div().flex_1().text_color(p.text).child(format!("{} · {}", core.label, role.0)))
+                    .children(self.log_mark(crate::PanelKind::HardwareTrace, Some(&role), p, cx))
                     .when(!setup.uses_simulator(), |row| row.child(
                         button(
                             SharedString::from(format!("resource-refresh-{}", role.0)),
-                            "Refresh resources",
+                            "Read slots",
                             p,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -264,146 +273,46 @@ impl DebugWorkspace {
                         })),
                     )),
             );
-            if let Some(error) = state.and_then(|state| state.request_error.as_ref().or(state.capture_error.as_ref())
-                        .or(state.error.as_ref().filter(|_| state.cleanup_uncertain))) {
-                card = card.child(div().text_color(p.danger).child(error.clone()));
-                if self.probe_selected_core_available() && setup.local.cores.get(&role).and_then(|binding| binding.endpoint.as_deref()) != Some("default") {
-                    let routing_role = role.clone();
-                    card = card.child(div().text_color(p.text_dim).child("This session uses an explicit access path. If its trace route is unavailable, disconnect and choose Automatic under Setup > Debug > CPUs & firmware > Advanced connection."))
-                        .child(button(SharedString::from(format!("trace-core-routing-{}", role.0)), "Core routing in Setup…", p)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.live.target_section = Some(crate::live_targets::TargetSection::Cores);
-                                this.live.advanced_core_connections.insert(routing_role.clone());
-                                this.reveal_panel(crate::PanelKind::Targets, cx);
-                            })));
-                }
-            }
-            if let Some(reason) = state.and_then(|state| state.capture_reason.as_ref()) {
-                card = card.child(div().text_color(p.text_dim).child(reason.clone()));
+            card = card.child(self.data_slot_table(&role, p, cx));
+            let mode = self.capture_draft(&role).mode;
+            let data_watches = self.symbol_watch_intents(&role).iter().any(|watch| watch.enabled && watch.source.hardware());
+            if mode != CaptureMode::Probe && (mode != CaptureMode::Off || data_watches) {
+                let requested = self.trace_settings(&role);
+                let mut clocks = div().flex().flex_col().gap(sp(5.)).p(sp(8.)).border_1().border_color(p.border)
+                    .child(div().flex().items_center().child(div().flex_1().text_color(p.text_faint).child("CLOCKS FOR THE SWO PIN"))
+                        .child(crate::trace_capture::trace_help(format!("clock-help-{}", role.0),
+                            "The chip divides a clock down to the speed of the SWO pin, so Studio has to know how fast the core runs. Leave Trace and SWO empty to have them chosen. The instruction trace into the memory of the chip and sampling by the probe need no clock.")))
+                    .child(self.trace_clock_fields(&role, p, cx));
+                let limit = self.live.snapshot.scan.as_ref().and_then(|scan| scan.hardware.probe_swo_max_hz)
+                    .map(|limit| format!(" · the probe takes up to {limit} Hz")).unwrap_or_default();
+                clocks = clocks.child(match bkpt_debug_runtime::trace_setup(&requested, setup, self.live.snapshot.scan.as_ref(), &role) {
+                    Ok(used) => div().text_color(p.text_dim).child(format!("SWO {} Hz{} from {}{limit}", used.swo_hz,
+                        if requested.swo_hz == 0 { " (chosen)" } else { "" },
+                        if used.trace_hz == 0 { "a trace clock that the Toolkit chooses".into() } else { format!("a trace clock of {} Hz", used.trace_hz) })),
+                    Err(reason) if mode == CaptureMode::Sampling => div().text_color(p.text_dim).child(format!("{reason} Until then the probe takes the samples.")),
+                    Err(reason) => div().text_color(p.warn).child(reason),
+                });
+                card = card.child(clocks);
             }
             card = card.child(self.capture_form(&role, p, cx));
-            if setup.uses_simulator() {
-                card = card.child(div().text_color(p.text_dim).child("Simulated targets have no physical breakpoint or data watchpoint inventory."));
-            } else if let Some(resources) = inventory.and_then(|i| i.resources.as_ref()) {
-                card = card.child(div().text_color(p.text_dim).child(format!(
-                    "Breakpoints {}/{} · Data slots {}/{} — {} halt · {} trace{}",
-                    resources.fpb.used,
-                    resources.fpb.total,
-                    resources.dwt.used,
-                    resources.dwt.total,
-                    resources.dwt.halt_used,
-                    resources.dwt.trace_used,
-                    if running { " · last halt" } else { "" }
-                )));
-                for slot in resources.fpb.slots.iter().chain(resources.dwt.slots.iter()) {
-                    card = card.child(div().font_family(MONO_FONT).text_color(p.text_dim).child(
-                        format!(
-                            "{} · {} · {} · {} · {} bytes · {}",
-                            slot.slot + 1,
-                            slot.owner,
-                            slot.purpose,
-                            slot.address,
-                            slot.size,
-                            slot.name.as_deref().unwrap_or(&slot.access)
-                        ),
-                    ));
-                }
-            } else {
-                let reason = inventory
-                    .and_then(|r| r.error.as_deref())
-                    .unwrap_or(if running {
-                        "Pause this core to read current resource usage."
-                    } else {
-                        "Attach and pause this core to discover resource usage."
-                    });
-                card = card.child(div().text_color(p.text_dim).child(reason.to_owned()));
-            }
-            let mode = self.capture_draft(&role).mode;
-            let hardware_watches = self.symbol_watch_intents(&role)
-                .iter().any(|watch| watch.enabled && watch.source.hardware());
-            if hardware_watches && matches!(mode, bkpt_debug_runtime::CaptureMode::Sampling | bkpt_debug_runtime::CaptureMode::Probe) {
-                card = card.child(div().text_color(p.warn)
-                    .child("Select On-chip trace to use data watches."));
-            }
-            if mode == bkpt_debug_runtime::CaptureMode::Probe {
-                let apply = role.clone();
-                card = card.child(button(SharedString::from(format!("trace-apply-{}", role.0)), "Apply settings", p)
-                    .on_click(cx.listener(move |this, _, _, cx| this.apply_capture(apply.clone(), cx))));
-            } else if mode != bkpt_debug_runtime::CaptureMode::Off || hardware_watches {
-                let requested = self.trace_settings(&role);
-                card = card.child(div().text_color(p.text_faint).child("TRACE PORT & CLOCKS"));
-                match bkpt_debug_runtime::trace_setup(&requested, setup, self.live.snapshot.scan.as_ref(), &role) {
-                    Ok(clocks) => card = card.child(div().text_color(p.text_dim).child(format!("Trace source {} Hz · SWO {} Hz{}", clocks.trace_hz, clocks.swo_hz, if requested.swo_hz == 0 { " · auto" } else { "" }))),
-                    Err(reason) => card = card.child(div().text_color(p.warn).child(reason)),
-                }
-                if let Some(limit) = self.live.snapshot.scan.as_ref().and_then(|s| s.hardware.probe_swo_max_hz) {
-                    card = card.child(div().text_color(p.text_dim).child(format!("Probe limit {limit} Hz · Blank Trace and SWO use auto.")));
-                }
-                if let Some(inputs) = self.live.trace_ui.inputs.get(&role) {
-                    let mut clocks = div().flex().flex_wrap().items_center().gap(sp(6.));
-                    for (input, label) in inputs.iter().zip(["Core Hz", "Trace Hz", "SWO Hz"]) {
-                        clocks = clocks.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .w(sp(110.))
-                                .child(
-                                    div()
-                                        .text_color(p.text_faint)
-                                        .text_size(sp(10.))
-                                        .child(label),
-                                )
-                                .child(Input::new(input).small()),
-                        );
-                    }
-                    let apply = role.clone();
-                    clocks = clocks.child(
-                        button(
-                            SharedString::from(format!("trace-apply-{}", role.0)),
-                            if mode == bkpt_debug_runtime::CaptureMode::Off {
-                                "Apply & enable data watches only"
-                            } else {
-                                "Apply settings"
-                            },
-                            p,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.apply_trace_clocks(apply.clone(), cx)
-                        })),
-                    );
-                    card = card.child(clocks);
-                }
-            }
             if let Some(profile) = state.and_then(|state| state.profile.as_ref()) {
-                card = card.child(div().text_color(p.text_dim).child(format!("Probe capture: {} · {} delivered samples", profile.state, profile.samples)));
+                card = card.child(div().text_color(p.text_dim).child(format!("Probe: {} · {} samples", profile.state, profile.samples)));
             }
-            if let Some(activity) = state.and_then(|s| s.hardware.as_ref()) {
-                card = card.child(div().text_color(p.accent).child(format!(
-                "SWO capture: {} · {} samples",
-                    activity.state, activity.samples
-                )));
+            if let Some(activity) = state.and_then(|state| state.hardware.as_ref()) {
+                let mut line = format!("SWO: {} · {} samples", activity.state, activity.samples);
                 if let Some(trace) = &activity.trace {
-                    let health_color = crate::trace_capture::capture_health_color(state, p);
-                    card = card.child(div().text_color(health_color).child(format!(
-                        "SWO {} Hz · source {} · {} bytes · dropped {}",
-                        trace.applied_swo_hz,
-                        trace.clock_core_id,
-                        trace.native_bytes,
-                        trace.native_dropped
-                    )));
-                    for watch in &trace.applied_watches {
+                    line.push_str(&format!(" · {} Hz · {} bytes · clock of {}", trace.applied_swo_hz, trace.native_bytes, trace.clock_core_id));
+                }
+                card = card.child(div().text_color(p.text).child(line));
+                if let Some(trace) = &activity.trace {
+                    if let Some(health) = &trace.decoder_health {
                         card = card.child(div().text_color(p.text_dim).child(format!(
-                            "DWT {} · {} · {}",
-                            watch.comparator + 1,
-                            watch.watch.name,
-                            watch.watch.addr
-                        )));
+                            "{:.0} B/s · {:.1} % of the pin in use · overflow {} · rejected {} · clipped {} · resync {} · corrupt {} · dropped {}",
+                            health.bytes_per_s, health.share_pct, health.overflows, health.rejected, health.clipped, health.resyncs,
+                            health.corrupt_bytes, trace.native_dropped)));
                     }
-                    if let Some(h) = &trace.decoder_health {
-                        card=card.child(div().text_color(health_color).child(format!("{:.0} B/s · {:.1}% · overflow {} · rejected {} · clipped {} · resync {} · corrupt {}",h.bytes_per_s,h.share_pct,h.overflows,h.rejected,h.clipped,h.resyncs,h.corrupt_bytes)));
-                    }
-                    if let Some(warning) = crate::trace_capture::capture_health_warning(state) {
-                        card = card.child(div().text_color(p.danger).child(warning));
+                    if let Some(loss) = crate::trace_capture::capture_health_warning(state) {
+                        card = card.child(div().text_color(crate::trace_capture::capture_health_color(state, p)).child(loss.text()));
                     }
                     card = card.child(
                         div()
@@ -412,6 +321,16 @@ impl DebugWorkspace {
                             .child(format!("Recording: {}", trace.recording.display())),
                     );
                 }
+            }
+            if let Some(resources) = inventory.and_then(|inventory| inventory.resources.as_ref()) {
+                card = card.child(div().text_color(p.text_faint).child(format!("BREAKPOINT SLOTS · {} of {} in use{}",
+                    resources.fpb.used, resources.fpb.total, if running { " at the last halt" } else { "" })));
+                for slot in &resources.fpb.slots {
+                    card = card.child(div().font_family(MONO_FONT).text_color(p.text_dim).child(format!("{} · {} · {}{}",
+                        slot.slot + 1, slot.owner, slot.address, slot.name.as_deref().map(|name| format!(" · {name}")).unwrap_or_default())));
+                }
+            } else if setup.uses_simulator() {
+                card = card.child(div().text_color(p.text_dim).child("Simulated targets have no physical breakpoint or data slots."));
             }
             body = body.child(card);
         }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use bkpt_protocol::{results::OperationDescription, Scope};
+use bkpt_protocol::{capabilities::ProbeSupport, results::OperationDescription, Scope};
 use std::{collections::BTreeMap, time::Duration};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,7 +69,7 @@ impl Options {
     pub(crate) fn validate(&self) -> Result<()> {
         if !(1..=32).contains(&self.max_in_flight)
             || !(1..=1024).contains(&self.event_capacity)
-            || !(1..=64).contains(&self.sample_capacity)
+            || !(1..=1024).contains(&self.sample_capacity)
             || self.handshake_timeout.as_millis() == 0
             || self.handshake_timeout > Duration::from_secs(30)
             || self.reply_grace.is_zero()
@@ -115,13 +115,20 @@ pub enum ConnectionState {
 }
 
 #[derive(Clone, Debug)]
-pub struct Capabilities(pub(crate) BTreeMap<String, OperationDescription>);
+pub struct Capabilities {
+    pub(crate) operations: BTreeMap<String, OperationDescription>,
+    pub(crate) probes: Vec<ProbeSupport>,
+}
 impl Capabilities {
     pub fn operation(&self, name: &str) -> Option<&OperationDescription> {
-        self.0.get(name)
+        self.operations.get(name)
     }
     pub fn supports(&self, name: &str) -> bool {
-        self.0.contains_key(name)
+        self.operations.contains_key(name)
+    }
+    /// What Toolkit can do with each kind of probe. An older one does not say it.
+    pub fn probes(&self) -> &[ProbeSupport] {
+        &self.probes
     }
     pub fn supports_argument(&self, name: &str, argument: &str) -> bool {
         self.operation(name)
@@ -130,6 +137,6 @@ impl Capabilities {
             .is_some_and(|p| p.contains_key(argument))
     }
     pub fn operations(&self) -> impl Iterator<Item = &OperationDescription> {
-        self.0.values()
+        self.operations.values()
     }
 }

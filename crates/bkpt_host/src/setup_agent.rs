@@ -29,7 +29,6 @@ pub enum AgentSetupRequest {
         probe_kind: String,
         serial: Option<String>,
         architecture: Option<String>,
-        device: Option<String>,
     },
     Scan,
     FollowBuild {
@@ -300,8 +299,8 @@ pub fn agent_setup(
                 }
                 reply
             }
-            AgentSetupRequest::SelectProbe { probe_kind, serial, architecture, device } => {
-                select_probe(&owner, probe_kind, serial, architecture, device, approve, cx).await?
+            AgentSetupRequest::SelectProbe { probe_kind, serial, architecture } => {
+                select_probe(&owner, probe_kind, serial, architecture, approve, cx).await?
             }
             AgentSetupRequest::Scan => {
                 if let Some(reason) = closed(debugger.read_with(cx, |view, _| {
@@ -407,10 +406,9 @@ fn handed_over(owner: &Owner, target: &bkpt_debug_model::config::ImageTarget, cx
     ))
 }
 
-fn matches_probe_selection(setup: &Setup, architecture: &str, kind: &str, serial: &str, device: Option<&str>) -> bool {
+fn matches_probe_selection(setup: &Setup, architecture: &str, kind: &str, serial: &str) -> bool {
     let hardware = &setup.local.hardware;
     setup.target_architecture() == architecture && hardware.probe_kind == kind && hardware.serial == serial
-        && device.is_none_or(|requested| requested == hardware.device.trim())
 }
 
 /// Lists the probes for the target the selection would use, without changing
@@ -420,14 +418,14 @@ async fn select_probe(
     probe_kind: String,
     serial: Option<String>,
     architecture: Option<String>,
-    device: Option<String>,
     approve: ApproveSetup,
     cx: &mut AsyncApp,
 ) -> Result<serde_json::Value, String> {
     let debugger = &owner.debugger;
     let (current, kind_now, _) = closed(debugger.read_with(cx, |view, _| view.selected_target()))?
         .ok_or("Open the project in Setup first")?;
-    let wanted = bkpt_debug_ui::architecture_for_probe(&current, &probe_kind, architecture.as_deref())?;
+    let choices = closed(debugger.read_with(cx, |view, _| view.target_choices()))?;
+    let wanted = bkpt_debug_ui::architecture_for_probe(&choices, &current, &probe_kind, architecture.as_deref())?;
     let switched = wanted != current || probe_kind != kind_now;
     let (marker, refreshed) = closed(debugger.update(cx, |view, cx| {
         (view.discovery_marker(), view.refresh_probes_as(switched.then_some((wanted, probe_kind.as_str())), cx))
@@ -438,9 +436,7 @@ async fn select_probe(
         let (attached, complete) = closed(debugger.read_with(cx, |view, _| view.listed_since(&probe_kind, marker)))?;
         let attached: Vec<&str> = attached.iter().map(String::as_str).collect();
         let choice = bkpt_debug_ui::choose_probe(&probe_kind, &attached, serial.as_deref(), complete)?;
-        let device = device.map(|device| device.trim().to_owned());
-        let mut values = vec!["select_probe".into(), probe_kind.clone(), choice.serial.clone(), wanted.to_owned()];
-        values.extend(device.clone());
+        let values = vec!["select_probe".into(), probe_kind.clone(), choice.serial.clone(), wanted.to_owned()];
         let change = if switched {
             let from = if current.is_empty() { "its current target".to_owned() } else { current.to_owned() };
             format!(" This changes the project's target from {from} to {wanted} with {probe_kind}, which clears its CPU selection and target scan.")
@@ -448,9 +444,8 @@ async fn select_probe(
             String::new()
         };
         let question = format!(
-            "Select {probe_kind} probe {} for this project{}?{change} Flash commands and debug sessions will use it.{}",
+            "Select {probe_kind} probe {} for this project?{change} Flash commands and debug sessions will use it.{}",
             choice.serial,
-            device.as_deref().filter(|device| !device.is_empty()).map(|device| format!(" with device {device}")).unwrap_or_default(),
             if !complete {
                 format!(" Studio could not list every attached {probe_kind} probe: confirm this one is connected to the board.")
             } else if choice.engineer_confirms {
@@ -460,16 +455,16 @@ async fn select_probe(
             },
         );
         confirm(owner, SetupApproval { values, question: Some(question), must_ask: choice.engineer_confirms }, approve, cx).await?;
-        closed(debugger.update(cx, |view, cx| view.agent_select_target(wanted, &probe_kind, &choice.serial, device.as_deref(), cx)))??;
+        closed(debugger.update(cx, |view, cx| view.agent_select_target(wanted, &probe_kind, &choice.serial, cx)))??;
         settle(debugger, None, cx).await?;
         // The previous selection can still match disk after a rejected edit.
         let saved = saved_on_disk(owner, cx).await?;
-        if !matches_probe_selection(&saved, wanted, &probe_kind, &choice.serial, device.as_deref()) {
+        if !matches_probe_selection(&saved, wanted, &probe_kind, &choice.serial) {
             return Err(closed(debugger.read_with(cx, |view, _| view.snapshot().error.clone()))?
-                .unwrap_or_else(|| "Studio did not save the requested probe and device. Review Setup and try again.".into()));
+                .unwrap_or_else(|| "Studio did not save the requested probe. Review Setup and try again.".into()));
         }
         Ok::<_, String>(serde_json::json!({
-            "selected": {"architecture": wanted, "probe_kind": probe_kind, "serial": choice.serial, "device": device},
+            "selected": {"architecture": wanted, "probe_kind": probe_kind, "serial": choice.serial},
             "status": status(debugger, cx)?,
         }))
     }
@@ -560,12 +555,10 @@ mod tests {
         let mut saved = Setup::draft(std::env::temp_dir());
         saved.local.hardware.probe_kind = "jlink".into();
         saved.local.hardware.serial = "123456".into();
-        saved.local.hardware.device = "first-device".into();
-        assert!(super::matches_probe_selection(&saved, "cortex-m", "jlink", "123456", None));
-        assert!(!super::matches_probe_selection(&saved, "cortex-m", "jlink", "123456", Some("other-device")));
-        assert!(!super::matches_probe_selection(&saved, "cortex-m", "jlink", "654321", None));
-        assert!(!super::matches_probe_selection(&saved, "cortex-m", "stlink", "123456", None));
-        assert!(!super::matches_probe_selection(&saved, "riscv", "jlink", "123456", None));
+        assert!(super::matches_probe_selection(&saved, "cortex-m", "jlink", "123456"));
+        assert!(!super::matches_probe_selection(&saved, "cortex-m", "jlink", "654321"));
+        assert!(!super::matches_probe_selection(&saved, "cortex-m", "stlink", "123456"));
+        assert!(!super::matches_probe_selection(&saved, "riscv", "jlink", "123456"));
     }
 
     #[test]

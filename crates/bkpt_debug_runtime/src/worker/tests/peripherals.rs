@@ -193,7 +193,7 @@ async fn register_samples_require_core_activity_and_svd_identity_and_feed_the_sa
 }
 
 #[tokio::test]
-async fn dwt_wire_keeps_register_mode_and_native_default_clock_contract() {
+async fn dwt_wire_keeps_register_mode_and_tells_the_trace_clock_for_every_core() {
     for endpoint in ["default", "ap0"] {
         let worker=worker().await;
         let context=worker.symbol_context(&"control".into()).unwrap();
@@ -212,7 +212,7 @@ async fn dwt_wire_keeps_register_mode_and_native_default_clock_contract() {
         let request=peer.request().await;
         assert_eq!(request["op"],"trace.start");
         assert_eq!(request["args"]["adopt_itm"],false);
-        assert_eq!(request["args"]["trace_hz"],if endpoint=="default" {json!(null)} else {json!(170_000_000)});
+        assert_eq!(request["args"]["trace_hz"],170_000_000);
         assert_eq!(request["args"]["swo_hz"],10_000_000);
         assert_eq!(request["args"]["watches"][0]["function"],"data-r");
         assert_eq!(request["args"]["watches"][0]["addr"],"0x48000010");

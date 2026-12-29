@@ -31,6 +31,10 @@ pub struct Capability {
     /// Implemented operations relevant to this feature, not permission to run
     /// them in the current state. Normal scope, halt and resource guards apply.
     pub operations: Vec<String>,
+    /// True when these operations also work while the core runs in this session. Without it,
+    /// `requires_halt` of the operation directory says whether a halt is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub while_running: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -38,6 +42,16 @@ pub struct CoreCapabilities {
     /// An identity returned by scan/core.list, never a catalog alias.
     pub core_id: String,
     pub features: BTreeMap<String, Capability>,
+}
+
+/// What this Toolkit can do with one kind of probe, before anybody has opened one. What a
+/// certain probe and chip can do is in the answers about them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProbeSupport {
+    /// `probe.kind` of a configuration. A client keeps going with a kind that it does not know.
+    pub kind: String,
+    /// Values for `arch` of a configuration.
+    pub architectures: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

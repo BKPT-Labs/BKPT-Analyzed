@@ -67,7 +67,7 @@ class HilBuildTests(unittest.TestCase):
             target = Path(directory)
             bins = target / 'bins'
             bins.mkdir()
-            (bins / 'bkpt-probe').touch()
+            (bins / 'bkpt-probe-host').touch()
             (target / 'cli').touch()
             editor = target / 'bkpt-analyzed-studio'
             editor.write_bytes(b'original')
@@ -78,7 +78,7 @@ class HilBuildTests(unittest.TestCase):
             contents = app / 'Contents'
             self.assertEqual(commands[-1][:2], ['codesign', '--verify'])
             self.assertTrue((contents / 'MacOS/cli').is_file())
-            self.assertTrue((contents / 'Resources/bins/bkpt-probe').is_file())
+            self.assertTrue((contents / 'Resources/bins/bkpt-probe-host').is_file())
             plist = contents / 'Info.plist'
             info = plistlib.loads(plist.read_bytes())
             self.assertEqual(info['CFBundleExecutable'], 'zed')

@@ -183,13 +183,12 @@ pub(super) async fn start(
         .map_err(|e| invalid(e.to_string()))?
         .as_nanos();
     let output = parent.join(format!("capture-{}-{stamp}", std::process::id()));
-    let explicit = options.scope.as_ref().is_some_and(|s| s.core_id != "default");
-    settings.validate(true).map_err(invalid)?;
+    settings.validate().map_err(invalid)?;
     channels.validate().map_err(invalid)?;
     let args = a::TraceStart {
         output,
         cpu_hz: settings.cpu_hz,
-        trace_hz: explicit.then_some(settings.trace_hz),
+        trace_hz: (settings.trace_hz != 0).then_some(settings.trace_hz),
         swo_hz: settings.swo_hz,
         itm_port: if channels.itm_ports == 0 { 0 } else { channels.itm_ports.trailing_zeros() },
         itm_ports: (channels.itm_ports != 0).then_some(channels.itm_ports),

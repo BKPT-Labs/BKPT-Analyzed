@@ -203,10 +203,7 @@ impl DebugWorkspace {
             .flex()
             .flex_col()
             .gap(sp(3.));
-        let split_role = self.presentations.views.get(&panel.kind)
-            .filter(|view| view.mode != crate::CorePresentation::Selected)
-            .map(|_| &input.selection.core_role);
-        body = body.child(div().id(("symbol-watches-scroll", panel.id.0)).max_h(sp(180.)).overflow_y_scroll().child(self.live_symbol_rows(split_role, p, cx)));
+        body = body.children(self.watched_rows(panel, &input.selection.core_role, |watch| watch.peripheral.is_none() && watch.rtos.is_none(), p, cx));
         let Some(catalog) = self.live.snapshot.symbols.get(&panel.id) else {
             return body
                 .child(rows.child("Loading symbols from the configured ELF images…"))
@@ -287,14 +284,17 @@ impl DebugWorkspace {
                                 .ghost()
                                 .xsmall()
                                 .label(if watched { "✓" } else { "+" })
-                                .disabled(watched || symbol.size == 0 || !current || catalog.loading)
-                                .tooltip(if symbol.size == 0 {
+                                .disabled(!watched && (symbol.size == 0 || !current || catalog.loading))
+                                .tooltip(if watched {
+                                    "Stop watching this symbol"
+                                } else if symbol.size == 0 {
                                     "Linker address: open in Memory; it is not a data object"
                                 } else {
                                     "Watch this symbol live"
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.add_symbol_watch(context.role.clone(), &chosen, cx)
+                                    if watched { this.remove_symbol_watch(&context.role, &chosen.image_id, &chosen.name, cx) }
+                                    else { this.add_symbol_watch(context.role.clone(), &chosen, cx) }
                                 })),
                             )
                             .child(div().flex_1().min_w_0().flex().flex_col().gap(sp(2.))
@@ -467,6 +467,74 @@ mod tests {
     impl Render for Host {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
+        }
+    }
+
+    /// About as wide as the tiles beside the code when a project is opened for the first time.
+    const NARROW_TILE: f32 = 170.;
+
+    struct Lane(gpui::Entity<DebugWorkspace>, PanelKind);
+    impl Render for Lane {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            use gpui::{Styled, ParentElement, px};
+            let view = self.0.update(cx, |ws, cx| {
+                let panel = ws.presentations.views[&self.1].slots[0].1;
+                let palette = va_gpui_kit::theme::current_palette(cx);
+                if self.1 == PanelKind::Symbols { ws.symbols_view(panel, &palette, cx) } else { ws.peripherals_view(panel, &palette, cx) }
+            });
+            div().w(px(NARROW_TILE)).h(px(600.)).child(view)
+        }
+    }
+
+    #[gpui::test]
+    fn each_list_keeps_only_what_is_watched_from_it_and_removes_it_there(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let workspace = cx.new(|_| DebugWorkspace::new());
+        let role: bkpt_debug_model::config::CoreRole = "application".into();
+        for (kind, own, other) in [(PanelKind::Symbols, "ticks", "GPIOA.ODR"), (PanelKind::Peripherals, "GPIOA.ODR", "ticks")] {
+            let window = cx.add_window(|_, _| Host);
+            let panel = cx.update_window(window.into(), |_, window, cx| workspace.update(cx, |ws, cx| {
+                ws.live.setup = Some(bkpt_debug_runtime::config::Setup::draft(std::env::temp_dir()));
+                ws.live.snapshot = crate::agent_activity::tests::snapshot();
+                ws.reveal_panel(kind, cx);
+                ws.inputs(window, cx);
+                let base = serde_json::json!({"image": "app", "elf": "app.elf", "interval_ms": 100, "enabled": true});
+                let watch = |name: &str, peripheral: serde_json::Value| -> bkpt_debug_runtime::SymbolWatch {
+                    let mut value = base.clone();
+                    value["name"] = name.into();
+                    if !peripheral.is_null() { value["image"] = "SVD".into(); }
+                    value["peripheral"] = peripheral;
+                    serde_json::from_value(value).unwrap()
+                };
+                let workspace = ws.watch_workspace();
+                ws.symbol_preferences.0.entry(workspace).or_default().insert(role.clone(), vec![
+                    watch("ticks", serde_json::Value::Null),
+                    watch("GPIOA.ODR", serde_json::json!({"svd_identity": "device", "peripheral": "GPIOA", "register": "ODR", "address": 0x48000014u64, "size_bits": 32,
+                        "access": "read-write", "read_safe": true})),
+                ]);
+                ws.presentations.views[&kind].slots[0].1.id.0
+            })).unwrap();
+            let lane = cx.add_window({ let workspace = workspace.clone(); move |window, cx| {
+                let lane = cx.new(|_| Lane(workspace, kind));
+                gpui_component::Root::new(lane, window, cx)
+            }});
+            let mut visual = gpui::VisualTestContext::from_window(lane.into(), cx);
+            let remove = visual.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                assert!(window.debug_element_bounds(&format!("watched-{panel}-1")).is_none(), "{kind:?} must not show {other}");
+                let name = window.debug_element_bounds(&format!("watched-name-{panel}-0")).expect("the watched row");
+                let remove = window.debug_element_bounds(&format!("watched-remove-{panel}-0")).expect("the watched row");
+                assert!(name.size.width >= gpui::px(50.) && name.right() <= remove.left(), "{kind:?}: {name:?} {remove:?}");
+                assert!(remove.right() <= gpui::px(NARROW_TILE), "{kind:?}: {remove:?}");
+                remove
+            });
+            visual.simulate_click(remove.center(), Default::default());
+            visual.run_until_parked();
+            workspace.read_with(&visual, |ws, _| {
+                let left: Vec<_> = ws.symbol_watch_intents(&role).into_iter().map(|watch| watch.name).collect();
+                assert_eq!(left, [other], "{kind:?} removes {own} only");
+            });
         }
     }
 

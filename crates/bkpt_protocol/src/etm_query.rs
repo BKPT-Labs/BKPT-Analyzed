@@ -19,6 +19,9 @@ pub enum Part {
     TaskSwitches,
     VaEvents,
     Anchors,
+    /// The time generator of the chip, as the core heard it. Cores that hear the same one can
+    /// be put side by side with it.
+    Timestamps,
     LineCoverage,
     Edges,
     StaticEdges,
@@ -120,6 +123,8 @@ records! {
     TaskSlice { thread: String, t0: u64, t1: u64 }
     TaskSwitch { t: u64, pc: u32, r#fn: i32 }
     Anchor { atom: u64, cycle: u64 }
+    // The value is a decimal number of up to 64 bits, so a text.
+    Timestamp { t: u64, value: String }
     LineHits { line: i64, hits: u64 }
     Edge { caller: i32, callee: i32, count: u64 }
     Interrupt { r#fn: i32, count: u64, total: u64, min_dur: u64, max_dur: u64, first_t: u64, last_t: u64 }
@@ -128,7 +133,7 @@ records! {
     Instruction { address: u32, function: String, offset: u32, instruction: String, opcodes: String }
     Page { offset: u32, count: u32, done: bool, next_offset: Option<u32> }
     Window { start: u64, end: u64, pixels: u32, source_count: u32, returned: u32, decimated: bool,
-        // Instruction positions in the window where trace was lost (<=2048;
+        // Positions in the window where trace was lost (<=2048;
         // absent for recordings without gap marks).
         gaps: Option<Vec<u64>> }
 }
@@ -177,6 +182,7 @@ pub enum Row {
     TaskSlice(TaskSlice),
     TaskSwitch(TaskSwitch),
     Anchor(Anchor),
+    Timestamp(Timestamp),
     LineHits(LineHits),
     Edge(Edge),
     Interrupt(Interrupt),

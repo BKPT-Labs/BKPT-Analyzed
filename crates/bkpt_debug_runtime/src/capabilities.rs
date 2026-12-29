@@ -109,7 +109,38 @@ pub(crate) fn address_range(operation: &str, address: u64, length: u64) -> Resul
     Ok(())
 }
 
+const CAPTURE_FEATURES: [&str; 3] = ["hardware_trace", "swo_itm", "pc_sampling"];
+
+impl crate::Snapshot {
+    /// Whether Toolkit says that the operations of this feature need no halt of this core.
+    pub fn works_while_running(&self, endpoint: &str, feature: &str) -> bool {
+        self.target_capabilities.as_ref()
+            .and_then(|report| report.cores.iter().find(|core| core.core_id == endpoint))
+            .and_then(|core| core.features.get(feature))
+            .is_some_and(|feature| feature.while_running == Some(true))
+    }
+    /// The same for one operation. The directory of operations only knows the usual case.
+    pub fn runs_without_halt(&self, endpoint: &str, operation: &str) -> bool {
+        let core = self.target_capabilities.as_ref()
+            .and_then(|report| report.cores.iter().find(|core| core.core_id == endpoint));
+        let mut features = core.into_iter().flat_map(|core| core.features.values())
+            .filter(|feature| feature.operations.iter().any(|name| name == operation)).peekable();
+        features.peek().is_some() && features.all(|feature| feature.while_running == Some(true))
+    }
+    /// The same for every way to trace data and program counters.
+    pub fn captures_while_running(&self, role: &bkpt_debug_model::config::CoreRole) -> bool {
+        self.connection.as_ref().and_then(|connection| connection.cores().get(role)).is_some_and(|core|
+            CAPTURE_FEATURES.iter().all(|feature| self.works_while_running(&core.endpoint, feature)))
+    }
+}
+
 impl State {
+    pub(crate) fn works_while_running(&self, role: &CoreRole, feature: &str) -> bool {
+        self.endpoint(role).is_ok_and(|endpoint| self.view.works_while_running(&endpoint, feature))
+    }
+    pub(crate) fn captures_while_running(&self, role: &CoreRole) -> bool {
+        CAPTURE_FEATURES.iter().all(|feature| self.works_while_running(role, feature))
+    }
     pub(crate) fn require_operation(&self, role: &CoreRole, operation: &str) -> Result<(), String> {
         if !self
             .capabilities

@@ -7,7 +7,16 @@ use gpui_component::{input::{Input, InputEvent, InputState}, button::{Button, Bu
 use std::sync::Arc;
 use va_gpui_kit::theme::{sp, Palette, MONO_FONT};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum EventsTab {
+    /// What the target and the session did.
+    #[default]
+    Target,
+    /// What Studio itself has to say.
+    Log,
+}
 pub(crate) struct EventsUi {
+    pub tab: EventsTab,
     input: Option<Entity<InputState>>,
     pub load: Option<Task<()>>,
     subscription: Option<Subscription>,
@@ -23,26 +32,52 @@ pub(crate) struct EventsUi {
 }
 impl Default for EventsUi {
     fn default() -> Self {
-        Self { input: None, load: None, subscription: None, kind: None, query: String::new(), follow: true,
+        Self { tab: EventsTab::Target, input: None, load: None, subscription: None, kind: None, query: String::new(), follow: true,
             selected: None, scroll: Default::default(), horizontal_scroll: Default::default(), journal_instance: None, key: None, rows: Vec::new() }
     }
 }
+impl EventsUi {
+    pub(crate) fn show_target(&mut self, kind: Option<EventKind>) {
+        self.tab = EventsTab::Target;
+        self.kind = kind;
+    }
+}
 impl DebugWorkspace {
+    /// Show one line of the log, or its end when the line is no longer there.
+    pub(crate) fn open_studio_log(&mut self, line: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let line = self.live.studio_log.line(line);
+        let ui = &mut self.live.events;
+        ui.tab = EventsTab::Log;
+        ui.query.clear();
+        if let Some(input) = &ui.input { input.update(cx, |input, cx| input.set_value("", window, cx)); }
+        self.filter_events();
+        let ui = &mut self.live.events;
+        let index = ui.rows.iter().position(|row| row.id == line);
+        ui.selected = index.map(|_| line);
+        ui.follow = index.is_none();
+        if let Some(index) = index { ui.scroll.scroll_to_item(index, ScrollStrategy::Center); }
+        self.reveal_panel(PanelKind::Events, cx);
+        cx.notify();
+    }
     pub(crate) fn clear_events(&mut self, cx: &mut Context<Self>) {
-        if self.live.runtime.is_some() { self.command(bkpt_debug_runtime::Command::ClearEvents, cx); }
+        if self.live.events.tab == EventsTab::Log { self.live.studio_log.journal.clear(); }
+        else if self.live.runtime.is_some() { self.command(bkpt_debug_runtime::Command::ClearEvents, cx); }
         else { self.live.snapshot.events.clear(); }
         self.live.events.selected = None;
         cx.notify();
     }
     pub(crate) fn filter_events(&mut self) {
-        let journal = &self.live.snapshot.events;
         let ui = &mut self.live.events;
+        let (journal, kind) = match ui.tab {
+            EventsTab::Target => (&self.live.snapshot.events, ui.kind),
+            EventsTab::Log => (&self.live.studio_log.journal, None),
+        };
         if ui.journal_instance != Some(journal.instance_id()) {
             ui.journal_instance = Some(journal.instance_id());
             ui.key = None;
             ui.selected = None;
         }
-        let key = (journal.revision, journal.generation, ui.kind, ui.query.trim().to_lowercase());
+        let key = (journal.revision, journal.generation, kind, ui.query.trim().to_lowercase());
         if ui.key.as_ref() == Some(&key) { return; }
         // UniformListScrollHandle::logical_scroll_top_index exists only with gpui's test-support.
         let top = {
@@ -51,7 +86,7 @@ impl DebugWorkspace {
         };
         let anchor = ui.rows.get(top).map(|row| row.id);
         let reset = ui.key.as_ref().is_none_or(|old| old.1 != key.1 || old.2 != key.2 || old.3 != key.3);
-        ui.rows = journal.rows().filter(|row| row.matches(ui.kind, &key.3)).cloned().collect();
+        ui.rows = journal.rows().filter(|row| row.matches(kind, &key.3)).cloned().collect();
         if ui.selected.is_some_and(|id| !ui.rows.iter().any(|row| row.id == id)) { ui.selected = None; }
         if ui.follow { ui.scroll.scroll_to_bottom(); }
         else if reset { ui.scroll.scroll_to_item(0, ScrollStrategy::Top); }
@@ -60,13 +95,17 @@ impl DebugWorkspace {
         }
         ui.key = Some(key);
     }
-    pub(crate) fn open_event_view(&mut self, kind: EventKind, cx: &mut Context<Self>) {
-        self.reveal_panel(match kind {
+    /// The view a line belongs to. A line of the log names it.
+    fn event_view(&self, row: &JournalEvent) -> Option<PanelKind> {
+        if self.live.events.tab == EventsTab::Log {
+            return PanelKind::ALL.into_iter().find(|view| view.title() == row.source);
+        }
+        Some(match row.kind {
             EventKind::Session => PanelKind::Source, EventKind::Trace | EventKind::Rtos => PanelKind::Traces,
             EventKind::Itm => PanelKind::ItmConsole, EventKind::Pc => PanelKind::PcSampling,
             EventKind::Exception => PanelKind::HardwareTrace, EventKind::Instruction => PanelKind::EtmHistory,
             EventKind::Diagnostic => PanelKind::Targets,
-        }, cx);
+        })
     }
     pub(crate) fn events_view(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.live.events.input.is_none() {
@@ -81,6 +120,7 @@ impl DebugWorkspace {
         self.filter_events();
         let ui = &self.live.events;
         let selected = ui.selected.and_then(|id| ui.rows.iter().find(|row| row.id == id)).cloned();
+        let log = ui.tab == EventsTab::Log;
         let kind = ui.kind;
         let weak = cx.weak_entity();
         let filter = Button::new("events-kind").ghost().small().label(kind.map_or("All kinds", EventKind::label)).dropdown_caret(true)
@@ -93,31 +133,42 @@ impl DebugWorkspace {
                 menu
             });
         let count = ui.rows.len();
-        let retained = self.live.snapshot.events.len();
-        let evicted = self.live.snapshot.events.evicted;
+        let journal = if log { &self.live.studio_log.journal } else { &self.live.snapshot.events };
+        let retained = journal.len();
+        let evicted = journal.evicted;
         let palette = *p;
         let mut list = uniform_list("event-rows", count, cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
             range.filter_map(|index| this.live.events.rows.get(index).cloned()).map(|row| {
                 let chosen = row.id;
                 let selected = this.live.events.selected == Some(chosen);
-                let detail = event_detail(&row);
+                let detail = if log { row.detail.clone() } else { event_detail(&row) };
                 div().id(ElementId::Name(format!("event-row-{chosen}").into())).debug_selector(move || format!("event-row-{chosen}"))
                     .w_full().h(sp(25.)).flex().items_center().gap(sp(8.)).px(sp(8.)).border_b_1().border_color(palette.border_faint)
                     .bg(if selected { palette.accent_soft } else { palette.well }).hover(|style| style.bg(palette.surface_hover)).cursor_pointer()
                     .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| { this.live.events.selected = Some(chosen); this.live.events.follow = false; cx.notify(); }))
                     .child(cell(format!("{:.3}s", row.received_us as f64 / 1e6), 78., palette.text_faint).font_family(MONO_FONT))
-                    .child(cell(row.kind.label().into(), 74., palette.text_dim))
+                    .child(if log {
+                        cell(row.observation.clone(), 74., if row.observation == "Error" { palette.danger } else { palette.text_dim })
+                    } else { cell(row.kind.label().into(), 74., palette.text_dim) })
                     .child(cell(format!("{}{}{}", row.scope.core.as_deref().unwrap_or(""), if row.scope.core.is_some() { " · " } else { "" }, row.source), 165., palette.text))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(palette.text_dim)
-                        .child(format!("{} · {}{}", row.observation, row.detail, if row.repeats > 1 { format!(" ×{}", row.repeats) } else { String::new() })))
+                        .child(format!("{}{}{}", if log { String::new() } else { format!("{} · ", row.observation) }, row.detail, if row.repeats > 1 { format!(" ×{}", row.repeats) } else { String::new() })))
             }).collect::<Vec<_>>()
         })).track_scroll(&ui.scroll).flex_1().min_h_0().min_w(sp(620.));
         list.style().restrict_scroll_to_axis = Some(true);
         let input = ui.input.as_ref().map(|input| Input::new(input).small());
+        let mut tabs = div().flex().gap(sp(4.)).px(sp(6.)).pt(sp(6.)).flex_shrink_0();
+        for (tab, label, id) in [(EventsTab::Target, "Target events", "events-tab-target"), (EventsTab::Log, "BKPT logs", "events-tab-logs")] {
+            tabs = tabs.child(button(id, label, p)
+                .when(ui.tab == tab, |button| button.bg(p.surface_hover).text_color(p.accent))
+                .on_click(cx.listener(move |this, _, _, cx| { this.live.events.tab = tab; cx.notify(); })));
+        }
+        let view = selected.as_ref().and_then(|row| self.event_view(row));
         div().id("events-view").size_full().flex().flex_col().min_h_0().min_w_0().bg(p.well).text_size(sp(11.))
+            .child(tabs)
             .child(div().flex().items_center().gap(sp(6.)).p(sp(6.)).flex_shrink_0()
-                .child(filter).child(div().flex_1().min_w(sp(80.)).children(input))
+                .when(!log, |row| row.child(filter)).child(div().flex_1().min_w(sp(80.)).children(input))
                 .child(button("events-clear", "Clear", p).on_click(cx.listener(|this, _, _, cx| this.clear_events(cx))))
                 .child(checkbox("events-follow", "Follow", ui.follow, p)
                     .on_click(cx.listener(|this, _, _, cx| { this.live.events.follow = !this.live.events.follow; this.live.events.key = None; cx.notify(); }))))
@@ -125,8 +176,10 @@ impl DebugWorkspace {
                 if evicted > 0 { format!(" · {evicted} older events discarded") } else { String::new() })))
             .child(div().flex().gap(sp(8.)).px(sp(8.)).py(sp(4.)).border_b_1().border_color(p.border).text_size(sp(10.))
                 .child(cell("Received".into(), 78., p.text_faint)).child(cell("Kind".into(), 74., p.text_faint))
-                .child(cell("Source".into(), 165., p.text_faint)).child("Detail"))
-            .when(count == 0, |body| body.child(div().p(sp(12.)).text_color(p.text_dim).child(if retained == 0 {
+                .child(cell(if log { "View" } else { "Source" }.into(), 165., p.text_faint)).child(if log { "Message" } else { "Detail" }))
+            .when(count == 0, |body| body.child(div().p(sp(12.)).text_color(p.text_dim).child(if log && retained == 0 {
+                "Errors and notes of the views appear here. A small sign in a view leads to its line."
+            } else if retained == 0 {
                 "Session changes, watch/RTOS samples and available trace streams appear here, even while Events is hidden."
             } else { "No events match this filter." })))
             .child(div().id("events-scroll").debug_selector(|| "events-scroll".into()).flex_1().min_h_0().min_w_0()
@@ -135,10 +188,10 @@ impl DebugWorkspace {
                     if event.delta.pixel_delta(sp(25.)).y > px(0.) { this.live.events.follow = false; cx.notify(); }
                 })))
             .when_some(selected, |body, row| {
-                let kind = row.kind;
                 body.child(div().flex().gap(sp(8.)).p(sp(8.)).border_t_1().border_color(p.border).text_color(p.text_dim)
-                    .child(div().flex_1().min_w_0().text_size(sp(10.)).child(event_detail(&row)))
-                    .child(button("events-open", "Open view", p).on_click(cx.listener(move |this, _, _, cx| this.open_event_view(kind, cx)))))
+                    .child(div().flex_1().min_w_0().text_size(sp(10.)).child(if log { row.detail.clone() } else { event_detail(&row) }))
+                    .when_some(view, |line, view| line.child(button("events-open", "Open view", p)
+                        .on_click(cx.listener(move |this, _, _, cx| this.reveal_panel(view, cx))))))
             }).into_any_element()
     }
 }
@@ -212,6 +265,40 @@ mod tests {
         let horizontal = offsets(cx);
         assert!(horizontal.0.x < vertical.0.x, "horizontal gestures still reach hidden columns");
         assert_eq!(horizontal.1, vertical.1, "horizontal scrolling must not move the rows vertically");
+    }
+
+    #[gpui::test]
+    fn the_mark_of_a_view_opens_its_line_in_the_log(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        cx.update(gpui_component::init);
+        let role: bkpt_debug_model::config::CoreRole = "application".into();
+        let workspace = cx.new(|_| DebugWorkspace::new());
+        workspace.update(cx, |workspace, _| {
+            workspace.live.setup = Some(bkpt_debug_runtime::config::Setup::draft(std::env::temp_dir()));
+            workspace.live.snapshot.live_watches.insert(role.clone(), bkpt_debug_runtime::LiveWatches {
+                capture_error: Some("No trace clock".into()), capture_reason: Some("The probe takes the samples".into()), ..Default::default()
+            });
+            workspace.sync_studio_log();
+            workspace.sync_studio_log();
+            assert_eq!(workspace.live.studio_log.journal.len(), 2);
+            assert_eq!(workspace.live.studio_log.notices(crate::PanelKind::ItmConsole, Some(&role)).count(), 1);
+        });
+        let line = workspace.read_with(cx, |workspace, _| workspace.live.studio_log.notices(crate::PanelKind::HardwareTrace, Some(&role)).next().unwrap().1);
+        let window = cx.add_window({ let workspace = workspace.clone(); move |_, _| NarrowEvents(workspace) });
+        cx.update_window(window.into(), |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open_studio_log(line, window, cx));
+            window.refresh(); window.draw(cx).clear(cx);
+        }).unwrap();
+        workspace.update(cx, |workspace, cx| {
+            let events = &workspace.live.events;
+            assert_eq!(events.tab, super::EventsTab::Log);
+            assert_eq!(events.selected, Some(line));
+            assert_eq!(events.rows.iter().map(|row| row.detail.as_str()).collect::<Vec<_>>(), ["No trace clock", "The probe takes the samples"]);
+            assert_eq!(workspace.event_view(&workspace.live.events.rows[0]), Some(crate::PanelKind::HardwareTrace));
+            workspace.clear_events(cx);
+            workspace.filter_events();
+            assert!(workspace.live.events.rows.is_empty() && workspace.live.studio_log.journal.len() == 0);
+        });
     }
 
     #[test]

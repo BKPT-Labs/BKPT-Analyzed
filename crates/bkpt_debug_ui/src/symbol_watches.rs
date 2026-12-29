@@ -149,6 +149,16 @@ mod agent_tests {
         });
     }
 }
+/// How a watch gets its value.
+fn rate_label(watch: &SymbolWatch) -> String {
+    match watch.source {
+        WatchSource::Halt => "On halt".into(),
+        WatchSource::Poll => format!("{} Hz", 1000. / watch.interval_ms as f64),
+        WatchSource::DataWrite => "Data writes".into(),
+        WatchSource::DataRead => "Data reads".into(),
+        WatchSource::DataAccess => "Data access".into(),
+    }
+}
 impl DebugWorkspace {
     fn watch_graph_button(&self, role: &CoreRole, index: usize, intent: &SymbolWatch, busy: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let role=role.clone();
@@ -340,13 +350,44 @@ impl DebugWorkspace {
         watches.push(SymbolWatch::from_symbol(symbol));
         self.set_symbol_watches(role, watches, cx);
     }
-    pub(crate) fn live_symbol_rows(&self, role: Option<&CoreRole>, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn remove_symbol_watch(&mut self, role: &CoreRole, image: &str, name: &str, cx: &mut Context<Self>) {
+        let mut watches = self.symbol_watch_intents(role);
+        watches.retain(|watch| watch.image != image || watch.name != name);
+        self.set_symbol_watches(role.clone(), watches, cx);
+    }
+    /// What is watched out of a list, at its top, so that it can be removed there. The values are in Watch.
+    pub(crate) fn watched_rows(&self, panel: crate::PanelInstance, role: &CoreRole, from_here: fn(&SymbolWatch) -> bool, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let watches: Vec<_> = self.symbol_watch_intents(role).into_iter().filter(|watch| from_here(watch)).collect();
+        if watches.is_empty() { return None; }
+        let id = panel.id.0;
+        let mut rows = div().id(("watched-rows", id)).debug_selector(move || format!("watched-rows-{id}")).flex_shrink_0().max_h(sp(140.)).overflow_y_scroll()
+            .flex().flex_col().px(sp(8.)).pb(sp(6.)).border_b_1().border_color(p.border)
+            .child(div().flex().items_center().text_size(sp(10.)).text_color(p.text_faint)
+                .child(div().flex_1().child(format!("WATCHED · {}", watches.len())))
+                .child(button(("watched-open", id), "Open Watch", p)
+                    .on_click(cx.listener(|this, _, _, cx| this.reveal_panel(crate::PanelKind::Watch, cx)))));
+        for (index, watch) in watches.into_iter().enumerate() {
+            let role = role.clone();
+            rows = rows.child(div().debug_selector(move || format!("watched-{id}-{index}")).h(sp(24.)).flex_shrink_0().flex().items_center().gap(sp(6.))
+                // A narrow tile cuts off the image and the rate, never the name or the button.
+                .child(div().debug_selector(move || format!("watched-name-{id}-{index}")).flex_grow(1.).flex_shrink(1.).min_w(sp(60.)).truncate()
+                    .text_color(if watch.enabled { p.accent } else { p.text_faint }).child(watch.name.clone()))
+                .child(div().flex_shrink(3.).min_w_0().overflow_hidden().whitespace_nowrap().flex().items_center().gap(sp(6.))
+                    .child(div().text_size(sp(10.)).text_color(p.text_dim).child(if watch.enabled { rate_label(&watch) } else { "Paused".into() }))
+                    .child(image_badge(&watch.image, p)))
+                .child(button(SharedString::from(format!("watched-remove-{id}-{index}")), "×", p).flex_shrink_0()
+                    .tooltip(|window, cx| Tooltip::new("Stop watching").build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove_symbol_watch(&role, &watch.image, &watch.name, cx)))));
+        }
+        Some(rows.into_any_element())
+    }
+    pub(crate) fn live_symbol_rows(&self, role: &CoreRole, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut rows = div().flex().flex_col().gap(sp(3.));
         let Some(setup) = &self.live.setup else {
             return rows.into_any_element();
         };
         let mut any = false;
-        for core in setup.session.cores.iter().filter(|core| role.is_none_or(|r| r == &core.role)) {
+        for core in setup.session.cores.iter().filter(|core| role == &core.role) {
             let intents = self.symbol_watch_intents(&core.role);
             if intents.is_empty() {
                 continue;
@@ -511,15 +552,17 @@ impl DebugWorkspace {
             let watch_error = state.and_then(|s| s.request_error.as_ref().or(s.error.as_ref()));
             // A failed capture is retried as a capture: a watch-only update leaves it settled.
             let retry_capture = watch_error.is_none() && capture_error.is_some();
-            if let Some(error) = watch_error.or(capture_error) {
+            if watch_error.or(capture_error).is_some() {
                 let role = core.role.clone();
                 rows = rows.child(
                     div()
                         .flex()
                         .gap(sp(6.))
-                        .text_color(p.danger)
+                        .items_center()
+                        .text_color(p.text_dim)
                         .flex_wrap()
-                        .child(format!("{}: {error}", core.label))
+                        .children(self.log_mark(crate::PanelKind::Watch, Some(&core.role), p, cx))
+                        .child(if retry_capture { "Not recorded over SWO" } else { "Not updated" })
                         .child(button(SharedString::from(format!("watch-setup-{}", core.role.0)), "Trace setup", p)
                             .on_click(cx.listener(|this, _, _, cx| this.reveal_panel(crate::PanelKind::HardwareTrace, cx))))
                         .child(
@@ -567,13 +610,7 @@ impl DebugWorkspace {
             .xsmall()
             .w(sp(110.))
             .flex_shrink_0()
-            .label(match source {
-                WatchSource::Halt => "On halt".into(),
-                WatchSource::Poll => format!("{} Hz", 1000. / current as f64),
-                WatchSource::DataWrite => "Data writes".into(),
-                WatchSource::DataRead => "Data reads".into(),
-                WatchSource::DataAccess => "Data access".into(),
-            })
+            .label(rate_label(intent))
             .dropdown_caret(true)
             .disabled(busy)
             .text_color(p.text_dim)
@@ -590,11 +627,11 @@ impl DebugWorkspace {
                     menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
                         let _ = weak.update(cx, |this, cx| {
                             let mut watches = this.symbol_watch_intents(&role);
-                            if let Some(w) = watches.get_mut(index) {
-                                w.source = source;
-                            }
+                            let Some(watch) = watches.get_mut(index) else { return };
+                            watch.source = source;
+                            let watch = watch.clone();
                             this.set_symbol_watches(role.clone(), watches, cx);
-                            this.reveal_panel(crate::PanelKind::HardwareTrace, cx);
+                            this.show_data_slot(&role, &watch, cx);
                         });
                     }));
                 }

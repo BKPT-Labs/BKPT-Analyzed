@@ -60,24 +60,22 @@ impl HistoryToolCache {
 }
 
 impl Setup {
+    /// Only a J-Link that runs with SEGGER's own USB driver needs the folder, and Toolkit
+    /// looks in the usual places without it. It refuses a folder that does not exist, also
+    /// when it lists the other probes, so one that is gone stays here.
     pub(crate) fn jlink_directory(&self) -> Option<PathBuf> {
         let legacy = &self.local.hardware.jlink_dir;
-        self.app_tools.jlink_directory.clone()
-            .or_else(|| (!legacy.is_empty()).then(|| self.path(legacy)))
+        let directory = self.app_tools.jlink_directory.clone()
+            .or_else(|| (!legacy.is_empty()).then(|| self.path(legacy)))?;
+        if !directory.is_dir() {
+            log::warn!("The SEGGER J-Link folder {} does not exist; Toolkit looks in the usual places", directory.display());
+            return None;
+        }
+        Some(directory)
     }
 
-    // An explicit override is exclusive in the native driver. With no
-    // override the system loader can also find versioned installations.
-    pub const JLINK_LIBRARY: &'static str = if cfg!(windows) {
-        "JLink_x64.dll"
-    } else if cfg!(target_os = "macos") {
-        "libjlinkarm.dylib"
-    } else {
-        "libjlinkarm.so"
-    };
-
     pub(crate) fn history_decoder(&self) -> Result<Option<PathBuf>, String> {
-        self.native_tool("", "bkpt-capture", "BKPT_ETM_DECODER")
+        self.native_tool("bkpt-capture", "BKPT_ETM_DECODER")
     }
 
     pub(crate) fn history_toolchain_prefix(&self) -> Result<Option<String>, String> {
@@ -101,26 +99,21 @@ impl Setup {
     }
 
     pub fn discovery_tools(&self) -> Result<Tools, String> {
-        // A simulated target has no probe to enumerate; the configuration
-        // refresh that rides on discovery must not demand the probe tool.
-        let probe = if self.uses_simulator() {
-            None
-        } else {
-            self.native_tool(&self.local.hardware.probe_tool, "bkpt-probe", "BKPT_PROBE")?
-        };
         Ok(Tools {
             gdb: None,
-            gdbserver: None,
-            probe,
+            probe_host: self.probe_host()?,
         })
     }
 
-    fn native_tool(
-        &self,
-        legacy: &str,
-        name: &str,
-        environment: &str,
-    ) -> Result<Option<PathBuf>, String> {
+    /// The Toolkit program that owns the probe. A simulator is its own probe.
+    fn probe_host(&self) -> Result<Option<PathBuf>, String> {
+        if self.uses_simulator() {
+            return Ok(None);
+        }
+        self.native_tool("bkpt-probe-host", "BKPT_PROBE_HOST")
+    }
+
+    fn native_tool(&self, name: &str, environment: &str) -> Result<Option<PathBuf>, String> {
         if let Some(directory) = &self.app_tools.native_directory {
             return executable(&directory.join(name).to_string_lossy(), &self.root).map(Some)
                 .map_err(|_| format!("{name} was not found in {}. Review or reset the Toolkit tools folder under Setup > Tools > BKPT Tools > Override Toolkit paths.", directory.display()));
@@ -130,7 +123,7 @@ impl Setup {
             .ok()
             .map(|engine| native_directories(&engine))
             .unwrap_or_default();
-        resolve(legacy, environment, &[name], &directories, &self.root)
+        resolve("", environment, &[name], &directories, &self.root)
     }
 
     fn resolved_gdb(&self) -> Result<Option<PathBuf>, String> {
@@ -168,42 +161,10 @@ impl Setup {
         }
     }
 
-    pub fn resolved_tools(&self) -> Result<bkpt_client::protocol::Tools, String> {
-        let hardware = &self.local.hardware;
-        if self.uses_jlink() {
-            if let Some(directory) = self.jlink_directory() {
-                let library = directory.join(Self::JLINK_LIBRARY);
-                if !library.is_file() {
-                    return Err(format!("Missing J-Link library {}. Choose the folder containing {} in Setup > Tools > Debug & analysis > SEGGER J-Link installation.", library.display(), Self::JLINK_LIBRARY));
-                }
-            }
-        }
-        let riscv = hardware.architecture == "riscv";
-        let gdb = self.resolved_gdb()?;
-        if self.uses_simulator() {
-            // The simulator is both debug server and probe; only GDB is external.
-            return Ok(bkpt_client::protocol::Tools {
-                gdb,
-                gdbserver: None,
-                probe: None,
-            });
-        }
-        Ok(bkpt_client::protocol::Tools {
-            gdb,
-            gdbserver: self.native_tool(
-                &hardware.gdbserver,
-                if riscv {
-                    "bkpt-riscv-server"
-                } else {
-                    "bkpt-gdbserver"
-                },
-                if riscv {
-                    "BKPT_RISCV_SERVER"
-                } else {
-                    "BKPT_GDBSERVER"
-                },
-            )?,
-            probe: self.native_tool(&hardware.probe_tool, "bkpt-probe", "BKPT_PROBE")?,
+    pub fn resolved_tools(&self) -> Result<Tools, String> {
+        Ok(Tools {
+            gdb: self.resolved_gdb()?,
+            probe_host: self.probe_host()?,
         })
     }
 }
@@ -395,10 +356,8 @@ mod tests {
         let fixture = std::env::current_exe().unwrap();
         for name in [
             "bkpt",
-            "bkpt-probe",
+            "bkpt-probe-host",
             "bkpt-capture",
-            "bkpt-gdbserver",
-            "bkpt-riscv-server",
             "arm-none-eabi-gdb",
             "arm-none-eabi-nm",
             "arm-none-eabi-objdump",
@@ -422,7 +381,7 @@ mod tests {
         assert_eq!(setup.history_toolchain_prefix().unwrap(), Some(installation.canonicalize().unwrap().join("arm-none-eabi-").to_string_lossy().into_owned()));
         assert!(
             tools
-                .probe
+                .probe_host
                 .unwrap()
                 .starts_with(installation.canonicalize().unwrap())
         );
@@ -440,13 +399,14 @@ mod tests {
         std::fs::remove_file(installation.join(format!("riscv64-unknown-elf-nm{}", std::env::consts::EXE_SUFFIX))).unwrap();
         assert!(setup.history_toolchain_prefix().unwrap().is_none(), "A standalone GDB must leave binutils discovery to Toolkit");
         assert_eq!(
-            setup.tools().unwrap().gdbserver.unwrap().file_name().unwrap(),
-            std::ffi::OsStr::new(&format!("bkpt-riscv-server{}", std::env::consts::EXE_SUFFIX))
+            setup.tools().unwrap().probe_host.unwrap().file_name().unwrap(),
+            std::ffi::OsStr::new(&format!("bkpt-probe-host{}", std::env::consts::EXE_SUFFIX)),
+            "One program owns every probe, whatever core is behind it"
         );
         setup.app_tools.riscv_gdb = Some(fixture.clone());
         setup.local.hardware.gdb = "missing-project-override".into();
         assert!(
-            setup.discovery_tools().unwrap().probe.is_some(),
+            setup.discovery_tools().unwrap().probe_host.is_some(),
             "Probe discovery is independent of GDB configuration"
         );
         assert_eq!(
@@ -455,7 +415,7 @@ mod tests {
         );
         setup.app_tools.native_directory = Some(root.join("missing"));
         assert!(setup.history_decoder().unwrap_err().contains("Setup > Tools > BKPT Tools"));
-        assert!(setup.history_toolchain_prefix().is_ok(), "Offline disassembly must not require a probe server");
+        assert!(setup.history_toolchain_prefix().is_ok(), "Offline disassembly must not require a probe");
         assert!(setup.tools().unwrap_err().contains("Setup > Tools > BKPT Tools"));
         std::fs::remove_dir_all(root).unwrap();
     }

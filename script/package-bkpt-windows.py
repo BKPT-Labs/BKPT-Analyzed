@@ -19,7 +19,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import time
@@ -390,22 +389,7 @@ def toolkit_manifest(files):
     return '\n'.join(entries) + '\n'
 
 
-def verify_libusb(data):
-    """Match the reviewed UCRT64 DLL independently of Authenticode timestamps."""
-    image = bytearray(data)
-    header = struct.unpack_from('<I', image, 60)[0]
-    optional = header + 24
-    certificate = optional + 112 + 4 * 8
-    start, size = struct.unpack_from('<II', image, certificate)
-    if not size or start + size != len(image):
-        raise ValueError('Expected the signed Windows x64 libusb DLL')
-    image[optional + 64:optional + 68] = bytes(4)
-    image[certificate:certificate + 8] = bytes(8)
-    if hashlib.sha256(image[:start]).hexdigest() != '533b25de0f6d6de420d28fb0484849d9f1c0f2bc0dea81fe2ee3e0a1e3bf1efa':
-        raise ValueError('Changed libusb DLL requires a matching source and recipe review')
-
-
-def mpl_dependencies(editor, domain):
+def mpl_dependencies(editor, domain, *others):
     count = re.search(r'^\* Mozilla Public License 2\.0 \((\d+)\)', editor, re.M)
     packages = []
     for section in editor.split('#### Mozilla Public License 2.0\n')[1:]:
@@ -413,7 +397,7 @@ def mpl_dependencies(editor, domain):
         packages.extend(re.findall(r'^\* \[([\w.-]+) ([\w.+-]+)\]', used_by, re.M))
     if not count or len(packages) != int(count[1]) or not packages:
         raise ValueError('Review the MPL entries in the editor credits')
-    sections = re.findall(r'<h3 id="MPL-2.0">.*?</ul>', domain, re.S)
+    sections = re.findall(r'<h3 id="MPL-2.0">.*?</ul>', '\n'.join((domain, *others)), re.S)
     helpers = re.findall(r'data-package="([\w.-]+)@([\w.+-]+)"', ''.join(sections))
     if not helpers or 'data-package="probe-rs@0.32.0"' not in domain:
         raise ValueError('Review the domain helper target and MPL notices')
@@ -422,13 +406,11 @@ def mpl_dependencies(editor, domain):
 
 def additional_sources(credits, tools, destination, scratch):
     """Prepare signed-distribution sources before committing the candidate."""
-    verify_libusb((tools / 'libusb-1.0.dll').read_bytes())
     inputs = ROOT.parent / 'BKPT-Toolkit/tools/studio-sources'
-    if (digest(inputs / 'libusb-1.0.28.tar.bz2') != '966bb0d231f94a474eaae2e67da5ec844d3527a1f386456394ff432580634b29'
-            or digest(inputs / 'PKGBUILD') != 'd7a5920d4000c0499914100f469e65bbd19abc2265ecf8339cf9bfc4356a0418'):
-        raise ValueError('Unexpected libusb source or build recipe')
+    domain = tools / 'LICENSE-DOMAIN-DEPENDENCIES.html'
+    notices = [domain, *sorted(path for path in tools.glob('LICENSE-*DEPENDENCIES.html') if path != domain)]
     packages = mpl_dependencies(credits.read_text(encoding='utf-8'),
-                                (tools / 'LICENSE-DOMAIN-DEPENDENCIES.html').read_text(encoding='utf-8'))
+                                *(path.read_text(encoding='utf-8') for path in notices))
     locks = {}
     for repo in (ROOT, ROOT.parent / 'ViewAlyzer-RS', ROOT.parent / 'BKPT-Toolkit'):
         for entry in tomllib.loads((repo / 'Cargo.lock').read_text(encoding='utf-8'))['package']:
@@ -437,11 +419,8 @@ def additional_sources(credits, tools, destination, scratch):
                 if locks.setdefault(key, entry['checksum']) != entry['checksum']:
                     raise ValueError(f'Conflicting Cargo.lock checksums for {key}')
     cache = Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo')) / 'registry/cache'
-    sources = ['See libusb/README.txt for build and replacement instructions.',
-               'Extract MPL-2.0/*.crate with tar -xzf followed by the filename.', '']
-    files = {'libusb/' + name: inputs / name for name in
-             ('libusb-1.0.28.tar.bz2', 'COPYING', 'PKGBUILD', 'MSYS2-LICENSE', 'MSYS2-BUILDINFO', 'README.txt')}
-    files['MPL-2.0/LICENSE.txt'] = inputs / 'MPL-2.0.txt'
+    sources = ['Extract MPL-2.0/*.crate with tar -xzf followed by the filename.', '']
+    files = {'MPL-2.0/LICENSE.txt': inputs / 'MPL-2.0.txt'}
     files['rtt-target-LICENSE.txt'] = tools / 'licenses/rtt-target-LICENSE.txt'
     for name, version in packages:
         checksum = locks.get((name, version))
@@ -625,8 +604,7 @@ def assemble(args, output, target_dir, snapshot):
             with (payload / 'SOURCE.txt').open('a', encoding='utf-8') as notice:
                 notice.write(f'Additional sources: {supplement}\n'
                              f'Additional SHA-256: {digest(output / supplement)}\n'
-                             'Look beside the editor source download for MPL sources and the matching Windows\n'
-                             'libusb source, build recipe and replacement instructions for optional Toolkit.\n')
+                             'Look beside the editor source download for the MPL sources.\n')
         conpty_zip = temporary / 'conpty.zip'
         download(CONPTY_URL, conpty_zip, CONPTY_SHA256)
         with zipfile.ZipFile(conpty_zip) as archive:

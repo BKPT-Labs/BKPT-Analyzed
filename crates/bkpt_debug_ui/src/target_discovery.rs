@@ -30,7 +30,7 @@ impl DebugWorkspace {
         let Some(summary) = self
             .live
             .snapshot
-            .target_summary(Some(setup), self.live.single_core.as_ref())
+            .target_summary(Some(setup))
         else {
             return div().into_any_element();
         };
@@ -48,7 +48,7 @@ impl DebugWorkspace {
         }
         body = body.child(div().child(format!(
             "{} {} · {} core access path{}",
-            if setup.uses_jlink() { "J-Link" } else { &scan.probe.kind },
+            if scan.probe.kind == "jlink" { "J-Link" } else { &scan.probe.kind },
             scan.probe.serial,
             summary.cores.len(),
             if summary.cores.len() == 1 { "" } else { "s" }
@@ -62,7 +62,6 @@ impl DebugWorkspace {
                 .iter()
                 .find(|candidate| candidate.core_id == core.id);
             let availability = match status {
-                _ if setup.uses_jlink() => "SEGGER selects the debug CPU",
                 Some(candidate) if candidate.available => "Identified",
                 Some(candidate) => candidate
                     .reason

@@ -173,10 +173,10 @@ impl Worker {
         let old_data_watches = hardware_rows(&old);
         let data_watches = hardware_rows(&intents);
         if matches!(channels.mode, CaptureMode::Sampling | CaptureMode::Probe) && !data_watches.is_empty() {
-            return Err("Switch to On-chip trace to capture data watches; Sampling captures PCs only.".into());
+            return Err("Switch to On-chip SWO trace to capture data watches. PC sampling captures PCs only.".into());
         }
         if channels.mode == CaptureMode::Off && data_watches.iter().any(|intent| !old_data_watches.contains(intent)) {
-            return Err("Switch to On-chip trace before adding or changing data watches.".into());
+            return Err("Switch to On-chip SWO trace before adding or changing data watches.".into());
         }
         let capture_changed = channels != previous.channels || requested_settings != previous.trace_settings;
         let settled = !publish_capture && capture_settled(&previous, &channels);
@@ -212,7 +212,7 @@ impl Worker {
         if capture_pending {
             self.can_read_core(&role)?;
             if self.state.model.connection().and_then(|c| c.cores().get(&role))
-                .is_none_or(|c| c.state != m::RunState::Halted) {
+                .is_none_or(|c| c.state != m::RunState::Halted) && !self.state.captures_while_running(&role) {
                 return Err("Pause this core before changing PC sampling or on-chip capture; it will stay halted.".into());
             }
             // Asked for directly, a refused capture is the request's error. Carried
@@ -241,7 +241,7 @@ impl Worker {
                 }
             } else if capture_enabled {
                 if data_watches.len() > 4 {
-                    return Err("Data trace supports at most four watches; halt watchpoints share those hardware resources.".into());
+                    return Err("Toolkit traces at most four variables at the same time. Halt watchpoints use the same comparators of the core.".into());
                 }
                 match self.state.require_operation(&role, "trace.start")
                     .and_then(|_| crate::trace_setup(&settings, &self.state.setup, self.state.view.scan.as_ref(), &role)) {
@@ -253,7 +253,8 @@ impl Worker {
         let client = self.client()?;
         self.state.retain_watch_health(&previous);
         let mut options = self.scoped(&role)?;
-        if !hardware_changed { options.expected_state_revision = None; }
+        // The core may stop at any moment, and that does not matter to a trace that needs no halt.
+        if !hardware_changed || self.state.captures_while_running(&role) { options.expected_state_revision = None; }
         // Keep the accepted rows and activity live until the replacement passes
         // metadata validation. Samples arriving during validation still belong here.
         let watch = self.state.view.live_watches.entry(role.clone()).or_default();
@@ -313,7 +314,7 @@ impl Worker {
         }
         self.can_read_core(&role)?;
         if self.state.model.connection().and_then(|connection| connection.cores().get(&role))
-            .is_none_or(|core| core.state != m::RunState::Halted) {
+            .is_none_or(|core| core.state != m::RunState::Halted) && !self.state.captures_while_running(&role) {
             return Err("Pause this core before changing PC sampling or on-chip capture; it will stay halted.".into());
         }
         let client = self.client()?;
@@ -750,7 +751,7 @@ async fn replace_planned(
                 }
                 Err(error) if plan.allow_probe_fallback && safe_sampling_fallback(&error) => {
                     plan.probe = true;
-                    out.capture_reason = Some(format!("On-chip sampling was refused; using probe sampling: {error}"));
+                    out.capture_reason = Some(format!("PC sampling over SWO was refused, so the probe takes the samples: {error}"));
                 }
                 // A capture the target refuses leaves memory watches to start
                 // on their own; only an uncertain cleanup stops everything.
