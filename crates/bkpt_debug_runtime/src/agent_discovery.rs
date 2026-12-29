@@ -153,7 +153,9 @@ fn availability(
         {
             blocked.push("refresh_session_status");
         }
-        if operation.requires_halt && core.is_some_and(|core| core.state != RunState::Halted) {
+        if operation.requires_halt && core.is_some_and(|core| core.state != RunState::Halted
+            && !snapshot.runs_without_halt(&core.endpoint, &operation.name))
+        {
             blocked.push("requires_halt");
         }
     }
@@ -348,6 +350,22 @@ mod tests {
         assert_eq!(attach["host_alternative"]["action"], "attach");
         assert!(attach["calling_convention"].is_null());
         assert!(catalog(&snapshot, "agent", None, Some("invented"), None, 0, 5).is_err());
+    }
+
+    #[tokio::test]
+    async fn what_toolkit_says_about_a_core_decides_whether_it_must_halt() {
+        let mut state = crate::tests::state().await;
+        let mut status = crate::tests::status(0);
+        status.result.cores = ["ap0", "ap3"].map(|core| serde_json::from_value(crate::tests::core(core, true)).unwrap()).into();
+        status.result.capabilities.report = serde_json::from_value(json!({"target":{},"cores":[{
+            "core_id":"ap3","features":{"etm":{"state":"supported","code":"available","reason":"",
+            "evidence":"native_scan","operations":["etm.arm"],"while_running":true}}}]})).unwrap();
+        state.status(status).unwrap();
+        let snapshot = state.snapshot();
+        let must_halt = |role| describe(&snapshot, "agent", Some(role), "etm.arm").unwrap()["availability"]["blocked_by"]
+            .as_array().unwrap().contains(&json!("requires_halt"));
+        assert!(must_halt("control"), "Toolkit says nothing about this one, so the directory counts");
+        assert!(!must_halt("worker"));
     }
 
     #[tokio::test]

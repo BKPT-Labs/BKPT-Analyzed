@@ -8,7 +8,6 @@ import plistlib
 import shutil
 import subprocess
 import tempfile
-import zipfile
 
 from script.package_bkpt_linux import (TERMS_SHA, additional_sources, build, check_output,
                                        checksums, digest)
@@ -139,59 +138,7 @@ def optional_packages(root, work, volume, app, toolkit, info):
     return resources
 
 
-USB_SHA = '966bb0d231f94a474eaae2e67da5ec844d3527a1f386456394ff432580634b29'
 MAC_TARGET = '12.0'
-
-
-def build_usb(root, target):
-    source = root.parent / 'BKPT-Toolkit/tools/studio-sources/libusb-1.0.28.tar.bz2'
-    if digest(source) != USB_SHA:
-        raise ValueError('Unexpected libusb source archive')
-    prefix = (target / 'libusb').resolve()
-    env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET=MAC_TARGET)
-    with tempfile.TemporaryDirectory(dir=target) as scratch:
-        run('tar', '-xjf', source, '-C', scratch)
-        src = Path(scratch) / 'libusb-1.0.28'
-        for command in (['./configure', f'--prefix={prefix}', '--enable-shared', '--disable-static'],
-                        ['make', '-j4'], ['make', 'install']):
-            subprocess.run(command, cwd=src, env=env, check=True)
-    pc = prefix / 'lib/pkgconfig'
-    env['PKG_CONFIG_PATH'] = os.pathsep.join(filter(None, [str(pc), env.get('PKG_CONFIG_PATH')]))
-    selected = subprocess.check_output(['pkg-config', '--variable=prefix', 'libusb-1.0'],
-                                       env=env, text=True).strip()
-    if Path(selected).resolve() != prefix:
-        raise ValueError('Toolkit must link the reviewed Studio libusb build')
-    return source, prefix, env
-
-
-def verify_usb(toolkit, source, prefix):
-    libraries = list(toolkit.rglob('libusb*.dylib'))
-    if not libraries or digest(source) != USB_SHA:
-        raise ValueError('Missing libusb or changed source archive')
-    for library in libraries:
-        run('lipo', '-verify_arch', 'arm64', library)
-        bundled = subprocess.check_output(['dwarfdump', '--uuid', library]).split(b' (')[0]
-        original = subprocess.check_output(['dwarfdump', '--uuid', prefix / 'lib' / library.name]).split(b' (')[0]
-        if not bundled.startswith(b'UUID: ') or bundled != original:
-            raise ValueError('Bundled libusb differs from Studio. Omit --toolkit-package to build matching tools.')
-
-
-def usb_sources(toolkit, destination, source, prefix):
-    verify_usb(toolkit, source, prefix)
-    with zipfile.ZipFile(destination, 'a', zipfile.ZIP_DEFLATED) as archive:
-        archive.write(source, 'libusb/' + source.name)
-        archive.write(toolkit / 'licenses/libusb-LGPL-2.1.txt', 'libusb/COPYING')
-        archive.writestr('libusb/README.txt', f'''On Apple silicon, extract {source.name} and enter libusb-1.0.28.
-export MACOSX_DEPLOYMENT_TARGET={MAC_TARGET}
-./configure --prefix="$HOME/libusb" --enable-shared --disable-static
-make -j4 && make install
-To replace libusb in Studio with Toolkit, copy the resulting libusb-1.0.0.dylib
-from $HOME/libusb/lib into the app's Contents/Resources/bins folder.
-Within that folder run
-install_name_tool -id @loader_path/libusb-1.0.0.dylib libusb-1.0.0.dylib
-codesign --force --sign - libusb-1.0.0.dylib
-codesign --force --sign - ../../..
-''')
 
 
 def package(root, args, env, toolkit):
@@ -210,10 +157,9 @@ def package(root, args, env, toolkit):
         archive = args.source_archive.resolve() if args.source_archive else None
         snapshot = editor_sources(root, archive) if args.editor_only else release_sources(root)
         if toolkit:
-            usb_archive, usb_prefix, build_env = build_usb(root, target)
+            build_env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET=MAC_TARGET)
             toolkit = prepare_toolkit(root, snapshot, preferred=toolkit, build_env=build_env,
                                       explicit=bool(args.toolkit_package), build_cache=target)
-            verify_usb(toolkit, usb_archive, usb_prefix)
         revision = snapshot['sources']['studio_ref']['sha']
         version = build(root, target, args.profile, env, revision, True, 'aarch64-apple-darwin')
         info = dict(snapshot, package_kind=KIND, version=version, profile=args.profile)
@@ -238,8 +184,6 @@ def package(root, args, env, toolkit):
                    'Both installers use your home Applications folder. Choose only one Studio installation.\n'
                    if toolkit else '') + 'These apps are ad hoc signed and have not been notarized by Apple.\n')
             additional_sources(root, toolkit, target, stage / f'{base}-additional-sources.zip', resources)
-            if toolkit:
-                usb_sources(toolkit, stage / f'{base}-additional-sources.zip', usb_archive, usb_prefix)
             disk = stage / f'{base}-arm64.dmg'
             run('hdiutil', 'create', '-volname', NAME, '-srcfolder', volume, '-format', 'ULMO', disk)
             run('hdiutil', 'verify', disk)

@@ -24,9 +24,6 @@ fn brief(text: &str) -> String {
 }
 
 pub(crate) fn open_error(error: bkpt_client::Error, setup: &Setup) -> String {
-    if setup.uses_jlink() && error.message.contains("J-Link attach needs one unambiguous AHB-AP") {
-        return format!("{error}. Check the SEGGER device, wiring and target power. Try a lower SWD speed in Probe > Advanced probe settings. If the target exposes multiple AHB-APs, use a probe that supports explicit access paths.");
-    }
     if error.code != "reset_refused" {
         return connection_error(error);
     }
@@ -62,7 +59,7 @@ fn cleanup_details(setup: &Setup, cleanup: &p::results::SessionCleanup, message:
             message.push_str(&brief(&error.message));
         }
     }
-    for (source, error) in [("Debug server", &cleanup.native_error), ("Debug activity", &cleanup.activity_error)] {
+    for (source, error) in [("Probe", &cleanup.native_error), ("Debug activity", &cleanup.activity_error)] {
         if let Some(error) = error {
             message.push_str(&format!(" {source}: {}", brief(&error.message)));
         }
@@ -134,43 +131,27 @@ pub(crate) fn terminal_error(code: &str) -> bool {
 }
 
 pub(crate) fn connection_error(error: bkpt_client::Error) -> String {
-    // Older native tools label every failed USB open as "busy". That does not
-    // establish ownership, presence or driver readiness on any host platform.
-    if error.message.contains("SEGGER J-Link library") || error.message.contains("J-Link library at ") {
-        format!("{error}. Choose the installation containing {} in Setup > Tools > Debug & analysis > SEGGER J-Link installation.", Setup::JLINK_LIBRARY)
-    } else if error.code == "tool_not_found" {
+    if error.code == "tool_not_found" {
         format!("{}. In Setup > Tools, check GDB under Debug & analysis and Toolkit paths under BKPT Tools. Project paths override IDE defaults.", error.message)
-    } else if error.message.contains("ST-Link present but busy (another debugger?)") {
-        "The selected ST-Link could not be opened. Check its USB connection and driver, and whether another debugger owns it, then Connect again.".into()
     } else {
         error.to_string()
     }
 }
 impl Setup {
-    // The driver's high default speed can fail the initial SWD access-port
-    // check before the SDK connects. Never retry a connect behind the user.
-    pub const JLINK_DEFAULT_KHZ: u32 = 2000;
-
-    pub fn probe(&self) -> Result<p::ProbeConfig, String> {
-        if let Some(reason) = self.jlink_probe_blocker() {
-            return Err(reason.into());
-        }
-        self.probe_config(false)
-    }
-
     pub(crate) fn scan_request(&self) -> Result<p::discovery::Scan, String> {
         if let Some(reason) = self.target_scan_unavailable() {
             return Err(reason.into());
         }
         Ok(p::discovery::Scan {
-            probe: self.probe_config(true)?,
+            probe: self.probe()?,
             tools: self.discovery_tools()?,
+            arch: (self.target_architecture() == "riscv").then_some(p::Arch::Riscv),
             elfs: vec![],
-            trace_features: !self.uses_jlink(),
+            trace_features: true,
         })
     }
 
-    fn probe_config(&self, scan: bool) -> Result<p::ProbeConfig, String> {
+    pub fn probe(&self) -> Result<p::ProbeConfig, String> {
         let h = &self.local.hardware;
         if self.uses_simulator() {
             // No serial, adapter or speed: Toolkit starts the simulator from
@@ -178,6 +159,10 @@ impl Setup {
             return Ok(p::ProbeConfig {
                 kind: p::ProbeKind::Simulator,
                 serial: String::new(),
+                location: None,
+                interface: None,
+                protocol: None,
+                jtag_chain: None,
                 device: None,
                 jlink_dir: None,
                 speed_khz: None,
@@ -193,9 +178,13 @@ impl Setup {
             kind: serde_json::from_value(serde_json::Value::String(h.probe_kind.clone()))
                 .map_err(|_| format!("This Toolkit client does not support probe backend '{}'; update Toolkit/client together", h.probe_kind))?,
             serial: h.serial.clone(),
-            device: (self.uses_jlink() && !scan).then(|| h.device.trim().to_owned()),
-            jlink_dir: self.uses_jlink().then(|| self.jlink_directory()).flatten(),
-            speed_khz: h.speed_khz.or_else(|| self.uses_jlink().then_some(Self::JLINK_DEFAULT_KHZ)),
+            location: None,
+            interface: None,
+            protocol: None,
+            jtag_chain: None,
+            device: None,
+            jlink_dir: (h.probe_kind == "jlink").then(|| self.jlink_directory()).flatten(),
+            speed_khz: h.speed_khz,
             board: (!h.board.is_empty()).then(|| h.board.clone()),
         };
         Ok(probe)
@@ -209,9 +198,6 @@ impl Setup {
     /// Breakpoints in a source edited since the build keep their built line
     /// numbers; Studio warns where the shown lines may differ.
     pub fn open_config(&self, mode: crate::SessionMode) -> Result<p::DebugConfig, String> {
-        if let Some(reason) = self.jlink_endpoint_blocker(None) {
-            return Err(reason.into());
-        }
         let architecture = &self.local.hardware.architecture;
         let arch = if architecture.is_empty() {
             p::Arch::default()
@@ -313,6 +299,8 @@ impl Setup {
             cores,
             tools: self.tools()?,
             port: 0,
+            reset: None,
+            debug_during_sleep: false,
             recording: self.record_sessions.then(|| p::SessionRecording { directory: self.root.join(".bkpt/sessions"), full_stack_frames: self.record_full_stack_frames,
                 rtos_tasks: self.record_rtos_tasks, instruction_trace: self.record_instruction_trace, }),
         };

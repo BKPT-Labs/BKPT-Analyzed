@@ -53,8 +53,8 @@ pub fn setup(playback: &recording::Playback, project: Option<&Setup>) -> Setup {
                 }
                 let core = configured.get_or_init(|| project.effective_config().ok()).as_ref()?.core(&role)?;
                 let image = core.images.iter().find(|image| image.id == core.primary_image)?;
-                (stop.core.elf.is_absolute()
-                    && crate::peripherals::same_svd_path(&project.path(&image.elf), &stop.core.elf))
+                stop.core.elf.as_ref().is_some_and(|elf| elf.is_absolute()
+                    && crate::peripherals::same_svd_path(&project.path(&image.elf), elf))
                     .then_some((core, binding))
             });
             let mut binding = verified.and_then(|(_, binding)| binding).cloned().unwrap_or_default();
@@ -807,7 +807,7 @@ mod tests {
         binding.svd = Some("project.svd".into());
         binding.extra.insert("board".into(), json!("project board"));
         binding.image_paths.insert(image, "project-firmware.elf".into());
-        playback.cores[0].core.elf = project.path("project-firmware.elf");
+        playback.cores[0].core.elf = Some(project.path("project-firmware.elf"));
         playback.cores[0].core.cpuid = Some(0x411f_c271);
         let recorded = setup(&playback, Some(&project));
         assert_eq!(recorded.session.cores[0].label, "cpu-a");
@@ -818,14 +818,14 @@ mod tests {
         assert_eq!(same.session.cores[0].label, "Cortex-M4");
         assert_eq!(same.local.cores[&role].svd.as_deref(), Some("project.svd"));
         assert_eq!(same.local.cores[&role].extra["board"], "project board");
-        playback.cores[0].core.elf = project.path("other-board-firmware.elf");
+        playback.cores[0].core.elf = Some(project.path("other-board-firmware.elf"));
         let other_board = setup(&playback, Some(&project));
         assert_eq!(other_board.session.cores[0].label, "cpu-a");
         assert_eq!(other_board.local.cores[&role].svd, None);
         assert!(other_board.local.cores[&role].extra.is_empty());
         playback.cores[0].core.cpuid = None;
         assert_eq!(setup(&playback, Some(&project)).session.cores[0].label, "cpu-a");
-        playback.cores[0].core.elf = project.path("project-firmware.elf");
+        playback.cores[0].core.elf = Some(project.path("project-firmware.elf"));
         assert_eq!(setup(&playback, Some(&project)).session.cores[0].label, "Cortex-M4");
     }
 
@@ -837,9 +837,9 @@ mod tests {
         let image = project.session.cores[0].primary_image.clone();
         project.session.cores[0].label = "Board firmware".into();
         project.local.cores.get_mut(&role).unwrap().image_paths.insert(image, r"D:\firmware\CM7.elf".into());
-        playback.cores[0].core.elf = r"\\?\D:\firmware\CM7.elf".into();
+        playback.cores[0].core.elf = Some(r"\\?\D:\firmware\CM7.elf".into());
         assert_eq!(setup(&playback, Some(&project)).session.cores[0].label, "Board firmware");
-        playback.cores[0].core.elf = r"\\?\E:\firmware\CM7.elf".into();
+        playback.cores[0].core.elf = Some(r"\\?\E:\firmware\CM7.elf".into());
         assert_eq!(setup(&playback, Some(&project)).session.cores[0].label, "cpu-a");
     }
 

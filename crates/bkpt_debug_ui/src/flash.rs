@@ -572,7 +572,7 @@ mod tests {
             assert!(!list.unchanged(&view, cx));
             assert!(super::FlashListState::capture(&view, cx).is_none());
             view.tool_section = ToolSection::Flash;
-            view.live.setup.as_mut().unwrap().local.hardware.device = "another-target".into();
+            view.live.setup.as_mut().unwrap().local.hardware.board = "another-target".into();
             assert!(!list.unchanged(&view, cx));
         });
     }
@@ -604,9 +604,9 @@ mod tests {
         changed = second.clone();
         changed.probe.as_mut().unwrap().serial = "456".into();
         assert!(!prefs.skips_confirmation(&changed.plan(&setup, None).unwrap()));
-        setup.local.hardware.device = "another-target".into();
+        setup.local.hardware.board = "another-target".into();
         assert!(!prefs.skips_confirmation(&second.plan(&setup, None).unwrap()));
-        setup.local.hardware.device.clear();
+        setup.local.hardware.board.clear();
         setup.local.cores.entry("application".into()).or_default().endpoint = Some("endpoint-b".into());
         assert!(!prefs.skips_confirmation(&second.plan(&setup, None).unwrap()));
         setup.local.cores.clear();

@@ -139,11 +139,13 @@ impl DebugWorkspace {
         if self.live.trace_ui.acquisition.show_line_hits {
             self.sync_live_sample_counts(cx);
         }
-        // Symbols shows live values; Hardware Trace shows activity and loss status.
+        // Watch shows live values, Symbols and Peripherals what is watched of theirs,
+        // and Hardware Trace activity and loss.
         self.notify_panel_bodies(
             &[
                 PanelKind::Traces,
                 PanelKind::Events,
+                PanelKind::Watch,
                 PanelKind::Symbols,
                 PanelKind::Peripherals,
                 PanelKind::HardwareTrace,
@@ -152,5 +154,32 @@ impl DebugWorkspace {
             ],
             cx,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{DebugWorkspace, PanelKind};
+    use gpui::AppContext;
+    use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    fn a_new_sample_draws_the_views_that_show_it_and_no_others(cx: &mut gpui::TestAppContext) {
+        let workspace = cx.new(|_| DebugWorkspace::new());
+        let kinds = [PanelKind::Watch, PanelKind::Symbols, PanelKind::Peripherals, PanelKind::HardwareTrace, PanelKind::Registers];
+        let drawn = kinds.map(|kind| {
+            let count = Rc::new(Cell::new(0));
+            let body = workspace.update(cx, |workspace, cx| {
+                workspace.layout.open(kind.primary(), true);
+                workspace.panel_body(kind.primary(), cx)
+            });
+            cx.update(|cx| cx.observe(&body, { let count = count.clone(); move |_, _| count.set(count.get() + 1) }).detach());
+            count
+        });
+        cx.run_until_parked();
+        drawn.iter().for_each(|count| count.set(0));
+        workspace.update(cx, |workspace, cx| workspace.notify_live_samples(cx));
+        cx.run_until_parked();
+        assert_eq!(drawn.map(|count| count.get()), [1, 1, 1, 1, 0], "{kinds:?}");
     }
 }

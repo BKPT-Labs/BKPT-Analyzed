@@ -134,12 +134,14 @@ impl Worker {
         }
         if matches!(family, Family::Trace | Family::TraceSnapshot) {
             if let Some(role) = &request.role {
-                self.state.view.history.context = self.symbol_context(role).ok();
+                let context = self.symbol_context(role).ok();
+                let capture = self.state.view.history.capture_mut(role);
+                capture.context = context;
                 if let Some(output) = request.arguments.get("output").and_then(Value::as_str) {
-                    self.state.view.history.active_output = Some(output.into());
-                    self.state.view.history.events.clear();
-                    self.state.view.history.newest_stop = 0;
+                    capture.begin(output.into());
                 }
+                capture.reconcile_on_error = contract.mutates();
+                self.state.view.history.pending_core = Some(role.clone());
                 self.state.view.history.pending = Some(
                     if contract.mutates() {
                         "Configuring capture"
@@ -148,7 +150,6 @@ impl Worker {
                     }
                     .into(),
                 );
-                self.state.view.history.reconcile_on_error = contract.mutates();
             }
         }
         if matches!(
@@ -355,7 +356,9 @@ impl Worker {
             let core = connection.cores().get(role).ok_or("Core is disconnected")?;
             self.can_read_core(role)?;
             self.state.require_operation(role, &request.name)?;
-            if contract.requires_halt && core.state != m::RunState::Halted {
+            if contract.requires_halt && core.state != m::RunState::Halted
+                && !self.state.view.runs_without_halt(&core.endpoint, &request.name)
+            {
                 return Err("requires_halt: Pause this core first".into());
             }
             if contract.family == Family::FaultConfiguration
@@ -369,22 +372,15 @@ impl Worker {
             }
             if matches!(contract.family, Family::Trace | Family::TraceSnapshot) {
                 let history = &self.state.view.history;
-                if history.pending.is_some() || history.configuration_pending {
+                let capture = history.captures.get(role);
+                if history.pending.is_some() || capture.is_some_and(|capture| capture.configuration_pending) {
                     return Err("busy: Wait for the current instruction-history action".into());
                 }
-                if contract.effect == "configure_trace" && history.cleanup_uncertain {
+                if contract.effect == "configure_trace" && capture.is_some_and(|capture| capture.cleanup_uncertain) {
                     return Err("Instruction history cleanup is uncertain; disarm and reconcile it before configuring another capture".into());
                 }
-                if history
-                    .context
-                    .as_ref()
-                    .is_some_and(|context| &context.role != role)
-                    && history.status.as_ref().is_some_and(|status| status.owned)
-                {
-                    return Err("Instruction history is capturing another core; stop that capture before rebinding the shared view".into());
-                }
                 if let Some(output) = arguments.get("output") {
-                    if history.status.as_ref().is_some_and(|status| status.owned) {
+                    if capture.and_then(|capture| capture.status.as_ref()).is_some_and(|status| status.owned) {
                         return Err("Stop instruction history before starting a replacement capture".into());
                     }
                     let output = output.as_str().filter(|output| !output.is_empty() && output.len() <= 4096
@@ -493,7 +489,7 @@ impl Worker {
             if let Some(scope) = &mut options.scope {
                 scope.context_id = request.context_id.clone();
             }
-            if contract.family == Family::ContextClose {
+            if contract.family == Family::ContextClose || self.state.view.runs_without_halt(&core.endpoint, &request.name) {
                 options.expected_state_revision = None;
             }
             roles.push(role.clone());
@@ -636,7 +632,9 @@ impl Worker {
             ) {
                 if error.outcome == Outcome::NotSent {
                     self.state.view.history.pending = None;
-                    self.state.view.history.reconcile_on_error = false;
+                    if let Some(role) = self.state.view.history.pending_core.take() {
+                        self.state.view.history.capture_mut(&role).reconcile_on_error = false;
+                    }
                 } else {
                     self.finish_history(self.state.view.history.generation, Err(error.clone()));
                 }
@@ -741,6 +739,7 @@ impl Worker {
                 }
                 if !pending.contract.mutates()
                     && pending.contract.requires_halt
+                    && !self.state.view.runs_without_halt(&core.endpoint, &pending.request.name)
                     && (reply.stop_id != Some(core.stop_id)
                         || reply.state_revision != Some(core.state_revision)
                         || pending
@@ -1095,10 +1094,9 @@ impl Worker {
             }
             Reduced::Trace(status) => {
                 if let Some(role) = role {
-                    self.state.view.history.context = Some(
-                        self.symbol_context(&role)
-                            .map_err(|error| operations::error(error, Outcome::Unknown))?,
-                    );
+                    let context = self.symbol_context(&role)
+                        .map_err(|error| operations::error(error, Outcome::Unknown))?;
+                    self.state.view.history.capture_mut(&role).context = Some(context);
                     self.remember_agent_resource(
                         &format!("etm:{}", role.0),
                         &role,
@@ -1128,10 +1126,9 @@ impl Worker {
             }
             Reduced::TraceSnapshot(snapshot) => {
                 if let Some(role) = role {
-                    self.state.view.history.context = Some(
-                        self.symbol_context(&role)
-                            .map_err(|error| operations::error(error, Outcome::Unknown))?,
-                    );
+                    let context = self.symbol_context(&role)
+                        .map_err(|error| operations::error(error, Outcome::Unknown))?;
+                    self.state.view.history.capture_mut(&role).context = Some(context);
                     let sequence = reply.event_sequence;
                     self.finish_history(
                         self.state.view.history.generation,

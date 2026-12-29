@@ -892,10 +892,6 @@ fn run_capture(
         let (kind, serial) = spec
             .split_once(':')
             .context("Invalid ViewAlyzer probe selection")?;
-        ensure!(
-            matches!(kind, "jlink" | "stlink"),
-            "Unsupported capture probe {kind}"
-        );
         let hardware = if serial.is_empty() || elf.is_some() {
             Some(configuration::load_workspace(root, None)?.local.hardware)
         } else {

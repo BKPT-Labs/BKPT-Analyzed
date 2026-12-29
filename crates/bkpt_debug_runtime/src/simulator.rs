@@ -50,7 +50,7 @@ impl Setup {
     /// Make a registered simulator the target. Bindings that only a probe has
     /// go; the simulator's one core is its default endpoint.
     pub fn select_simulator(&mut self, instance: &SimulatorInstance, arch: &str) -> Result<(), String> {
-        if !crate::TARGET_CHOICES.iter().any(|(choice, _, _)| *choice == arch) {
+        if !self.target_choices().iter().any(|choice| choice.architecture == arch) {
             return Err(format!("Unsupported architecture '{arch}'"));
         }
         self.switch_target_profile(true)?;
@@ -70,9 +70,6 @@ impl Setup {
             h.serial.clear();
             h.speed_khz = None;
             h.board.clear();
-            h.device.clear();
-            h.gdbserver.clear();
-            h.probe_tool.clear();
             if changed_arch {
                 self.session.simulator = None;
                 h.gdb.clear();
@@ -85,7 +82,7 @@ impl Setup {
                 binding.cpuid = None;
             }
         }
-        self.bind_default_endpoint();
+        self.bind_simulated_core();
     }
 
     /// The simulated MCU, or nothing while the project has not chosen one.
@@ -197,7 +194,6 @@ mod tests {
         let mut setup = Setup::draft(std::env::temp_dir());
         setup.app_simulators.push(registration());
         setup.local.hardware.serial = "arm-probe".into();
-        setup.local.hardware.gdbserver = "bkpt-gdbserver".into();
         setup.local.hardware.gdb = "arm-none-eabi-gdb".into();
         let binding = setup.local.cores.entry("application".into()).or_default();
         binding.endpoint = Some("ap0:0xe000e000".into());
@@ -206,14 +202,14 @@ mod tests {
         assert!(setup.uses_simulator());
         assert_eq!(setup.target_label(), "Simulator · Fixture A");
         let h = &setup.local.hardware;
-        assert!(h.serial.is_empty() && h.gdbserver.is_empty());
+        assert!(h.serial.is_empty());
         assert_eq!(h.gdb, "arm-none-eabi-gdb", "GDB is per architecture, not per probe");
         let binding = &setup.local.cores[&"application".into()];
         assert_eq!(binding.endpoint.as_deref(), Some("default"));
         assert_eq!(binding.cpuid, None);
         assert!(setup.probe().unwrap().serial.is_empty());
         let tools = setup.tools().unwrap();
-        assert!(tools.gdbserver.is_none() && tools.probe.is_none());
+        assert!(tools.probe_host.is_none());
         assert_eq!(
             setup.simulator_config().unwrap_err(),
             "Choose the simulated MCU under Setup > Debug > Simulator"

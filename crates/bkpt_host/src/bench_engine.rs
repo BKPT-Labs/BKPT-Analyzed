@@ -935,7 +935,7 @@ pub(crate) mod tests {
     }
 
     /// A fake engine whose operation directory lists `bench.*` only when
-    /// `bench` says so, as an older Toolkit's does not.
+    /// `bench` says so.
     async fn fake_engine_with(epoch: String, requests: Requests, kill: Arc<tokio::sync::Notify>, bench: bool) -> FakeEngine {
         let capabilities: Vec<Value> = protocol::operations()
             .into_iter()
@@ -1261,7 +1261,7 @@ pub(crate) mod tests {
         // No Toolkit at all.
         let updates = updates_of(vec![Installed::NoToolkit], 1, false);
         assert!(unsupported(updates.first()), "{updates:?}");
-        // An old Toolkit, with or without the firmware tools: the missing
+        // A Toolkit without it, with or without the firmware tools: the missing
         // `bench.*` is said, not the missing firmware bundle.
         for firmware_problem in [None, Some("no firmware bundle")] {
             let updates = updates_of(vec![Installed::Toolkit { bench: false, firmware_problem }], 1, false);

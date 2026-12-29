@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Native session allocation ledger, not a survey of foreign comparator state.
+//! Who has the comparators of a core in this session. What somebody else has set is only
+//! named when the owner of the target has seen it.
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +16,9 @@ pub struct Slot {
     pub access: String,
     #[schemars(regex(pattern = "^0x[0-9a-fA-F]{8}$"))]
     pub address: String,
-    #[schemars(extend("enum" = [1, 2, 4, 8, 16, 32]))]
+    /// The bytes that are watched. With a pair of comparators this is any number, and
+    /// both of them are in the list with the whole range.
+    #[schemars(range(min = 1))]
     pub size: u32,
     #[schemars(range(max = 100))]
     pub priority: u32,
@@ -38,6 +41,15 @@ pub struct Fpb {
     pub free: u32,
     #[schemars(length(max = 127))]
     pub slots: Vec<Slot>,
+    /// Comparators that somebody else has set, for example the program itself. They
+    /// count as `free` in this ledger, and nobody here changes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 127))]
+    pub foreign: Vec<u32>,
+    /// Why nobody could count the comparators. Then `total` is no proof that there are
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncounted: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -59,6 +71,13 @@ pub struct Dwt {
     pub trace_addressable: u32,
     #[schemars(length(max = 15))]
     pub slots: Vec<Slot>,
+    /// The same as for `fpb`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 15))]
+    pub foreign: Vec<u32>,
+    /// The same as for `fpb`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncounted: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

@@ -169,7 +169,7 @@ mod tests {
         let mut setup = Setup::draft(std::env::temp_dir());
         setup.local.hardware.architecture = "cortex-m".into();
         setup.local.hardware.serial = "hardware-probe".into();
-        setup.local.hardware.device = "hardware-device".into();
+        setup.local.hardware.board = "hardware-board".into();
         let mut peer = setup.session.cores[0].clone();
         peer.role = "radio".into();
         setup.session.cores.push(peer);
@@ -196,7 +196,7 @@ mod tests {
         setup.select_simulator(&simulator, "cortex-m").unwrap();
         setup.session.cores.truncate(1);
         setup.local.cores.remove(&"radio".into());
-        setup.bind_default_endpoint();
+        setup.bind_simulated_core();
         setup.session.cores[0].images[0].elf = "sim/app.elf".into();
         setup
             .local

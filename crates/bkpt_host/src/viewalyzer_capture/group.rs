@@ -276,10 +276,6 @@ async fn run(
         .as_str()
         .and_then(|v| v.split_once(':'))
         .context("Choose a RAM recorder probe in the capture config")?;
-    ensure!(
-        matches!(kind, "jlink" | "stlink"),
-        "Unsupported group probe {kind}"
-    );
     let probes = query(&worker, command(headless("probes")), cancel.clone()).await?;
     let hardware = configuration::load_workspace(root, None)?.local.hardware;
     let (serial, same) = capture_serial(kind, configured, Some(&hardware), &probes)?;

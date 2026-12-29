@@ -69,7 +69,7 @@ impl DebugWorkspace {
             else { view.cached(StyleRefinement::default().size_full()).into_any_element() };
         let mut chrome = TileChrome::new(id, CHROME, grip, content, p).radius(sp(self.view_style.radius));
         chrome = if grouped {
-            chrome.tabs(panels.iter().copied().enumerate().map(|(index, item)| {
+            chrome.tabs(&self.tab_strips.follow(id, panel, active), panels.iter().copied().enumerate().map(|(index, item)| {
                 let tab = button(("debug-tab", item.id.0), self.panel_title(item.kind), p)
                     .child(self.agent_view_highlight(item.kind))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -277,6 +277,79 @@ mod tests {
         assert!(viewport.contains(&refresh.center()), "scrolling should reveal the final action");
         scroll(&mut visual, viewport, 500.);
         assert_eq!(bounds(&mut visual, &format!("core-menu-{}", panel.kind as usize)), core);
+    }
+
+    struct NarrowTile(Entity<DebugWorkspace>, Pixels);
+
+    impl Render for NarrowTile {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let content = self.0.update(cx, |workspace, cx| {
+                let palette = va_gpui_kit::theme::current_palette(cx);
+                let id = workspace.layout.find_tile_of(PanelKind::CallStack.primary()).expect("the tile of the call stack");
+                let panels = workspace.layout.tile_items(id).expect("its views");
+                let active = panels.iter().position(|panel| workspace.layout.is_active(*panel)).expect("its open view");
+                workspace.tile(id, &panels, active, &palette, cx)
+            });
+            div().debug_selector(|| "narrow-tile".into()).flex().w(self.1).h(px(200.)).child(content)
+        }
+    }
+
+    #[gpui::test]
+    fn a_narrow_tile_shows_the_tab_of_its_open_view(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let workspace = cx.new(|cx| {
+            let mut workspace = DebugWorkspace::new();
+            for view in [PanelKind::Registers, PanelKind::Breakpoints] {
+                workspace.dock_view(view, PanelKind::CallStack, cx).unwrap();
+            }
+            workspace
+        });
+        let tile = cx.new(|_| NarrowTile(workspace.clone(), px(170.)));
+        let window = cx.add_window({
+            let (workspace, tile) = (workspace.clone(), tile.clone());
+            move |window, cx| {
+                workspace.update(cx, |view, cx| view.inputs(window, cx));
+                gpui_component::Root::new(tile, window, cx)
+            }
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let resize = |visual: &mut VisualTestContext, width: f32| {
+            tile.update(visual, |tile, cx| { tile.1 = px(width); cx.notify(); });
+            visual.run_until_parked();
+        };
+        for view in [PanelKind::CallStack, PanelKind::Breakpoints, PanelKind::Registers, PanelKind::CallStack] {
+            workspace.update(&mut visual, |workspace, cx| workspace.show_view(view, cx).unwrap());
+            let tile = bounds(&mut visual, "narrow-tile");
+            let tab = bounds(&mut visual, &format!("debug-tab-{}", view.primary().id.0));
+            assert!(tab.left() >= tile.left() && tab.left() < tile.right() - px(40.), "{view:?}: {tab:?} in {tile:?}");
+        }
+
+        // The tile gets narrower while a view with its tab at the far end is open.
+        resize(&mut visual, 700.);
+        let last = workspace.update(&mut visual, |workspace, cx| {
+            let id = workspace.layout.find_tile_of(PanelKind::CallStack.primary()).unwrap();
+            let kind = workspace.layout.tile_items(id).unwrap().last().unwrap().kind;
+            workspace.show_view(kind, cx).unwrap();
+            kind
+        });
+        let selector = format!("debug-tab-{}", last.primary().id.0);
+        let wide = bounds(&mut visual, &selector);
+        assert!(wide.left() > bounds(&mut visual, "narrow-tile").left() + px(170.), "Every tab fits: {wide:?}");
+        resize(&mut visual, 170.);
+        let in_sight = |visual: &mut VisualTestContext| {
+            let (tile, tab) = (bounds(visual, "narrow-tile"), bounds(visual, &selector));
+            tab.left() >= tile.left() && tab.left() < tile.right() - px(40.)
+        };
+        assert!(in_sight(&mut visual));
+
+        // Somebody looks at the other tabs. Drawing it again does not take that back.
+        let strip = bounds(&mut visual, &selector);
+        scroll(&mut visual, strip, 400.);
+        for width in [171., 172.] {
+            resize(&mut visual, width);
+            bounds(&mut visual, "narrow-tile");
+        }
+        assert!(!in_sight(&mut visual));
     }
 
     #[gpui::test]

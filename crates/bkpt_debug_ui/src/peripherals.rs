@@ -101,6 +101,7 @@ impl DebugWorkspace {
                     cx.listener(move |this, _, _, cx| this.refresh_peripherals(panel, cx)),
                 )),
         );
+        body = body.children(self.watched_rows(panel, role, |watch| watch.peripheral.is_some(), p, cx));
         let Some(path) = path else {
             return body.child(div().p(sp(10.)).child("Choose peripheral register descriptions under Setup > Debug > CPUs & firmware > Edit firmware & peripherals, then Save.")
                 .child(button(("svd-targets",panel.id.0), "Setup", p)
@@ -463,10 +464,7 @@ impl DebugWorkspace {
                         .on_click(move |_, _, cx| {
                             let _ = weak.update(cx, |this, cx| {
                                 this.monitor_peripheral(role.clone(), intent.clone(), source, cx);
-                                this.reveal_panel(PanelKind::Symbols, cx);
-                                if source.hardware() {
-                                    this.reveal_panel(PanelKind::HardwareTrace, cx);
-                                }
+                                if source.hardware() { this.show_data_slot(&role, &intent, cx); }
                             });
                         }),
                 );

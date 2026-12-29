@@ -273,11 +273,9 @@ def prepare_toolkit(studio, snapshot, *, signer=None, preferred=None, explicit=F
 
 def verify_inventory(directory, info):
     required = ('bkpt', 'bkpt-fw', 'bkpt-system', 'bkpt-trace', 'bkpt-serve', 'bkpt-code', 'bkpt-license', 'bkpt-domain',
-                'bkpt-probe', 'bkpt-gdbserver', 'bkpt-capture', 'bkpt-riscv-server', 'bkpt-riscv-probe', 'bkpt-ntrace')
+                'bkpt-probe-host', 'bkpt-capture')
     suffix = '.exe' if info['os'] == 'win' else ''
     names = {name + suffix for name in required}
-    if suffix:
-        names.add('libusb-1.0.dll')
     files = {}
     for path in directory.rglob('*'):
         if path.is_symlink() or not path.resolve().is_relative_to(directory.resolve()):

@@ -5,79 +5,74 @@ use serde_json::json;
 use std::fs;
 
 #[test]
-fn saved_jlink_project_binds_the_sdk_cpu_before_agent_attach_without_writing() -> anyhow::Result<()> {
+fn a_saved_jlink_project_with_a_device_name_opens_without_being_rewritten() -> anyhow::Result<()> {
     use bkpt_debug_runtime::{SessionMode, TraceSettings, trace_setup};
+    use bkpt_toolkit_client::configuration::save_setup_if_current;
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     fs::create_dir(root.join(".bkpt"))?;
     fs::write(root.join("demo.elf"), b"fixture")?;
     let path = root.join(".bkpt/bkpt.json");
-    let mut settings = json!({"debug": {
-        "session": {"schemaVersion": 1, "cores": [{"role": "west", "label": "West",
-            "primaryImage": "app", "images": [{"id": "app", "elf": "demo.elf"}]}]},
-        "sessionLocal": {"schemaVersion": 1, "hardware": {
-            "probeKind": "jlink", "serial": "123456", "device": "fixture"
-        }}
-    }});
-    for cpuid in [None, Some(0x410fc241u32)] {
-        if let Some(expected) = cpuid {
-            settings["debug"]["sessionLocal"]["cores"] = json!({"west":{"cpuid":expected}});
-        }
+    let place = "ap0:0xe000e000";
+    for (endpoint, cpuid) in [("default", None), ("default", Some(0x410fc241u32)), (place, Some(0x410fc241))] {
+        let settings = json!({"debug": {
+            "session": {"schemaVersion": 1, "cores": [{"role": "west", "label": "West",
+                "primaryImage": "app", "images": [{"id": "app", "elf": "demo.elf"}]}]},
+            "sessionLocal": {"schemaVersion": 1, "hardware": {
+                "probeKind": "jlink", "serial": "123456", "device": "fixture"
+            }, "cores": {"west": {"endpoint": endpoint, "cpuid": cpuid}}}
+        }});
         let original = settings.to_string();
         fs::write(&path, &original)?;
         let setup = load_project(root, std::env::current_exe()?)?;
         let role = &setup.session.cores[0].role;
-        assert_eq!(setup.local.cores[role].endpoint.as_deref(), Some("default"));
         for mode in [SessionMode::AttachHalted, SessionMode::Start] {
             let wire = setup.open_config(mode).map_err(anyhow::Error::msg)?;
             assert_eq!(wire.cores.len(), 1);
-            assert_eq!(wire.cores[0].id, "default");
+            assert_eq!(wire.cores[0].id, endpoint);
             assert_eq!(wire.cores[0].cpuid, cpuid.unwrap_or(0));
-            assert_eq!(wire.probe.device.as_deref(), Some("fixture"));
-            assert_eq!(wire.probe.speed_khz, Some(2000));
+            assert_eq!((wire.probe.device, wire.probe.speed_khz), (None, None), "Toolkit chooses what nobody set");
         }
-        let mut clocks = TraceSettings { cpu_hz: 80_000_000, trace_hz: 80_000_000, swo_hz: 2_000_000 };
+        let clocks = TraceSettings { cpu_hz: 80_000_000, trace_hz: 80_000_000, swo_hz: 2_000_000 };
         assert!(trace_setup(&clocks, &setup, None, role).is_ok());
-        clocks.trace_hz = 0;
-        let error = trace_setup(&clocks, &setup, None, role).unwrap_err();
-        assert!(error.contains("Trace Hz") && !error.contains("Scan"));
         assert_eq!(fs::read_to_string(&path)?, original);
+
+        let mut edited = setup.clone();
+        edited.local.hardware.speed_khz = Some(4000);
+        save_setup_if_current(edited, Some(&setup)).map_err(anyhow::Error::msg)?;
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let hardware = &saved["debug"]["sessionLocal"]["hardware"];
+        assert_eq!((&hardware["device"], &hardware["speedKhz"]), (&json!("fixture"), &json!(4000)));
     }
     Ok(())
 }
 
 #[test]
-fn multicore_jlink_retarget_checks_the_previous_hardware_profile() -> anyhow::Result<()> {
-    use bkpt_debug_runtime::{app_settings::SimulatorInstance, config::Setup};
-    use bkpt_toolkit_client::configuration::save_setup;
+fn a_jlink_project_keeps_the_addresses_of_both_cores_when_no_toolkit_runs() -> anyhow::Result<()> {
+    use bkpt_debug_runtime::{ProbeFacts, config::Setup};
+    use bkpt_toolkit_client::configuration::{load_workspace, save_setup_if_current};
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     fs::create_dir(root.join(".bkpt"))?;
-    let mut hardware = Setup::draft(root.to_owned());
-    hardware.select_target("cortex-m", "jlink").map_err(anyhow::Error::msg)?;
-    hardware.local.hardware.device = "first-device".into();
-    hardware.session.cores[0].images[0].elf = "primary.elf".into();
-    let mut peer = hardware.session.cores[0].clone();
-    peer.role = "peer".into();
-    peer.images[0].elf = "peer.elf".into();
-    hardware.session.cores.push(peer);
-    let hardware = save_setup(hardware).map_err(anyhow::Error::msg)?;
-    let mut dropped = hardware.clone();
-    dropped.session.cores.pop();
-    dropped.local.hardware.device = "other-device".into();
-    assert!(save_setup(dropped).err().unwrap().contains("application"));
-    let mut simulator = hardware.clone();
-    simulator.select_simulator(&SimulatorInstance {
-        id: "sim".into(), label: "Simulator".into(), provider: "renode".into(),
-        executable: std::env::current_exe()?, env: Default::default(),
-    }, "cortex-m").map_err(anyhow::Error::msg)?;
-    let mut restored = save_setup(simulator).map_err(anyhow::Error::msg)?;
-    restored.select_target("cortex-m", "jlink").map_err(anyhow::Error::msg)?;
-    let mut changed = restored.clone();
-    changed.local.hardware.device = "other-device".into();
-    assert!(save_setup(changed).err().unwrap().contains("application"));
-    let saved = save_setup(restored).map_err(anyhow::Error::msg)?;
-    assert_eq!(saved.local.hardware.device, "first-device");
+    let mut setup = Setup::draft(root.to_owned());
+    setup.probes = ProbeFacts::new(vec![serde_json::from_value(json!({"kind":"jlink","architectures":["cortex-m","future-core"]}))?]);
+    setup.select_target("cortex-m", "jlink").map_err(anyhow::Error::msg)?;
+    setup.local.hardware.serial = "12345".into();
+    let mut twin = setup.session.cores[0].clone();
+    twin.role = "radio".into();
+    setup.session.cores.push(twin);
+    for (role, endpoint) in [("application", "ap3:0xe000e000"), ("radio", "ap0:0xe000e000")] {
+        setup.local.cores.entry(role.into()).or_default().endpoint = Some(endpoint.into());
+    }
+    let saved = save_setup_if_current(setup.clone(), None).map_err(anyhow::Error::msg)?;
+    assert!(saved.target_choices().iter().any(|choice| choice.architecture == "future-core"), "A save keeps what is known about the probe");
+    let loaded = load_workspace(root, None)?;
+    assert_eq!(loaded.local.cores, setup.local.cores);
+    assert!(!fs::read_to_string(root.join(".bkpt/bkpt.json"))?.contains("future-core"));
+    let mut edited = loaded.clone();
+    edited.local.hardware.speed_khz = Some(4000);
+    let saved = save_setup_if_current(edited, Some(&loaded)).map_err(anyhow::Error::msg)?;
+    assert_eq!(saved.local.cores, setup.local.cores);
     Ok(())
 }
 
@@ -269,8 +264,6 @@ fn saving_targets_preserves_other_settings_and_keeps_ide_paths_out() -> anyhow::
     for key in [
         "engine",
         "gdb",
-        "gdbserver",
-        "probeTool",
         "installed-tools",
         "installed-gdb",
     ] {
@@ -522,29 +515,17 @@ fn project_images_are_shared_and_configuration_changes_keep_inactive_choices() -
     assert_eq!(restored.local.hardware.serial,"updated");
     assert_eq!(restored.session.core(&"left".into()),Some(left));
 
-    // The active image list can hide the role that owns the J-Link endpoint.
+    // The core that a configuration hides keeps its place, also across a simulator.
     document["debug"]["sessionLocal"]["hardware"]["probeKind"] = "jlink".into();
-    document["debug"]["sessionLocal"]["hardware"]["device"] = "first-device".into();
     document["build"]["local"]["activeConfiguration"] = "release".into();
     document["debug"]["sessionLocal"]["cores"] = json!({
-        "left":{"endpoint":"default"}, "right":{"endpoint":"default"}
+        "left":{"endpoint":"ap3:0xe000e000"}, "right":{"endpoint":"ap0:0xe000e000"}
     });
-    fs::write(&file,serde_json::to_vec(&document)?)?;
-    assert!(format!("{:#}", load_workspace(root, None).err().unwrap()).contains("unique"));
-    document["debug"]["sessionLocal"]["cores"] = json!({"right":{"endpoint":"default"}});
     fs::write(&file,serde_json::to_vec(&document)?)?;
     let release = load_workspace(root,None)?;
     let launch = release.for_core(None).map_err(anyhow::Error::msg)?;
-    assert!(launch.jlink_endpoint_blocker(None).is_some());
-    assert!(!launch.local.cores.contains_key(&"left".into()));
-    let mut conflicting = release.clone();
-    conflicting.local.cores.entry("left".into()).or_default().endpoint = Some("default".into());
-    let original = fs::read(&file)?;
-    assert!(save_setup_if_current(conflicting, Some(&release)).unwrap_err().contains("unique"));
-    let mut retarget = release.clone();
-    retarget.local.hardware.device = "other-device".into();
-    assert!(save_setup_if_current(retarget, Some(&release)).unwrap_err().contains("right"));
-    assert_eq!(fs::read(&file)?, original);
+    assert_eq!(launch.local.cores.len(), 1);
+    assert_eq!(launch.local.cores[&"left".into()].endpoint.as_deref(), Some("ap3:0xe000e000"));
     save_setup_if_current(release.clone(), Some(&release)).map_err(anyhow::Error::msg)?;
     let mut simulator = release.clone();
     simulator.select_simulator(&bkpt_debug_runtime::app_settings::SimulatorInstance {
@@ -555,16 +536,14 @@ fn project_images_are_shared_and_configuration_changes_keep_inactive_choices() -
     let simulated = load_workspace(root, None)?;
     let mut restored = simulated.clone();
     restored.select_target("cortex-m", "jlink").map_err(anyhow::Error::msg)?;
-    let mut retarget = restored.clone();
-    retarget.local.hardware.device = "other-device".into();
-    assert!(save_setup_if_current(retarget, Some(&simulated)).unwrap_err().contains("right"));
     save_setup_if_current(restored, Some(&simulated)).map_err(anyhow::Error::msg)?;
     document = serde_json::from_slice(&fs::read(&file)?)?;
-    assert!(document["debug"]["sessionLocal"].get("hasInactiveCores").is_none());
     document["build"]["local"]["activeConfiguration"] = "debug".into();
     fs::write(&file,serde_json::to_vec(&document)?)?;
     let restored = load_workspace(root,None)?;
-    assert_eq!(restored.local.cores[&"right".into()].endpoint.as_deref(), Some("default"));
-    assert!(restored.for_core(Some(&"left".into())).is_err());
+    for (role, place) in [("left", "ap3:0xe000e000"), ("right", "ap0:0xe000e000")] {
+        let launch = restored.for_core(Some(&role.into())).map_err(anyhow::Error::msg)?;
+        assert_eq!(launch.local.cores[&role.into()].endpoint.as_deref(), Some(place));
+    }
     Ok(())
 }

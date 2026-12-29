@@ -158,9 +158,9 @@ class ReleaseWorkspace(unittest.TestCase):
         revision = snapshot['sources']['toolkit_ref']['sha']
         package.mkdir(parents=True)
         names = ['bkpt', 'bkpt-fw', 'bkpt-system', 'bkpt-trace', 'bkpt-serve', 'bkpt-code', 'bkpt-license', 'bkpt-domain',
-                 'bkpt-probe', 'bkpt-gdbserver', 'bkpt-capture', 'bkpt-riscv-server', 'bkpt-riscv-probe', 'bkpt-ntrace']
+                 'bkpt-probe-host', 'bkpt-capture']
         if host == 'win':
-            names = [name + '.exe' for name in names] + ['libusb-1.0.dll']
+            names = [name + '.exe' for name in names]
         files = {}
         for name in names:
             data = name.encode()
@@ -187,7 +187,7 @@ class ReleaseWorkspace(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'does not match'):
                     policy.prepare_toolkit(self.studio, snapshot, preferred=package, explicit=True)
             manifest.write_text(json.dumps(info))
-            (package / 'bkpt-probe').write_bytes(b'tampered')
+            (package / 'bkpt-probe-host').write_bytes(b'tampered')
             with self.assertRaisesRegex(ValueError, 'inventory differs'):
                 policy.prepare_toolkit(self.studio, snapshot)
 
@@ -222,12 +222,12 @@ class ReleaseWorkspace(unittest.TestCase):
                     self.assertIn('--with-firmware', command)
                     self.assertEqual(Path(command[command.index('--build-dir') + 1]), cache / 'toolkit-build')
 
-    def test_selected_native_libraries_require_fresh_toolkit_staging(self):
+    def test_a_selected_build_environment_requires_fresh_toolkit_staging(self):
         snapshot = policy.release_sources(self.studio)
         cache = self.studio.parent / 'cache'
         package = cache / 'toolkit/mac-arm64'
         self.toolkit_package(package, snapshot, 'mac', 'arm64')
-        env = dict(PKG_CONFIG_PATH='/opt/homebrew/opt/libusb/lib/pkgconfig')
+        env = dict(MACOSX_DEPLOYMENT_TARGET='12.0')
         with patch.object(policy.platform, 'system', return_value='Darwin'), \
                 patch.object(policy.platform, 'machine', return_value='arm64'), \
                 patch.object(subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'build')) as build:

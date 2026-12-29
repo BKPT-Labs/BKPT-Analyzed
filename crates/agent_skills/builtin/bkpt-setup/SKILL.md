@@ -119,9 +119,8 @@ Skip completed steps. Never read Studio's source.
    and report any mismatch. Never silently substitute another probe.
    If the next operation is `scan`, go directly to step 3. For a simulator,
    keep the selected simulator and skip hardware and flash setup.
-2. If a probe is needed, use `select_probe` with `probe_kind` (and
-   `device` when that probe's debug
-   server needs one, for example a J-Link device name). With exactly one probe of
+2. If a probe is needed, use `select_probe` with `probe_kind`. Pass
+   `architecture` only to change the project's architecture. With exactly one probe of
    that kind attached, omit `serial`. With several, do not guess: ask the
    engineer which serial is on the board unless they already said so, then pass
    it. The engineer confirms that choice.
@@ -132,13 +131,11 @@ Skip completed steps. Never read Studio's source.
    Studio assigns a single available CPU to a single project CPU on a complete
    scan. If CPU selection still needs input, ask the engineer to choose the
    connections under Setup > Debug. Never guess from names
-   or order. Do not repeat a failed or ambiguous scan. RISC-V identifies the CPU
-   during a session. J-Link offers optional read-only CoreSight discovery
-   by serial. It does not assign CPUs or change firmware bindings.
-   For J-Link, get the exact SEGGER device name from the project or engineer
-   and pass it to `select_probe`. Studio uses the SEGGER-selected CPU for a
-   single role. Never guess an access port or connect to test setup. Preserve
-   a configured speed. A blank speed uses 2000 kHz. If Studio reports a missing
+   or order. Do not repeat a failed or ambiguous scan. This is the same for
+   ST-LINK, J-Link, CMSIS-DAP and FTDI probes and for Arm and RISC-V CPUs.
+   Each CPU is named by its place, for example `ap0:0xe000e000`. Never guess
+   a place or connect to test setup. Preserve a configured speed.
+   Report the message of a refused scan as it is. If it asks for SEGGER's
    library, direct the engineer to Tools > Debug & analysis > SEGGER J-Link installation.
 4. For Flash setup, preserve a working command. If one is missing,
    use `flash_command` as described in bkpt-import. Use the

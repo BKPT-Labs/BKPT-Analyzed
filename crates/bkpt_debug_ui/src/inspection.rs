@@ -167,15 +167,16 @@ impl DebugWorkspace {
             rows = rows.child(self.rtos_strip(panel, p, cx));
         }
         if panel.kind == PanelKind::Watch {
-            if !self.recordings.active() {
+            let watched = !self.symbol_watch_intents(&input.selection.core_role).is_empty();
+            if watched || !self.recordings.active() {
                 rows = rows.child(div().flex_shrink_0().text_color(p.text_dim)
-                    .child(if self.symbol_watch_intents(&input.selection.core_role).is_empty() {
-                        "Live watches · use + in Symbols to add a signal"
-                    } else {
-                        "Live watches"
+                    .child(match (self.recordings.active(), watched) {
+                        (true, _) => "Recorded watches",
+                        (false, true) => "Live watches",
+                        (false, false) => "Live watches · add one with + in Symbols or Monitor in Peripherals",
                     }))
-                    .child(div().id(("watch-signals", panel.id.0)).max_h(sp(180.)).flex_shrink_0().overflow_y_scroll()
-                        .child(self.live_symbol_rows(Some(&input.selection.core_role), p, cx)));
+                    .child(div().id(("watch-signals", panel.id.0)).max_h(sp(260.)).flex_shrink_0().overflow_y_scroll()
+                        .child(self.live_symbol_rows(&input.selection.core_role, p, cx)));
             }
             rows = rows.child(self.watch_controls(panel, p, cx));
         }

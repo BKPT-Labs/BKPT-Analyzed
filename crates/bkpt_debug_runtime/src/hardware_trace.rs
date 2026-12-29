@@ -236,14 +236,11 @@ mod tests {
     }
 }
 impl TraceSettings {
-    pub fn validate(&self, explicit: bool) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         if self.cpu_hz == 0 || self.swo_hz == 0 || self.swo_hz > 50_000_000 {
             return Err(
                 "Set the firmware's actual core clock and SWO rate in Hardware Trace.".into(),
             );
-        }
-        if explicit && (self.trace_hz < self.swo_hz || self.trace_hz % self.swo_hz != 0) {
-            return Err("Set a trace-source clock that is a whole multiple of the SWO rate in Hardware Trace.".into());
         }
         Ok(())
     }

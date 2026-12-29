@@ -74,10 +74,8 @@ pub struct SetupInput {
     probe_kind: Option<String>,
     /// select_probe: required when several probes of the kind are attached.
     serial: Option<String>,
-    /// select_probe: only when the probe kind debugs several architectures.
+    /// select_probe: only to change the project's architecture.
     architecture: Option<String>,
-    /// select_probe: device name for probe kinds whose debug server needs one.
-    device: Option<String>,
     /// follow_build: use the exact core_role and image_id from prepared_build.
     /// Never substitute a draft debug row or infer either ID from the CPU name.
     core_role: Option<String>,
@@ -114,7 +112,7 @@ impl SetupInput {
         let checks = [
             (uses(!self.configuration.is_empty(), &[Operation::Status, Operation::Configure, Operation::Build, Operation::Prepare]), "configuration"),
             (uses(!self.output_directories.is_empty(), &[Operation::Status, Operation::Configure, Operation::Build, Operation::Prepare]), "output_directories"),
-            (uses(self.probe_kind.is_some() || self.serial.is_some() || self.architecture.is_some() || self.device.is_some(), &[Operation::SelectProbe]), "probe_kind, serial, architecture and device"),
+            (uses(self.probe_kind.is_some() || self.serial.is_some() || self.architecture.is_some(), &[Operation::SelectProbe]), "probe_kind, serial and architecture"),
             (uses(self.core_role.is_some() || self.image_id.is_some(), &[Operation::FollowBuild]), "core_role and image_id"),
             (uses(self.flash_command.is_some(), &[Operation::FlashCommand]), "flash_command"),
         ];
@@ -133,9 +131,6 @@ impl SetupInput {
                 }
                 if !bounded(&self.serial, 256) || !bounded(&self.architecture, 64) {
                     return Err("serial and architecture must not be empty".into());
-                }
-                if self.device.as_ref().is_some_and(|device| device.len() > 256) {
-                    return Err("device is at most 256 bytes".into());
                 }
                 Ok(())
             }
@@ -177,7 +172,6 @@ impl SetupInput {
                 probe_kind: text(&self.probe_kind)?,
                 serial: text(&self.serial),
                 architecture: text(&self.architecture),
-                device: self.device.clone(),
             },
             Operation::FollowBuild => bkpt_host::AgentSetupRequest::FollowBuild {
                 core_role: text(&self.core_role)?,
@@ -431,9 +425,11 @@ mod tests {
             selected.debug_request(),
             Some(bkpt_host::AgentSetupRequest::SelectProbe { serial: None, .. })
         ));
-        assert!(input(json!({"operation":"select_probe","project_folder":folder,"probe_kind":"kind-a","serial":" 123 ","device":"PART-1"}))
+        assert!(input(json!({"operation":"select_probe","project_folder":folder,"probe_kind":"kind-a","serial":" 123 "}))
             .unwrap().debug_request().is_some_and(|request| matches!(request,
                 bkpt_host::AgentSetupRequest::SelectProbe { serial: Some(serial), .. } if serial == "123")));
+        assert!(input(json!({"operation":"select_probe","project_folder":folder,"probe_kind":"kind-a","device":"PART-1"})).is_err(),
+            "no probe asks for a device name");
         assert!(input(json!({"operation":"select_probe","project_folder":folder})).is_err());
         assert!(input(json!({"operation":"select_probe","project_folder":folder,"probe_kind":""})).is_err());
         assert!(input(json!({"operation":"select_probe","project_folder":folder,"probe_kind":"kind-a","serial":"  "})).is_err());

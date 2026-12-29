@@ -166,6 +166,12 @@ struct Worker {
     #[cfg(test)]
     test_client: Option<Client>,
 }
+/// One sample too many for this queue leaves a hole in the numbered events and ends the session, and
+/// Toolkit sends all samples taken while a trace starts at once: 60 envelopes were seen on a board.
+fn client_options() -> Options {
+    Options { sample_capacity: 1024, ..Options::default() }
+}
+
 impl Worker {
     fn publish(&self) {
         self.publish_update(false);
@@ -220,6 +226,12 @@ impl Worker {
                 if !cleanup.processes_released { return Err(cleanup.message); }
                 self.state.view.toolkit_operations = Default::default();
                 self.state.view.toolkit_identity = None;
+                // They stay for another probe or board: the same Toolkit says the same again.
+                if setup.app_toolkit != self.state.setup.app_toolkit || setup.app_tools != self.state.setup.app_tools
+                    || setup.local.hardware.engine != self.state.setup.local.hardware.engine
+                {
+                    self.state.view.probe_facts = Default::default();
+                }
             }
             // Stale ELF catalogs are fenced by the worker-wide request counter.
             // Keep unrelated offline History work and its completion replies.
@@ -233,6 +245,7 @@ impl Worker {
             }
             self.state.view.discovered_setup = None;
             self.state.setup = setup;
+            self.state.setup.probes = self.state.view.probe_facts.clone();
         }
         Ok(())
     }
@@ -248,7 +261,7 @@ impl Worker {
                 program: self.state.setup.engine()?,
                 working_directory: self.state.setup.root.clone(),
                 environment: BTreeMap::new(),
-                client: Options::default(),
+                client: client_options(),
                 cleanup_timeout: Duration::from_secs(10),
             })
             .await
@@ -672,7 +685,7 @@ impl Worker {
                 }
             }
             // A simulated target has no probes to list, and probe.list would still
-            // make the Toolkit resolve bkpt-probe; every caller (startup, save
+            // make the Toolkit resolve bkpt-probe-host; every caller (startup, save
             // retry, Find probes) only needs the configuration taken.
             Command::Discover(setup) if setup.uses_simulator() => {
                 self.prepare_configuration(setup).await?;
@@ -732,12 +745,6 @@ impl Worker {
             Command::Scan(setup) => {
                 self.recover_failed_connection().await?;
                 if self.debug_probe.is_some() { return Err("End the current probe operation before scanning".into()); }
-                if setup.uses_jlink() {
-                    // Moving a probe between boards does not change its serial.
-                    // A failed rescan must not leave the previous CPU on screen.
-                    self.state.view.scan = None;
-                    self.state.view.scan_restored = false;
-                }
                 let args = setup.scan_request()?;
                 let probe=crate::flash::reserve_streaming_probe(&setup.local.hardware.probe_kind, &setup.local.hardware.serial,crate::flash::ProbeClient::Debug)?;
                 let client = self.prepare(setup).await?;
@@ -1113,14 +1120,6 @@ impl Worker {
     fn apply_scan(&mut self, scan: p::discovery::ScanResult) -> std::result::Result<(), String> {
         if self.state.model.connection().is_some() {
             return Err("Disconnect before applying target discovery".into());
-        }
-        if self.state.setup.uses_jlink() {
-            // The inventory describes MEM-APs. Only the SEGGER device selects
-            // the debug endpoint, so no role or project change is proposed.
-            self.state.view.scan = Some(crate::discovery::jlink_inventory(&self.state.setup, scan)?);
-            self.state.view.scan_restored = false;
-            self.state.view.discovered_setup = None;
-            return Ok(());
         }
         // A stale build preview must not prevent reporting newly observed CPUs.
         let mut discovery_setup = self.state.setup.clone();

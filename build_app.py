@@ -328,9 +328,9 @@ def run(command, env):
     subprocess.run([str(part) for part in command], cwd=ROOT, env=env, check=True)
 
 
-# Toolkit executables a source build of BKPT-Toolkit produces; the native Toolkit
-# helpers are built separately by the Toolkit packager.
-SOURCE_BUILT_TOOLKIT = ('bkpt', 'bkpt-trace', 'bkpt-code', 'bkpt-serve', 'bkpt-system')
+# Toolkit executables a source build of BKPT-Toolkit produces; the Toolkit packager
+# adds the instruction trace decoder.
+SOURCE_BUILT_TOOLKIT = ('bkpt', 'bkpt-probe-host', 'bkpt-trace', 'bkpt-code', 'bkpt-serve', 'bkpt-system')
 
 
 def cargo_binaries(command, repo, env, required):
@@ -452,8 +452,9 @@ def stage_toolkit(arguments, config, env):
         return
     bins = Path(env['CARGO_TARGET_DIR']) / profile / 'resources' / 'bins'
     suffix = '.exe' if HOST == 'win' else ''
-    if (package / f'bkpt_gdbserver{suffix}').exists() and not (package / f'bkpt-gdbserver{suffix}').is_file():
-        raise ValueError(f'Legacy Toolkit package at {package}. Rebuild it with BKPT-Toolkit/tools/build.py.')
+    if not (package / f'bkpt-probe-host{suffix}').is_file():
+        raise ValueError(f'The Toolkit package at {package} has no bkpt-probe-host, so it is from before the '
+                         'probe host. Rebuild it with BKPT-Toolkit/tools/build.py.')
     sources = {path.relative_to(package): path for path in package.rglob('*') if path.is_file()}
     source_build = ROOT.parent / 'BKPT-Toolkit' / 'target' / HOST / 'release'
     replaced = []

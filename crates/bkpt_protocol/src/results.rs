@@ -70,29 +70,33 @@ records! {
         core_id: String, state: String, state_revision: u64, stop_id: u64,
         /// Verified attach identity, included in session status; absent in early core events.
         #[serde(default, skip_serializing_if = "Option::is_none")] cpuid: Option<u32>,
-        stopped: Option<Stop>, elf: PathBuf, source_revision: u64,
+        stopped: Option<Stop>,
+        /// Null for a core that is only watched and has no ELF.
+        elf: Option<PathBuf>, source_revision: u64,
         image_set: crate::images::ImageSet, image_identities: BTreeMap<String, String>, symbols_loaded: bool
     }
-    SessionProbe { kind: ProbeKind, serial: String }
+    SessionProbe {
+        kind: ProbeKind,
+        /// Empty when the probe has none.
+        serial: String,
+        /// What the probe has said about itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")] location: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] interface: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] product: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] firmware: Option<String>
+    }
     /// Present for simulator sessions: which simulator runs the target.
     SessionSimulator { provider: String, executable: PathBuf, mcu: String }
-    /// Null means the native server did not report a reset capability decision.
+    /// Null means that nobody knows whether this target can be reset.
     SessionCapabilities {
         target_reset: Option<bool>, target_reset_reason: String, after: Vec<CloseState>,
         report: crate::capabilities::CapabilityReport
     }
     SessionStatus {
-        /// The target.scan result observed at open. Effects cover inventory reads only.
-        // The schema directory already exports the full target.scan schema.
-        // Inlining it again in every status and recovery reply exceeds the wire limit.
-        #[schemars(with = "Option<BTreeMap<String, Value>>")]
-        #[serde(default, skip_serializing_if = "Option::is_none")] discovery: Option<Box<crate::discovery::ScanResult>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")] discovery_error: Option<String>,
         session_id: String, state: String, #[serde(default)] arch: crate::Arch, probe: SessionProbe, cores: Vec<CoreState>,
         #[serde(default, skip_serializing_if = "Option::is_none")] recording: Option<SessionRecordingStatus>,
         launch: LaunchStatus, capabilities: SessionCapabilities,
         #[serde(default, skip_serializing_if = "Option::is_none")] simulator: Option<SessionSimulator>,
-        #[serde(default, skip_serializing_if = "Option::is_none")] streaming: Option<StreamingStatus>,
         /// Per-request outcomes installed at the attach halt, before launch.
         /// Older engines and ordinary status replies may omit these receipts.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] breakpoints: BTreeMap<String, Vec<PresetBreakpoint>>
@@ -134,15 +138,9 @@ records! {
         core_id: String, observed_before: String, complete: bool, requested_after: CloseState,
         confirmed_after: Option<CloseState>, error: Option<Error>
     }
-    AbandonedCore { core_id: String, process_released: bool, exit_error: Option<Error> }
-    Abandonment {
-        processes_released: bool, target_cleanup_confirmed: bool, requested_after: Unknown,
-        cores: Vec<AbandonedCore>, control_error: Option<Error>, native_error: Option<Error>,
-        activity_error: Option<Error>
-    }
     RecoveredFirmware { core_id: String, result: FirmwareVerification }
     Recovery {
-        previous_session_id: String, session: SessionStatus, previous_release: RecoveryRelease,
+        previous_session_id: String, session: SessionStatus, previous_release: SessionCleanup,
         firmware: Vec<RecoveredFirmware>, debug_intent_restored: bool, resumed: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")] recovery: Option<RecoveryStatus>
     }
@@ -329,11 +327,15 @@ records! {
         data: Vec<TraceSummaryData>, text_events: u64, pc: TraceSummaryProfile,
         trace_source: serde_json::Value
     }
-    /// `contents` is `length` bytes as hex, read through the watch `activity_id`.
-    /// `core_state` is the core's state when the read returned.
+    /// `contents` is `length` bytes as hex, read through the watch `activity_id`. A probe
+    /// needs no watch for it, and then none is named. `core_state` is the core's state
+    /// when the read returned.
     WatchRead {
-        activity_id: String, address: String, #[schemars(range(min = 1, max = 64))] length: u32,
-        contents: String, core_state: String
+        #[serde(default, skip_serializing_if = "Option::is_none")] activity_id: Option<String>,
+        address: String, #[schemars(range(min = 1, max = 64))] length: u32,
+        contents: String, core_state: String,
+        /// As in a sample of a watch.
+        #[serde(default, skip_serializing_if = "Option::is_none")] in_doubt: Option<bool>
     }
     /// `memory` is what the range reads back as after the write. A register can
     /// legitimately read back differently, so a mismatch is `verified:false`, not an error.
@@ -403,13 +405,13 @@ records! {
         /// Grouped classes: usage means any state/chk/nocp component is present.
         /// Raw enabled/supported lists above retain exact component evidence.
         enabled_classes: Vec<String>, supported_classes: Vec<String>,
-        /// What the native side identified the core as: its name (`Cortex-M7`), its
+        /// What the core has said it is: its name (`Cortex-M7`), its
         /// architecture profile (`armv7-m`, `armv8-m mainline`) and whether it has an FPU.
         #[serde(default, skip_serializing_if="Option::is_none")] core: Option<String>,
         #[serde(default, skip_serializing_if="Option::is_none")] profile: Option<String>,
         #[serde(default, skip_serializing_if="Option::is_none")] fpu: Option<bool>
     }
-    /// Native fault report fields depend on the core architecture and native schema.
+    /// The fields of a fault report depend on the architecture of the core.
     FaultAnalysis { report: BTreeMap<String, Value>, fault_evidence: bool, provenance: String }
     /// `kind` is `live_memory`, `pc_profile`, `itm_text`, `hardware_trace`, `domain` or `recorder`.
     /// `domain` is present for a domain activity; `internal` marks a watch the
@@ -421,8 +423,11 @@ records! {
         #[serde(default, skip_serializing_if = "Option::is_none")] recording: Option<WatchRecordingStatus>,
         #[serde(default, skip_serializing_if = "Option::is_none")] domain: Option<crate::domain::Status>,
         #[serde(default, skip_serializing_if = "Option::is_none")] recorder: Option<crate::recorder::Status>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")] internal: bool
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] internal: bool,
+        /// Entries that were read before and cannot be read now. They are tried again.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] entry_errors: Vec<EntryError>
     }
+    EntryError { entry_index: usize, error: Error }
     WatchRecordingStatus {
         path: PathBuf, format: String, samples_written: u64, bytes_written: u64,
         max_bytes: u64, finalized: bool, error: Option<Error>
@@ -454,7 +459,20 @@ records! {
     }
     TraceHealth {
         bytes_per_s: f64, share_pct: f64, overflows: u64, rejected: u64,
-        clipped: u64, resyncs: u64, corrupt_bytes: u64
+        clipped: u64, resyncs: u64, corrupt_bytes: u64,
+        /// What did not arrive. A simulator does not say that, and then these are absent and
+        /// not zero.
+        #[serde(default, skip_serializing_if = "Option::is_none")] gaps: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] missing_bytes: Option<u64>,
+        /// Gaps of which nobody can say how long they are.
+        #[serde(default, skip_serializing_if = "Option::is_none")] unsized_gaps: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] target_resets: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] unjoinable_blocks: Option<u64>,
+        /// Blocks for which the probe cannot say whether it lost something.
+        #[serde(default, skip_serializing_if = "Option::is_none")] loss_not_reported: Option<u64>,
+        /// All bytes that have come.
+        #[serde(default, skip_serializing_if = "Option::is_none")] bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] waiting_for_sync: Option<bool>
     }
     TraceAttribution {
         image_id: Option<String>, candidates: Vec<String>,
@@ -515,7 +533,14 @@ records! {
         entry_index: usize, interval_ms: u64, host_begin_us: u64, host_end_us: u64,
         address: String, length: u32, contents: String, symbol: Option<SampleSymbol>,
         peripheral: Option<SamplePeripheral>, scalar: Option<crate::inspection::Scalar>,
-        #[schemars(extend("enum" = ["unknown", "none-described", "side-effects"]))] read_effects: String
+        #[schemars(extend("enum" = ["unknown", "none-described", "side-effects"]))] read_effects: String,
+        /// Whether the core was asleep when it was read, where that is known. A sleep that is
+        /// shorter than the time between two looks can be missed.
+        #[serde(default, skip_serializing_if = "Option::is_none")] asleep: Option<bool>,
+        /// Some chips give wrong bytes without an error while a core sleeps. True when that
+        /// can have happened here: it is such a chip, and its program sleeps now and then.
+        /// Absent when nobody knows it for this chip or has not seen the program sleep yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")] in_doubt: Option<bool>
     }
     PcSource { file: String, line: u32 }
     PcCount {
@@ -537,7 +562,7 @@ records! {
     /// `domain` carries a domain activity's analysis frame; its `values` are then empty.
     Sample {
         sequence: u64, session_id: String, core_id: String, state_revision: u64,
-        source_revision: u64, elf: PathBuf, core_state: String, provenance: String,
+        source_revision: u64, elf: Option<PathBuf>, core_state: String, provenance: String,
         image_set: Option<crate::images::ImageSet>, image_identities: Option<BTreeMap<String, String>>,
         clock: String, host_begin_us: u64, host_end_us: u64, atomic: bool,
         /// Maps activity-monotonic sample times into the session recording clock.
@@ -553,7 +578,12 @@ records! {
         requires_halt: bool, effect: String, description: String,
         arguments: BTreeMap<String, Value>, result: BTreeMap<String, Value>
     }
-    Initialized { initialized: bool, capabilities: Vec<OperationDescription> }
+    Initialized {
+        initialized: bool, capabilities: Vec<OperationDescription>,
+        /// The kinds of probes that this Toolkit works with. An older one does not say it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        probes: Vec<crate::capabilities::ProbeSupport>
+    }
     Capabilities { operations: Vec<OperationDescription>, limitations: Vec<String> }
     Success {
         id: String, #[schemars(extend("const" = true))] ok: bool, result: Value,
@@ -569,7 +599,6 @@ records! {
     SessionRecovered { r#type: EventType, event: String, seq: String, result: Recovery }
     TargetLaunch { r#type: EventType, event: String, seq: String, session_id: String, result: LaunchStatus }
     CoreError { r#type: EventType, event: String, seq: String, session_id: String, scope: Scope, error: Error }
-    StreamingStatusEvent { r#type: EventType, event: String, seq: String, session_id: String, result: StreamingStatus }
     ActivityStateEvent { r#type: EventType, event: String, seq: String, session_id: String, result: ActivityStatus }
     ActivitySampleEvent { r#type: EventType, event: String, seq: String, session_id: String, activity_id: String, sample: Sample }
     ActivitySamplesEvent { r#type: EventType, event: String, seq: String, session_id: String, activity_id: String,
@@ -613,12 +642,6 @@ pub enum SecurityEnabled {
     Unknown,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum RecoveryRelease {
-    Clean(SessionCleanup),
-    Abandoned(Abandonment),
-}
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", content = "args", rename_all = "snake_case")]
 pub enum DebugIntent {
@@ -738,21 +761,6 @@ pub struct LicenseStatus {
     pub restart_required: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct StreamingStatus {
-    pub version: u8,
-    pub entitlement: String,
-    pub state: String,
-    pub generation: u64,
-    pub remaining_ms: u32,
-    pub retry_after_ms: u32,
-    pub reason: String,
-    pub max_recording_seconds: u32,
-    pub cooldown_seconds: u32,
-    #[serde(default)]
-    pub restart_required: bool,
-}
-
 pub fn result_schema(name: &str) -> Option<Value> {
     macro_rules! schema {
         ($ty:ty) => {
@@ -864,7 +872,7 @@ pub fn event_schemas() -> Value {
     let mut events = json!({
         "session_opened":schema_for!(SessionOpened), "session_closed":schema_for!(SessionClosed),
         "session_recovered":schema_for!(SessionRecovered), "target_launch":schema_for!(TargetLaunch),
-        "streaming_status":schema_for!(StreamingStatusEvent), "core_error":schema_for!(CoreError), "activity_state":schema_for!(ActivityStateEvent),
+        "core_error":schema_for!(CoreError), "activity_state":schema_for!(ActivityStateEvent),
         "activity_sample":schema_for!(ActivitySampleEvent), "activity_samples":schema_for!(ActivitySamplesEvent), "diagnostic":schema_for!(Diagnostic),
         "target_lost":schema_for!(TargetLost), "etm_history":schema_for!(crate::etm::HistoryEvent),
         "recorder_metadata":schema_for!(RecorderMetadataEvent),

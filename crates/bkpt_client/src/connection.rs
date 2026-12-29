@@ -205,7 +205,7 @@ where
         if !capabilities.contains_key("initialize") {
             return Err(Error::protocol("Missing initialize capability"));
         }
-        Ok((hello, Capabilities(capabilities)))
+        Ok((hello, Capabilities { operations: capabilities, probes: initialized.probes }))
     })
     .await
     .map_err(|_| {
