@@ -19,7 +19,7 @@ from studio_sources import (studio_about, studio_version, stage_studio_tools, ed
                             verify_compiled_views, verify_inventory, verify_sources)
 
 RUNTIME_SHA = '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d'
-TERMS_SHA = 'e5b4b3d622e184e103cfa04c777b88c1eadb16f1e1012bf1aca420c3ff3ff79d'
+TERMS_SHA = 'a7b7b8e30530526108ecfdbd1503c963c1ec96b3a48fb84cfa722c383c31f1dd'
 SCRIPT = Path(__file__).resolve().parent
 TARGET = 'x86_64-unknown-linux-gnu'
 

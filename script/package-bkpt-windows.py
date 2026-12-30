@@ -99,7 +99,7 @@ def verify_toolkit(directory):
         if name not in actual:
             raise ValueError(f'Toolkit package is missing {name}')
     verify_graph_engine(directory)
-    if actual['licenses/BKPT-TOOLS-EULA.txt']['sha256'] != 'e5b4b3d622e184e103cfa04c777b88c1eadb16f1e1012bf1aca420c3ff3ff79d':
+    if actual['licenses/BKPT-TOOLS-EULA.txt']['sha256'] != 'a7b7b8e30530526108ecfdbd1503c963c1ec96b3a48fb84cfa722c383c31f1dd':
         raise ValueError('Unexpected Toolkit license for the version 1.0 acceptance page')
     return info
 
