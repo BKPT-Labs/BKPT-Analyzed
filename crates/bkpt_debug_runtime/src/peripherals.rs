@@ -59,7 +59,9 @@ pub struct PeripheralCatalog {
 impl SymbolWatch {
     pub(crate) fn matches_intent(&self, other: &Self) -> bool {
         if self == other { return true; }
-        if self.peripheral.is_none() || !same_svd_path(&self.elf, &other.elf) { return false; }
+        // The content of its SVD identifies a register. The path only says how the file was
+        // reached, and links or `..` give the same file more than one, on every system.
+        if self.peripheral.is_none() { return false; }
         let mut normalized = other.clone();
         normalized.elf = self.elf.clone();
         self == &normalized

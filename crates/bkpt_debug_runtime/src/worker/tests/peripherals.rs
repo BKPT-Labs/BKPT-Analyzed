@@ -349,6 +349,25 @@ async fn register_samples_accept_windows_path_aliases_without_relaxing_svd_ident
     }
 }
 
+#[test]
+fn a_watched_register_is_found_through_any_path_to_its_svd() {
+    let mut accepted = SymbolWatch::from_peripheral(&register()).unwrap();
+    accepted.elf = "project/chip.svd".into();
+    let watches = LiveWatches {
+        rows: vec![WatchRow { intent: accepted.clone(), value: None, hardware_value: None, series: Default::default() }],
+        ..Default::default()
+    };
+    let mut asked = accepted;
+    asked.elf = "project/firmware/../chip.svd".into();
+    assert!(watches.row(&asked).is_some(), "the same register of the same SVD");
+    let mut changed = asked.clone();
+    changed.peripheral.as_mut().unwrap().svd_identity = "content-2".into();
+    assert!(watches.row(&changed).is_none(), "an SVD with other content");
+    let mut other = asked;
+    other.peripheral.as_mut().unwrap().register = "ODR".into();
+    assert!(watches.row(&other).is_none(), "another register");
+}
+
 #[tokio::test]
 async fn rejected_capture_admission_preserves_previous_clock_and_channel_entries() {
     let directory = std::env::temp_dir().join(format!("bkpt-capture-admission-{}", std::process::id()));
