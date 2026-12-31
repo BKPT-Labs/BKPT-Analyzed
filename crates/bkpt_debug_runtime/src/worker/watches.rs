@@ -129,11 +129,14 @@ impl Worker {
                 .iter()
                 .find(|i| i.id.0 == intent.image)
                 .ok_or("The watched image is no longer configured")?;
-            let expected = std::fs::canonicalize(self.state.setup.path(&image.elf))
-                .map_err(|e| e.to_string())?;
+            let configured = self.state.setup.path(&image.elf);
+            let expected = std::fs::canonicalize(&configured).map_err(|e| e.to_string())?;
             if std::fs::canonicalize(&intent.elf).map_err(|e| e.to_string())? != expected {
                 return Err("The watched ELF changed. Remove the watch and select the symbol from its new image.".into());
             }
+            // Toolkit lists symbols under the resolved path. The views ask for this
+            // watch by the configured one, and so do later edits that keep its history.
+            intent.elf = configured;
         }
         let previous = self
             .state

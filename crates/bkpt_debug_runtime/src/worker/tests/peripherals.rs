@@ -334,6 +334,8 @@ async fn register_samples_accept_windows_path_aliases_without_relaxing_svd_ident
         watches.sample("watch-1", &sample, worker.state.model.connection());
         assert_eq!(watches.rows[0].series.total, 1);
         assert_eq!(watches.rows[0].value.as_ref().unwrap().value.scalar.as_ref().unwrap().value, 42.0);
+        let shown = watches.row(&display_intent).expect("the view finds the register it asked for");
+        assert_eq!(shown.value.as_ref().unwrap().value.contents, "2a000000");
         sample.sequence += 1;
         sample.values[0].peripheral.as_mut().unwrap().svd_identity = "changed-content".into();
         watches.sample("watch-1", &sample, worker.state.model.connection());
