@@ -167,7 +167,7 @@ use futures::{
 use fuzzy::{StringMatch, StringMatchCandidate};
 use git::blame::GlobalBlameRenderer;
 use gpui::{
-    Action, Animation, AnimationExt, AnyElement, App, AppContext, AsyncWindowContext,
+    Action, Animation, AnimationExt, AnyElement, AnyView, App, AppContext, AsyncWindowContext,
     AvailableSpace, Background, Bounds, ClickEvent, ClipboardEntry, ClipboardItem, Context,
     DispatchPhase, Edges, Entity, EntityId, EntityInputHandler, EventEmitter, FocusHandle,
     FocusOutEvent, Focusable, FontId, FontStyle, FontWeight, Global, HighlightStyle, Hsla, IsZero,
@@ -247,7 +247,7 @@ use std::{
     borrow::Cow,
     cell::{OnceCell, RefCell},
     cmp::{self, Ordering, Reverse},
-    collections::hash_map,
+    collections::{BTreeSet, hash_map},
     iter::{self, Peekable},
     mem,
     num::NonZeroU32,
@@ -1167,6 +1167,7 @@ pub struct Editor {
     bookmarks_tab_subscription: Option<Subscription>,
     breakpoint_store: Option<Entity<BreakpointStore>>,
     pub(crate) external_debugger: Option<ExternalDebugger>,
+    pub(crate) external_hover: Option<ExternalHoverProvider>,
     gutter_hover_button: (Option<GutterHoverButton>, Option<Task<()>>),
     pub(crate) gutter_diff_review_indicator: (Option<PhantomDiffReviewIndicator>, Option<Task<()>>),
     pub(crate) diff_review_drag_state: Option<DiffReviewDragState>,
@@ -2544,6 +2545,7 @@ impl Editor {
             bookmarks_tab_subscription: None,
             breakpoint_store,
             external_debugger: None,
+            external_hover: None,
             gutter_hover_button: (None, None),
             gutter_diff_review_indicator: (None, None),
             diff_review_drag_state: None,
@@ -2798,6 +2800,11 @@ impl Editor {
         cx: &mut App,
     ) -> KeyContext {
         let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
+        if self.hover_state.external_focused(window, cx) {
+            // Keys belong to the field in the popover, not to the code behind it.
+            key_context.add("ExternalHover");
+            return key_context;
+        }
         key_context.add("Editor");
         let mode = match self.mode {
             EditorMode::SingleLine => "single_line",
@@ -12772,6 +12779,10 @@ pub enum EditorEvent {
     ExternalBreakpointRequested {
         row: u32,
     },
+    ExternalInlineWatchRequested {
+        word: String,
+        position: text::Point,
+    },
     ExternalRunToRequested {
         word: String,
         row: u32,
@@ -13508,7 +13519,23 @@ pub struct ExternalDebugger {
     pub markers: Vec<ExternalDebugMarker>,
     pub backgrounds: Vec<(u32, Hsla)>,
     pub sample_counts: Option<Arc<BTreeMap<u32, u64>>>,
+    pub values: Option<Arc<ExternalValues>>,
 }
+/// Values of variables, drawn behind the code of the rows that use them.
+#[derive(Debug, Default, PartialEq)]
+pub struct ExternalValues {
+    pub names: BTreeSet<String>,
+    pub rows: BTreeMap<u32, SharedString>,
+}
+/// What an external debugger shows for the code under the pointer. `focus` keeps the
+/// popover open while the user works in it.
+pub struct ExternalHover {
+    pub range: Range<text::Anchor>,
+    pub view: AnyView,
+    pub focus: FocusHandle,
+}
+pub type ExternalHoverProvider =
+    Rc<dyn Fn(text::Anchor, &mut Window, &mut App) -> Task<Option<ExternalHover>>>;
 #[derive(Clone, PartialEq)]
 pub struct ExternalDebugMarker {
     pub row: u32,
@@ -13524,6 +13551,16 @@ impl Editor {
     ) {
         if self.external_debugger != debugger {
             self.external_debugger = debugger;
+            cx.notify();
+        }
+    }
+
+    pub fn set_external_hover(&mut self, provider: Option<ExternalHoverProvider>) {
+        self.external_hover = provider;
+    }
+
+    pub fn hide_external_hover(&mut self, cx: &mut Context<Self>) {
+        if self.hover_state.external.take().is_some() {
             cx.notify();
         }
     }

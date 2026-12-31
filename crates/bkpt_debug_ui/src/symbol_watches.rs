@@ -331,6 +331,7 @@ impl DebugWorkspace {
             .entry(self.watch_workspace())
             .or_default()
             .insert(role.clone(), watches.iter().filter(|w| w.rtos.is_none()).cloned().collect());
+            self.keep_inline_watches_of(&role, &watches);
             self.save_layout();
         }
         if watches.iter().any(|w| w.enabled && w.source.hardware()) {
@@ -413,6 +414,64 @@ impl DebugWorkspace {
         }
         Some(rows.into_any_element())
     }
+    /// What Watch shows for a row, and whether that is a value of the target.
+    pub(crate) fn watch_value(&self, role: &CoreRole, intent: &SymbolWatch) -> (String, bool) {
+        let state = self.live.snapshot.live_watches.get(role);
+        let busy = state.is_some_and(|w| w.pending);
+        let known = state
+            .and_then(|w| w.row(intent))
+            .and_then(|r| r.value.as_ref());
+        let current = state
+            .and_then(|w| w.context.as_ref())
+            .is_some_and(|c| c.current(self.live.snapshot.connection.as_ref()));
+        let known = if current
+            && intent.enabled
+            && !busy
+            && state.is_none_or(|s| s.error.is_none())
+        {
+            known
+        } else {
+            None
+        };
+        let hardware = state
+            .and_then(|w| w.row(intent))
+            .and_then(|r| r.hardware_value.as_ref())
+            .filter(|_| {
+                current
+                    && intent.enabled
+                    && !busy
+                    && state.is_some_and(|s| s.error.is_none() && s.capture_error.is_none()
+                        && s.hardware.as_ref().is_some_and(|capture| capture.state == "running"))
+            });
+        let value = known
+            .map(|v| {
+                if let Some(slot) = intent.rtos.as_ref().and_then(|b| b.slot.as_ref()) {
+                    return v.value.scalar.as_ref().map_or("Unknown", |s| slot.label(s.value as u32)).to_owned();
+                }
+                v.value.scalar.as_ref().map_or_else(
+                    || format!("{} (bytes)", v.value.contents),
+                    |s| s.exact.clone().unwrap_or_else(|| s.value.to_string()),
+                )
+            })
+            .unwrap_or_else(|| {
+                if let Some(h) = hardware {
+                    return h.value.to_string();
+                }
+                if busy {
+                    "Updating…"
+                } else if !intent.enabled {
+                    "Paused"
+                } else if self.live.snapshot.connection.is_none() {
+                    "Attach to watch"
+                } else if let Some(state) = state {
+                    state.watch_status(intent, self.live.snapshot.connection.as_ref())
+                } else {
+                    "Not started"
+                }
+                .into()
+            });
+        (value, known.is_some() || hardware.is_some())
+    }
     pub(crate) fn live_symbol_rows(&self, role: &CoreRole, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut rows = div().flex().flex_col().gap(sp(3.));
         let Some(setup) = &self.live.setup else {
@@ -429,87 +488,7 @@ impl DebugWorkspace {
             let busy = state.is_some_and(|w| w.pending);
             for (index, intent) in intents.iter().enumerate() {
                 let id = format!("live-symbol-{}-{}", core.role.0, index);
-                let known = state
-                    .and_then(|w| w.row(intent))
-                    .and_then(|r| r.value.as_ref());
-                let current = state
-                    .and_then(|w| w.context.as_ref())
-                    .is_some_and(|c| c.current(self.live.snapshot.connection.as_ref()));
-                let known = if current
-                    && intent.enabled
-                    && !busy
-                    && state.is_none_or(|s| s.error.is_none())
-                {
-                    known
-                } else {
-                    None
-                };
-                let hardware = state
-                    .and_then(|w| w.row(intent))
-                    .and_then(|r| r.hardware_value.as_ref())
-                    .filter(|_| {
-                        current
-                            && intent.enabled
-                            && !busy
-                            && state.is_some_and(|s| s.error.is_none() && s.capture_error.is_none()
-                                && s.hardware.as_ref().is_some_and(|capture| capture.state == "running"))
-                    });
-                let value = known
-                    .map(|v| {
-                        if let Some(slot) = intent.rtos.as_ref().and_then(|b| b.slot.as_ref()) {
-                            return v.value.scalar.as_ref().map_or("Unknown", |s| slot.label(s.value as u32)).to_owned();
-                        }
-                        v.value.scalar.as_ref().map_or_else(
-                            || format!("{} (bytes)", v.value.contents),
-                            |s| s.exact.clone().unwrap_or_else(|| s.value.to_string()),
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        if let Some(h) = hardware {
-                            return h.value.to_string();
-                        }
-                        if busy {
-                            "Updating…"
-                        } else if !intent.enabled {
-                            "Paused"
-                        } else if self.live.snapshot.connection.is_none() {
-                            "Attach to watch"
-                        } else if let Some(state) = state {
-                            state.watch_status(intent, self.live.snapshot.connection.as_ref())
-                        } else {
-                            "Not started"
-                        }
-                        .into()
-                    });
-                let sample_label = known
-                    .map(|v| {
-                        let latest = self
-                            .live
-                            .snapshot
-                            .connection
-                            .as_ref()
-                            .and_then(|c| c.cores().get(&core.role))
-                            .is_some_and(|c| c.state_revision == v.sample.state_revision);
-                        if !latest {
-                            "Previous sample"
-                        } else if v.sample.core_state == "halted" {
-                            "Halt snapshot"
-                        } else {
-                            "Probe sample"
-                        }
-                    })
-                    .unwrap_or(
-                        if hardware.is_some_and(|v| v.event.degraded || v.event.loss_epoch > 0) {
-                            "Trace gaps"
-                        } else if hardware.is_some() {
-                            "Hardware event"
-                        } else {
-                            ""
-                        },
-                    );
-                let detail=known.map_or_else(||format!("{} · {}\n{}",core.label,intent.image,intent.elf.display()),|v|
-                    format!("{} · {}\n{}\n{} · {} · sample {}\n{}–{} μs · {}\nReads across objects are not atomic.",core.label,intent.image,intent.elf.display(),v.sample.provenance,v.sample.core_state,v.sample.sequence,v.value.host_begin_us,v.value.host_end_us,v.sample.clock));
-                let detail = format!("{sample_label}\n{detail}");
+                let (value, _) = self.watch_value(&core.role, intent);
                 let role = core.role.clone();
                 let toggle = intents.clone();
                 let remove = intents.clone();
@@ -523,7 +502,6 @@ impl DebugWorkspace {
                     .flex_wrap()
                     .items_center()
                     .gap(sp(6.))
-                    .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
                     .child(
                         checkbox(SharedString::from(format!("{id}-toggle")), "", intent.enabled, p)
                             .xsmall()
@@ -718,7 +696,6 @@ impl DebugWorkspace {
         .icon(IconName::Settings)
         .disabled(busy)
         .text_color(p.text_dim)
-        .tooltip("Memory and value interpretation")
         .dropdown_menu(move |mut menu, _, _| {
             let graph_weak = weak.clone();
             let graph_role = role.clone();

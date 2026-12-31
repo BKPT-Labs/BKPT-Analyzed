@@ -97,6 +97,11 @@ pub(crate) struct Live {
     // Preserve transport colours during a watchpoint edit; runtime admission still locks it.
     pub watch_controls: Option<(u64, bkpt_debug_runtime::ControlState)>,
     pub value_editor: Option<crate::value_controls::ValueEditor>,
+    /// The read behind the popup in the editor.
+    pub hover_read: Option<m::PanelId>,
+    /// The symbol search behind Watch Inline.
+    pub inline_symbols: Option<m::PanelId>,
+    pub inline_lookup: Option<Task<()>>,
     pub memory: crate::memory::MemoryView,
     pub value_ticket: u64,
     pub setup: Option<Setup>,
@@ -198,6 +203,9 @@ impl DebugWorkspace {
         self.live.symbol_requested.clear();self.live.symbol_scroll.clear();self.live.watch_restored.clear();
         self.live.stack_inspectors.clear();
         self.live.value_editor=None;
+        self.live.hover_read = None;
+        self.live.inline_symbols = None;
+        self.live.inline_lookup = None;
         self.live.open_stack_frames.clear();
         self.live.rtos = Default::default();
         self.stack_input_errors.clear();
@@ -206,10 +214,11 @@ impl DebugWorkspace {
                 input.set_gutter(true, vec![], cx);
                 input.set_line_backgrounds(vec![], cx);
                 input.set_sample_counts(None, cx);
+                input.set_values(None, cx);
             });
         }
         for input in self.code_sources.inputs.values() {
-            input.update(cx, |input, cx| { input.set_gutter(true, vec![], cx); input.set_line_backgrounds(vec![], cx); input.set_sample_counts(None, cx); });
+            input.update(cx, |input, cx| { input.set_gutter(true, vec![], cx); input.set_line_backgrounds(vec![], cx); input.set_sample_counts(None, cx); input.set_values(None, cx); });
         }
         self.code_sources = if same_project {
             // Changing Toolkit preferences must not disconnect open native buffers

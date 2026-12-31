@@ -90,6 +90,8 @@ pub struct WorkspaceLayout {
     #[serde(default)]
     symbol_watches: crate::symbol_watches::SymbolPreferences,
     #[serde(default)]
+    inline_watches: crate::inline_watch::InlineWatches,
+    #[serde(default)]
     trace_settings: crate::hardware_trace::TracePreferences,
     #[serde(default)]
     capture_settings: crate::trace_capture::CapturePreferences,
@@ -152,6 +154,7 @@ impl DebugWorkspace {
             views,
             expressions: self.stack_preferences.clone(),
             symbol_watches: self.symbol_preferences.clone(),
+            inline_watches: self.inline_watches.clone(),
             trace_settings: self.trace_preferences.clone(),
             capture_settings: self.capture_preferences.clone(),
             history_settings: self.history_preferences.workspaces.clone(),
@@ -184,6 +187,7 @@ impl DebugWorkspace {
         }
         saved.expressions.validate()?;
         saved.symbol_watches.validate()?;
+        saved.inline_watches.validate()?;
         saved.trace_settings.validate()?;
         saved.capture_settings.validate()?;
         let history = crate::history_setup::HistoryPreferences { workspaces: saved.history_settings, cores: saved.core_history_settings };
@@ -194,6 +198,7 @@ impl DebugWorkspace {
         for charts in saved.trace_charts.values() {charts.validate()?;}
         self.live.trace_ui.charts.borrow_mut().saved=saved.trace_charts;
         self.symbol_preferences=saved.symbol_watches;
+        self.inline_watches = saved.inline_watches;
         self.trace_preferences=saved.trace_settings;
         self.capture_preferences=saved.capture_settings;
         self.code_mode = saved.code_mode;

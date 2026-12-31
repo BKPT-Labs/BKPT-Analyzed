@@ -98,6 +98,14 @@ impl DebugWorkspace {
         document: Entity<Document>,
         cx: &mut Context<Self>,
     ) {
+        let workspace = cx.weak_entity();
+        let hover_path = path.clone();
+        document.update(cx, |document, cx| {
+            document.set_hover(std::rc::Rc::new(move |view, position, window, cx| {
+                let Some(workspace) = workspace.upgrade() else { return Task::ready(None) };
+                workspace.update(cx, |workspace, cx| workspace.hover_value(&hover_path, view, position, window, cx))
+            }), cx);
+        });
         let event_path = path.clone();
         let subscription = cx.subscribe(&document, move |this, _, event, cx| {
             this.perf.count(crate::perf::Counter::NotifyDocument, 1);
@@ -108,6 +116,9 @@ impl DebugWorkspace {
                 if id == "set-run-to" {
                     this.source_run_to(&event_path, view, word, *revision, cx);
                 }
+            }
+            if let crate::native_source::DocumentEvent::InlineWatch { view, word, position, revision } = event {
+                this.toggle_inline_watch(&event_path, view, word, *position, *revision, cx);
             }
             cx.notify();
         });
@@ -321,7 +332,7 @@ impl DebugWorkspace {
             }
             let Some(document) = self.code_sources.documents.get(&path).cloned() else {
                 if let Some(old) = self.code_sources.inputs.remove(&role) {
-                    old.update(cx, |input, cx| { input.set_gutter(true, vec![], cx); input.set_line_backgrounds(vec![], cx); input.set_sample_counts(None, cx); });
+                    old.update(cx, |input, cx| { input.set_gutter(true, vec![], cx); input.set_line_backgrounds(vec![], cx); input.set_sample_counts(None, cx); input.set_values(None, cx); });
                 }
                 self.code_sources.applied.remove(&role);
                 continue;

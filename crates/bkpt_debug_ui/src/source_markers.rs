@@ -519,6 +519,7 @@ impl DebugWorkspace {
                 });
             }
         }
+        self.sync_inline_values(cx);
     }
     /// Sample-only snapshots bypass breakpoint/stack refresh. Update decorations
     /// without issuing reads or changing the selected source location.

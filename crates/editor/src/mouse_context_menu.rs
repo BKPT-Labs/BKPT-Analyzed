@@ -247,12 +247,34 @@ pub fn deploy_context_menu(
         let debug_editor = cx.weak_entity();
         let source_point = buffer.summary_for_anchor::<text::Point>(&source_anchor);
         let (word_range, _) = buffer.surrounding_word(source_point, None);
-        let debug_word: String = buffer.text_for_range(word_range).collect();
+        let debug_word: String = buffer.text_for_range(word_range.clone()).collect();
+        let inline_watch = editor.external_debugger.as_ref().filter(|_| {
+            debug_word.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                && buffer.chars_at(word_range.end).find(|c| !c.is_whitespace()) != Some('(')
+        });
+        let inline_watch = inline_watch.map(|debugger| {
+            debugger.values.as_ref().is_some_and(|values| values.names.contains(&debug_word))
+        });
+        let inline_word = debug_word.clone();
+        let inline_editor = debug_editor.clone();
         ui::ContextMenu::build(window, cx, |menu, _window, _cx| {
             let builder = menu
                 .on_blur_subscription(Subscription::new(|| {}))
                 .when(external_debugger && !debug_word.is_empty(), |menu| {
-                    menu.entry("Set Run to", None, move |_, cx| {
+                    menu.when_some(inline_watch, |menu, watched| {
+                        let label = if watched { "Stop Inline Watch" } else { "Watch Inline" };
+                        menu.entry(label, None, move |_, cx| {
+                            if let Err(error) = inline_editor.update(cx, |_, cx| {
+                                cx.emit(crate::EditorEvent::ExternalInlineWatchRequested {
+                                    word: inline_word.clone(),
+                                    position: source_point,
+                                })
+                            }) {
+                                log::debug!("Debugger editor closed: {error}");
+                            }
+                        })
+                    })
+                    .entry("Set Run to", None, move |_, cx| {
                         if let Err(error) = debug_editor.update(cx, |_, cx| {
                             cx.emit(crate::EditorEvent::ExternalRunToRequested {
                                 word: debug_word.clone(),
