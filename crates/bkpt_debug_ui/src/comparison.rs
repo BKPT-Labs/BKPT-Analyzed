@@ -345,6 +345,9 @@ impl DebugWorkspace {
                     }),
             );
         }
+        if lane.kind == PanelKind::Watch {
+            controls = controls.child(self.watch_settings_menu(lane.id, p, cx));
+        }
         controls.into_any_element()
     }
     pub(crate) fn comparison(

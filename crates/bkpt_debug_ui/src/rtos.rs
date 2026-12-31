@@ -10,7 +10,7 @@ use bkpt_debug_runtime::{Command, RtosCommand, RtosHalt, RtosInventory, RtosTask
 use gpui::{prelude::*, *};
 use gpui_component::scroll::{Scrollbar, ScrollbarShow};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{button::{Button, ButtonVariants}, menu::{DropdownMenu, PopupMenuItem}, Disableable, Sizable};
+use gpui_component::{button::{Button, ButtonVariants}, menu::{DropdownMenu, PopupMenu, PopupMenuItem}, Disableable, IconName, Sizable};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use va_gpui_kit::theme::{alpha, sp, Palette, MONO_FONT, R_SM};
@@ -18,6 +18,23 @@ use va_gpui_kit::theme::{alpha, sp, Palette, MONO_FONT, R_SM};
 /// Task row height in unscaled pixels and how many rows show before scrolling.
 const ROW_H: f32 = 22.;
 const VISIBLE_ROWS: usize = 7;
+
+fn change_watch(owner: &WeakEntity<DebugWorkspace>, cx: &mut App,
+    change: impl FnOnce(&mut DebugWorkspace, &mut Context<DebugWorkspace>)) {
+    if let Err(error) = owner.update(cx, change) {
+        log::debug!("Watch settings view closed: {error}");
+    }
+}
+
+fn choices<T: Copy + Eq + 'static>(mut menu: PopupMenu, owner: &WeakEntity<DebugWorkspace>, current: T, values: &[T],
+    busy: bool, text: impl Fn(T) -> String, apply: impl Fn(&mut DebugWorkspace, T, &mut Context<DebugWorkspace>) + Copy + 'static) -> PopupMenu {
+    for &value in values {
+        let owner = owner.clone();
+        menu = menu.item(PopupMenuItem::new(text(value)).checked(value == current).disabled(busy)
+            .on_click(move |_, _, cx| change_watch(&owner, cx, |this, cx| apply(this, value, cx))));
+    }
+    menu
+}
 
 #[derive(Default)]
 pub(crate) struct RtosUi {
@@ -486,6 +503,12 @@ impl DebugWorkspace {
         // The preference update synchronizes once; that sends the one request.
         self.update_stack_preference(parent, |p| p.rtos = on, cx);
     }
+    /// Turning RTOS off also ends the activity sampling: its switch is no longer in sight.
+    fn set_rtos(&mut self, parent: PanelId, on: bool, cx: &mut Context<Self>) {
+        let preference = self.stack_preference(parent);
+        if preference.rtos != on { self.rtos_toggle(parent, cx); }
+        if !on && preference.activity { self.rtos_toggle_activity(parent, cx); }
+    }
     /// Read the tasks again at this halt, whatever was read before.
     pub(crate) fn rtos_refresh(&mut self, parent: PanelId, cx: &mut Context<Self>) {
         let preference = self.stack_preference(parent);
@@ -643,40 +666,72 @@ impl DebugWorkspace {
             .into_any_element()
     }
 
-    pub(crate) fn watch_controls(&self, panel: PanelInstance, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let Some(role) = self.lane_role(panel.id) else { return div().into_any_element() };
-        let preference = self.stack_preference(panel.id);
-        let parent = panel.id;
+    /// The settings of Watch for one core. They are in its toolbar, so that the view itself
+    /// holds what is watched.
+    pub(crate) fn watch_settings_menu(&self, parent: PanelId, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let preference = self.stack_preference(parent);
+        let rtos = preference.rtos_enabled();
+        let live = !self.recordings.active();
+        let busy = self.watch_update_pending(parent);
+        let owner = cx.weak_entity();
+        Button::new(("watch-settings", parent.0)).ghost().xsmall().icon(IconName::Settings)
+            .text_color(p.text_dim)
+            .tooltip("Watch settings")
+            .dropdown_menu(move |menu, window, cx| {
+                let toggle = owner.clone();
+                let menu = menu.item(PopupMenuItem::new("RTOS").checked(rtos)
+                    .on_click(move |_, _, cx| change_watch(&toggle, cx, |this, cx| this.set_rtos(parent, !rtos, cx))));
+                if !live { return menu; }
+                let history = owner.clone();
+                let delivery = owner.clone();
+                let redraw = owner.clone();
+                menu.separator()
+                    .submenu("History per signal", window, cx, move |menu, _, _| choices(
+                        menu.label("Samples kept. A lower limit drops older ones."), &history,
+                        preference.watch_history, &WatchHistoryLimit::CHOICES, false,
+                        |limit| format!("{} samples", limit.samples()),
+                        move |this, limit, cx| this.set_watch_history(parent, limit, cx)))
+                    .submenu("Sample delivery", window, cx, move |menu, _, _| choices(
+                        menu.label("How often Toolkit sends new samples"), &delivery,
+                        preference.delivery_interval_ms, &[0, 5, 10, 20, 50, 100, 250, 1000], busy,
+                        |ms| if ms == 0 { "Immediate".into() } else { format!("{ms} ms") },
+                        move |this, ms, cx| this.set_watch_timing(parent, "watch-delivery", ms, cx)))
+                    .submenu("UI refresh", window, cx, move |menu, _, _| choices(
+                        menu.label("How often the values are drawn"), &redraw,
+                        preference.ui_interval_ms, &[0, 16, 33, 50, 100, 250, 1000], busy,
+                        |ms| if ms == 0 { "Display frames".into() } else { format!("{ms} ms") },
+                        move |this, ms, cx| this.set_watch_timing(parent, "watch-ui-refresh", ms, cx)))
+            })
+            .into_any_element()
+    }
+
+    fn watch_update_pending(&self, parent: PanelId) -> bool {
+        self.lane_role(parent).is_some_and(|role| self.live.snapshot.live_watches.get(&role).is_some_and(|watch| watch.pending))
+    }
+
+    /// The RTOS settings and their state, while this core uses them.
+    pub(crate) fn rtos_card(&self, parent: PanelId, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let role = self.lane_role(parent)?;
+        let preference = self.stack_preference(parent);
+        if !preference.rtos_enabled() { return None; }
         let open = preference.rtos_card_open();
         let error = self.live.snapshot.rtos.get(&role).and_then(|state| state.error.as_ref());
         let header = div().id(("rtos-card", parent.0))
+            .debug_selector(move || format!("rtos-card-{}", parent.0))
             .flex().items_center().gap(sp(6.)).px(sp(7.)).py(sp(5.))
             .cursor_pointer().bg(p.surface).hover(|s| s.bg(p.surface_hover))
             .child(if open { "▾" } else { "▸" }).child("RTOS")
-            .when(!open && error.is_some() && (preference.rtos || preference.activity), |row| {
-                row.child(div().text_size(sp(10.)).text_color(p.danger).child("Task inspection failed"))
-            })
-            .when(!open && error.is_none() && (preference.rtos || preference.activity), |row| {
-                row.child(div().text_size(sp(10.)).text_color(p.text_dim)
-                    .child(if preference.activity { self.rtos_activity_status(&role) } else { "Task inspection on".into() }))
-            })
+            .when(!open, |row| row.child(match error {
+                Some(_) => div().text_size(sp(10.)).text_color(p.danger).child("Task inspection failed"),
+                None => div().text_size(sp(10.)).text_color(p.text_dim)
+                    .child(if preference.activity { self.rtos_activity_status(&role) } else { "Task inspection on".into() }),
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_rtos_card_open(parent, !open, cx);
             }));
-        let card = div().flex().flex_col().flex_shrink_0().rounded(sp(R_SM)).border_1().border_color(p.border)
-            .child(header).when(open, |card| card.child(self.rtos_card_body(parent, &role, &preference, p, cx)));
-        let mut controls = div().flex().flex_col().flex_shrink_0().gap(sp(4.)).pb(sp(8.)).child(card);
-        if !self.recordings.active() {
-            controls = controls
-                .child(self.watch_setting_menu(parent, "watch-history", "History per signal", preference.watch_history,
-                    &WatchHistoryLimit::CHOICES, false, |limit| format!("{} samples", limit.samples()),
-                    move |this, limit, cx| this.set_watch_history(parent, limit, cx), p, cx))
-                .child(self.watch_timing_menu(parent, "watch-delivery", "Sample delivery", preference.delivery_interval_ms,
-                    &[0, 5, 10, 20, 50, 100, 250, 1000], p, cx))
-                .child(self.watch_timing_menu(parent, "watch-ui-refresh", "UI refresh", preference.ui_interval_ms,
-                    &[0, 16, 33, 50, 100, 250, 1000], p, cx));
-        }
-        controls.into_any_element()
+        Some(div().flex().flex_col().flex_shrink_0().rounded(sp(R_SM)).border_1().border_color(p.border).mb(sp(8.))
+            .child(header).when(open, |card| card.child(self.rtos_card_body(parent, &role, &preference, p, cx)))
+            .into_any_element())
     }
 
     pub(crate) fn set_rtos_card_open(&mut self, parent: PanelId, open: bool, cx: &mut Context<Self>) {
@@ -733,52 +788,23 @@ impl DebugWorkspace {
                 .on_click(cx.listener(move |this, _, _, cx| this.rtos_refresh(parent, cx))));
         let error = self.live.snapshot.rtos.get(role).and_then(|s| s.error.clone());
         div().flex().flex_col().gap(sp(4.)).p(sp(6.)).child(header).children(activity_status)
-            .when(!self.recordings.active(), |body| body.child(self.watch_timing_menu(parent, "rtos-sampling", "RTOS sampling", preference.activity_interval_ms,
-                &[1, 2, 4, 10, 20, 50, 100, 250, 1000], p, cx)))
+            .when(!self.recordings.active(), |body| body.child(self.rtos_sampling_menu(parent, preference.activity_interval_ms, p, cx)))
             .when_some(error, |d, e| d.child(div().text_size(sp(10.5)).text_color(p.danger).child(e)))
             .into_any_element()
     }
 
-    fn watch_timing_menu(&self, parent: PanelId, id: &'static str, label: &'static str, current: u64,
-        choices: &'static [u64], p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let text = move |ms| if ms == 0 { if id == "watch-ui-refresh" { "Display frames".into() } else { "Immediate".into() } }
-            else if id == "rtos-sampling" { format!("{} ms ({} Hz)", ms, 1000. / ms as f64) } else { format!("{ms} ms") };
-        let role = self.lane_role(parent);
-        let busy = role.as_ref().is_some_and(|r| self.live.snapshot.live_watches.get(r).is_some_and(|w| w.pending));
-        self.watch_setting_menu(parent, id, label, current, choices, busy, text,
-            move |this, ms, cx| this.set_watch_timing(parent, id, ms, cx), p, cx)
-    }
-
-    fn watch_setting_menu<T: Copy + Eq + 'static>(&self, parent: PanelId, id: &'static str,
-        label: &'static str, current: T, choices: &'static [T], busy: bool,
-        text: impl Fn(T) -> String + 'static, apply: impl Fn(&mut Self, T, &mut Context<Self>) + Copy + 'static,
-        p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let help = match id {
-            "watch-history" => "Maximum live samples retained per signal on this core. Reducing the limit discards older live samples.",
-            "watch-delivery" => "How often Toolkit delivers batches of samples to Studio.",
-            "watch-ui-refresh" => "How often Studio redraws the live watches on this core.",
-            _ => "Time between probe reads. Faster sampling increases probe traffic.",
-        };
+    fn rtos_sampling_menu(&self, parent: PanelId, current: u64, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let text = |ms| format!("{ms} ms ({} Hz)", 1000. / ms as f64);
+        let owner = cx.weak_entity();
         div().flex().items_center().justify_between().gap(sp(6.))
-            .child(div().id(SharedString::from(format!("{id}-help-{}", parent.0))).text_color(p.text_dim)
-                .child(label).tooltip(move |window, cx| Tooltip::new(help).build(window, cx)))
-            .child(Button::new(SharedString::from(format!("{id}-{}", parent.0))).small().ghost()
-                .label(text(current)).dropdown_caret(true).disabled(busy)
-                .dropdown_menu_with_anchor(Anchor::TopRight, {
-                    let owner = cx.entity().downgrade();
-                    move |mut menu, _, _| {
-                        for &choice in choices {
-                            let owner = owner.clone();
-                            menu = menu.item(PopupMenuItem::new(text(choice)).checked(current == choice)
-                                .on_click(move |_, _, cx| {
-                                    if let Err(error) = owner.update(cx, |this, cx| apply(this, choice, cx)) {
-                                        log::debug!("Watch settings view closed: {error}");
-                                    }
-                                }));
-                        }
-                        menu
-                    }
-                })).into_any_element()
+            .child(div().id(("rtos-sampling-help", parent.0)).text_color(p.text_dim).child("RTOS sampling")
+                .tooltip(|window, cx| Tooltip::new("Time between probe reads. Faster sampling increases probe traffic.").build(window, cx)))
+            .child(Button::new(("rtos-sampling", parent.0)).small().ghost()
+                .label(text(current)).dropdown_caret(true).disabled(self.watch_update_pending(parent))
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| choices(
+                    menu, &owner, current, &[1, 2, 4, 10, 20, 50, 100, 250, 1000], false, text,
+                    move |this, ms, cx| this.set_watch_timing(parent, "rtos-sampling", ms, cx))))
+            .into_any_element()
     }
 
     fn set_watch_timing(&mut self, parent: PanelId, id: &str, ms: u64, cx: &mut Context<Self>) {
@@ -1023,5 +1049,94 @@ impl DebugWorkspace {
             "renamed": self.live.rtos.renamed.contains(role),
             "laneSavedContext": parent.and_then(|p| self.live.inputs.get(&p)).and_then(|i| i.selection.saved_context.clone()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: with gpui's names comes its `test` macro, which then expands without end.
+    use super::WatchHistoryLimit;
+    use crate::{CorePresentation, DebugWorkspace, PanelKind};
+    use gpui::{div, prelude::*, Bounds, Context, Entity, IntoElement, Pixels, Render, TestAppContext, VisualTestContext, Window};
+
+    struct WatchPane(Entity<DebugWorkspace>);
+
+    impl Render for WatchPane {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = va_gpui_kit::theme::current_palette(cx);
+            div().size_full().child(self.0.update(cx, |workspace, cx| {
+                workspace.comparison(PanelKind::Watch.primary(), &palette, cx)
+            }))
+        }
+    }
+
+    fn bounds(visual: &mut VisualTestContext, selector: &str) -> Option<Bounds<Pixels>> {
+        visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            window.debug_element_bounds(selector)
+        })
+    }
+
+    fn click(visual: &mut VisualTestContext, selector: &str) {
+        let position = bounds(visual, selector).expect(selector).center();
+        visual.simulate_click(position, Default::default());
+        visual.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn watch_keeps_its_settings_in_a_menu_of_each_core(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let workspace = cx.new(|_| {
+            let mut workspace = DebugWorkspace::new();
+            let mut setup = bkpt_debug_runtime::config::Setup::draft("watch-settings-test".into());
+            let mut peer = setup.session.cores[0].clone();
+            peer.role = "peer".into();
+            setup.session.cores.push(peer);
+            workspace.live.setup = Some(setup);
+            workspace.layout.open(PanelKind::Watch.primary(), true);
+            workspace
+        });
+        let window = cx.add_window({
+            let workspace = workspace.clone();
+            move |window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.inputs(window, cx);
+                    workspace.set_presentation(PanelKind::Watch, CorePresentation::SideBySide, cx);
+                });
+                let pane = cx.new(|_| WatchPane(workspace));
+                gpui_component::Root::new(pane, window, cx)
+            }
+        });
+        let lanes = workspace.read_with(cx, |workspace, _| workspace.presentations.views[&PanelKind::Watch].visible());
+        let [first, second] = [lanes[0].id, lanes[1].id];
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        for lane in [first, second] {
+            for control in ["rtos-card", "watch-history", "watch-delivery", "watch-ui-refresh"] {
+                assert!(bounds(&mut visual, &format!("{control}-{}", lane.0)).is_none(), "{control} is in the view");
+            }
+        }
+
+        let settings = format!("watch-settings-{}", second.0);
+        let card = format!("rtos-card-{}", second.0);
+        click(&mut visual, &settings);
+        click(&mut visual, "popup-menu-item-0");
+        assert!(bounds(&mut visual, &card).is_some(), "RTOS was turned on for this core");
+        assert!(bounds(&mut visual, &format!("rtos-card-{}", first.0)).is_none(), "the other core did not ask for it");
+        workspace.update(&mut visual, |workspace, cx| workspace.rtos_toggle_activity(second, cx));
+
+        click(&mut visual, &settings);
+        click(&mut visual, "popup-menu-item-0");
+        assert!(bounds(&mut visual, &card).is_none(), "RTOS was turned off");
+        let preference = workspace.read_with(&visual, |workspace, _| workspace.stack_preference(second));
+        assert!(!preference.rtos && !preference.activity, "nothing keeps running out of sight");
+
+        click(&mut visual, &settings);
+        click(&mut visual, "popup-menu-item-2");
+        click(&mut visual, "popup-menu-item-1");
+        workspace.read_with(&visual, |workspace, _| {
+            assert_eq!(workspace.stack_preference(second).watch_history, WatchHistoryLimit::CHOICES[0]);
+            assert_eq!(workspace.stack_preference(first).watch_history, WatchHistoryLimit::default());
+        });
     }
 }

@@ -178,7 +178,7 @@ impl DebugWorkspace {
                     .child(div().id(("watch-signals", panel.id.0)).max_h(sp(260.)).flex_shrink_0().overflow_y_scroll()
                         .child(self.live_symbol_rows(&input.selection.core_role, p, cx)));
             }
-            rows = rows.child(self.watch_controls(panel, p, cx));
+            rows = rows.children(self.rtos_card(panel.id, p, cx));
         }
         if panel.kind == PanelKind::CallStack && !matches!(
             self.live.snapshot.panels.get(&panel.id).map(|p| p.status()),
@@ -273,6 +273,8 @@ impl DebugWorkspace {
             _ if self.live.snapshot.waiting_inspections.contains(&panel.id) =>
                 rows.text_color(p.text_dim).child("Waiting for instruction capture…"),
             None if panel.kind == PanelKind::Breakpoints => rows.when(saved.is_empty(), |r| r.child("Breakpoint list has not been read.")),
+            // This is about the expression. Without one it reads as if the live watches had no value.
+            None if panel.kind == PanelKind::Watch && input.text.read(cx).value().trim().is_empty() => rows,
             None => rows
                 .text_color(p.text_dim)
                 .child("No snapshot. Read when this core is halted."),
