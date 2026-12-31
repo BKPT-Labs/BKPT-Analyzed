@@ -674,7 +674,7 @@ impl DebugWorkspace {
         let live = !self.recordings.active();
         let busy = self.watch_update_pending(parent);
         let owner = cx.weak_entity();
-        Button::new(("watch-settings", parent.0)).ghost().xsmall().icon(IconName::Settings)
+        Button::new(("watch-settings", parent.0)).debug_selector(move || format!("watch-settings-{}", parent.0)).ghost().xsmall().icon(IconName::Settings)
             .text_color(p.text_dim)
             .tooltip("Watch settings")
             .dropdown_menu(move |menu, window, cx| {

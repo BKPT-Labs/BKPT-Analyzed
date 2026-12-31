@@ -367,8 +367,8 @@ impl Render for ValuePopup {
             Shown::Ask(address) => {
                 let place = address.map(|address| format!(" at 0x{address:08x}")).unwrap_or_default();
                 div().flex().items_center().gap(sp(8.))
-                    .child(div().text_color(p.text_dim).child(format!("Not read yet{place}: reading a hardware register can change it")))
-                    .child(button("source-value-read", "Read", &p).on_click(cx.listener(|this, _, window, cx| this.read_anyway(window, cx))))
+                    .child(div().min_w_0().text_color(p.text_dim).child(format!("Not read yet{place}: reading a hardware register can change it")))
+                    .child(button("source-value-read", "Read", &p).flex_shrink_0().on_click(cx.listener(|this, _, window, cx| this.read_anyway(window, cx))))
             }
             Shown::Value { input: Some(input), .. } => div().flex().items_center().gap(sp(6.))
                 .child(div().debug_selector(|| "source-value-input".into()).w(sp(180.)).font_family(MONO_FONT).child(Input::new(input).small()))
@@ -522,6 +522,14 @@ mod tests {
         cx.executor().advance_clock(std::time::Duration::from_secs(5));
         cx.run_until_parked();
         assert!(field(cx).is_some());
+
+        popup.update(cx, |popup, _| popup.shown = Shown::Ask(Some(0x4001_1004)));
+        assert!(field(cx).is_none());
+        cx.update(|window, _| {
+            let [popup, read] = ["source-value", "source-value-read"].map(|part| window.debug_element_bounds(part).unwrap());
+            assert_eq!(popup.intersect(&read), read, "the button is wholly inside the popup {popup:?}");
+        });
+        popup.update_in(cx, |popup, window, cx| popup.focus.focus(window, cx));
 
         session.workspace.update(cx, |workspace, cx| {
             workspace.live.snapshot.connection = None;
