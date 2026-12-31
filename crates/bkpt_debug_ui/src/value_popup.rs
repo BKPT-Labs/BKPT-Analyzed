@@ -3,7 +3,7 @@
 use crate::{
     inline_watch::wait_for,
     native_source::SourceView,
-    source_syntax::{Declared, compiled_name, declared_in, expression_at, function_at, is_rust, source_name},
+    source_syntax::{compiled_name, declared_at, expression_at, function_at, is_c, is_rust, source_name},
     symbols::image_badge,
     workspace::button,
     DebugWorkspace,
@@ -20,13 +20,16 @@ use text::{ToOffset as _, ToPoint as _};
 use va_gpui_kit::theme::{current_palette, sp, MONO_FONT};
 
 const READ_LIMIT: Duration = Duration::from_secs(3);
+/// How far above the stack pointer an address still counts as the stack.
+const STACK_REACH: u64 = 16 * 1024;
 
 /// What has to be known about an expression before the debugger may read it unasked.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Check {
     /// A variable by itself: it is in the memory of the program or in a register of the core.
     Nothing,
-    /// Where it is. A macro can stand for a register of a peripheral, and a pointer can lead to one.
+    /// Where it is. A macro can stand for a register of a peripheral, and a pointer or a
+    /// reference can lead to one.
     Address,
     /// That the name is not a variable of the function that the frame is in.
     Variable,
@@ -79,30 +82,44 @@ impl DebugWorkspace {
         let snapshot = buffer.read(cx).snapshot();
         let offset = position.to_offset(&snapshot);
         let found = expression_at(&snapshot, offset)?;
-        let function = function_at(&snapshot, offset);
-        let declared = if matches!(found.root.as_str(), "self" | "this") {
-            Some(Declared::Local)
-        } else {
-            function.as_ref().and_then(|function| declared_in(&snapshot, function, &found.root))
+        let variable = declared_at(&snapshot, offset, &found.root);
+        let declared = variable.is_some() || matches!(found.root.as_str(), "self" | "this");
+        // GDB looks for a name from where the frame stands. An inner block there, or here, can
+        // have another variable of this name.
+        let same = |row: u32| {
+            if row > snapshot.max_point().row { return false; }
+            let start = text::Point::new(row, snapshot.indent_size_for_line(row).len).to_offset(&snapshot);
+            declared_at(&snapshot, start, &found.root) == variable
         };
-        let rows = function.map(|function| function.start.to_point(&snapshot).row..=function.end.to_point(&snapshot).row);
-        let frame = rows.and_then(|rows| self.frame_in(&role, path, |row| rows.contains(&row), cx));
+        let rows = function_at(&snapshot, offset)
+            .map(|function| function.start.to_point(&snapshot).row..=function.end.to_point(&snapshot).row);
+        let frame = rows.and_then(|rows| self.frame_in(&role, path, |row| rows.contains(&row) && same(row), cx));
         let mut selection = Selection { core_role: role.clone(), image_id: Some(ImageId(image.clone())), frame: 0, saved_context: None };
+        // Toolkit does not implement the address of a name with a scope in front of it. The
+        // variable by itself is in the program, but a member of a C++ reference may not be.
+        let direct = !found.through_pointer && (is_c(&snapshot) || found.text == found.root);
+        let by_scope = if direct { Check::Nothing } else { Check::Ask };
         let (expression, check) = if let Some((level, saved)) = frame {
             selection.frame = level;
             selection.saved_context = saved;
-            let known = declared.is_some() && !found.through_pointer;
-            (found.text.clone(), if known { Check::Nothing } else { Check::Address })
-        } else if declared.is_some() {
-            // It has a value only while its function runs, and no selected frame is in it.
+            // C++ hides a reference behind the name of a variable.
+            let known = declared && !found.through_pointer && (is_c(&snapshot) || is_rust(&snapshot));
+            let check = if known { Check::Nothing } else if found.text.starts_with("::") { by_scope } else { Check::Address };
+            (found.text.clone(), check)
+        } else if declared {
+            // It has a value only while its block runs, and no selected frame is in it.
             return None;
         } else if is_rust(&snapshot) || core.artifacts.len() > 1 {
-            // Toolkit binds a plain name to its image, and Rust has no way to name a file.
+            // Rust has no way to name a file. Toolkit binds the names of C to their image, but no
+            // others, so for those the frame has to be in this file.
+            if !is_c(&snapshot) {
+                (selection.frame, selection.saved_context) = self.frame_in(&role, path, same, cx)?;
+            }
             (found.text.clone(), Check::Variable)
         } else {
             let files = &self.code_sources.index.as_ref()?.image(&role, &image)?.files;
             let file = compiled_name(files, path)?;
-            (format!("'{file}'::{}", found.text), if found.through_pointer { Check::Ask } else { Check::Nothing })
+            (format!("'{file}'::{}", found.text.trim_start_matches("::")), by_scope)
         };
         Some(ValueQuery {
             label: found.text,
@@ -110,7 +127,7 @@ impl DebugWorkspace {
             root: found.root,
             range: snapshot.anchor_after(found.range.start)..snapshot.anchor_before(found.range.end),
             selection,
-            declared: declared.is_some(),
+            declared,
             through_pointer: found.through_pointer,
             check,
         })
@@ -198,16 +215,19 @@ async fn first_answer(workspace: &WeakEntity<DebugWorkspace>, query: &ValueQuery
         match read_value(workspace, &query.selection, format!("&({})", query.expression), cx).await {
             Ok((_, info)) => {
                 let address = info.value.unwrap_or_default();
-                // Every C, C++ and Rust description of a peripheral marks its registers this way,
-                // because a read of one can change it.
-                let volatile = info.type_name.is_some_and(|name| name.to_lowercase().contains("volatile"));
-                if volatile && symbol_of(&address).is_none() {
-                    let digits = address.trim_start_matches("0x");
-                    let end = digits.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(digits.len());
-                    return Some(Shown::Ask(u64::from_str_radix(&digits[..end], 16).ok()));
+                // The type does not tell: a typedef and the register types of Rust hide `volatile`.
+                if symbol_of(&address).is_none() {
+                    let address = number_of(&address);
+                    let stack = read_value(workspace, &query.selection, "$sp".into(), cx).await.ok()
+                        .and_then(|(_, info)| number_of(&info.value?));
+                    let on_stack = address.zip(stack)
+                        .is_some_and(|(address, stack)| address.checked_sub(stack).is_some_and(|above| above < STACK_REACH));
+                    if !on_stack { return Some(Shown::Ask(address)); }
                 }
             }
-            // A bit field or a register has no address. Anything else is no variable.
+            // A variable that is in a register of the core.
+            Err(_) if query.declared && query.label == query.root => {}
+            // A bit field has no address either. Anything else is no variable.
             Err(_) if query.declared => return Some(Shown::Ask(None)),
             Err(_) => return None,
         }
@@ -222,6 +242,13 @@ fn symbol_of(address: &str) -> Option<String> {
     let name = address.split_once('<')?.1.split_once('>')?.0;
     let name = source_name(name.split('+').next()?).0;
     Some(name.rsplit("::").next()?.to_owned())
+}
+
+/// The number in front of a printed address: `0x20000010 <counter+4>`.
+fn number_of(address: &str) -> Option<u64> {
+    let digits = address.strip_prefix("0x")?;
+    let end = digits.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(digits.len());
+    u64::from_str_radix(&digits[..end], 16).ok()
 }
 
 /// The part of a printed value that can be written back.
@@ -389,8 +416,8 @@ impl Render for ValuePopup {
 
 #[cfg(test)]
 mod tests {
-    use super::{Check, Shown, ValuePopup, editable_text, symbol_of};
-    use crate::{inline_watch::tests::two_halted_cores, native_source::SourceView, source_syntax::tests::CODE};
+    use super::{Check, Shown, ValuePopup, editable_text, number_of, symbol_of};
+    use crate::{inline_watch::tests::two_halted_cores, native_source::SourceView, source_syntax::tests::{CODE, c_named}};
     use bkpt_debug_model::{config::ImageId, InspectionContext, RunState, ValueInfo};
     use editor::ExternalHover;
     use gpui::{AppContext as _, Entity, Focusable as _, Task, TestAppContext, VisualTestContext};
@@ -413,6 +440,9 @@ mod tests {
         assert_eq!(symbol_of("0x20000014 <huart+4>").as_deref(), Some("huart"));
         assert_eq!(symbol_of("0x20000014 <demo::motor::SPEED>").as_deref(), Some("SPEED"));
         assert_eq!(symbol_of("0x40011004"), None);
+        assert_eq!(number_of("0x20000014 <huart+4>"), Some(0x2000_0014));
+        assert_eq!(number_of("0x40011004"), Some(0x4001_1004));
+        assert_eq!(number_of("<optimized out>"), None);
     }
 
     #[gpui::test]
@@ -442,6 +472,16 @@ mod tests {
         assert_eq!(ask(left, "box.counter + counter", "+ counter", cx), None);
         assert_eq!(ask(left, " counter;\n}", "counter", cx), found("left", "'main.c'::counter", Check::Nothing));
 
+        let buffer = left.read_with(cx, |view, cx| view.editor.read(cx).buffer().read(cx).as_singleton().unwrap());
+        let language = |name, cx: &mut VisualTestContext| {
+            buffer.update(cx, |buffer, cx| buffer.set_language(Some(c_named(name)), cx));
+            cx.run_until_parked();
+        };
+        language("C++", cx);
+        assert_eq!(ask(left, "int first", "first", cx), found("left", "first", Check::Address), "it could be a reference");
+        assert_eq!(ask(left, " counter;\n}", "counter", cx), found("left", "'main.c'::counter", Check::Nothing));
+        language("C", cx);
+
         session.workspace.update(cx, |workspace, _| {
             let connection = workspace.live.snapshot.connection.as_ref().unwrap();
             let mut setup = workspace.live.setup.as_ref().unwrap().session.clone();
@@ -461,6 +501,16 @@ mod tests {
         });
         assert_eq!(ask(left, "int first", "first", cx), None, "a running core shows no values");
         assert_eq!(ask(right, "volatile int counter", "counter", cx), found("right", "counter", Check::Variable), "Toolkit picks the image");
+
+        // Of the other languages it binds no names, so the frame has to be where the name means the same.
+        language("C++", cx);
+        assert_eq!(ask(right, "volatile int counter", "counter", cx), found("right", "counter", Check::Variable));
+        assert_eq!(ask(right, "static int shared", "shared", cx), None, "`other` has a parameter of this name");
+        session.workspace.update(cx, |workspace, _| {
+            let halt = workspace.code_sources.state.cores.get_mut(&"right".into()).unwrap().halt.as_mut().unwrap();
+            halt.path = halt.path.replace("main.c", "motor.c");
+        });
+        assert_eq!(ask(right, "volatile int counter", "counter", cx), None, "another file can have its own `counter`");
     }
 
     #[gpui::test]

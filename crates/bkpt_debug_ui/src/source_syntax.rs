@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Which variable a place in the code names, and where a file uses one.
 //!
-//! Only the syntax tree is asked. A guess that is wrong here costs a missing value, never a
-//! wrong one: the debugger resolves the name again in the scope that it is read from.
+//! Only the syntax tree is asked. The debugger resolves a name again, in the scope of the frame
+//! that it is read from, so a caller has to choose a frame where the name means the same.
 use language::{BufferSnapshot, TextObject, TreeSitterOptions};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,7 +14,7 @@ use text::{Point, ToOffset as _, ToPoint as _};
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Expression {
     pub text: String,
-    /// The variable that the expression starts from, with its path (`app::state`).
+    /// The variable that the expression starts from, with its path (`app::state`, `::state`).
     pub root: String,
     pub range: Range<usize>,
     /// A pointer or an index leads to the value, so it can be anywhere in memory.
@@ -25,6 +25,13 @@ pub(crate) struct Expression {
 pub(crate) enum Declared {
     Local,
     Static,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Declaration {
+    pub declared: Declared,
+    /// Where the name means this variable, except where an inner scope declares it again.
+    pub scope: Range<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,6 +47,10 @@ fn word_character(c: char) -> bool {
 
 pub(crate) fn is_rust(snapshot: &BufferSnapshot) -> bool {
     snapshot.language().is_some_and(|language| language.name().as_ref() == "Rust")
+}
+
+pub(crate) fn is_c(snapshot: &BufferSnapshot) -> bool {
+    snapshot.language().is_some_and(|language| language.name().as_ref() == "C")
 }
 
 /// The variable, member or element at `offset`: the word there and everything to its left
@@ -105,7 +116,8 @@ fn chain_in_line(line: &str, column: usize, rust: bool) -> Option<Chain> {
         } else {
             break;
         };
-        let mut left = left.trim_end();
+        // `return ::state` has no scope in front of the path.
+        let mut left = if member { left.trim_end() } else { left };
         while let Some(inner) = left.strip_suffix(']') {
             let open = opening_bracket(inner)?;
             through_pointer = true;
@@ -113,10 +125,12 @@ fn chain_in_line(line: &str, column: usize, rust: bool) -> Option<Chain> {
         }
         let part = word_before(left);
         if !is_name(&left[part..]) {
-            // `::state` starts a path; a call or a cast in front has a value of its own.
+            // A call or a cast in front has a value of its own.
             if member {
                 return None;
             }
+            // `::state` is the global one, also where a local has the same name.
+            start = left.len();
             break;
         }
         if member {
@@ -176,25 +190,43 @@ fn functions(snapshot: &BufferSnapshot, range: Range<usize>) -> impl Iterator<It
         .filter(|range| snapshot.text_for_range(range.clone()).any(|text| text.contains('{')))
 }
 
-/// Whether the function declares a variable or a parameter of this name.
-pub(crate) fn declared_in(snapshot: &BufferSnapshot, function: &Range<usize>, word: &str) -> Option<Declared> {
+/// The variable or the parameter that `word` means at `offset`, if its function declares it.
+pub(crate) fn declared_at(snapshot: &BufferSnapshot, offset: usize, word: &str) -> Option<Declaration> {
+    innermost(&declarations(snapshot, &function_at(snapshot, offset)?, word), offset).cloned()
+}
+
+fn innermost(declarations: &[Declaration], offset: usize) -> Option<&Declaration> {
+    declarations.iter().filter(|declaration| declaration.scope.contains(&offset)).min_by_key(|declaration| declaration.scope.len())
+}
+
+/// Every variable and parameter of this name in the function.
+fn declarations(snapshot: &BufferSnapshot, function: &Range<usize>, word: &str) -> Vec<Declaration> {
     let text = |range: Range<usize>| snapshot.text_for_range(range).collect::<String>();
-    let mut found = None;
-    let mut open = vec![(snapshot.syntax_ancestor(function.clone())?, None)];
-    while let Some((node, declares)) = open.pop() {
+    let rust = is_rust(snapshot);
+    let mut found = Vec::new();
+    let mut open = Vec::from_iter(snapshot.syntax_ancestor(function.clone()).map(|node| (node, None, function.clone())));
+    while let Some((node, declares, scope)) = open.pop() {
         if node.end_byte() <= function.start || node.start_byte() >= function.end {
             continue;
         }
         let kind = node.kind();
         if node.child_count() == 0 {
-            if declares.is_some() && matches!(kind, "identifier" | "shorthand_field_identifier") && text(node.byte_range()) == word {
-                found = declares;
-                if found == Some(Declared::Local) {
-                    break;
-                }
+            let named = matches!(kind, "identifier" | "shorthand_field_identifier");
+            if let Some(declared) = declares.filter(|_| named && text(node.byte_range()) == word) {
+                // A name of C is known to the debugger in its whole block, one of Rust behind its `let`.
+                let start = if rust { node.end_byte() } else { scope.start };
+                found.push(Declaration { declared, scope: start..scope.end });
             }
             continue;
         }
+        let body = node.parent().is_some_and(|parent| parent.byte_range() == *function);
+        let opens_scope = !body && matches!(
+            kind,
+            "compound_statement" | "block" | "for_statement" | "for_range_loop" | "for_expression" | "while_statement"
+                | "while_expression" | "if_statement" | "if_expression" | "switch_statement" | "match_arm" | "catch_clause"
+                | "lambda_expression" | "closure_expression"
+        );
+        let scope = if opens_scope { node.byte_range() } else { scope };
         let mut cursor = node.walk();
         // `extern` in a function names a variable that is declared outside of it.
         let storage = node
@@ -219,7 +251,7 @@ pub(crate) fn declared_in(snapshot: &BufferSnapshot, function: &Range<usize>, wo
                 None if kind.ends_with("pattern") || kind.ends_with("declarator") => declares,
                 _ => None,
             };
-            open.push((child, child_declares));
+            open.push((child, child_declares, scope.clone()));
             more = cursor.goto_next_sibling();
         }
     }
@@ -233,7 +265,7 @@ pub(crate) fn uses(snapshot: &BufferSnapshot, words: &BTreeSet<WatchedWord>) -> 
     let functions: Vec<_> = functions(snapshot, 0..text.len()).collect();
     let mut found = Vec::new();
     for watched in words {
-        let mut declared = BTreeMap::new();
+        let mut declared_by = BTreeMap::new();
         found.extend(
             text.match_indices(watched.word.as_str())
                 .filter(|(start, word)| {
@@ -248,9 +280,10 @@ pub(crate) fn uses(snapshot: &BufferSnapshot, words: &BTreeSet<WatchedWord>) -> 
                     }
                     let function = functions.iter().filter(|function| function.contains(start)).min_by_key(|function| function.len());
                     let declared = function.and_then(|function| {
-                        *declared
+                        let declarations = declared_by
                             .entry((function.start, function.end))
-                            .or_insert_with(|| declared_in(snapshot, function, word))
+                            .or_insert_with(|| declarations(snapshot, function, word));
+                        innermost(declarations, *start).map(|declaration| declaration.declared)
                     });
                     match declared {
                         None => !watched.function_static,
@@ -314,7 +347,7 @@ pub(crate) fn compiled_name(files: &BTreeSet<String>, path: &Path) -> Option<Str
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{Declared, WatchedWord, compiled_name, declared_in, expression_at, function_at, source_name, uses};
+    use super::{Declared, WatchedWord, compiled_name, declared_at, expression_at, function_at, source_name, uses};
     use gpui::AppContext as _;
     use language::{Buffer, BufferSnapshot, Language, LanguageConfig, LanguageMatcher};
     use std::sync::Arc;
@@ -338,16 +371,21 @@ int other(int shared) {
 }
 ";
 
-    pub(crate) fn c_buffer(text: &str, cx: &mut gpui::TestAppContext) -> gpui::Entity<Buffer> {
+    /// C, also under the name of a language that it is a part of.
+    pub(crate) fn c_named(name: &'static str) -> Arc<Language> {
         let config = LanguageConfig {
-            name: "C".into(),
+            name: name.into(),
             matcher: LanguageMatcher { path_suffixes: vec!["c".into()], ..Default::default() }.into(),
             ..Default::default()
         };
         let language = Language::new(config, Some(tree_sitter_c::LANGUAGE.into()))
             .with_text_object_query(include_str!("../../grammars/src/c/textobjects.scm"))
             .unwrap();
-        let buffer = cx.new(|cx| Buffer::local(text, cx).with_language(Arc::new(language), cx));
+        Arc::new(language)
+    }
+
+    pub(crate) fn c_buffer(text: &str, cx: &mut gpui::TestAppContext) -> gpui::Entity<Buffer> {
+        let buffer = cx.new(|cx| Buffer::local(text, cx).with_language(c_named("C"), cx));
         cx.run_until_parked();
         buffer
     }
@@ -386,7 +424,8 @@ int other(int shared) {
         assert_eq!(chain("next().state", "state", false), None);
         assert_eq!(chain("list[i++].state", "state", false), None);
         assert_eq!(chain("list[next()].state", "state", false), None);
-        assert_eq!(chain("a = ::state", "state", false), Some(("state".into(), false)));
+        assert_eq!(chain("a = ::state", "state", false), Some(("::state".into(), false)));
+        assert_eq!(chain("return ::state.count", "count", false), Some(("::state.count".into(), false)));
         assert_eq!(chain("app::state.count", "count", false), Some(("app::state.count".into(), false)));
         assert_eq!(chain("self.motor.speed", "speed", true), Some(("self.motor.speed".into(), true)));
         assert_eq!(chain("println!(1)", "println", true), None);
@@ -399,17 +438,37 @@ int other(int shared) {
         let code = c_code(CODE, cx);
         let work = function_at(&code, CODE.find("first").unwrap()).unwrap();
         assert_eq!(function_at(&code, CODE.find("callback").unwrap()), Some(work.clone()), "a function pointer is no function");
+        let declared = |function: &std::ops::Range<usize>, word: &str| {
+            let found = declared_at(&code, function.start, word)?;
+            assert_eq!(&found.scope, function, "{word}");
+            Some(found.declared)
+        };
         for local in ["handle", "speed", "first", "second", "callback"] {
-            assert_eq!(declared_in(&code, &work, local), Some(Declared::Local), "{local}");
+            assert_eq!(declared(&work, local), Some(Declared::Local), "{local}");
         }
-        assert_eq!(declared_in(&code, &work, "calls"), Some(Declared::Static));
+        assert_eq!(declared(&work, "calls"), Some(Declared::Static));
         for outside in ["counter", "shared", "limit", "work", "LOG"] {
-            assert_eq!(declared_in(&code, &work, outside), None, "{outside}");
+            assert_eq!(declared(&work, outside), None, "{outside}");
         }
         let other = function_at(&code, CODE.find("box").unwrap()).unwrap();
-        assert_eq!(declared_in(&code, &other, "shared"), Some(Declared::Local));
-        assert_eq!(declared_in(&code, &other, "counter"), None);
+        assert_eq!(declared(&other, "shared"), Some(Declared::Local));
+        assert_eq!(declared(&other, "counter"), None);
         assert!(function_at(&code, 0).is_none());
+    }
+
+    #[gpui::test]
+    fn a_name_means_the_variable_of_the_innermost_block(cx: &mut gpui::TestAppContext) {
+        let text = "int count;\nvoid work(int limit) {\n    count = 1;\n    for (int i = 0; i < limit; i++) {\n        int count = i;\n        use(count);\n    }\n    count = 2;\n}\n";
+        let code = c_code(text, cx);
+        let at = |place: &str, word: &str| declared_at(&code, text.find(place).unwrap(), word).map(|found| &text[found.scope]);
+        assert_eq!(at("count = 1", "count"), None);
+        assert_eq!(at("count = 2", "count"), None);
+        assert!(at("use(", "count").unwrap().starts_with("{\n        int count"));
+        assert!(at("use(", "i").unwrap().starts_with("for (int i"));
+        assert_eq!(at("count = 2", "i"), None);
+        let words = [WatchedWord { word: "count".into(), function_static: false }].into();
+        let rows: Vec<_> = uses(&code, &words).into_iter().map(|(at, _)| at.to_point(&code).row).collect();
+        assert_eq!(rows, [0, 2, 7], "the block with a variable of its own is left out");
     }
 
     #[gpui::test]

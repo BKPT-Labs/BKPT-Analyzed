@@ -2,7 +2,7 @@
 //! Rows of Watch that the editor also shows, behind the lines that use the variable.
 use crate::{
     native_source::SourceView,
-    source_syntax::{Declared, WatchedWord, declared_in, function_at, source_name},
+    source_syntax::{Declared, WatchedWord, declared_at, source_name},
     DebugWorkspace, PanelKind,
 };
 use bkpt_debug_model::config::CoreRole;
@@ -131,8 +131,7 @@ impl DebugWorkspace {
         }
         let buffer = view.read(cx).editor.read(cx).buffer().read(cx).as_singleton().ok_or("Open one source file to watch inline")?;
         let snapshot = buffer.read(cx).snapshot();
-        let declared = function_at(&snapshot, position.to_offset(&snapshot))
-            .and_then(|function| declared_in(&snapshot, &function, word));
+        let declared = declared_at(&snapshot, position.to_offset(&snapshot), word).map(|found| found.declared);
         if declared == Some(Declared::Local) {
             return Err(format!(
                 "‘{word}’ is a local variable, and watching one inline is not implemented yet. Halt the core and point at it to see or change its value"
@@ -183,8 +182,7 @@ impl DebugWorkspace {
         if let Some(error) = catalog.error {
             return Err(error);
         }
-        let watches = self.symbol_watch_intents(role);
-        let symbol = watched_symbol(&catalog.symbols, watched, &watches, catalog.truncated)?.clone();
+        let symbol = watched_symbol(&catalog.symbols, watched, catalog.truncated)?.clone();
         self.add_symbol_watch(role.clone(), &symbol, cx);
         if !self.symbol_watch_intents(role).iter().any(|watch| watch.name == symbol.name && watch.image == symbol.image_id) {
             // Watch has already said why it did not take the variable.
@@ -259,7 +257,6 @@ impl DebugWorkspace {
 fn watched_symbol<'a>(
     symbols: &'a [Symbol],
     watched: &WatchedWord,
-    watches: &[SymbolWatch],
     truncated: bool,
 ) -> Result<&'a Symbol, String> {
     let word = &watched.word;
@@ -271,15 +268,9 @@ fn watched_symbol<'a>(
         [symbol] => symbol,
         [] if truncated => return Err(format!("Too many symbols contain ‘{word}’ to find this one. Add it in Symbols, then choose Watch Inline again")),
         [] => return Err(format!("The firmware has no variable ‘{word}’ in memory. It can be a constant, a macro, or optimized out")),
-        [..] => {
-            let mut watched = found.iter().filter(|symbol| watches.iter().any(|watch| watch.name == symbol.name && watch.image == symbol.image_id));
-            match (watched.next(), watched.next()) {
-                (Some(symbol), None) => symbol,
-                _ => return Err(format!(
-                    "The firmware has {} variables named ‘{word}’, and telling them apart by file is not implemented yet. Add the right one in Symbols, then choose Watch Inline again", found.len()
-                )),
-            }
-        }
+        [..] => return Err(format!(
+            "The firmware has {} variables named ‘{word}’, and telling them apart by file is not implemented yet for Watch Inline. Add the right one in Symbols to see it in Watch", found.len()
+        )),
     };
     if symbol.size > LARGEST_WATCH {
         return Err(format!(
@@ -500,7 +491,11 @@ pub(crate) mod tests {
         let refused = |symbols, cx: &mut VisualTestContext| session.watch("left", "counter", symbols, cx).unwrap_err();
         assert!(refused(vec![symbol("counter_limit", 4)], cx).contains("optimized out"));
         assert!(refused(vec![symbol("counter", 65)], cx).contains("65 bytes"));
-        assert!(refused(vec![symbol("counter", 4), symbol("_ZL7counter", 4)], cx).contains("2 variables"));
+        let two = || vec![symbol("counter", 4), symbol("_ZL7counter", 4)];
+        assert!(refused(two(), cx).contains("2 variables"));
+        // The one in Watch can be the one of the other file.
+        session.workspace.update(cx, |workspace, cx| workspace.add_symbol_watch("left".into(), &two()[0], cx));
+        assert!(refused(two(), cx).contains("2 variables"));
         session.workspace.read_with(cx, |workspace, _| assert!(!workspace.has_inline_watches()));
     }
 }
