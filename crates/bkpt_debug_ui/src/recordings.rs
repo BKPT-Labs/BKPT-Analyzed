@@ -526,7 +526,7 @@ impl DebugWorkspace {
                     .on_click(cx.listener(|this, _, _, cx| this.close_recording(cx))),
             )
             .children(self.transport_tools.clone())
-            .child(self.view_menu(p, cx))
+            .child(self.layout_controls(p, cx))
             .into_any_element()
     }
 

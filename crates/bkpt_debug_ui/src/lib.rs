@@ -77,7 +77,7 @@ pub use docking::FileDrag;
 pub use panel::{DebugPanel, PanelInstance, PanelKind};
 pub use agent_activity::{AgentCard, AgentCardState};
 pub use workspace::DebugEvent;
-pub use workspace::DebugWorkspace;
+pub use workspace::{DebugWorkspace, segmented};
 pub use app_settings::ViewAlyzerTools;
 mod targets;
 pub use targets::{render as render_targets, ConfigurationState};

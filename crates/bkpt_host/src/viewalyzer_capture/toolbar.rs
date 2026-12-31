@@ -282,7 +282,7 @@ impl Render for CaptureToolbar {
                 })));
             segments.push((segment, active));
         }
-        let mode = crate::system_graph::segmented("va-recording-mode", segments, 3., cx);
+        let mode = bkpt_debug_ui::segmented("va-recording-mode", segments, 3., cx);
         let menu_owner = owner;
         let menu_capture = self.capture.clone();
         div()

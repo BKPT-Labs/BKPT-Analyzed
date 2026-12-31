@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared dock preferences; application hosts select their own local storage path.
-use crate::{CorePresentation, DebugWorkspace, PanelKind};
+use crate::{layout::{default_layout, dev_layout}, CorePresentation, DebugWorkspace, PanelInstance, PanelKind};
 use bkpt_debug_model::config::CoreRole;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
@@ -62,8 +62,70 @@ impl LayoutPreset {
     }
 }
 
+/// The two arrangements that the toolbar switches between.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LayoutMode {
+    #[default]
+    Debug,
+    Dev,
+}
+
+impl LayoutMode {
+    pub const ALL: [Self; 2] = [Self::Debug, Self::Dev];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Debug => "Debug",
+            Self::Dev => "Dev",
+        }
+    }
+
+    pub fn shipped(self) -> va_gpui_kit::layout::Layout<PanelInstance> {
+        match self {
+            Self::Debug => default_layout(),
+            Self::Dev => dev_layout(),
+        }
+    }
+
+    fn default_file(self) -> &'static str {
+        match self {
+            Self::Debug => "layout-default.json",
+            Self::Dev => "layout-default-dev.json",
+        }
+    }
+}
+
+/// What a mode looked like when the user left it. Radius and spacing belong to both modes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ModeLayout {
+    dock: SavedLayout<PanelKind>,
+    code_mode: crate::CodeMode,
+    code_ratio: f32,
+    #[serde(default)]
+    target_dock_key: Option<String>,
+    #[serde(default)]
+    target_docks: BTreeMap<String, SavedLayout<PanelKind>>,
+}
+
+impl ModeLayout {
+    fn validate(&self) -> Result<(), String> {
+        if self.target_docks.len() > 64 { return Err("Too many saved target layouts".into()); }
+        for dock in self.target_docks.values().chain([&self.dock]) { dock.restore(|kind| Some(kind.primary()))?; }
+        if !self.code_ratio.is_finite() || !(0.2..=0.8).contains(&self.code_ratio) {
+            return Err("Invalid source/disassembly split".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkspaceLayout {
+    /// The mode that `dock` and the code fields below belong to.
+    #[serde(default)]
+    layout_mode: LayoutMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_mode: Option<ModeLayout>,
     #[serde(default)]
     flash: crate::flash::FlashPreferences,
     #[serde(default)]
@@ -119,6 +181,71 @@ impl DebugWorkspace {
         }
     }
 
+    fn mode_layout(&self) -> ModeLayout {
+        let preset = self.layout_preset();
+        ModeLayout {
+            dock: preset.dock,
+            code_mode: preset.code_mode,
+            code_ratio: preset.code_ratio,
+            target_dock_key: self.target_layout_key.clone(),
+            target_docks: self.target_layouts.clone(),
+        }
+    }
+
+    pub(crate) fn default_preset(&self) -> Option<&LayoutPreset> {
+        match self.layout_mode {
+            LayoutMode::Debug => self.default_layout.as_ref(),
+            LayoutMode::Dev => self.default_dev_layout.as_ref(),
+        }
+    }
+
+    /// Leave this mode as it is and show the other one as it was left. The first time, that is
+    /// its saved default. Views that only one mode shows keep their state for the way back.
+    pub(crate) fn set_layout_mode(&mut self, mode: LayoutMode, cx: &mut gpui::Context<Self>) {
+        if self.layout_mode == mode { return; }
+        let left = self.mode_layout();
+        self.layout_mode = mode;
+        let next = self.other_mode.replace(left).or_else(|| self.default_preset().map(|preset| ModeLayout {
+            dock: preset.dock.clone(),
+            code_mode: preset.code_mode,
+            code_ratio: preset.code_ratio,
+            target_dock_key: None,
+            target_docks: BTreeMap::new(),
+        }));
+        let shown = next.and_then(|next| match next.dock.restore(|kind| Some(kind.primary())) {
+            Ok(layout) => Some((layout, next)),
+            Err(error) => {
+                self.default_layout_error = Some(error);
+                None
+            }
+        });
+        if let Some((layout, next)) = shown {
+            self.layout = layout;
+            self.code_mode = next.code_mode;
+            self.code_ratio = next.code_ratio;
+            self.target_layout_key = next.target_dock_key;
+            self.target_layouts = next.target_docks;
+        } else {
+            self.layout = mode.shipped();
+            self.code_mode = crate::CodeMode::Source;
+            self.code_ratio = default_code_ratio();
+            self.target_layout_key = None;
+            self.target_layouts.clear();
+        }
+        self.fit_layout_to_target();
+        self.locate_panel(None, cx);
+        self.sync_visible(cx);
+        self.save_layout();
+        cx.notify();
+    }
+
+    pub(crate) fn fit_layout_to_target(&mut self) {
+        self.reconcile_target_panels(true);
+        for panel in self.layout.open_panels() {
+            if !self.panel_available(panel.kind) { self.layout.close(panel); }
+        }
+    }
+
     pub fn saved_layout(&self) -> WorkspaceLayout {
         let preset = self.layout_preset();
         let mut views = self.presentations.pending.clone();
@@ -141,6 +268,8 @@ impl DebugWorkspace {
             }
         }
         WorkspaceLayout {
+            layout_mode: self.layout_mode,
+            other_mode: self.other_mode.clone(),
             flash: self.live.flash_preferences.clone(),
             follow_agent: self.live.follow_agent,
             agent_highlights: self.live.agent_feedback.enabled,
@@ -185,6 +314,7 @@ impl DebugWorkspace {
         if !saved.code_ratio.is_finite() || !(0.2..=0.8).contains(&saved.code_ratio) {
             return Err("Invalid source/disassembly split".into());
         }
+        if let Some(other) = &saved.other_mode { other.validate()?; }
         saved.expressions.validate()?;
         saved.symbol_watches.validate()?;
         saved.inline_watches.validate()?;
@@ -209,6 +339,8 @@ impl DebugWorkspace {
         self.code_ratio = saved.code_ratio;
         self.view_style = saved.style;
         self.layout = layout;
+        self.layout_mode = saved.layout_mode;
+        self.other_mode = saved.other_mode;
         self.target_layout_key = saved.target_dock_key;
         self.target_layouts = saved.target_docks;
         if saved.targets_layout_version == 0 && self.layout.is_open(PanelKind::Targets.primary()) {
@@ -222,20 +354,23 @@ impl DebugWorkspace {
     }
     pub fn persist_layout_at(&mut self, path: PathBuf) {
         self.live.flash_preferences = Default::default();
-        let default_path = path.with_file_name("layout-default.json");
-        self.default_layout = None;
         self.default_layout_error = None;
-        match state_file::read::<Option<LayoutPreset>>(&default_path).and_then(|saved| {
-            let saved = saved.flatten();
-            if let Some(preset) = &saved { preset.validate()?; }
-            Ok(saved)
-        }) {
-            Ok(preset) => self.default_layout = preset,
-            Err(error) => self.default_layout_error = Some(format!(
-                "Could not restore default layout from {}: {error}. Saved file preserved.",
-                default_path.display())),
+        for mode in LayoutMode::ALL {
+            let default_path = path.with_file_name(mode.default_file());
+            let preset = state_file::read::<Option<LayoutPreset>>(&default_path).and_then(|saved| {
+                let saved = saved.flatten();
+                if let Some(preset) = &saved { preset.validate()?; }
+                Ok(saved)
+            }).unwrap_or_else(|error| {
+                self.default_layout_error = Some(format!(
+                    "Could not restore default layout from {}: {error}. Saved file preserved.",
+                    default_path.display()));
+                None
+            });
+            let (default, file) = self.default_of(mode);
+            *default = preset;
+            *file = Some(StateFile::new(default_path));
         }
-        self.default_layout_file = Some(StateFile::new(default_path));
         let result = state_file::read::<WorkspaceLayout>(&path).and_then(|saved| {
             if let Some(saved) = saved {
                 self.restore_layout(saved)?;
@@ -269,31 +404,43 @@ impl DebugWorkspace {
                 self.layout_error = file.error();
             }
         }
-        if let Some(error) = self.default_layout_file.as_ref().and_then(StateFile::error) {
+        if let Some(error) = self.default_write_error() {
             self.default_layout_error = Some(error);
         }
     }
 
+    fn default_of(&mut self, mode: LayoutMode) -> (&mut Option<LayoutPreset>, &mut Option<StateFile>) {
+        match mode {
+            LayoutMode::Debug => (&mut self.default_layout, &mut self.default_layout_file),
+            LayoutMode::Dev => (&mut self.default_dev_layout, &mut self.default_dev_layout_file),
+        }
+    }
+
+    fn default_write_error(&self) -> Option<String> {
+        [&self.default_layout_file, &self.default_dev_layout_file].into_iter().flatten().find_map(StateFile::error)
+    }
+
+    /// Save the arrangement on screen as the default of the mode that is on.
     pub(crate) fn save_default_layout(&mut self, cx: &mut gpui::Context<Self>) {
-        self.default_layout = Some(self.layout_preset());
-        self.write_default_layout(cx);
+        self.write_default_layout(Some(self.layout_preset()), cx);
     }
 
     pub(crate) fn reset_default_layout(&mut self, cx: &mut gpui::Context<Self>) {
-        self.default_layout = None;
-        self.write_default_layout(cx);
+        self.write_default_layout(None, cx);
         self.reset_layout(cx);
     }
 
-    fn write_default_layout(&mut self, cx: &mut gpui::Context<Self>) {
+    fn write_default_layout(&mut self, preset: Option<LayoutPreset>, cx: &mut gpui::Context<Self>) {
         self.default_layout_error = None;
-        if let Some(file) = &mut self.default_layout_file {
-            file.save(&self.default_layout);
+        let (default, file) = self.default_of(self.layout_mode);
+        *default = preset;
+        if let Some(file) = file {
+            file.save(default);
             // Surface background write errors even if the user makes no further edits.
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
                 if let Err(error) = this.update(cx, |this, cx| {
-                    this.default_layout_error = this.default_layout_file.as_ref().and_then(StateFile::error);
+                    this.default_layout_error = this.default_write_error();
                     cx.notify();
                 }) { log::debug!("Layout owner closed: {error}"); }
             }).detach();

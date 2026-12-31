@@ -138,7 +138,6 @@ mod layers;
 pub(crate) use bkpt_system_graph::links_file;
 mod chips;
 mod look;
-pub(crate) use look::segmented;
 use bkpt_system_graph::model;
 mod node_chat;
 mod proposals;
@@ -1316,7 +1315,7 @@ impl SystemGraphView {
                 self.show_chip,
             ));
         }
-        let modes = look::segmented("system-view-modes", segments, radius, cx);
+        let modes = bkpt_debug_ui::segmented("system-view-modes", segments, radius, cx);
         let catalog_error = self.chip_catalog_error().map(|error| {
             div()
                 .id("system-chip-error")
