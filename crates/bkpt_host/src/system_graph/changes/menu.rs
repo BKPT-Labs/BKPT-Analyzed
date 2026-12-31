@@ -61,7 +61,7 @@ impl SystemGraphView {
             Button::new(id).small().label(label).debug_selector(move || id.into()).tooltip(tooltip)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_change_branch_mode(branch, cx)))
         };
-        let scopes = look::segmented("system-change-scope", vec![
+        let scopes = bkpt_debug_ui::segmented("system-change-scope", vec![
             (scope("system-change-uncommitted", "Uncommitted", "Mark what the saved files change since the last commit", false), !branch_mode),
             (scope("system-change-branch", "Branch", "Mark everything changed since the merge base with a base branch, committed or not", true), branch_mode),
         ], radius, cx);

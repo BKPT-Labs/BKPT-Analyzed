@@ -2130,6 +2130,59 @@ impl EditorElement {
         Some(button)
     }
 
+    fn layout_external_values(
+        &self,
+        row_infos: &[RowInfo],
+        line_layouts: &[LineWithInvisibles],
+        crease_trailers: &[Option<CreaseTrailerLayout>],
+        row_block_types: &HashMap<DisplayRow, bool>,
+        start_row: DisplayRow,
+        em_width: Pixels,
+        content_origin: gpui::Point<Pixels>,
+        scroll_position: gpui::Point<ScrollOffset>,
+        scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
+        line_height: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> HashMap<DisplayRow, CreaseTrailerLayout> {
+        let debugger = self.editor.read(cx).external_debugger.as_ref();
+        let Some(values) = debugger.and_then(|debugger| debugger.values.clone()) else {
+            return HashMap::default();
+        };
+        let mut layouts = HashMap::default();
+        for (index, (row_info, line_layout)) in row_infos.iter().zip(line_layouts).enumerate() {
+            let display_row = DisplayRow(start_row.0 + index as u32);
+            let wraps_on = row_infos
+                .get(index + 1)
+                .is_some_and(|next| next.wrapped_buffer_row.is_some());
+            let Some(text) = row_info
+                .buffer_row
+                .or(row_info.wrapped_buffer_row)
+                .filter(|_| !wraps_on && !row_block_types.contains_key(&display_row))
+                .and_then(|row| values.rows.get(&row))
+            else {
+                continue;
+            };
+            let line_end = match crease_trailers.get(index) {
+                Some(Some(trailer)) => trailer.bounds.right(),
+                _ => Pixels::from(
+                    ScrollPixelOffset::from(content_origin.x + line_layout.width)
+                        - scroll_pixel_position.x,
+                ),
+            };
+            let origin = point(
+                line_end + em_width * EXTERNAL_VALUE_PADDING,
+                content_origin.y + line_height * ((display_row.as_f64() - scroll_position.y) as f32),
+            );
+            let mut element = render_external_value(text.clone(), &self.style, cx);
+            let size = element.layout_as_root(AvailableSpace::min_size(), window, cx);
+            element.prepaint_as_root(origin, AvailableSpace::min_size(), window, cx);
+            let bounds = Bounds::new(origin, size);
+            layouts.insert(display_row, CreaseTrailerLayout { element, bounds });
+        }
+        layouts
+    }
+
     fn layout_inline_blame(
         &self,
         display_row: DisplayRow,
@@ -6045,6 +6098,7 @@ impl EditorElement {
                 self.paint_navigation_overlays(layout, window, cx);
                 self.paint_cursors(layout, window, cx);
                 self.paint_inline_diagnostics(layout, window, cx);
+                self.paint_external_values(layout, window, cx);
                 self.paint_inline_blame(layout, window, cx);
                 self.paint_inline_code_actions(layout, window, cx);
                 self.paint_diff_hunk_controls(layout, window, cx);
@@ -6762,6 +6816,17 @@ impl EditorElement {
         }
     }
 
+    fn paint_external_values(
+        &mut self,
+        layout: &mut EditorLayout,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for (_, mut value) in layout.external_values.drain() {
+            value.element.paint(window, cx);
+        }
+    }
+
     fn paint_inline_blame(&mut self, layout: &mut EditorLayout, window: &mut Window, cx: &mut App) {
         if let Some(mut blame_layout) = layout.inline_blame_layout.take() {
             blame_layout.element.paint(window, cx);
@@ -7401,6 +7466,18 @@ fn apply_dirty_filename_style(
             .with_default_highlights(text_style, highlight)
             .into_any(),
     )
+}
+
+const EXTERNAL_VALUE_PADDING: f32 = 3.;
+
+fn render_external_value(text: SharedString, style: &EditorStyle, cx: &App) -> AnyElement {
+    div()
+        .font(style.text.font())
+        .line_height(style.text.line_height)
+        .text_color(cx.theme().status().hint)
+        .whitespace_nowrap()
+        .child(text)
+        .into_any_element()
 }
 
 fn render_inline_blame_entry(
@@ -9306,6 +9383,22 @@ impl Element for EditorElement {
                         })
                         .unwrap_or(Pixels::ZERO);
 
+                    let longest_line_value_width = {
+                        let debugger = self.editor.read(cx).external_debugger.as_ref();
+                        debugger
+                            .and_then(|debugger| debugger.values.clone())
+                            .and_then(|values| {
+                                let row = snapshot.row_infos(snapshot.longest_row()).next()?;
+                                values.rows.get(&row.buffer_row?).cloned()
+                            })
+                            .map_or(Pixels::ZERO, |text| {
+                                render_external_value(text, style, cx)
+                                    .layout_as_root(AvailableSpace::min_size(), window, cx)
+                                    .width
+                                    + em_advance * EXTERNAL_VALUE_PADDING
+                            })
+                    };
+
                     let longest_line_width = layout_line(
                         snapshot.longest_row(),
                         &snapshot,
@@ -9324,7 +9417,7 @@ impl Element for EditorElement {
                             longest_line_width,
                             Pixels::from(max_row.as_f64() * f64::from(line_height)),
                         ),
-                        longest_line_blame_width,
+                        longest_line_blame_width + longest_line_value_width,
                         EditorSettings::get_global(cx),
                         scroll_beyond_last_line,
                     );
@@ -9574,6 +9667,22 @@ impl Element for EditorElement {
                         cx,
                     );
 
+                    let external_values = self.layout_external_values(
+                        &row_infos,
+                        &line_layouts,
+                        &crease_trailers,
+                        &row_block_types,
+                        start_row,
+                        em_width,
+                        content_origin,
+                        scroll_position,
+                        scroll_pixel_position,
+                        line_height,
+                        window,
+                        cx,
+                    );
+                    inline_diagnostics.retain(|row, _| !external_values.contains_key(row));
+
                     let mut inline_blame_layout = None;
                     let mut inline_code_actions = None;
                     if let Some(newest_selection_head) = newest_selection_head {
@@ -9598,7 +9707,8 @@ impl Element for EditorElement {
                                 line_layouts.get(line_ix),
                                 crease_trailers.get(line_ix),
                             ) {
-                                let crease_trailer_layout = crease_trailer.as_ref();
+                                let crease_trailer_layout =
+                                    external_values.get(&display_row).or(crease_trailer.as_ref());
                                 if let Some(layout) = self.layout_inline_blame(
                                     display_row,
                                     row_info,
@@ -10137,6 +10247,7 @@ impl Element for EditorElement {
                         blamed_display_rows,
                         inline_diagnostics,
                         point_diagnostic_underline_offset,
+                        external_values,
                         inline_blame_layout,
                         inline_code_actions,
                         blocks,
@@ -10346,6 +10457,7 @@ pub struct EditorLayout {
     blamed_display_rows: Option<Vec<AnyElement>>,
     inline_diagnostics: HashMap<DisplayRow, AnyElement>,
     point_diagnostic_underline_offset: Pixels,
+    external_values: HashMap<DisplayRow, CreaseTrailerLayout>,
     inline_blame_layout: Option<InlineBlameLayout>,
     inline_code_actions: Option<AnyElement>,
     blocks: Vec<BlockLayout>,

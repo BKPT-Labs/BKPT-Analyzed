@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use editor::{
-    Editor, EditorEvent, ExternalDebugMarker, ExternalDebugger, SelectionEffects,
+    Editor, EditorEvent, ExternalDebugMarker, ExternalDebugger, ExternalHover, ExternalValues, SelectionEffects,
     scroll::Autoscroll,
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::GutterMarker;
 use language::{Buffer, BufferEvent, DiskState};
-use std::{cell::RefCell, collections::BTreeMap, ops::Range, path::Path, rc::Rc, time::{Duration, Instant, SystemTime}};
-use text::Point;
+use crate::source_syntax::{self, WatchedWord};
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, ops::Range, path::Path, rc::Rc, sync::Arc, time::{Duration, Instant, SystemTime}};
+use text::{Point, ToPoint as _};
 use std::hash::{Hash, Hasher};
 
 pub struct SourceView {
@@ -17,6 +18,9 @@ pub struct SourceView {
     decorations: ExternalDebugger,
     _subscription: Subscription,
 }
+
+/// Answers what the debugger knows about a place in the text of a view.
+pub type SourceHover = Rc<dyn Fn(&Entity<SourceView>, text::Anchor, &mut Window, &mut App) -> Task<Option<ExternalHover>>>;
 
 pub enum SourceEvent {
     Gutter {
@@ -27,6 +31,11 @@ pub enum SourceEvent {
         id: String,
         word: String,
         row: u32,
+        revision: u64,
+    },
+    InlineWatch {
+        word: String,
+        position: Point,
         revision: u64,
     },
 }
@@ -49,6 +58,13 @@ impl SourceView {
                     revision: this.buffer_revision(cx),
                 });
             }
+            if let EditorEvent::ExternalInlineWatchRequested { word, position } = event {
+                cx.emit(SourceEvent::InlineWatch {
+                    word: word.clone(),
+                    position: *position,
+                    revision: this.buffer_revision(cx),
+                });
+            }
             // Navigation and caret events belong to the editor. Forward only
             // changes that affect source freshness or debugger decorations.
             if matches!(
@@ -66,7 +82,11 @@ impl SourceView {
         });
         let cleanup = editor.clone();
         cx.on_release(move |_, cx| {
-            cleanup.update(cx, |editor, cx| editor.set_external_debugger(None, cx))
+            cleanup.update(cx, |editor, cx| {
+                editor.set_external_debugger(None, cx);
+                editor.set_external_hover(None);
+                editor.hide_external_hover(cx);
+            })
         })
         .detach();
         Self {
@@ -105,6 +125,24 @@ impl SourceView {
         if self.decorations.sample_counts.as_deref() == counts.as_ref() { return; }
         self.decorations.sample_counts = counts.map(std::sync::Arc::new);
         self.apply_decorations(cx);
+    }
+    pub fn set_values(&mut self, values: Option<Arc<ExternalValues>>, cx: &mut Context<Self>) {
+        if self.decorations.values == values { return; }
+        self.decorations.values = values;
+        self.apply_decorations(cx);
+    }
+    #[cfg(any(test, feature = "automation"))]
+    pub fn values(&self) -> Option<&ExternalValues> {
+        self.decorations.values.as_deref()
+    }
+    fn set_hover(&self, hover: SourceHover, cx: &mut Context<Self>) {
+        let view = cx.weak_entity();
+        self.editor.update(cx, |editor, _| {
+            editor.set_external_hover(Some(Rc::new(move |position, window, cx| match view.upgrade() {
+                Some(view) => hover(&view, position, window, cx),
+                None => Task::ready(None),
+            })))
+        });
     }
     #[cfg(feature = "automation")]
     pub fn sample_counts(&self) -> Option<&BTreeMap<u32, u64>> {
@@ -254,6 +292,11 @@ pub struct Document {
     /// The latest line map and the versions it describes.
     lines: RefCell<(Option<LinesKey>, Rc<LineMap>)>,
     lines_task: Option<Task<()>>,
+    hover: Option<SourceHover>,
+    watched: BTreeSet<WatchedWord>,
+    /// Where the text uses the watched words, as of the latest search.
+    uses: Vec<(text::Anchor, String)>,
+    uses_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 pub enum DocumentEvent {
@@ -270,6 +313,12 @@ pub enum DocumentEvent {
         row: u32,
         revision: u64,
     },
+    InlineWatch {
+        view: Entity<SourceView>,
+        word: String,
+        position: Point,
+        revision: u64,
+    },
 }
 impl EventEmitter<DocumentEvent> for Document {}
 impl Document {
@@ -281,6 +330,10 @@ impl Document {
             views: BTreeMap::new(),
             lines: RefCell::new((None, Rc::default())),
             lines_task: None,
+            hover: None,
+            watched: BTreeSet::new(),
+            uses: vec![],
+            uses_task: None,
             _subscriptions: vec![],
         };
         if let Some(buffer) = buffer {
@@ -291,6 +344,12 @@ impl Document {
                     BufferEvent::Edited { .. } | BufferEvent::DirtyChanged | BufferEvent::Saved | BufferEvent::Reloaded
                 ) {
                     this.refresh_lines(&buffer, cx);
+                }
+                if matches!(
+                    event,
+                    BufferEvent::Edited { .. } | BufferEvent::Reloaded | BufferEvent::Reparsed | BufferEvent::LanguageChanged(_)
+                ) {
+                    this.refresh_uses(cx);
                 }
             }));
         }
@@ -329,6 +388,46 @@ impl Document {
             }
         }));
     }
+    pub fn set_hover(&mut self, hover: SourceHover, cx: &mut Context<Self>) {
+        for view in std::iter::once(&self.primary).chain(self.views.values()) {
+            view.update(cx, |view, cx| view.set_hover(hover.clone(), cx));
+        }
+        self.hover = Some(hover);
+    }
+    pub(crate) fn watch_words(&mut self, words: BTreeSet<WatchedWord>, cx: &mut Context<Self>) {
+        if self.watched != words {
+            self.watched = words;
+            self.refresh_uses(cx);
+        }
+    }
+    /// Search the text off the UI thread; until it is done the previous places follow the edits.
+    fn refresh_uses(&mut self, cx: &mut Context<Self>) {
+        if self.watched.is_empty() {
+            self.uses.clear();
+            self.uses_task = None;
+            return;
+        }
+        let Some(snapshot) = self.buffer(cx).map(Buffer::snapshot) else { return };
+        let words = self.watched.clone();
+        self.uses_task = Some(cx.spawn(async move |this, cx| {
+            let uses = cx.background_spawn(async move { source_syntax::uses(&snapshot, &words) }).await;
+            let applied = this.update(cx, |this, cx| {
+                this.uses = uses;
+                this.uses_task = None;
+                cx.emit(DocumentEvent::Changed);
+                cx.notify();
+            });
+            if let Err(error) = applied {
+                log::debug!("Source document closed before its variables were found: {error}");
+            }
+        }));
+    }
+    /// The rows that use the watched words, from left to right.
+    pub(crate) fn uses(&self, cx: &App) -> Vec<(u32, &str)> {
+        let Some(buffer) = self.buffer(cx).filter(|_| !self.uses.is_empty()) else { return vec![] };
+        let snapshot = buffer.text_snapshot();
+        self.uses.iter().map(|(place, word)| (place.to_point(&snapshot).row, word.as_str())).collect()
+    }
     fn subscribe(&mut self, view: &Entity<SourceView>, cx: &mut Context<Self>) {
         self._subscriptions
             .push(cx.subscribe(view, |_, view, event, cx| {
@@ -348,6 +447,12 @@ impl Document {
                         id: id.clone(),
                         word: word.clone(),
                         row: *row,
+                        revision: *revision,
+                    },
+                    SourceEvent::InlineWatch { word, position, revision } => DocumentEvent::InlineWatch {
+                        view,
+                        word: word.clone(),
+                        position: *position,
                         revision: *revision,
                     },
                 });
@@ -418,6 +523,9 @@ impl Document {
         let cloned = editor.update(cx, |editor, cx| cx.new(|cx| editor.clone(window, cx)));
         let view = cx.new(|cx| SourceView::new(cloned, window, cx));
         self.subscribe(&view, cx);
+        if let Some(hover) = self.hover.clone() {
+            view.update(cx, |view, cx| view.set_hover(hover, cx));
+        }
         self.views.insert(core.to_owned(), view.clone());
         view
     }

@@ -103,31 +103,6 @@ pub(super) fn drawing_icon(kind: Kind) -> &'static str {
     }
 }
 
-/// One bordered group of toggles; the active segment is tinted. Each
-/// button keeps its own id, selector and click handler.
-pub(crate) fn segmented(id: &'static str, segments: Vec<(Button, bool)>, radius: f32, cx: &App) -> Stateful<Div> {
-    let p = current_palette(cx);
-    let mut group = div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .flex()
-        .flex_none()
-        .items_center()
-        .border_1()
-        .border_color(p.border_faint)
-        .rounded(control_radius(radius))
-        .overflow_hidden();
-    for (index, (button, active)) in segments.into_iter().enumerate() {
-        let fill = if active { p.surface_hover } else { clear(&p) };
-        let ink = if active { p.text } else { p.text_dim };
-        let button = button
-            .custom(variant(cx, fill, ink, clear(&p), p.surface_hover))
-            .rounded(px(0.));
-        group = group.when(index > 0, |group| group.child(div().w(px(1.)).h(sp(18.)).bg(p.border_faint))).child(button);
-    }
-    group
-}
-
 /// A section label: small capitals in the mono font, dim.
 pub(super) fn section_label(text: impl Into<SharedString>, p: Palette) -> Div {
     let text: SharedString = text.into();

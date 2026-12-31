@@ -2763,7 +2763,7 @@ fn render_layer(
                 })),
             routing,
         ));
-        views = views.child(super::super::look::segmented("system-layer-modes", segments, radius, cx));
+        views = views.child(bkpt_debug_ui::segmented("system-layer-modes", segments, radius, cx));
         // The same controls in every mode, in the same places; one that does
         // not apply to the open mode is disabled, never removed.
         let pictured = diagram.is_some() || routing || mapping;

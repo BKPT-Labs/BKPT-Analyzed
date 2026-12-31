@@ -344,6 +344,8 @@ pub enum Command {
     },
 }
 
+pub type Snapshots = watch::Receiver<Snapshot>;
+
 /// Sendable headless owner. Its worker is the only place that touches Toolkit.
 /// A host must await shutdown on app exit; Drop also requests bounded cleanup.
 pub struct Runtime {
@@ -425,7 +427,7 @@ impl Runtime {
         // The capture feed owns a dedicated thread and must enqueue its final stop.
         self.commands.blocking_send((epoch, Command::RecorderStop(owner.into()))).map_err(|e| format!("Recorder stop was not queued: {e}"))
     }
-    pub fn snapshots(&self) -> watch::Receiver<Snapshot> {
+    pub fn snapshots(&self) -> Snapshots {
         self.snapshots.clone()
     }
     pub fn load_agent_catalog(&self) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>, String> {

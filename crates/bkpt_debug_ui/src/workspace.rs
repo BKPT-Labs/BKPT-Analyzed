@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::docking::FileDrag;
-use crate::{layout::default_layout, presentation::Presentations, PanelInstance, PanelKind};
+use crate::{layout_state::LayoutMode, presentation::Presentations, PanelInstance, PanelKind};
 use gpui::{prelude::*, *};
-use gpui_component::{button::{Button, ButtonVariants}, checkbox::Checkbox, Sizable};
+use gpui_component::{button::{Button, ButtonCustomVariant, ButtonVariants}, checkbox::Checkbox, Sizable};
 use va_gpui_kit::{
     layout::{Layout, LayoutNode, NodePath},
     theme::{current_palette, sp, Palette, R_SM, UI_FONT},
@@ -59,7 +59,11 @@ pub struct DebugWorkspace {
     pub(crate) styling_controls: Option<Entity<crate::view_menu::ViewStyling>>,
     pub(crate) default_layout: Option<crate::layout_state::LayoutPreset>,
     pub(crate) default_layout_file: Option<va_gpui_kit::state_file::StateFile>,
+    pub(crate) default_dev_layout: Option<crate::layout_state::LayoutPreset>,
+    pub(crate) default_dev_layout_file: Option<va_gpui_kit::state_file::StateFile>,
     pub(crate) default_layout_error: Option<String>,
+    pub(crate) layout_mode: LayoutMode,
+    pub(crate) other_mode: Option<crate::layout_state::ModeLayout>,
     pub(crate) target_layout_key: Option<String>,
     pub(crate) target_layouts: std::collections::BTreeMap<String, va_gpui_kit::saved_layout::SavedLayout<PanelKind>>,
     pub(crate) panel_dragging: bool,
@@ -93,6 +97,7 @@ pub struct DebugWorkspace {
     pub(crate) history_view_preferences: crate::history_viewport::HistoryViewPreferences,
     pub(crate) history_preferences: crate::history_setup::HistoryPreferences,
     pub(crate) symbol_preferences: crate::symbol_watches::SymbolPreferences,
+    pub(crate) inline_watches: crate::inline_watch::InlineWatches,
     pub(crate) stack_input_errors: std::collections::BTreeMap<bkpt_debug_model::PanelId, String>,
     panel_error: Option<String>,
     pub(crate) message_banner: crate::message_banner::MessageBanner,
@@ -117,12 +122,16 @@ impl Default for DebugWorkspace {
             fault_card_toggles: Default::default(),
             fault_registers: Default::default(),
             configuration: Default::default(),
-            layout: default_layout(),
+            layout: LayoutMode::default().shipped(),
             view_style: Default::default(),
             styling_controls: None,
             default_layout: None,
             default_layout_file: None,
+            default_dev_layout: None,
+            default_dev_layout_file: None,
             default_layout_error: None,
+            layout_mode: Default::default(),
+            other_mode: None,
             target_layout_key: None,
             target_layouts: Default::default(),
             panel_dragging: false,
@@ -153,6 +162,7 @@ impl Default for DebugWorkspace {
             presentations: Presentations::default(),
             stack_preferences: Default::default(),
             symbol_preferences: Default::default(),
+            inline_watches: Default::default(),
             trace_preferences: Default::default(),
             capture_preferences: Default::default(),
             history_preferences: Default::default(),
@@ -236,11 +246,11 @@ impl DebugWorkspace {
             self.command(bkpt_debug_runtime::Command::ClosePanel(lane.id), cx);
         }
     }
-    /// The Views menu's reset: the saved default layout, else the built-in one.
+    /// The Views menu's reset: the saved default of this mode, else the built-in one.
     pub fn reset_layout(&mut self, cx: &mut Context<Self>) {
-        let preset = self.default_layout.clone();
+        let preset = self.default_preset().cloned();
         let layout = match preset.as_ref().map(|preset| preset.dock.restore(|kind| Some(kind.primary()))).transpose() {
-            Ok(layout) => layout.unwrap_or_else(default_layout),
+            Ok(layout) => layout.unwrap_or_else(|| self.layout_mode.shipped()),
             Err(error) => {
                 self.default_layout_error = Some(error);
                 cx.notify();
@@ -251,10 +261,7 @@ impl DebugWorkspace {
         self.layout = layout;
         self.target_layout_key = None;
         self.target_layouts.clear();
-        self.reconcile_target_panels(true);
-        for panel in self.layout.open_panels() {
-            if !self.panel_available(panel.kind) { self.layout.close(panel); }
-        }
+        self.fit_layout_to_target();
         self.code_impact = None;
         for host in self.host_views.values_mut() {
             host.view = None;
@@ -653,6 +660,34 @@ pub(crate) fn checkbox(
                     .child(label),
             )
         })
+}
+
+/// One bordered group of toggles; the active segment is tinted. Each
+/// button keeps its own id, selector and click handler.
+pub fn segmented(id: &'static str, segments: Vec<(Button, bool)>, radius: f32, cx: &App) -> Stateful<Div> {
+    let p = current_palette(cx);
+    let clear = Rgba { a: 0., ..p.surface };
+    let mut group = div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .flex()
+        .flex_none()
+        .items_center()
+        .border_1()
+        .border_color(p.border_faint)
+        .rounded(sp(radius / 3.))
+        .overflow_hidden();
+    for (index, (button, active)) in segments.into_iter().enumerate() {
+        let look = ButtonCustomVariant::new(cx)
+            .color(if active { p.surface_hover } else { clear }.into())
+            .foreground(if active { p.text } else { p.text_dim }.into())
+            .border(clear.into())
+            .hover(p.surface_hover.into())
+            .active(p.surface_hover.into());
+        let button = button.custom(look).rounded(px(0.));
+        group = group.when(index > 0, |group| group.child(div().w(px(1.)).h(sp(18.)).bg(p.border_faint))).child(button);
+    }
+    group
 }
 
 pub(crate) fn button(

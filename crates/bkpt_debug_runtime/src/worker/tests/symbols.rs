@@ -112,6 +112,66 @@ async fn adding_poll_watches_with_capture_off_updates_a_live_session_and_coalesc
 }
 
 #[tokio::test]
+async fn symbols_added_during_a_session_have_values_and_keep_them_when_another_is_added() {
+    let name = format!("bkpt-live-watch-paths-{}", std::process::id());
+    let directory = std::env::temp_dir().join(&name);
+    std::fs::create_dir_all(&directory).unwrap();
+    let elf = directory.join("app.elf");
+    std::fs::write(&elf, "fixture").unwrap();
+    let mut w = worker().await;
+    w.state.setup.root = directory.join("..").join(&name);
+    let configured = w.state.setup.path("app.elf");
+    let resolved = std::fs::canonicalize(&elf).unwrap();
+    assert_ne!(configured, resolved);
+    let role: m::config::CoreRole = "control".into();
+    let (connection, mut peer) = transport(None).await;
+    w.test_client = Some(connection.client.clone());
+    let watch = |name: &str, elf: &std::path::Path| SymbolWatch { peripheral: None, rtos: None, image: "app".into(), name: name.into(), elf: elf.into(),
+        scalar: None, interval_ms: 10, event_interval_ms: 50, enabled: true, source: crate::WatchSource::Poll, graph: true };
+    // The symbol list names the resolved file. The view asks for the configured one.
+    let requests = [vec![watch("first", &resolved)], vec![watch("first", &configured), watch("second", &resolved)]];
+    for (index, request) in requests.into_iter().enumerate() {
+        w.set_watches(role.clone(), request).unwrap();
+        if index == 1 {
+            let request = peer.request().await;
+            assert_eq!(request["op"], "activity.stop");
+            let mut stopped = activity(); stopped.state = "stopped".into();
+            peer.send(json!({"id":request["id"],"ok":true,"session_id":"session","result":stopped})).await;
+        }
+        let request = peer.request().await;
+        assert_eq!(request["op"], "watch.start");
+        let mut started = activity(); started.activity_id = format!("watch-{index}");
+        peer.send(json!({"id":request["id"],"ok":true,"session_id":"session","scope":{"core_id":"ap0"},
+            "state_revision":7,"stop_id":3,"result":started})).await;
+        let request = peer.request().await;
+        assert_eq!(request["op"], "activity.read");
+        let mut reading = sample("app", 1);
+        let value = |name: &str| {
+            let mut value = reading.values[0].clone();
+            value.symbol.as_mut().unwrap().name = name.into();
+            value.scalar = Some(serde_json::from_value(json!({"type":"u32","value":42.0})).unwrap());
+            value
+        };
+        reading.values = ["first", "second"].into_iter().take(index + 1).map(value).collect();
+        peer.send(json!({"id":request["id"],"ok":true,"session_id":"session",
+            "result":{"activity":started,"samples":[reading],"oldest_sequence":0,"lost_before_cursor":0}})).await;
+        finish(&mut w).await;
+        let accepted = &w.state.view.live_watches[&role];
+        assert!(accepted.error.is_none(), "{:?}", accepted.error);
+        for name in ["first", "second"].into_iter().take(index + 1) {
+            let shown = watch(name, &configured);
+            let row = accepted.row(&shown).unwrap_or_else(|| panic!("{name} has no value to show"));
+            assert_eq!(row.value.as_ref().unwrap().value.contents, "2a000000");
+            assert_eq!(accepted.watch_status(&shown, w.state.model.connection()), "Polling");
+        }
+        assert_eq!(accepted.rows[0].series.total, index as u64 + 1, "Adding a watch must keep the history of the others");
+    }
+    connection.close().await;
+    std::fs::remove_file(elf).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+}
+
+#[tokio::test]
 async fn new_session_clears_pc_totals_and_line_hits_but_close_and_refresh_preserve_them() {
     let mut w = worker().await;
     let mut sample = crate::JournalEvent::new(crate::EventKind::Pc, "main", "PC sample", Default::default());

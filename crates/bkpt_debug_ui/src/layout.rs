@@ -144,6 +144,16 @@ pub fn default_layout() -> Layout<PanelInstance> {
     layout
 }
 
+/// The start of the Dev layout: reading code, with the registers of the chip beside it.
+pub(crate) fn dev_layout() -> Layout<PanelInstance> {
+    let mut layout = Layout::empty();
+    let children = [PanelKind::Source, PanelKind::Peripherals]
+        .map(|kind| layout.new_tile(vec![kind.primary()]))
+        .into();
+    layout.root = Some(LayoutNode::Split { axis: SplitAxis::Horizontal, weights: vec![0.72, 0.28], children });
+    layout
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

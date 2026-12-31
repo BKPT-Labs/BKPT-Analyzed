@@ -250,7 +250,7 @@ impl DebugWorkspace {
             execution = execution.child(self.core_transport(role.clone(), p, cx));
         }
         // The host's tools pad and divide themselves and draw nothing while they
-        // are switched off; this edge is then the one line before the views cluster.
+        // are switched off. Every part on the right brings the line at its left.
         let controls = div()
             .id("debug-transport-controls").debug_selector(|| "debug-transport-controls".into())
             .flex().flex_wrap().items_stretch().flex_1().min_w_0()
@@ -261,8 +261,7 @@ impl DebugWorkspace {
                     .justify_center().min_h(sp(BAR_H)).child(button)
             }))
             .children(self.transport_tools.clone().map(|tools| {
-                div().id("debug-host-tools").flex().items_stretch().max_w_full().min_h(sp(BAR_H))
-                    .border_r_1().border_color(p.border).child(tools)
+                div().id("debug-host-tools").flex().items_stretch().max_w_full().min_h(sp(BAR_H)).child(tools)
             }));
         // What the activity row shows of a connected session, right of the
         // chat badges.
@@ -343,11 +342,8 @@ impl DebugWorkspace {
             div()
                 .flex()
                 .flex_shrink_0()
-                .items_center()
-                .px(sp(8.))
-                .gap(sp(4.))
-                .when(self.transport_tools.is_none(), |views| views.border_l_1().border_color(p.border))
-                .when(cfg!(debug_assertions), |toolbar| toolbar.child(
+                .items_stretch()
+                .when(cfg!(debug_assertions), |toolbar| toolbar.child(div().flex().items_center().px(sp(8.)).border_l_1().border_color(p.border).child(
                     toolbar_button("transport-performance", "Perf", "bkpt-component/chart-pie", p)
                         .tooltip(
                             "Performance overlay: frame cost, input latency and debugger workload",
@@ -358,8 +354,8 @@ impl DebugWorkspace {
                                 cx.emit(crate::DebugEvent::TogglePerformance)
                             }),
                         ),
-                ))
-                .child(self.view_menu(p, cx)),
+                )))
+                .child(self.layout_controls(p, cx)),
         )
         .into_any_element();
         // The activity row: always there at one height, between the
@@ -807,7 +803,9 @@ mod tests {
                 let tray = window.debug_element_bounds("debug-transport-controls").unwrap();
                 let tools = window.debug_element_bounds("test-host-tools").unwrap();
                 let picker = window.debug_element_bounds("debug-layout-trigger").unwrap();
-                assert!(tray.contains(&tools.origin) && tray.contains(&tools.bottom_right()));
+                let modes = window.debug_element_bounds("workspace-modes").unwrap();
+                assert!(!tray.intersects(&modes) && modes.right() < picker.left(), "the layouts are left of Views");
+                assert_eq!(tray.intersect(&tools), tools, "the tools are wholly inside the tray");
                 assert!(!tray.intersects(&picker) && picker.right() <= px(width));
             }).unwrap();
         }

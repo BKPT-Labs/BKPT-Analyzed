@@ -33,6 +33,10 @@ va-presentation.workspace = true
 [dev-dependencies]
 bkpt_toolkit_client.workspace = true
 tempfile.workspace = true
+tree-sitter-c.workspace = true
+settings.workspace = true
+theme.workspace = true
+theme_settings.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 
 [lib]

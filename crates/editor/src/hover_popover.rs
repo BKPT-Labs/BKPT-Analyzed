@@ -9,10 +9,10 @@ use crate::{
 };
 use anyhow::Context as _;
 use gpui::{
-    AnyElement, App, AsyncWindowContext, Bounds, Context, Entity, Focusable as _, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, ScrollHandle, Size,
-    StatefulInteractiveElement, StyleRefinement, Styled, Subscription, Task, TaskExt,
-    TextStyleRefinement, Window, canvas, div, px,
+    AnyElement, AnyView, App, AsyncWindowContext, Bounds, Context, Entity, FocusHandle,
+    Focusable as _, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, ScrollHandle, Size, StatefulInteractiveElement, StyleRefinement, Styled, Subscription,
+    Task, TaskExt, TextStyleRefinement, Window, canvas, div, px,
 };
 use language::{CharKind, DiagnosticEntry, Language, LanguageRegistry};
 use lsp::DiagnosticSeverity;
@@ -29,7 +29,7 @@ use std::{path::PathBuf, rc::Rc};
 use theme_settings::ThemeSettings;
 use ui::{CopyButton, Scrollbars, WithScrollbar, prelude::*, theme_is_transparent};
 use url::Url;
-use util::TryFutureExt;
+use util::{ResultExt as _, TryFutureExt};
 use workspace::{OpenOptions, OpenVisible, Workspace};
 
 use crate::debugger_hover::{
@@ -60,7 +60,9 @@ pub fn hover_at(
 ) {
     editor.hover_state.hint_hover_task = None;
     if EditorSettings::get_global(cx).hover_popover_enabled {
-        if editor.hover_state.debugger_menu_open(cx) {
+        if editor.hover_state.debugger_menu_open(cx)
+            || editor.hover_state.external_focused(window, cx)
+        {
             editor.hover_state.hiding_delay_task = None;
             return;
         }
@@ -74,6 +76,7 @@ pub fn hover_at(
             show_hover(editor, anchor, false, window, cx);
         } else if !editor.hover_state.visible() {
             editor.hover_state.info_task = None;
+            editor.hover_state.external_task = None;
         } else {
             let settings = EditorSettings::get_global(cx);
             if !settings.hover_popover_sticky {
@@ -258,7 +261,6 @@ fn show_hover(
         .project()
         .map(|project| project.read(cx).languages().clone());
     let debugger_project = editor.project().map(|project| project.downgrade());
-    let provider = editor.semantics_provider.clone()?;
 
     editor.hover_state.hiding_delay_task = None;
     editor.hover_state.closest_mouse_distance = None;
@@ -275,6 +277,8 @@ fn show_hover(
         }
     }
 
+    show_external_hover(editor, buffer_position, ignore_timeout, window, cx);
+    let provider = editor.semantics_provider.clone()?;
     let hover_popover_delay = EditorSettings::get_global(cx).hover_popover_delay.0;
     let all_diagnostics_active = editor.all_diagnostics_active();
     let active_group_id = editor.active_diagnostic_group_id();
@@ -686,6 +690,46 @@ fn show_hover(
     None
 }
 
+fn show_external_hover(
+    editor: &mut Editor,
+    position: text::Anchor,
+    ignore_timeout: bool,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) {
+    let Some(provider) = editor.external_hover.clone() else {
+        return;
+    };
+    let delay = EditorSettings::get_global(cx).hover_popover_delay.0;
+    editor.hover_state.external_task = Some(cx.spawn_in(window, async move |this, cx| {
+        async move {
+            if !ignore_timeout {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay))
+                    .await;
+            }
+            let request = cx.update(|window, cx| provider(position, window, cx))?;
+            let Some(hover) = request.await else {
+                return anyhow::Ok(());
+            };
+            this.update(cx, |editor, cx| {
+                let snapshot = editor.buffer.read(cx).snapshot(cx);
+                if let Some(range) = snapshot.buffer_anchor_range_to_anchor_range(hover.range) {
+                    editor.hover_state.external = Some(ExternalPopover {
+                        range,
+                        view: hover.view,
+                        focus: hover.focus,
+                        last_bounds: Rc::new(Cell::new(None)),
+                    });
+                    cx.notify();
+                }
+            })
+        }
+        .log_err()
+        .await;
+    }));
+}
+
 /// The range to use for a hover result whose language server reported no usable range.
 fn fallback_hover_range(buffer_snapshot: &MultiBufferSnapshot, anchor: Anchor) -> Range<Anchor> {
     let offset = anchor.to_offset(buffer_snapshot);
@@ -731,6 +775,13 @@ fn fallback_hover_range(buffer_snapshot: &MultiBufferSnapshot, anchor: Anchor) -
 }
 
 fn same_info_hover(editor: &mut Editor, snapshot: &EditorSnapshot, anchor: Anchor) -> bool {
+    if let Some(external) = &editor.hover_state.external {
+        let buffer_snapshot = snapshot.buffer_snapshot();
+        let range = external.range.to_offset(buffer_snapshot);
+        if (range.start..=range.end).contains(&anchor.to_offset(buffer_snapshot)) {
+            return true;
+        }
+    }
     editor.hover_state.info_popovers.iter_mut().any(
         |InfoPopover {
              symbol_range,
@@ -1223,6 +1274,49 @@ pub struct HoverState {
     pub hiding_delay_task: Option<Task<()>>,
     pub stable_debugger_hover_origin: Option<gpui::Point<Pixels>>,
     pub(crate) hint_hover_task: Option<Task<()>>,
+    pub(crate) external: Option<ExternalPopover>,
+    external_task: Option<Task<()>>,
+}
+
+/// The view of an external debugger, above what the language server says.
+pub(crate) struct ExternalPopover {
+    range: Range<Anchor>,
+    view: AnyView,
+    focus: FocusHandle,
+    last_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+impl ExternalPopover {
+    fn render(&self, max_size: Size<Pixels>, cx: &mut Context<Editor>) -> AnyElement {
+        let editor = cx.entity().downgrade();
+        let bounds_cell = self.last_bounds.clone();
+        div()
+            .id("external_popover")
+            .occlude()
+            .elevation_2(cx)
+            .max_w(max_size.width)
+            .child(
+                canvas(
+                    move |bounds, _, _| bounds_cell.set(Some(bounds)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            // The editor would take the pointer as leaving the symbol, or as a click in the code.
+            .on_mouse_move(move |_, _, cx: &mut App| {
+                editor
+                    .update(cx, |editor, _| {
+                        editor.hover_state.closest_mouse_distance = Some(px(0.0));
+                        editor.hover_state.hiding_delay_task = None;
+                    })
+                    .log_err();
+                cx.stop_propagation()
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.view.clone())
+            .into_any_element()
+    }
 }
 
 impl HoverState {
@@ -1234,8 +1328,15 @@ impl HoverState {
                 .is_some_and(|view| view.read(cx).has_menu())
         })
     }
+    pub(crate) fn external_focused(&self, window: &Window, cx: &App) -> bool {
+        self.external
+            .as_ref()
+            .is_some_and(|external| external.focus.contains_focused(window, cx))
+    }
     pub fn visible(&self) -> bool {
-        !self.info_popovers.is_empty() || self.diagnostic_popover.is_some()
+        !self.info_popovers.is_empty()
+            || self.diagnostic_popover.is_some()
+            || self.external.is_some()
     }
 
     pub fn is_single_debugger_hover(&self) -> bool {
@@ -1243,7 +1344,9 @@ impl HoverState {
             return false;
         };
 
-        self.diagnostic_popover.is_none() && info_popover.debugger_hover.is_some()
+        self.diagnostic_popover.is_none()
+            && self.external.is_none()
+            && info_popover.debugger_hover.is_some()
     }
 
     pub fn stable_debugger_hover_origin(&self) -> Option<gpui::Point<Pixels>> {
@@ -1280,6 +1383,12 @@ impl HoverState {
                 popover_bounds.push(bounds);
             }
         }
+
+        popover_bounds.extend(
+            self.external
+                .as_ref()
+                .and_then(|external| external.last_bounds.get()),
+        );
 
         if popover_bounds.is_empty() {
             return false;
@@ -1336,6 +1445,7 @@ impl HoverState {
             .diagnostic_popover
             .as_ref()
             .map(|diagnostic_popover| &diagnostic_popover.local_diagnostic.range.start)
+            .or_else(|| self.external.as_ref().map(|external| &external.range.start))
             .or_else(|| {
                 self.info_popovers.iter().find_map(|info_popover| {
                     match &info_popover.symbol_range {
@@ -1386,6 +1496,9 @@ impl HoverState {
         if let Some(diagnostic_popover) = self.diagnostic_popover.as_ref() {
             elements.push(diagnostic_popover.render(max_size, window, cx));
         }
+        if let Some(external) = &self.external {
+            elements.push(external.render(max_size, cx));
+        }
         for info_popover in &mut self.info_popovers {
             elements.push(info_popover.render(max_size, window, cx));
         }
@@ -1394,7 +1507,7 @@ impl HoverState {
     }
 
     pub fn focused(&self, window: &mut Window, cx: &mut Context<Editor>) -> bool {
-        let mut hover_popover_is_focused = false;
+        let mut hover_popover_is_focused = self.external_focused(window, cx);
         for info_popover in &self.info_popovers {
             if let Some(view) = &info_popover.debugger_hover
                 && let Some(menu) = view.read(cx).context_menu()
@@ -1819,9 +1932,13 @@ impl DiagnosticPopover {
 fn hide_popovers(editor: &mut Editor, cx: &mut Context<Editor>) -> bool {
     let info_popovers = editor.hover_state.info_popovers.drain(..);
     let diagnostics_popover = editor.hover_state.diagnostic_popover.take();
-    let did_hide = info_popovers.count() > 0 || diagnostics_popover.is_some();
+    let external_popover = editor.hover_state.external.take();
+    let did_hide = info_popovers.count() > 0
+        || diagnostics_popover.is_some()
+        || external_popover.is_some();
 
     editor.hover_state.info_task = None;
+    editor.hover_state.external_task = None;
     editor.hover_state.hiding_delay_task = None;
     editor.hover_state.closest_mouse_distance = None;
     editor.hover_state.stable_debugger_hover_origin = None;

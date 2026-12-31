@@ -42,8 +42,13 @@ impl Default for StackPreference {
 }
 
 impl StackPreference {
+    /// Whether anything about the kernel is read on this core.
+    pub fn rtos_enabled(&self) -> bool {
+        self.rtos || self.activity
+    }
+
     pub fn rtos_card_open(&self) -> bool {
-        self.rtos_card_open.unwrap_or(self.rtos || self.activity)
+        self.rtos_card_open.unwrap_or(self.rtos_enabled())
     }
 
     pub fn add(&mut self, expression: &str) -> Result<(), String> {

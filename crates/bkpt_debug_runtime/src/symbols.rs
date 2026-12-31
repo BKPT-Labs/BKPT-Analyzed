@@ -209,12 +209,17 @@ impl LiveWatches {
         }
     }
 
+    /// The accepted row of a watch, which holds its value.
+    pub fn row(&self, intent: &SymbolWatch) -> Option<&WatchRow> {
+        self.rows.iter().find(|row| row.intent.matches_intent(intent))
+    }
+
     /// Saved intent is not evidence that the requested acquisition was applied.
     pub fn watch_status(&self, intent: &SymbolWatch, connection: Option<&Connection>) -> &'static str {
         if !intent.enabled { return "Paused"; }
         if self.context.as_ref().is_none_or(|c| !c.current(connection)) || connection.is_none() { return "Not started"; }
         if self.pending { return "Updating…"; }
-        if !self.rows.iter().any(|r| r.intent.matches_intent(intent)) { return "Not applied"; }
+        if self.row(intent).is_none() { return "Not applied"; }
         if self.cleanup_uncertain { return "Cleanup uncertain"; }
         let failed = if intent.source.hardware() {
             self.error.is_some() || self.capture_error.is_some()

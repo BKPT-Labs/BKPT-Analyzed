@@ -139,6 +139,9 @@ impl DebugWorkspace {
         if self.live.trace_ui.acquisition.show_line_hits {
             self.sync_live_sample_counts(cx);
         }
+        if self.has_inline_watches() {
+            self.sync_inline_values(cx);
+        }
         // Watch shows live values, Symbols and Peripherals what is watched of theirs,
         // and Hardware Trace activity and loss.
         self.notify_panel_bodies(

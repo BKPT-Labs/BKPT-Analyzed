@@ -334,6 +334,8 @@ async fn register_samples_accept_windows_path_aliases_without_relaxing_svd_ident
         watches.sample("watch-1", &sample, worker.state.model.connection());
         assert_eq!(watches.rows[0].series.total, 1);
         assert_eq!(watches.rows[0].value.as_ref().unwrap().value.scalar.as_ref().unwrap().value, 42.0);
+        let shown = watches.row(&display_intent).expect("the view finds the register it asked for");
+        assert_eq!(shown.value.as_ref().unwrap().value.contents, "2a000000");
         sample.sequence += 1;
         sample.values[0].peripheral.as_mut().unwrap().svd_identity = "changed-content".into();
         watches.sample("watch-1", &sample, worker.state.model.connection());
@@ -345,6 +347,25 @@ async fn register_samples_accept_windows_path_aliases_without_relaxing_svd_ident
         watches.sample("watch-1", &sample, worker.state.model.connection());
         assert_eq!(watches.rows[0].series.total, 1);
     }
+}
+
+#[test]
+fn a_watched_register_is_found_through_any_path_to_its_svd() {
+    let mut accepted = SymbolWatch::from_peripheral(&register()).unwrap();
+    accepted.elf = "project/chip.svd".into();
+    let watches = LiveWatches {
+        rows: vec![WatchRow { intent: accepted.clone(), value: None, hardware_value: None, series: Default::default() }],
+        ..Default::default()
+    };
+    let mut asked = accepted;
+    asked.elf = "project/firmware/../chip.svd".into();
+    assert!(watches.row(&asked).is_some(), "the same register of the same SVD");
+    let mut changed = asked.clone();
+    changed.peripheral.as_mut().unwrap().svd_identity = "content-2".into();
+    assert!(watches.row(&changed).is_none(), "an SVD with other content");
+    let mut other = asked;
+    other.peripheral.as_mut().unwrap().register = "ODR".into();
+    assert!(watches.row(&other).is_none(), "another register");
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A floating view picker: no extra toolbar row or layout shift when it opens.
-use crate::{DebugWorkspace, PanelKind};
+use crate::{layout_state::LayoutMode, DebugWorkspace, PanelKind};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Sizable,
@@ -180,7 +180,28 @@ impl DebugWorkspace {
         }
     }
 
-    pub(crate) fn view_menu(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    /// The switch between the two layouts, then the menu of the views, each behind a line.
+    pub(crate) fn layout_controls(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let segments = LayoutMode::ALL.into_iter().map(|mode| {
+            let (id, tooltip) = match mode {
+                LayoutMode::Debug => ("workspace-debug", "Show your layout for debugging"),
+                LayoutMode::Dev => ("workspace-dev", "Show your layout for reading and writing code"),
+            };
+            let button = Button::new(id).ghost().xsmall().h(sp(22.)).px(sp(6.))
+                .debug_selector(move || id.into())
+                .child(div().text_size(sp(11.)).child(mode.title()))
+                .tooltip(tooltip)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_layout_mode(mode, cx)));
+            (button, self.layout_mode == mode)
+        }).collect();
+        let part = || div().flex().items_center().px(sp(8.)).border_l_1().border_color(p.border);
+        div().flex().flex_shrink_0().items_stretch()
+            .child(part().child(crate::segmented("workspace-modes", segments, 3., cx)))
+            .child(part().child(self.view_menu(p, cx)))
+            .into_any_element()
+    }
+
+    fn view_menu(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let owner = cx.weak_entity();
         let p = *p;
         Popover::new("debug-layout-menu")
@@ -436,6 +457,7 @@ impl DebugWorkspace {
                         DebugWorkspace::toggle_agent_highlights,
                     )));
                 let (layout_header, collapsed) = section("layout", "Layout", cx);
+                let mode = owner.upgrade().map_or_else(LayoutMode::default, |workspace| workspace.read(cx).layout_mode).title();
                 content.child(layout_header).when(!collapsed, |content| content.child(
                     div()
                         .child(Button::new("view-styling").ghost().small().w_full().justify_start().pl(child_label_inset).label("Styling…")
@@ -455,8 +477,8 @@ impl DebugWorkspace {
                                 .small()
                                 .w_full()
                                 .justify_start().pl(child_label_inset)
-                                .label("Restore default layout")
-                                .tooltip("Apply your saved default arrangement")
+                                .label(format!("Restore {mode} default"))
+                                .tooltip(format!("Apply your saved default of the {mode} layout"))
                                 .on_click(move |_, _, cx| {
                                     let _ = workspace.update(cx, |this, cx| {
                                         this.locate_panel(None, cx);
@@ -467,8 +489,8 @@ impl DebugWorkspace {
                         )
                         .child(Button::new("save-default-debug-layout").ghost().small().w_full().justify_start().pl(child_label_inset)
                             .debug_selector(|| "save-default-debug-layout".into())
-                            .label("Save as default")
-                            .tooltip("Use this arrangement as the default for new workspaces")
+                            .label(format!("Save as {mode} default"))
+                            .tooltip(format!("Use this arrangement as the {mode} layout of new workspaces"))
                             .on_click(move |_, _, cx| {
                                 if let Err(error) = save_workspace.update(cx, |this, cx| this.save_default_layout(cx)) {
                                     log::debug!("View picker owner closed: {error}");
@@ -477,8 +499,8 @@ impl DebugWorkspace {
                             }))
                         .child(Button::new("reset-default-debug-layout").ghost().small().w_full().justify_start().pl(child_label_inset)
                             .debug_selector(|| "reset-default-debug-layout".into())
-                            .label("Reset default")
-                            .tooltip("Clear your saved default and restore the original shipped arrangement")
+                            .label(format!("Reset {mode} default"))
+                            .tooltip(format!("Clear your saved default of the {mode} layout and restore the original shipped arrangement"))
                             .on_click(move |_, _, cx| {
                                 if let Err(error) = reset_workspace.update(cx, |this, cx| this.reset_default_layout(cx)) {
                                     log::debug!("View picker owner closed: {error}");
@@ -502,7 +524,7 @@ fn feature_visible(architecture: &str, feature: &str, support: Option<&bkpt_debu
 
 #[cfg(test)]
 mod tests {
-    use super::{feature_visible, sp};
+    use super::{LayoutMode, feature_visible, sp};
     use crate::{DebugWorkspace, PanelKind};
     use gpui::{AppContext, TestAppContext};
     use bkpt_debug_runtime::TargetSupport;
@@ -584,10 +606,6 @@ mod tests {
         let initial_spacing = workspace.read_with(cx, |workspace, _| sp(workspace.view_style.spacing));
         assert_eq!(dock_inset(&mut visual), gpui::point(initial_spacing, initial_spacing));
         let views = bounds(&mut visual, "debug-layout-trigger");
-        visual.update(|window, _| {
-            assert!(window.debug_element_bounds("workspace-dev").is_none());
-            assert!(window.debug_element_bounds("workspace-debug").is_none());
-        });
         visual.simulate_click(views.center(), Default::default());
         let save = bounds(&mut visual, "save-default-debug-layout");
         let reset = bounds(&mut visual, "reset-default-debug-layout");
@@ -615,6 +633,80 @@ mod tests {
             assert_eq!(controls.radius.read(cx).value().start(), 12.);
             assert_eq!(controls.spacing.read(cx).value().start(), 0.);
         });
+    }
+
+    #[gpui::test]
+    fn each_layout_button_brings_back_its_own_views_and_default(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = cx.new(|_| DebugWorkspace::new());
+        workspace.update(cx, |workspace, _| {
+            workspace.persist_layout_at(directory.path().join("one.json"));
+            workspace.presentations.ensure(PanelKind::Registers, &["left".into(), "right".into()]);
+        });
+        let window = cx.add_window({
+            let workspace = workspace.clone();
+            move |_, _| LayoutToolbar(workspace)
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let click = |visual: &mut gpui::VisualTestContext, selector: &'static str| {
+            let bounds = visual.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                window.debug_element_bounds(selector).unwrap_or_else(|| panic!("{selector} is not visible"))
+            });
+            visual.simulate_click(bounds.center(), Default::default());
+            visual.run_until_parked();
+        };
+        let views = |visual: &mut gpui::VisualTestContext| workspace.read_with(visual, |workspace, _| {
+            workspace.panels().into_iter().map(|panel| panel.kind).collect::<std::collections::BTreeSet<_>>()
+        });
+        let change = |visual: &mut gpui::VisualTestContext, close, open: PanelKind| workspace.update(visual, |workspace, cx| {
+            workspace.close_panel(PanelKind::primary(close), cx);
+            workspace.reveal_panel(open, cx);
+        });
+        let visual = &mut visual;
+        change(visual, PanelKind::Events, PanelKind::Memory);
+        let debug = views(visual);
+        let registers = workspace.read_with(visual, |workspace, _| workspace.presentations.views[&PanelKind::Registers].slots.clone());
+
+        click(visual, "workspace-dev");
+        assert_eq!(views(visual), [PanelKind::Source, PanelKind::Peripherals].into(), "a new Dev layout is code and the SVD registers");
+        change(visual, PanelKind::Peripherals, PanelKind::Symbols);
+        let dev = views(visual);
+        assert_eq!(dev, [PanelKind::Source, PanelKind::Symbols].into());
+        click(visual, "debug-layout-trigger");
+        click(visual, "save-default-debug-layout");
+        visual.simulate_keystrokes("escape");
+
+        click(visual, "workspace-debug");
+        assert_eq!(views(visual), debug, "Debug is as it was left");
+        workspace.read_with(visual, |workspace, _| {
+            assert_eq!(workspace.presentations.views[&PanelKind::Registers].slots, registers, "its views keep their state per core");
+            assert!(workspace.default_layout.is_none(), "saving in Dev leaves the Debug default alone");
+            assert!(workspace.default_dev_layout.is_some());
+        });
+        click(visual, "workspace-dev");
+        assert_eq!(views(visual), dev);
+
+        // The project opens in the layout that was on; a new one gets both defaults.
+        workspace.update(visual, |workspace, _| {
+            drop((workspace.layout_file.take(), workspace.default_layout_file.take(), workspace.default_dev_layout_file.take()));
+        });
+        let kinds = |workspace: &DebugWorkspace| workspace.panels().into_iter().map(|panel| panel.kind).collect::<std::collections::BTreeSet<_>>();
+        for (project, first) in [("one.json", &dev), ("two.json", &kinds(&DebugWorkspace::new()))] {
+            let reopened = visual.new(|_| DebugWorkspace::new());
+            reopened.update(visual, |reopened, cx| {
+                reopened.persist_layout_at(directory.path().join(project));
+                assert_eq!((&reopened.layout_error, &reopened.default_layout_error), (&None, &None));
+                assert_eq!(&kinds(reopened), first, "{project}");
+                reopened.set_layout_mode(LayoutMode::Debug, cx);
+                if project == "one.json" { assert_eq!(kinds(reopened), debug); }
+                reopened.set_layout_mode(LayoutMode::Dev, cx);
+                assert_eq!(kinds(reopened), dev, "{project}");
+                drop((reopened.layout_file.take(), reopened.default_layout_file.take(), reopened.default_dev_layout_file.take()));
+            });
+        }
     }
 
     #[gpui::test]
