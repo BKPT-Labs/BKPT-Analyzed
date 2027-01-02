@@ -27,15 +27,15 @@ where
 }
 
 impl Worker {
-    pub(super) fn recorder_waits_for_core(&self, role: &m::config::CoreRole) -> bool {
-        matches!(self.state.execution.observed.get(role).map(String::as_str),
-            Some("waiting-for-boot" | "reset-held"))
+    /// This core has not started yet, so nothing in it can be asked or set.
+    pub(super) fn waits_to_start(&self, role: &m::config::CoreRole) -> bool {
+        self.state.execution.observed.get(role).is_some_and(|status| crate::controls::waits_to_start(status))
     }
 
     pub(super) async fn pump_deferred_recorder_starts(&mut self) {
         if self.deferred_recorder_starts.is_empty() || self.can_read().is_err() { return; }
         while let Some(role) = self.deferred_recorder_starts.keys()
-            .find(|role| !self.recorder_waits_for_core(role)).cloned() {
+            .find(|role| !self.waits_to_start(role)).cloned() {
             let Some((epoch, command)) = self.deferred_recorder_starts.remove(&role) else { break };
             if let Err(reason) = self.command_at(epoch, command).await {
                 self.state.view.record_error(reason);

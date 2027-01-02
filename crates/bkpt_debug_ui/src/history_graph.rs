@@ -2,18 +2,19 @@
 //! Retained flame canvas. Pointer motion repaints this entity, not the workspace.
 use crate::{
     DebugWorkspace,
+    trace_capture::trace_help,
     history_viewport::{HistoryViewPreferences, Range, cell_width, query_window},
     workspace::button,
 };
 use bkpt_debug_runtime::{HistoryCommand as H, HistoryRecording};
 use gpui::{prelude::*, *};
-use gpui_component::tooltip::Tooltip;
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc, time::Duration};
+use gpui_component::{scroll::{Scrollbar, ScrollbarHandle, ScrollbarShow}, tooltip::Tooltip};
+use std::{cell::{Cell, RefCell}, collections::BTreeMap, rc::Rc, sync::Arc, time::Duration};
 use va_gpui_kit::theme::{MONO_FONT, Palette, alpha, current_palette, mix, sp};
 
 #[path = "history_geometry.rs"]
 mod geometry;
-use geometry::{Geometry, GeometryKey, display_rows, gaps, node_count, same_nodes};
+use geometry::{Geometry, GeometryKey, display_rows, gaps, node_count, rows_in, same_nodes};
 #[cfg(test)]
 #[path = "history_graph_tests.rs"]
 mod tests;
@@ -22,6 +23,7 @@ mod tests;
 struct Drag {
     origin: Point<Pixels>,
     range: Range,
+    top: f32,
     select: bool,
     moved: bool,
 }
@@ -40,6 +42,33 @@ impl ScrubSpan {
     }
 }
 
+const HELP: &str = "Select a call to see its details.
+
+Wheel: scroll through the calls, or zoom when all of them fit
+Ctrl/⌘ + wheel: zoom
+Shift + wheel: move in time
+Drag: move
+Ctrl/⌘ + drag: zoom into a range
+Double-click: zoom into a call
+Shift + move: reveal the calls and follow the source
+Right-click: clear
+
+Red lines mark trace gaps. Positions use the unit of the recording. They are not an estimated wall clock.";
+
+/// What the scrollbar needs to know of the rows. Their position is counted in rows, so it stays
+/// right when the size of the text changes.
+#[derive(Clone)]
+struct RowScroll {
+    top: Rc<Cell<f32>>,
+    rows: f32,
+    row_height: Pixels,
+}
+impl ScrollbarHandle for RowScroll {
+    fn offset(&self) -> Point<Pixels> { point(px(0.), -self.row_height * self.top.get()) }
+    fn set_offset(&self, offset: Point<Pixels>) { self.top.set(rows_in(-offset.y, self.row_height).max(0.)); }
+    fn content_size(&self) -> Size<Pixels> { size(px(0.), self.row_height * self.rows) }
+}
+
 type Labels = Rc<RefCell<BTreeMap<(i32, u32, usize, bool, bool, bool), ShapedLine>>>;
 
 pub(crate) struct HistoryGraph {
@@ -51,8 +80,11 @@ pub(crate) struct HistoryGraph {
     all: Range,
     range: Range,
     depth: u32,
-    top: u32,
-    back: Vec<(Range, u32)>,
+    /// How many rows are scrolled out above the view.
+    top: Rc<Cell<f32>>,
+    /// Whether there are more rows than the view has space for.
+    scrolls: Rc<Cell<bool>>,
+    back: Vec<(Range, f32)>,
     geometry: Rc<RefCell<Geometry>>,
     labels: Labels,
     rows: Arc<Vec<(usize, u32, bool)>>,
@@ -92,7 +124,8 @@ impl HistoryGraph {
             all,
             range: all,
             depth,
-            top: 0,
+            top: Default::default(),
+            scrolls: Default::default(),
             back: vec![],
             rows,
             geometry: Default::default(),
@@ -144,7 +177,7 @@ impl HistoryGraph {
                 self.range = self.range.follow_growth(self.all, all);
                 self.all = all;
                 self.depth = summary.max_depth.min(1024);
-                self.top = self.top.min(self.depth);
+                self.scroll_to(self.top.get());
                 self.cursor = self.cursor.filter(|cursor| *cursor >= all.start && *cursor <= all.end);
                 self.scrub = self.scrub
                     .filter(|scrub| scrub.position >= all.start && scrub.position < all.end)
@@ -190,8 +223,19 @@ impl HistoryGraph {
     fn hit(&self, pos: Point<Pixels>) -> Option<usize> {
         self.geometry.borrow().hit(pos)
     }
+    /// Always enough for the name of a function. What does not fit is reached by scrolling.
     fn row_height(&self) -> Pixels {
-        sp((240. / (self.depth + 1) as f32).clamp(8., 22.))
+        sp(18.)
+    }
+    fn row_count(&self) -> f32 {
+        let deepest = if self.preferences.fold_recursion { self.rows.last().map_or(0, |(_, depth, _)| *depth) } else { self.depth };
+        deepest.saturating_add(1) as f32
+    }
+    fn most_top(&self) -> f32 {
+        (self.row_count() - rows_in(self.geometry.borrow().bounds.size.height, self.row_height())).max(0.)
+    }
+    fn scroll_to(&self, top: f32) {
+        self.top.set(top.clamp(0., self.most_top()));
     }
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.hover = None;
@@ -297,6 +341,7 @@ impl HistoryGraph {
             self.drag = Some(Drag {
                 origin: event.position,
                 range: self.range,
+                top: self.top.get(),
                 select: event.modifiers.control || event.modifiers.platform,
                 moved: false,
             });
@@ -313,35 +358,36 @@ impl HistoryGraph {
             _ => {}
         }
     }
-    fn focus(&mut self, range: Range, depth: u32, cx: &mut Context<Self>) {
-        if range == self.range && depth == self.top {
+    fn focus(&mut self, range: Range, top: f32, cx: &mut Context<Self>) {
+        let top = top.clamp(0., self.most_top());
+        if range == self.range && top == self.top.get() {
             return;
         }
-        self.back.push((self.range, self.top));
+        self.back.push((self.range, self.top.get()));
         if self.back.len() > 64 {
             self.back.remove(0);
         }
         self.range = Range::new(range.start.max(self.all.start), range.end.min(self.all.end));
-        self.top = depth.min(self.depth);
+        self.top.set(top);
         self.changed(cx);
     }
     pub(crate) fn fit(&mut self, cx: &mut Context<Self>) {
         self.back.clear();
         self.range = self.all;
-        self.top = 0;
+        self.top.set(0.);
         self.changed(cx);
     }
     pub(crate) fn reveal(&mut self, range: Range, depth: u32, cx: &mut Context<Self>) {
         self.scrub = None;
         self.cursor_wanted = None;
-        self.focus(range, depth, cx);
+        self.focus(range, depth as f32, cx);
         self.cursor = Some(range.start);
         cx.notify();
     }
     pub(crate) fn back(&mut self, cx: &mut Context<Self>) {
         if let Some((range, top)) = self.back.pop() {
             self.range = range.pan(self.all, 0.);
-            self.top = top.min(self.depth);
+            self.scroll_to(top);
             self.changed(cx);
         }
     }
@@ -352,7 +398,7 @@ impl HistoryGraph {
             &MouseMoveEvent {
                 position: point(
                     bounds.left() + bounds.size.width * fraction.clamp(0., 1.) as f32,
-                    bounds.top() + self.row_height() * (row.min(1024) as f32 + 0.5),
+                    bounds.top() + self.row_height() * (row.min(1024) as f32 + 0.5 - self.top.get()),
                 ),
                 pressed_button: None,
                 modifiers: Modifiers { shift, ..Default::default() },
@@ -362,10 +408,17 @@ impl HistoryGraph {
     }
     fn wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(sp(18.));
-        if event.modifiers.alt {
-            self.top = (self.top as i32 - (f32::from(delta.y) / 12.).round() as i32)
-                .clamp(0, self.depth as i32) as u32;
-        } else if event.modifiers.shift || delta.x.abs() > delta.y.abs() {
+        let zooms = event.modifiers.control || event.modifiers.platform;
+        if !zooms && !event.modifiers.shift && delta.y.abs() >= delta.x.abs()
+            && (event.modifiers.alt || self.most_top() > 0.)
+        {
+            self.scroll_to(self.top.get() - f32::from(delta.y) / f32::from(self.row_height()));
+            self.hover = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if !zooms && (event.modifiers.shift || delta.x.abs() > delta.y.abs()) {
             self.range = self
                 .range
                 .pan(self.all, -f32::from(delta.x + delta.y) as f64 / 500.);
@@ -380,10 +433,8 @@ impl HistoryGraph {
                     .last()
                     .is_some_and(|(r, _)| self.range.span() >= r.span())
             {
-                self.top = self.back.pop().unwrap().1;
-            }
-            if self.range == self.all {
-                self.top = 0;
+                let top = self.back.pop().unwrap().1;
+                self.scroll_to(top);
             }
         }
         self.changed(cx);
@@ -396,8 +447,10 @@ impl HistoryGraph {
                 self.drag = None;
             } else {
                 let dx = f32::from(event.position.x - drag.origin.x);
-                drag.moved |= dx.abs() > 3.;
+                let dy = f32::from(event.position.y - drag.origin.y);
+                drag.moved |= dx.abs() > 3. || !drag.select && self.most_top() > 0. && dy.abs() > 3.;
                 if drag.moved && !drag.select {
+                    self.scroll_to(drag.top - dy / f32::from(self.row_height()));
                     let width = f32::from(self.geometry.borrow().bounds.size.width).max(1.);
                     self.range = drag.range.pan(self.all, -dx as f64 / width as f64);
                     self.changed(cx);
@@ -442,7 +495,7 @@ impl HistoryGraph {
                 let a = drag.range.at(self.fraction(drag.origin.x));
                 let b = drag.range.at(self.fraction(event.position.x));
                 if a != b {
-                    self.focus(Range::new(a.min(b), a.max(b)), self.top, cx);
+                    self.focus(Range::new(a.min(b), a.max(b)), self.top.get(), cx);
                 }
             }
         } else if let Some(i) = self.hit(event.position) {
@@ -467,7 +520,7 @@ impl HistoryGraph {
                     .min(range.end - 1)
                     .max(range.start);
                 if event.click_count >= 2 || grouped {
-                    self.focus(range, if grouped { self.top } else { depth }, cx);
+                    self.focus(range, if grouped { self.top.get() } else { depth as f32 }, cx);
                 }
                 if !grouped {
                     self.scrub = None;
@@ -494,7 +547,7 @@ impl HistoryGraph {
         let b = self.geometry.borrow().bounds;
         serde_json::json!({"recording":self.recording.path,"source":self.recording.summary.source,"allStart":self.all.start,"allEnd":self.all.end,
             "dataRevision":self.data_revision,"geometryBuilds":self.geometry.borrow().builds,
-            "start":self.range.start,"end":self.range.end,"depth":self.depth,"top":self.top,
+            "start":self.range.start,"end":self.range.end,"depth":self.depth,"top":self.top.get(),"rowHeight":f32::from(self.row_height()),"scrolls":self.scrolls.get(),
             "blocks":self.blocks(),"cursor":self.cursor,"back":self.back.len(),"preferences":self.preferences,
             "scrub":self.scrub.map(|scrub|serde_json::json!({"earliest":scrub.earliest,"position":scrub.position})),
             "labels":self.labels.borrow().len(),
@@ -614,10 +667,8 @@ impl Render for HistoryGraph {
         }
         self.schedule_query(cx);
         let range = self.range;
-        let top = self.top;
         let row_h = self.row_height();
-        let height =
-            (row_h * (self.depth.saturating_sub(top) + 1) as f32).clamp(sp(110.), sp(280.));
+        let scroll = RowScroll { top: self.top.clone(), rows: self.row_count(), row_height: row_h };
         let retained = self.recording.clone();
         let geometry = self.geometry.clone();
         let labels = self.labels.clone();
@@ -644,8 +695,9 @@ impl Render for HistoryGraph {
             .as_ref()
             .and_then(|r| r.value.as_ref())
             .map(|i| i.id);
-        let mut toolbar = div()
+        let toolbar = div()
             .flex()
+            .flex_shrink_0()
             .items_center()
             .gap(sp(5.))
             .text_color(p.text_dim)
@@ -659,35 +711,17 @@ impl Render for HistoryGraph {
                         .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
                 )
             })
-            .child(format!("{} – {}", range.start, range.end));
-        if self.depth > 12 {
-            toolbar = toolbar
-                .child(button("history-depth-up", "↑", &p).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.top = this.top.saturating_sub(8);
-                        cx.notify();
-                    },
-                )))
-                .child(button("history-depth-down", "↓", &p).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.top = (this.top + 8).min(this.depth);
-                        cx.notify();
-                    },
-                )))
-                .child(format!("depth {} / {}", self.top, self.depth));
-        }
+            .child(div().flex_shrink_0().child(format!("{} – {}", range.start, range.end)))
+            .child(div().flex_1().min_w_0().truncate().child(detail))
+            .child(trace_help("history-graph-help", HELP));
         let graph = div()
             .id("history-timeline")
-            .relative()
-            .w_full()
-            .h(height)
-            .flex_shrink_0()
+            .size_full()
             .overflow_hidden()
             .cursor_crosshair()
             .when(!tooltip.is_empty(), |graph| {
                 graph.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             })
-            .on_scroll_wheel(cx.listener(|this, e, _, cx| this.wheel(e, cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e, _, cx| this.press(e, cx)),
@@ -717,8 +751,19 @@ impl Render for HistoryGraph {
             }))
             .child(
                 canvas(
-                    move |b, _, _| b,
-                    move |bounds, _, window, cx| {
+                    {
+                        let (scroll, scrolls, graph) = (scroll.clone(), self.scrolls.clone(), cx.entity_id());
+                        move |bounds: Bounds<Pixels>, _, cx: &mut App| {
+                            // The view can have grown, and the recording can have fewer rows than before.
+                            let hidden = scroll.rows - rows_in(bounds.size.height, scroll.row_height);
+                            scroll.top.set(scroll.top.get().clamp(0., hidden.max(0.)));
+                            if scrolls.replace(hidden > 0.) != (hidden > 0.) {
+                                cx.defer(move |cx| cx.notify(graph));
+                            }
+                            scroll.top.get()
+                        }
+                    },
+                    move |bounds, top, window, cx| {
                         let _timing = perf.as_ref().and_then(|perf| perf.scope(crate::perf::Scope::HistoryFlamePaint));
                         let mut g = geometry.borrow_mut();
                         g.prepare(
@@ -771,9 +816,9 @@ impl Render for HistoryGraph {
                             let grouped = n.weight[i] > 1 || n.id[i] < 0;
                             let dimmed = scrub.is_some_and(|scrub| scrub.dimmed(n.t0[i], n.t1[i]));
                             let dark_ink = p.kind == va_gpui_kit::theme::ThemeKind::Light;
-                            if rect.size.width > sp(45.) && row_h >= sp(12.) {
+                            if rect.size.width > sp(28.) {
                                 let count = (f32::from(rect.size.width - sp(6.))
-                                    / f32::from(sp(6.2)))
+                                    / f32::from(sp(6.8)))
                                 .max(1.) as usize;
                                 let key = (n.r#fn[i], n.weight[i], count, dark_ink, grouped, dimmed);
                                 if cached.len() > 8192 {
@@ -790,8 +835,11 @@ impl Render for HistoryGraph {
                                     } else {
                                         name.to_owned()
                                     };
-                                    let label: String =
-                                        label.chars().take(count.saturating_sub(1)).collect();
+                                    let label = if label.chars().count() > count {
+                                        label.chars().take(count.saturating_sub(1)).chain(['…']).collect()
+                                    } else {
+                                        label
+                                    };
                                     let ink = if dimmed {
                                         alpha(p.text_faint, 0.34)
                                     } else if dark_ink {
@@ -810,14 +858,14 @@ impl Render for HistoryGraph {
                                     };
                                     window.text_system().shape_line(
                                         label.into(),
-                                        sp(10.),
+                                        sp(11.),
                                         &[run],
                                         None,
                                     )
                                 });
                                 let _ = line.paint(
                                     point(rect.left() + sp(3.), rect.top()),
-                                    sp(13.),
+                                    rect.size.height,
                                     gpui::TextAlign::Left,
                                     None,
                                     window,
@@ -857,8 +905,20 @@ impl Render for HistoryGraph {
                 )
                 .size_full(),
             );
-        div().w_full().min_w_0().flex().flex_col().flex_shrink_0().gap(sp(4.)).child(toolbar).child(graph)
-            .child(div().h(sp(18.)).text_ellipsis().text_color(p.text_dim).child(detail))
-            .child(div().text_size(sp(10.)).text_color(p.text_faint).child("Wheel: zoom · Drag: pan · Ctrl/⌘ drag: range · Double-click: focus · Shift scrub: reveal + source · Right-click: clear · Alt wheel: depth"))
+        let rows = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .on_scroll_wheel(cx.listener(|this, e, _, cx| this.wheel(e, cx)))
+            .child(graph)
+            .when(self.scrolls.get(), |rows| {
+                rows.pr(Scrollbar::width()).child(
+                    div().absolute().top_0().right_0().bottom_0().w(Scrollbar::width()).child(
+                        Scrollbar::vertical(&scroll).id("history-rows").scrollbar_show(ScrollbarShow::Always),
+                    ),
+                )
+            });
+        div().w_full().min_w_0().flex_1().min_h(sp(110.)).flex().flex_col().gap(sp(4.)).child(toolbar).child(rows)
     }
 }

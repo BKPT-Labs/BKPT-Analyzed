@@ -205,7 +205,8 @@ impl DebugWorkspace {
         nav.applied = None;
         nav.disassembly_pc = None;
         nav.disassembly_task = None;
-        if let Some(graph) = self.live.trace_ui.history.graph.clone() {
+        let history = &self.live.trace_ui.history;
+        for graph in history.graph.iter().chain(history.beside.values()).cloned() {
             cx.defer(move |cx| graph.update(cx, |graph, cx| graph.cancel_follow(cx)));
         }
         cx.notify();
@@ -215,6 +216,7 @@ impl DebugWorkspace {
         self.return_to_live_code(cx);
     }
     pub(crate) fn apply_history_cursor(&mut self, cx: &mut Context<Self>) {
+        self.sync_history_front(cx);
         self.apply_history_function_selection(cx);
         let Some(cursor) = self.live.snapshot.history.cursor.clone() else {
             return;
@@ -222,6 +224,7 @@ impl DebugWorkspace {
         let role = self.live.snapshot.connection.as_ref()
             .and_then(|c| c.cores().iter().find(|(_, core)| core.endpoint == cursor.source.core_id))
             .map(|(role, _)| role.clone())
+            .or_else(|| self.live.snapshot.history.front.clone())
             .or_else(|| self.presentations.views.get(&PanelKind::Source).and_then(|v| v.selected.clone()));
         let nav = &mut self.live.trace_ui.history.navigation;
         if cursor.ticket != nav.ticket || cursor.ticket == nav.applied_ticket {

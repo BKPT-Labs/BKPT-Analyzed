@@ -121,8 +121,15 @@ pub enum HistoryCommand {
     SetFollow(bool),
     /// Follow the histories of this core from now on.
     FollowCore(CoreRole),
+    /// Open the histories of the other cores too, for a view that shows several cores at once.
+    EachCore(bool),
     /// Session replay replaces its selected artifact without controlling a target.
     Replay(Option<PathBuf>),
+    /// What session replay shows of the other cores, which is nothing for a view of one core.
+    /// The recording can come from another project, so it says which endpoint is which core.
+    ReplayBeside { histories: BTreeMap<CoreRole, PathBuf>, cores: BTreeMap<String, CoreRole> },
+    OpenBeside { core: CoreRole, path: PathBuf },
+    RefreshBeside(CoreRole),
     DecodeSnapshot(etm::Decode),
     RefreshRecordings,
     Open(PathBuf),
@@ -178,7 +185,7 @@ impl HistoryCommand {
     }
     pub fn replay_read(&self) -> bool {
         if let Self::Inspect { action, .. } = self { return action.is_inspection(); }
-        matches!(self, Self::Replay(_) | Self::Open(_) | Self::Window { .. }
+        matches!(self, Self::Replay(_) | Self::ReplayBeside { .. } | Self::OpenBeside { .. } | Self::EachCore(_) | Self::Open(_) | Self::Window { .. }
             | Self::Cursor { .. } | Self::SelectInvocation(_) | Self::SelectFunction { .. } | Self::LoadAnalysis | Self::Branches { .. }
             | Self::Disassembly { .. })
     }
@@ -321,6 +328,11 @@ impl HistoryCapture {
     pub fn records_in(&self, session: &str) -> bool {
         self.is_recording() && self.context.as_ref().is_some_and(|context| context.session.as_deref() == Some(session))
     }
+    fn newest_history(&self, core: &CoreRole) -> Option<OpenNext> {
+        let event = self.events.iter().filter(|event| matches!(event.stage.as_str(), "decoded" | "live"))
+            .max_by_key(|event| event.stop_id)?;
+        Some((event.recording.clone()?, Some((core.clone(), event.stop_id))))
+    }
     fn accept(&mut self, result: &etm::AutoResult) -> bool {
         let is_own = |path: &PathBuf| self.active_output.as_ref().is_some_and(|root| path.starts_with(root));
         if !result.capture.iter().chain(&result.recording).all(is_own) { return false; }
@@ -361,6 +373,25 @@ impl HistoryCapture {
 /// A decoded history to open, and whose it is when nobody has picked it by hand.
 pub(crate) type OpenNext = (PathBuf, Option<(CoreRole, u64)>);
 
+/// The open history of a core that is not in front.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct HistoryBeside {
+    #[serde(serialize_with = "serialize_selected")]
+    pub recording: Option<Arc<HistoryRecording>>,
+    pub error: Option<String>,
+    /// What was asked for last. What could not be opened is not asked for again.
+    #[serde(skip)]
+    pub(crate) opened: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) analysis: Option<Arc<HistoryAnalysis>>,
+    #[serde(skip)]
+    pub(crate) window_next: Option<(u64, u64, u32, u32)>,
+    #[serde(skip)]
+    pub(crate) refresh_due: bool,
+    #[serde(skip)]
+    pub(crate) refreshed_at: Option<std::time::Instant>,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct HistoryState {
     pub captures: BTreeMap<CoreRole, HistoryCapture>,
@@ -376,6 +407,20 @@ pub struct HistoryState {
     pub store: HistoryStore,
     #[serde(serialize_with = "serialize_selected")]
     pub selected: Option<Arc<HistoryRecording>>,
+    /// The core of `selected`. None if this project has no such core.
+    pub front: Option<CoreRole>,
+    /// A view shows several cores at once. Code, functions and calls belong to the one in front.
+    pub each_core: bool,
+    pub beside: BTreeMap<CoreRole, HistoryBeside>,
+    #[serde(skip)]
+    pub(crate) replay_beside: BTreeMap<CoreRole, PathBuf>,
+    #[serde(skip)]
+    pub(crate) replay_cores: BTreeMap<String, CoreRole>,
+    /// Somebody has just asked for all cores, so a history from before is worth opening.
+    #[serde(skip)]
+    pub(crate) fill_beside: bool,
+    #[serde(skip)]
+    pub(crate) beside_job: Option<CoreRole>,
     pub cursor: Option<HistoryCursor>,
     pub analysis: Option<Arc<HistoryAnalysis>>,
     pub analysis_error: Option<String>,
@@ -422,11 +467,95 @@ impl HistoryState {
     /// The newest decoded history of the followed core.
     pub(crate) fn newest(&self) -> Option<OpenNext> {
         self.captures.iter().filter(|(role, _)| self.followed.as_ref().is_none_or(|followed| followed == *role))
-            .find_map(|(role, capture)| {
-                let event = capture.events.iter().filter(|event| matches!(event.stage.as_str(), "decoded" | "live"))
-                    .max_by_key(|event| event.stop_id)?;
-                Some((event.recording.clone()?, Some((role.clone(), event.stop_id))))
-            })
+            .find_map(|(role, capture)| capture.newest_history(role))
+    }
+    pub(crate) fn show_each_core(&mut self, each_core: bool) {
+        self.each_core = each_core;
+        self.fill_beside = each_core;
+        if !each_core {
+            self.beside.clear();
+        }
+    }
+    /// The history of another core that is still to be opened beside the one in front.
+    pub(crate) fn beside_next(&self, replay: bool) -> Option<(CoreRole, PathBuf)> {
+        if !self.each_core {
+            return None;
+        }
+        let is_due = |(core, path): &(CoreRole, PathBuf)| self.front.as_ref() != Some(core) && match self.beside.get(core) {
+            Some(beside) => (replay || self.follow) && beside.opened.as_ref() != Some(path),
+            None => replay || self.follow || self.fill_beside,
+        };
+        if replay {
+            return self.replay_beside.iter().map(|(core, path)| (core.clone(), path.clone())).find(is_due);
+        }
+        self.captures.iter().filter_map(|(core, capture)| Some((core.clone(), capture.newest_history(core)?.0))).find(is_due)
+    }
+    /// Puts a recording in front. A view of several cores keeps the one that was there beside it.
+    pub(crate) fn show(&mut self, recording: Arc<HistoryRecording>, core: Option<CoreRole>) {
+        if core != self.front {
+            self.set_aside();
+        }
+        self.clear_navigation();
+        if let Some(core) = &core {
+            self.beside.remove(core);
+        }
+        self.front = core;
+        self.selected = Some(recording);
+    }
+    pub(crate) fn set_aside(&mut self) {
+        let (front, recording) = (self.front.take(), self.selected.take());
+        let (Some(front), Some(recording), true) = (front, recording, self.each_core) else {
+            return;
+        };
+        self.beside.insert(front, HistoryBeside {
+            opened: Some(recording.path.clone()),
+            recording: Some(recording),
+            error: None,
+            analysis: self.analysis.take(),
+            window_next: self.window_next.take(),
+            refresh_due: std::mem::take(&mut self.live_refresh_due),
+            refreshed_at: self.live_refreshed_at.take(),
+        });
+    }
+    pub(crate) fn bring_to_front(&mut self, core: &CoreRole) -> bool {
+        if self.beside.get(core).is_none_or(|beside| beside.recording.is_none()) {
+            return false;
+        }
+        let Some(beside) = self.beside.remove(core) else {
+            return false;
+        };
+        self.set_aside();
+        self.clear_navigation();
+        self.analysis = beside.analysis;
+        self.window_next = beside.window_next;
+        self.live_refresh_due = beside.refresh_due;
+        self.live_refreshed_at = beside.refreshed_at;
+        // What somebody picked by hand is still to be opened.
+        if self.open_next.as_ref().is_none_or(|(_, stop)| stop.is_some()) {
+            let newest = self.captures.get(core).and_then(|capture| capture.newest_history(core));
+            self.open_next = newest.filter(|(path, _)| self.follow && Some(path) != beside.opened.as_ref());
+        }
+        self.selected = beside.recording;
+        self.front = Some(core.clone());
+        self.followed = Some(core.clone());
+        true
+    }
+    pub(crate) fn show_beside(&mut self, core: CoreRole, recording: HistoryRecording) {
+        if !self.each_core || self.front.as_ref() == Some(&core) {
+            return;
+        }
+        if self.selected.is_none() {
+            self.followed = Some(core.clone());
+            self.show(Arc::new(recording), Some(core));
+            return;
+        }
+        let beside = self.beside.entry(core).or_default();
+        if beside.recording.as_ref().is_none_or(|previous| previous.path != recording.path) {
+            beside.analysis = None;
+            beside.window_next = None;
+        }
+        beside.error = None;
+        beside.recording = Some(Arc::new(recording));
     }
     pub(crate) fn clear_navigation(&mut self) {
         self.navigation_epoch = self.navigation_epoch.wrapping_add(1);
@@ -443,10 +572,15 @@ impl HistoryState {
         self.cursor_cache = Default::default();
     }
     pub(crate) fn live_refresh_delay(&self) -> Option<std::time::Duration> {
-        (self.live_refresh_due && self.follow && self.pending.is_none()).then(|| {
-            std::time::Duration::from_millis(500).saturating_sub(
-                self.live_refreshed_at.map_or(std::time::Duration::from_millis(500), |last| last.elapsed()))
-        })
+        const PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+        if !self.follow || self.pending.is_some() {
+            return None;
+        }
+        std::iter::once((self.live_refresh_due, self.live_refreshed_at))
+            .chain(self.beside.values().map(|beside| (beside.refresh_due, beside.refreshed_at)))
+            .filter(|(is_due, _)| *is_due)
+            .map(|(_, last)| PAUSE.saturating_sub(last.map_or(PAUSE, |last| last.elapsed())))
+            .min()
     }
     pub(crate) fn queue_inspection(&mut self, command: HistoryCommand) {
         fn kind(command: &HistoryCommand) -> std::mem::Discriminant<HistoryCommand> {
@@ -463,6 +597,7 @@ impl HistoryState {
     pub fn protects_recordings(&self) -> bool {
         self.pending.is_some()
             || self.window_next.is_some()
+            || self.beside.values().any(|beside| beside.window_next.is_some())
             || self.cursor_next.is_some()
             || self.captures.values().any(|capture| {
                 capture.cleanup_uncertain
@@ -500,8 +635,16 @@ impl HistoryState {
             self.refresh_due = true;
         }
         if self.follow && is_newest && matches!(result.stage.as_str(), "decoded" | "live") {
+            if self.each_core && self.front.is_some() {
+                if self.front.as_ref() != Some(role) {
+                    if let Some(beside) = self.beside.get_mut(role) {
+                        beside.refresh_due |= result.capture.is_none() && beside.recording.as_ref()
+                            .is_some_and(|open| Some(&open.path) == result.recording.as_ref() && open.continuous());
+                    }
+                    return;
+                }
             // Two recording cores do not take the view from each other.
-            if holds_view.is_some_and(|holder| holder != *role) {
+            } else if holds_view.is_some_and(|holder| holder != *role) {
                 return;
             }
             self.followed = Some(role.clone());
@@ -526,6 +669,11 @@ impl HistoryState {
         self.generation += 1;
         self.pending = None;
         self.pending_core = None;
+        self.beside_job = None;
+        self.fill_beside = false;
+        for beside in self.beside.values_mut() {
+            (beside.window_next, beside.refresh_due) = (None, false);
+        }
         self.follow = false;
         self.open_next = None;
         self.decode_next = None;
@@ -667,6 +815,61 @@ mod tests {
         history.captures.get_mut(&worker).unwrap().active_output = Some("capture".into());
         assert_eq!(decoded(&mut history, "ap3", 6), worker);
         assert_eq!(decoded(&mut history, "ap0", 7), worker);
+    }
+    fn open(path: &str, endpoint: &str) -> HistoryRecording {
+        HistoryRecording {
+            path: path.into(),
+            summary: serde_json::from_value(serde_json::json!({
+                "part":"summary","supported":true,"reason":null,
+                "source":{"schema_version":1,"core_id":endpoint,"capture_id":path,"source_revision":2,
+                    "image_set":{"primary_image":"app","images":[{"id":"app","elf":"image.elf"}]},
+                    "image_identities":{"app":"frozen-build"},"load_ranges":{}},
+                "metadata":{},"health":[],"meta":null,"summary":null,"rows":[],"value":null,"nodes":null,"window":null,"page":null
+            })).unwrap(),
+            functions: BTreeMap::new(), functions_truncated: false,
+            window: None, invocation: None, stack: None, branches: None, disassembly: None,
+        }
+    }
+    #[tokio::test]
+    async fn a_view_of_several_cores_keeps_the_newest_history_of_each() {
+        let state = crate::tests::state().await;
+        let connection = state.model.connection().unwrap();
+        // Two cores of the same type, and the order of their names says nothing about the order of their stops.
+        for (first, first_endpoint, second, second_endpoint) in [("control", "ap0", "worker", "ap3"), ("worker", "ap3", "control", "ap0")] {
+            let (first, second) = (CoreRole::from(first), CoreRole::from(second));
+            let mut history = HistoryState { follow: true, captures: recording(connection), ..Default::default() };
+            let decoded = |history: &mut HistoryState, core: &str, stop: u64, path: &str| {
+                let event: etm::HistoryEvent = serde_json::from_value(serde_json::json!({
+                    "type":"event","event":"etm_history","seq":"8","session_id":"session","scope":{"core_id":core},
+                    "result":{"stop_id":stop,"stage":"decoded","capture":null,"recording":path,"capture_ms":10,"error":null}
+                })).unwrap();
+                history.event(&event, Some(connection));
+            };
+            history.show_each_core(true);
+            decoded(&mut history, first_endpoint, 1, "capture/first-1");
+            assert_eq!(history.open_next.take().unwrap().0, PathBuf::from("capture/first-1"));
+            history.show(Arc::new(open("capture/first-1", first_endpoint)), Some(first.clone()));
+            decoded(&mut history, second_endpoint, 1, "capture/second-1");
+            assert!(history.open_next.is_none(), "The other core does not take the front");
+            assert_eq!(history.beside_next(false), Some((second.clone(), "capture/second-1".into())));
+            history.beside.entry(second.clone()).or_default().opened = Some("capture/second-1".into());
+            assert!(history.beside_next(false).is_none(), "One request for each history");
+            history.show_beside(second.clone(), open("capture/second-1", second_endpoint));
+            assert_eq!((history.front.as_ref(), history.beside.len()), (Some(&first), 1));
+
+            history.window_next = Some((1, 2, 64, 8));
+            assert!(history.bring_to_front(&second));
+            assert_eq!(history.selected.as_ref().unwrap().path, PathBuf::from("capture/second-1"));
+            assert_eq!(history.beside[&first].recording.as_ref().unwrap().path, PathBuf::from("capture/first-1"));
+            assert_eq!(history.beside[&first].window_next, Some((1, 2, 64, 8)), "A zoom that waits stays with its core");
+            assert!(history.window_next.is_none() && history.beside_next(false).is_none());
+
+            decoded(&mut history, first_endpoint, 2, "capture/first-2");
+            assert_eq!(history.beside_next(false), Some((first.clone(), "capture/first-2".into())));
+            history.show_each_core(false);
+            assert!(history.beside.is_empty() && history.beside_next(false).is_none());
+            assert_eq!(history.front, Some(second));
+        }
     }
     #[tokio::test]
     async fn what_toolkit_says_about_a_recorder_stays_with_its_core() {

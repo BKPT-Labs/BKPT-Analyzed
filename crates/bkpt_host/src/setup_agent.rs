@@ -7,7 +7,7 @@ use bkpt_debug_runtime::{
     config::Setup,
     flash::{self, FlashProfile},
 };
-use bkpt_debug_ui::{DebugEvent, DebugWorkspace, PanelKind};
+use bkpt_debug_ui::{DebugEvent, DebugWorkspace, FirmwareChoice, PanelKind};
 use gpui::*;
 use std::{
     path::{Path, PathBuf},
@@ -36,6 +36,7 @@ pub enum AgentSetupRequest {
         image_id: String,
     },
     FlashCommand(FlashProfile),
+    CpuFirmware(FirmwareChoice),
 }
 
 /// The resolved values an operation is about to act on, for the tool's
@@ -279,6 +280,7 @@ pub fn agent_setup(
             AgentSetupRequest::Scan => "setup scan",
             AgentSetupRequest::FollowBuild { .. } => "setup follow_build",
             AgentSetupRequest::FlashCommand(_) => "setup flash_command",
+            AgentSetupRequest::CpuFirmware(_) => "setup cpu_firmware",
         };
         let reply = match request {
             AgentSetupRequest::Status => status(debugger, cx)?,
@@ -372,6 +374,7 @@ pub fn agent_setup(
                 status(debugger, cx)?
             }
             AgentSetupRequest::FlashCommand(profile) => flash_command(&owner, profile, approve, cx).await?,
+            AgentSetupRequest::CpuFirmware(choice) => cpu_firmware(&owner, choice, approve, cx).await?,
         };
         reveal(debugger, operation, cx)?;
         Ok(reply.to_string())
@@ -474,6 +477,37 @@ async fn select_probe(
         closed(debugger.update(cx, |view, cx| view.restore_discovery_configuration(cx)))?;
     }
     result
+}
+
+async fn cpu_firmware(owner: &Owner, mut choice: FirmwareChoice, approve: ApproveSetup, cx: &mut AsyncApp) -> Result<serde_json::Value, String> {
+    let debugger = &owner.debugger;
+    choice.elf = owner.root.join(&choice.elf);
+    let (cpu, chosen) = closed(debugger.read_with(cx, |view, _| view.check_agent_firmware(&choice)))??;
+    if !chosen {
+        let file = choice.elf.clone();
+        let magic = cx.background_spawn(async move {
+            use std::io::Read as _;
+            let mut magic = [0; 4];
+            std::fs::File::open(&file).and_then(|mut file| file.read_exact(&mut magic)).map(|()| magic)
+        }).await.map_err(|error| format!("Studio cannot read {}: {error}", choice.elf.display()))?;
+        if magic != *b"\x7fELF" {
+            return Err(format!("{} is not an ELF file", choice.elf.display()));
+        }
+        let mut values = vec!["cpu_firmware".into(), choice.core_id.clone(), choice.elf.display().to_string()];
+        values.extend(choice.role.iter().map(|role| role.0.clone()));
+        values.extend(choice.image.iter().map(|image| image.0.clone()));
+        let question = format!("Debug {cpu} with {}?", choice.elf.display());
+        confirm(owner, SetupApproval { values, question: Some(question), must_ask: false }, approve, cx).await?;
+        closed(debugger.update(cx, |view, cx| view.agent_choose_firmware(&choice, cx)))??;
+        settle(debugger, None, cx).await?;
+        saved_on_disk(owner, cx).await?;
+        // After a failed save, Setup and its file agree on the old choice.
+        if !closed(debugger.read_with(cx, |view, _| view.check_agent_firmware(&choice)))?.is_ok_and(|(_, chosen)| chosen) {
+            let error = closed(debugger.read_with(cx, |view, _| view.snapshot().error.clone()))?;
+            return Err(format!("Studio did not save this firmware choice: {}", error.unwrap_or_else(|| "settings changed meanwhile".into())));
+        }
+    }
+    Ok(serde_json::json!({"cpu": cpu, "elf": choice.elf, "status": status(debugger, cx)?}))
 }
 
 async fn flash_command(owner: &Owner, profile: FlashProfile, approve: ApproveSetup, cx: &mut AsyncApp) -> Result<serde_json::Value, String> {

@@ -25,6 +25,8 @@ pub(crate) struct Recordings {
     pub live_trace_ui: Option<crate::hardware_trace::TraceUi>,
     pub live_rtos: Option<crate::rtos::RtosUi>,
     pub history_path: Option<PathBuf>,
+    pub history_beside: std::collections::BTreeMap<m::config::CoreRole, PathBuf>,
+    pub history_each_core: bool,
     pub history_initialized: bool,
     pub history_note: Option<String>,
     pub timeline: crate::debug_timeline::TimelineUi,

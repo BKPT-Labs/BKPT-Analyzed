@@ -94,6 +94,19 @@ fn find_cli(directories: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
     })
 }
 
+/// The app with the window that belongs to the selected program. Every setup
+/// puts it beside `viewalyzer-cli`. Any other selection is the app itself, which
+/// also runs headless. Another copy never stands in for the selected one.
+pub fn app(selected: &Path) -> Option<PathBuf> {
+    if !selected.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("viewalyzer-cli")) {
+        return available(selected).then(|| selected.to_owned());
+    }
+    // A link can stand in a folder on the PATH, next to a link into another installation.
+    let cli = if selected.is_symlink() { selected.canonicalize().ok()? } else { selected.to_owned() };
+    let app = cli.with_file_name(format!("viewalyzer{}", std::env::consts::EXE_SUFFIX));
+    available(&app).then_some(app)
+}
+
 #[derive(Deserialize)]
 struct Version {
     app: String,
@@ -136,6 +149,40 @@ fn identify(bytes: &[u8]) -> Result<Version, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_app_belongs_to_the_selected_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = |stem: &str| dir.path().join(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
+        let (cli, window, other) = (name("viewalyzer-cli"), name("viewalyzer"), name("ViewAlyzer-next"));
+        let install = |path: &Path| {
+            std::fs::write(path, []).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        };
+        install(&cli);
+        // The headless program never stands in for the app.
+        assert_eq!(app(&cli), None);
+        install(&window);
+        assert_eq!(app(&cli), Some(window.clone()));
+        assert_eq!(app(&window), Some(window.clone()));
+        // A copy under its own name is not swapped for the one beside it.
+        assert_eq!(app(&other), None);
+        install(&other);
+        assert_eq!(app(&other), Some(other));
+        #[cfg(unix)]
+        {
+            let path = tempfile::tempdir().unwrap();
+            let link = path.path().join("viewalyzer-cli");
+            std::os::unix::fs::symlink(&cli, &link).unwrap();
+            assert_eq!(app(&link), Some(window.canonicalize().unwrap()));
+            install(&path.path().join("viewalyzer"));
+            assert_eq!(app(&link), Some(window.canonicalize().unwrap()), "The link belongs to the installation it leads to");
+        }
+    }
 
     #[cfg(unix)]
     #[test]

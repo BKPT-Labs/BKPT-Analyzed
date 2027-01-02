@@ -72,12 +72,7 @@ impl PresentationSession {
                 "Start a capture with a ViewAlyzer configuration.",
             );
         }
-        if self.dirty {
-            for ch in &mut self.series {
-                ch.enum_names = self.settings.enum_map(&ch.name, ch.enum_names.as_ref());
-            }
-            self.dirty = false;
-        }
+        self.name_values();
         if self.navigation.timeline_pan_anchor.is_some()
             || self.navigation.pinned.is_some()
             || self.navigation.time_zoom_drag
@@ -115,14 +110,9 @@ impl PresentationSession {
                 .unwrap_or(&self.series)
                 .clone(),
         );
-        {
-            let mut st = self.trace_view.borrow_mut();
-            st.reset_for(self.trace_gen, &series);
-            st.sync(&series, !live);
-            st.index_series(&series, 0);
-            if !cx.has_active_drag() {
-                st.dragging = false;
-            }
+        self.sync_trace_view(&series);
+        if !cx.has_active_drag() {
+            self.trace_view.borrow_mut().dragging = false;
         }
         let painted = self.painted.clone();
         let count = series.iter().map(|ch| ch.count).sum();
@@ -182,6 +172,206 @@ impl PresentationSession {
                 .size_full(),
             )
             .into_any_element()
+    }
+}
+
+impl PresentationSession {
+    /// Put the user's value names on the channels, held and halted ones too.
+    fn name_values(&mut self) {
+        if !std::mem::take(&mut self.dirty) {
+            return;
+        }
+        for ch in self
+            .series
+            .iter_mut()
+            .chain(self.held.iter_mut().flatten())
+            .chain(self.halt_series.iter_mut().flatten())
+        {
+            ch.enum_names = self.settings.enum_map(&ch.name, ch.enum_names.as_ref());
+        }
+    }
+    fn sync_trace_view(&self, series: &[super::TraceSeries]) {
+        let mut state = self.trace_view.borrow_mut();
+        state.reset_for(self.trace_gen, series);
+        // A held or halted capture may still miss channels that have a chart.
+        state.sync(series, self.recording.is_some());
+        state.index_series(series, 0);
+    }
+}
+
+#[cfg(test)]
+mod arrangement_tests {
+    use super::{Arc, PresentationSession, TraceController};
+    use crate::{presentation_session::Channel, wire, IntegrityHighlightMode};
+    use va_presentation::traces::chart_types::ChartType;
+
+    const CHANNELS: &[(i64, &str)] = &[(1, "speed"), (2, "current"), (3, "state")];
+
+    fn meet(panel: &mut PresentationSession, channels: &[(i64, &str)]) {
+        for (id, name) in channels {
+            panel.channel(Channel {
+                id: *id,
+                name: (*name).into(),
+                namespace: "user_trace".into(),
+                ..Default::default()
+            });
+        }
+        draw(panel);
+    }
+    fn draw(panel: &mut PresentationSession) {
+        panel.name_values();
+        panel.sync_trace_view(panel.halt_series.as_ref().unwrap_or(&panel.series));
+    }
+    fn saved(channels: &[(i64, &str)]) -> Arc<crate::RecordingSource> {
+        saved_asking(channels, |_| {})
+    }
+    fn saved_asking(
+        channels: &[(i64, &str)],
+        ask: impl Fn(wire::Command) + 'static,
+    ) -> Arc<crate::RecordingSource> {
+        let opened = wire::Data::Opened {
+            path: "capture.vadb".into(),
+            events: 1,
+            start_ns: 0,
+            end_ns: 1_000,
+            disk_backed: false,
+            settings: Default::default(),
+        };
+        let channels = channels
+            .iter()
+            .map(|(id, name)| wire::Channel {
+                style: wire::ChannelStyle {
+                    namespace: "user_trace".into(),
+                    ..Default::default()
+                },
+                actor: *id,
+                name: (*name).into(),
+                count: 1,
+                first_ns: 0,
+                last_ns: 0,
+            })
+            .collect();
+        let source =
+            crate::RecordingSource::new(opened, String::new(), Vec::new(), channels, ask);
+        Arc::new(source.unwrap())
+    }
+    /// One capture the user arranged while it was recording.
+    fn arranged() -> (PresentationSession, u64) {
+        let mut panel = PresentationSession::default();
+        panel.forget_recording();
+        meet(&mut panel, CHANNELS);
+        let tile = {
+            let mut state = panel.trace_view.borrow_mut();
+            let tile = state.layout.find_tile_of(1).unwrap();
+            state.layout.move_to_tile(2, tile);
+            state.types.insert(tile, ChartType::Scatter);
+            state.type_series.insert((tile, 2), ChartType::Impulse);
+            state.y_manual.insert(tile, (-1., 1.));
+            state.layout.close(3);
+            state.hidden.push(3);
+            tile
+        };
+        panel.set_enum_setting("EnumMap@state".into(), Some("0=Idle".into()));
+        panel.integrity_highlight = IntegrityHighlightMode::Both;
+        panel.timeline_interaction.timeline_hidden_lanes = (panel.trace_gen, [7].into());
+        panel.timeline_interaction.timeline_lane_order = Some((panel.trace_gen, vec![9, 8]));
+        (panel, tile)
+    }
+    fn assert_arranged(panel: &PresentationSession, tile: u64) {
+        let state = panel.trace_view.borrow();
+        assert_eq!(state.layout.tile_items(tile), Some(vec![1, 2]));
+        assert_eq!(state.types.get(&tile), Some(&ChartType::Scatter));
+        assert_eq!(state.type_series.get(&(tile, 2)), Some(&ChartType::Impulse));
+        assert_eq!(state.y_manual.get(&tile), Some(&(-1., 1.)));
+        assert_eq!(state.hidden, [3]);
+        assert!(!state.layout.is_open(3));
+        assert_eq!(panel.integrity_highlight, IntegrityHighlightMode::Both);
+    }
+    fn state_name(panel: &PresentationSession) -> Option<String> {
+        let shown = panel.halt_series.as_ref().unwrap_or(&panel.series);
+        let state = shown.iter().find(|s| s.name == "state")?;
+        state.enum_names.as_ref()?.get(&0).cloned()
+    }
+
+    #[test]
+    fn saving_a_live_capture_keeps_what_the_user_arranged() {
+        let (mut panel, tile) = arranged();
+        panel.freeze();
+        draw(&mut panel);
+        let live = panel.trace_gen;
+        panel.install_finalized(saved(CHANNELS));
+        draw(&mut panel);
+        assert_ne!(panel.trace_gen, live);
+        assert_arranged(&panel, tile);
+        assert_eq!(state_name(&panel).as_deref(), Some("Idle"));
+        let lanes = &panel.timeline_interaction;
+        assert_eq!(lanes.timeline_hidden_lanes, (panel.trace_gen, [7].into()));
+        assert_eq!(lanes.timeline_lane_order, Some((panel.trace_gen, vec![9, 8])));
+    }
+
+    #[test]
+    fn the_next_capture_of_the_same_firmware_keeps_the_charts() {
+        let (mut panel, tile) = arranged();
+        panel.install_finalized(saved(CHANNELS));
+        draw(&mut panel);
+        // Live channels arrive one after the other.
+        panel.forget_recording();
+        for channel in CHANNELS {
+            meet(&mut panel, &[*channel]);
+        }
+        assert_arranged(&panel, tile);
+        assert_eq!(state_name(&panel).as_deref(), Some("Idle"));
+        // Lane numbers belong to one capture.
+        assert_ne!(panel.timeline_interaction.timeline_hidden_lanes.0, panel.trace_gen);
+        assert_eq!(panel.timeline_interaction.timeline_lane_order, None);
+    }
+
+    #[test]
+    fn a_halt_without_every_channel_keeps_the_charts() {
+        let (mut panel, tile) = arranged();
+        panel.forget_recording();
+        panel.debugger_mode();
+        panel.channel(Channel { id: 1, name: "speed".into(), namespace: "user_trace".into(), ..Default::default() });
+        panel.install_halt(1, Some((0, 1_000)));
+        draw(&mut panel);
+        meet(&mut panel, CHANNELS);
+        panel.install_halt(2, Some((1_000, 2_000)));
+        draw(&mut panel);
+        assert_arranged(&panel, tile);
+        assert_eq!(state_name(&panel).as_deref(), Some("Idle"));
+    }
+
+    #[test]
+    fn a_recording_of_other_firmware_starts_with_its_own_charts() {
+        let (mut panel, _) = arranged();
+        panel.install_recording(saved(&[(1, "voltage"), (2, "current")]));
+        draw(&mut panel);
+        let state = panel.trace_view.borrow();
+        assert_eq!(state.layout.open_panels(), [1, 2]);
+        assert_eq!(state.layout.tile_count(), 2);
+        assert!(state.types.is_empty() && state.type_series.is_empty());
+        assert!(state.y_manual.is_empty() && state.hidden.is_empty());
+    }
+    /// A double click on a value is for a sample, and that one stays while its chart loads.
+    #[test]
+    fn loading_a_chart_changes_what_is_drawn_and_not_its_samples() {
+        use va_presentation::traces::source::SeriesQueries;
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let source = saved_asking(&[(7, "motor")], {
+            let asked = asked.clone();
+            move |query| asked.borrow_mut().push(query)
+        });
+        let (version, identity) = (source.version(), source.identity());
+        source.envelope_toward(7, 0, 1_000, 64, 0);
+        let query = asked.borrow()[0].clone();
+        let wire::Command::Envelope { channel, start_ns, end_ns, columns } = query else {
+            panic!("{query:?}")
+        };
+        let bins = vec![wire::TraceBin::default(); columns];
+        let answer = wire::Data::Envelope { channel, start_ns, end_ns, bins };
+        assert!(source.receive(query, Ok(answer)));
+        assert_ne!(source.version(), version);
+        assert_eq!(source.identity(), identity);
     }
 }
 

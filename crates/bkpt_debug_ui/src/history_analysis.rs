@@ -201,6 +201,8 @@ impl DebugWorkspace {
             .as_ref()
             .is_none_or(|selected| !Arc::ptr_eq(selected, recording) && !crate::history_graph::same_recording(selected, recording))
         {
+            // The core of this graph comes to the front first.
+            self.live.trace_ui.history.focus_next = Some((recording.clone(), function));
             return;
         }
         let ui = &mut self.live.trace_ui.history.analysis;
@@ -229,7 +231,9 @@ impl DebugWorkspace {
         ui.bind_recording(&recording, self.live.snapshot.history.navigation_epoch);
         if !ui.requested {
             ui.requested = true;
-            self.history_action(H::LoadAnalysis.for_recording(recording.clone()), cx);
+            if self.live.snapshot.history.analysis.as_ref().is_none_or(|analysis| analysis.path != recording.path) {
+                self.history_action(H::LoadAnalysis.for_recording(recording.clone()), cx);
+            }
         }
         let data = self.live.snapshot.history.analysis.clone();
         let ui = &mut self.live.trace_ui.history.analysis;

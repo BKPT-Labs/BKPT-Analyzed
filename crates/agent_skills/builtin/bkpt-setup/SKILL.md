@@ -28,8 +28,8 @@ Preserve existing commands and settings. Missing .bkpt, tasks.json or
   `label` and `command`. Keep existing files and task names intact. Never
   duplicate a working task or build a second copy merely for verification.
 * A task build needs no Studio build project. Verify the actual ELF on disk.
-  Have the engineer select it under **Debug > CPUs & firmware** if needed. Report
-  that selection as pending until status confirms it. Continue to readiness.
+  Give it to its CPU with `bkpt_setup cpu_firmware` after Device Scan (see
+  **Ready to flash and debug**). Continue to readiness.
   Do not claim a managed receipt for a terminal command.
 * Keep existing managed configurations. For a new managed CMake project,
   use the built-in `bkpt-import` skill. Use the matching `cmakeChoices` entry
@@ -129,19 +129,35 @@ Skip completed steps. Never read Studio's source.
    when a flash command already works. If `scan_error` is set, report it and
    stop discovery. Otherwise read status again.
    Studio assigns a single available CPU to a single project CPU on a complete
-   scan. If CPU selection still needs input, ask the engineer to choose the
-   connections under Setup > Debug. Never guess from names
-   or order. Do not repeat a failed or ambiguous scan. This is the same for
+   scan. Do not repeat a failed or ambiguous scan. This is the same for
    ST-LINK, J-Link, CMSIS-DAP and FTDI probes and for Arm and RISC-V CPUs.
    Each CPU is named by its place, for example `ap0:0xe000e000`. Never guess
    a place or connect to test setup. Preserve a configured speed.
    Report the message of a refused scan as it is. If it asks for SEGGER's
    library, direct the engineer to Tools > Debug & analysis > SEGGER J-Link installation.
-4. For Flash setup, preserve a working command. If one is missing,
+4. Give every CPU its own firmware. `debug_setup.cpus` lists all CPUs of the
+   target with `core_id`, `answer` and `needs_firmware`. Run
+   `bkpt_setup cpu_firmware` with `core_id` and `elf` once for each CPU that the
+   project builds firmware for. Do not stop after the first CPU.
+   Take the CPU of each ELF from evidence in the project: a build manifest, the
+   build script's `-mcpu` and linker script for each output, or the README.
+   State that evidence. Two CPUs of the same type need evidence that names the
+   place or the memory region. If the project does not say, ask the engineer.
+   Leave a CPU without firmware in this project alone.
+   `not_reached` means that the chip has the CPU and the last scan got no answer.
+   It can be off until the firmware of another CPU starts it. Choose its
+   ELF now. It needs one more `scan` while it runs before it can be debugged:
+   report that as the remaining step, with the CPU's name. Say how: after
+   flashing, press the board's reset button, then Setup > Debug > CPUs &
+   firmware > Scan target. A flash command that does not reset the board leaves
+   such a CPU off.
+5. For Flash setup, preserve a working command. If one is missing,
    use `flash_command` as described in bkpt-import. Use the
    exact `core_role` and `image_id` from `debug_setup.firmware`. Verify the
    installed programmer exists and report which one you chose.
-5. Finish with a fresh `bkpt_setup status` once `checks_pending` clears.
+   Every CPU's image must be written. A project script can program all of them
+   at once. If a command has a `note`, tell the engineer what it says.
+6. Finish with a fresh `bkpt_setup status` once `checks_pending` clears.
    Report `debug_setup.ready_to_debug` and `debug_setup.ready_to_flash`
    separately. Complete any outstanding requested step that Studio can do.
    If blocked by a missing probe, denied permission, a scan error or a choice

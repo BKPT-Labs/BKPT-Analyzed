@@ -1,4 +1,5 @@
 // BKPT modification (2026-10-20): adapt shadows to the GPUI inset field.
+// BKPT modification (2026-12-31): tell a trigger that its popover is open.
 use crate::{ActiveTheme, PixelsExt as _};
 use gpui::{
     App, BoxShadow, Corners, DefiniteLength, Div, Edges, FocusHandle, Hsla, ParentElement, Pixels,
@@ -376,6 +377,11 @@ pub trait Selectable: Sized {
 
     /// Set is the element mouse right clicked, default do nothing.
     fn secondary_selected(self, _: bool) -> Self {
+        self
+    }
+
+    /// Tells a popover trigger whether its popover is open, default do nothing.
+    fn popover_open(self, _: bool) -> Self {
         self
     }
 }

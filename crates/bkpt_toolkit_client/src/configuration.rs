@@ -155,6 +155,13 @@ impl ProjectFirmware {
     }
 
     fn apply(&self, setup: &mut Setup) -> Result<()> {
+        // The label also says that the build owns this core, and only such a core may keep it.
+        for core in &mut setup.session.cores {
+            match self.cores.iter().find(|declared| declared.role == core.role) {
+                Some(declared) => { core.extra.entry("bkptBuildLabel").or_insert_with(|| declared.label.clone().into()); }
+                None => { core.extra.remove("bkptBuildLabel"); }
+            }
+        }
         if self.cores.is_empty() { return Ok(()); }
         if setup.has_draft_firmware() {
             let placeholder = setup.session.cores[0].role.clone();

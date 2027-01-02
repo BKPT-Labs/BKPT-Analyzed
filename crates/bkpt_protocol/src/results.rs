@@ -598,6 +598,14 @@ records! {
     SessionClosed { r#type: EventType, event: String, seq: String, session_id: String, cleanup: SessionCleanup }
     SessionRecovered { r#type: EventType, event: String, seq: String, result: Recovery }
     TargetLaunch { r#type: EventType, event: String, seq: String, session_id: String, result: LaunchStatus }
+    /// A core that the session had waited for is there. From now on it is like the others.
+    CoreJoined { r#type: EventType, event: String, seq: String, session_id: String, core: CoreState,
+        /// What became of the breakpoints that `session.open` has for it.
+        breakpoints: Vec<PresetBreakpoint>,
+        /// The check of its firmware, after a launch or a recovery.
+        firmware: Option<FirmwareVerification>, error: Option<Error>,
+        /// Why it stands now, when a launch was to stop it somewhere else.
+        note: Option<String> }
     CoreError { r#type: EventType, event: String, seq: String, session_id: String, scope: Scope, error: Error }
     ActivityStateEvent { r#type: EventType, event: String, seq: String, session_id: String, result: ActivityStatus }
     ActivitySampleEvent { r#type: EventType, event: String, seq: String, session_id: String, activity_id: String, sample: Sample }
@@ -872,7 +880,7 @@ pub fn event_schemas() -> Value {
     let mut events = json!({
         "session_opened":schema_for!(SessionOpened), "session_closed":schema_for!(SessionClosed),
         "session_recovered":schema_for!(SessionRecovered), "target_launch":schema_for!(TargetLaunch),
-        "core_error":schema_for!(CoreError), "activity_state":schema_for!(ActivityStateEvent),
+        "core_joined":schema_for!(CoreJoined), "core_error":schema_for!(CoreError), "activity_state":schema_for!(ActivityStateEvent),
         "activity_sample":schema_for!(ActivitySampleEvent), "activity_samples":schema_for!(ActivitySamplesEvent), "diagnostic":schema_for!(Diagnostic),
         "target_lost":schema_for!(TargetLost), "etm_history":schema_for!(crate::etm::HistoryEvent),
         "recorder_metadata":schema_for!(RecorderMetadataEvent),

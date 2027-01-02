@@ -1,4 +1,5 @@
 // BKPT modification (2026-10-20): adapt menu and popover anchoring to GPUI.
+// BKPT modification (2026-12-31): tell a trigger that its popover is open.
 use gpui::{
     AnyElement, App, Bounds, Context, Anchor, DismissEvent, ElementId, EventEmitter, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement,
@@ -80,7 +81,7 @@ impl Popover {
     {
         self.trigger = Some(Box::new(|is_open, _, _| {
             let selected = trigger.is_selected();
-            trigger.selected(selected || is_open).into_any_element()
+            trigger.selected(selected || is_open).popover_open(is_open).into_any_element()
         }));
         self
     }

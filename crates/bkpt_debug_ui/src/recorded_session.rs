@@ -172,7 +172,7 @@ impl DebugWorkspace {
         self.recordings.preserve_inspectors = false;
     }
 
-    fn sync_recorded_history(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_recorded_history(&mut self, cx: &mut Context<Self>) {
         let trace = self.recordings.timeline.playback.as_ref().and_then(|playback| {
             let core = self.recordings.timeline.selected_core.as_ref().or_else(|| {
                 (playback.cores.len() == 1).then(|| &playback.cores[0].core.core_id)
@@ -189,22 +189,40 @@ impl DebugWorkspace {
                 None => "Instruction history is not available yet at this cursor. Move forward to a recorded capture or decoded result.".into(),
             })
         });
-        let path = trace.filter(|trace| !trace.continuous).and_then(|trace| trace.recording.as_ref()).and_then(|relative| {
+        let absolute = |relative: &std::path::PathBuf| {
             let path = self.recordings.path.as_ref()?;
             let folder = if path.extension().is_some_and(|ext| ext == "sqlite") { path.parent()? } else { path.as_path() };
             Some(folder.join(relative))
-        });
+        };
+        let path = trace.filter(|trace| !trace.continuous).and_then(|trace| trace.recording.as_ref()).and_then(absolute);
+        let each_core = self.shows_each_core_history();
+        let mut beside = std::collections::BTreeMap::new();
+        let mut cores = std::collections::BTreeMap::new();
+        if let (Some(playback), Some(setup)) = (&self.recordings.timeline.playback, &self.live.setup) {
+            let front = trace.map(|trace| &trace.core_id);
+            for other in &playback.instruction_traces {
+                let Ok(core) = replay::role_for(setup, &other.core_id) else { continue };
+                cores.insert(other.core_id.clone(), core.clone());
+                if !each_core || other.continuous || Some(&other.core_id) == front { continue; }
+                if let Some(path) = other.recording.as_ref().and_then(absolute) {
+                    beside.entry(core).or_insert(path);
+                }
+            }
+        }
+        self.recordings.history_each_core = each_core;
         let previous_note = std::mem::replace(&mut self.recordings.history_note, error.clone());
-        if self.recordings.history_initialized && self.recordings.history_path == path {
+        if self.recordings.history_initialized && self.recordings.history_path == path && self.recordings.history_beside == beside {
             if path.is_none() || self.live.snapshot.history.error == previous_note { self.live.snapshot.history.error = error; }
             return;
         }
         self.recordings.history_initialized = true;
         self.recordings.history_path = path.clone();
+        self.recordings.history_beside = beside.clone();
         self.return_to_live_code(cx);
         self.live.trace_ui.history.graph = None;
         self.live.snapshot.history = bkpt_debug_runtime::HistoryState::default();
         self.live.snapshot.history.error = error;
+        self.recorded_command(Command::History(bkpt_debug_runtime::HistoryCommand::ReplayBeside { histories: beside, cores }), cx);
         self.recorded_command(Command::History(bkpt_debug_runtime::HistoryCommand::Replay(path)), cx);
     }
 
@@ -212,6 +230,9 @@ impl DebugWorkspace {
         let read = match command {
             Command::History(command) if command.replay_read() => {
                 if let bkpt_debug_runtime::HistoryCommand::Open(path) = &command {
+                    if let (Some(core), Some(open), true) = (&self.live.snapshot.history.front, &self.live.snapshot.history.selected, self.recordings.history_each_core) {
+                        self.recordings.history_beside.insert(core.clone(), open.path.clone());
+                    }
                     self.recordings.history_path = Some(if path.file_name().is_some_and(|name| name == "history.vadb") { path.parent().unwrap_or(path).to_path_buf() } else { path.clone() });
                     self.recordings.history_note = None;
                 }

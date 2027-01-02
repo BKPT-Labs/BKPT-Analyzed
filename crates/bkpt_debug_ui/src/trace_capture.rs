@@ -903,7 +903,7 @@ impl DebugWorkspace {
             attempt.waiting |= watch.is_some_and(|watch| watch.pending);
             attempt.refused |= watch.is_some_and(|watch| watch.request_error.as_deref() == Some("Wait for this core's live-watch update"));
         }
-        if snapshot.busy.is_some() || snapshot.needs_refresh
+        if snapshot.busy.is_some() || snapshot.needs_refresh || snapshot.controls.waits_to_start(role)
             || snapshot.controls.cores.get(role).is_some_and(|control| control.pending.is_some() || control.needs_refresh)
         {
             return None;
@@ -2370,6 +2370,36 @@ mod tests {
             artifacts: [("app".into(), "build".into())].into(), capabilities: Default::default(),
         }).collect()).unwrap();
         model.connection().cloned().unwrap()
+    }
+    #[gpui::test]
+    fn a_core_that_has_not_started_gets_its_saved_choices_when_it_has(cx: &mut gpui::TestAppContext) {
+        let workspace = cx.new(|_| crate::DebugWorkspace::new());
+        workspace.update(cx, |workspace, cx| {
+            let connection = capture_connection("first", false, 1);
+            let waits = |workspace: &mut crate::DebugWorkspace, role: &str, status: &str| {
+                workspace.live.snapshot.controls.cores.entry(role.into()).or_default().status = status.into();
+            };
+            // Either core can be the one that is started by the other.
+            for (late, other) in [("radio", "application"), ("application", "radio")] {
+                workspace.live.watch_restored.clear();
+                workspace.live.trace_ui.acquisition = Default::default();
+                for role in [late, other] { workspace.configure_capture(role.into(), true, true, cx); }
+                workspace.live.snapshot.connection = Some(connection.clone());
+                waits(workspace, other, "halted");
+                for status in ["waiting-for-boot", "reset-held"] {
+                    waits(workspace, late, status);
+                    assert!(workspace.restore_capture_command(&late.into()).is_none());
+                    workspace.sync_symbols(cx);
+                    assert!(!workspace.live.watch_restored.contains(&("first".into(), late.into())), "{late} {status}");
+                    assert!(workspace.live.watch_restored.contains(&("first".into(), other.into())));
+                }
+                waits(workspace, late, "running");
+                assert!(workspace.restore_capture_command(&late.into()).is_some(), "nothing was used up while it waited");
+                workspace.sync_symbols(cx);
+                assert!(workspace.live.watch_restored.contains(&("first".into(), late.into())));
+                workspace.live.snapshot.connection = None;
+            }
+        });
     }
     #[gpui::test]
     fn saved_capture_rearms_per_core_and_session_without_retrying_every_snapshot(cx: &mut gpui::TestAppContext) {

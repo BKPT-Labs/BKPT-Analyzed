@@ -1,8 +1,48 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{DebugEvent, DebugWorkspace};
-use bkpt_debug_model::config::{CoreRole, ImageId};
-use bkpt_debug_runtime::{Command, TargetChoice};
+use bkpt_debug_model::config::{CoreConfig, CoreRole, ImageConfig, ImageId};
+use bkpt_debug_runtime::{Command, TargetChoice, config::Setup, discovery::{self, CpuAnswer, TargetCpu}, launch};
 use gpui::*;
+
+/// Where a chosen ELF goes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FirmwareSlot {
+    Image(CoreRole, ImageId),
+    /// A CPU without firmware in this project, by the identity that Toolkit gave it.
+    /// `None` is one that no scan has named.
+    Cpu(Option<String>),
+}
+
+impl FirmwareSlot {
+    pub(crate) fn id(&self) -> String {
+        match self {
+            Self::Image(role, image) => format!("{}-{}", role.0, image.0),
+            Self::Cpu(Some(core_id)) => format!("cpu-{core_id}"),
+            Self::Cpu(None) => "cpu-new".into(),
+        }
+    }
+}
+
+/// The agent's choice: this CPU runs this file.
+#[derive(Clone, Debug)]
+pub struct FirmwareChoice {
+    pub core_id: String,
+    pub elf: std::path::PathBuf,
+    /// Only for a CPU that has several images.
+    pub image: Option<ImageId>,
+    /// Only when several cores wait for a CPU with the same file.
+    pub role: Option<CoreRole>,
+}
+
+enum FirmwareChange {
+    Nothing(TargetCpu),
+    Place(FirmwareSlot, TargetCpu),
+    Connect(CoreRole, TargetCpu),
+}
+
+fn project_path(setup: &Setup, path: &std::path::Path) -> String {
+    path.strip_prefix(&setup.root).unwrap_or(path).to_string_lossy().into_owned()
+}
 
 /// The probe an unattended caller may select from those attached now.
 #[derive(Debug, PartialEq)]
@@ -474,9 +514,7 @@ impl DebugWorkspace {
         path: std::path::PathBuf,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.recordings.active() || self.live.snapshot.connection.is_some() || self.live.snapshot.busy.is_some() || self.live.saving {
-            return Err("Disconnect or wait before changing firmware".into());
-        }
+        self.can_change_firmware()?;
         let mut setup = self.live.setup.clone().ok_or("Open a project first")?;
         if !setup
             .session
@@ -485,11 +523,7 @@ impl DebugWorkspace {
         {
             return Err("Unknown core or image".into());
         }
-        let value = path
-            .strip_prefix(&setup.root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .into_owned();
+        let value = project_path(&setup, &path);
         if let Some(firmware) = setup.session.cores.iter_mut().find(|core| core.role == role).and_then(|core| core.images.iter_mut().find(|firmware| firmware.id == image)) {
             firmware.extra.remove("bkptBuildManaged");
             firmware.extra.insert("bkptManualWithBuild".into(), true.into());
@@ -504,6 +538,155 @@ impl DebugWorkspace {
         let launch = self.remaining_build_for_image(&role, &image);
         self.save_firmware_choice(setup, launch, self.live.single_core.clone(), cx)
     }
+    fn can_change_firmware(&self) -> Result<(), String> {
+        if self.recordings.active() || self.live.snapshot.connection.is_some() || self.live.snapshot.busy.is_some() || self.live.saving {
+            return Err("Disconnect or wait before changing firmware".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn place_firmware(&mut self, slot: FirmwareSlot, path: std::path::PathBuf, cx: &mut Context<Self>) -> Result<(), String> {
+        match slot {
+            FirmwareSlot::Image(role, image) => self.set_image_path(role, image, path, cx),
+            FirmwareSlot::Cpu(core_id) => self.add_cpu_firmware(core_id.as_deref(), &path, cx),
+        }
+    }
+
+    fn add_cpu_firmware(&mut self, core_id: Option<&str>, path: &std::path::Path, cx: &mut Context<Self>) -> Result<(), String> {
+        self.can_change_firmware()?;
+        let mut setup = self.live.setup.clone().ok_or("Open a project first")?;
+        let cpu = match core_id {
+            None => None,
+            Some(core_id) => {
+                let scan = self.live.snapshot.scan.as_ref().ok_or_else(|| format!("Scan the target again before choosing firmware for {core_id}"))?;
+                let cpu = discovery::unassigned_cpus(&setup, scan).into_iter().find(|cpu| cpu.core_id == core_id)
+                    .ok_or_else(|| format!("{core_id} already has firmware, or the last scan does not name it. Scan the target again."))?;
+                let twins = discovery::target_cpus(scan).iter().filter(|other| other.name == cpu.name).count() > 1;
+                Some((cpu, twins))
+            }
+        };
+        let reserved = self.live.next_launch.iter()
+            .flat_map(|build| build.source().images().iter().map(|image| image.target.clone())).collect();
+        let value = project_path(&setup, path);
+        let before = setup.session.cores.len();
+        let role = crate::setup_form::add_cpu_firmware(&mut setup, &reserved, cpu.as_ref().map(|(cpu, twins)| (cpu, *twins)), value)?;
+        let (launch, selected) = if setup.session.cores.len() == before {
+            (self.remaining_build_for_image(&role, &"app".into()), self.live.single_core.clone())
+        } else {
+            // Whoever gives a second CPU its firmware wants to debug both.
+            (self.live.next_launch.clone(), None)
+        };
+        self.save_firmware_choice(setup, launch, selected, cx)
+    }
+
+    /// The file that an image has now. `None` is a build output that Studio has not seen yet.
+    fn image_file(&self, setup: &Setup, core: &CoreConfig, image: &ImageConfig) -> Option<std::path::PathBuf> {
+        let path = if launch::follows_build(image) {
+            let build = self.live.next_launch.as_ref().or(self.live.available_build.as_ref())?;
+            build.source().images().iter().find(|built| built.target.core_role == core.role && built.target.image_id == image.id)?
+                .source_path.clone()
+        } else {
+            setup.path(setup.local.cores.get(&core.role).and_then(|binding| binding.image_paths.get(&image.id)).unwrap_or(&image.elf))
+        };
+        Some(launch::tool_path(&path).into())
+    }
+
+    /// What the engineer does on the CPU's row in CPUs & firmware: a core that runs on it gets
+    /// the file, a core that has the file and waits for a CPU gets this one, and otherwise the
+    /// project gets a core for it. `role` says which core, when several wait with the same file.
+    fn firmware_change(&self, choice: &FirmwareChoice) -> Result<FirmwareChange, String> {
+        let setup = self.live.setup.as_ref().ok_or("Open the project in Setup first")?;
+        if setup.uses_simulator() {
+            return Err("The project targets a simulator. Run bkpt_setup select_probe to use hardware".into());
+        }
+        let scan = self.live.snapshot.scan.as_ref().ok_or("Run bkpt_setup scan first: CPUs are named by the last scan")?;
+        let cpu = discovery::target_cpus(scan).into_iter().find(|cpu| cpu.core_id == choice.core_id)
+            .ok_or_else(|| format!("The last scan does not name {}. Use a core_id from debug_setup.cpus", choice.core_id))?;
+        let elf = std::path::PathBuf::from(launch::tool_path(&choice.elf));
+        let place = |core: &CoreConfig| setup.local.cores.get(&core.role).and_then(|binding| discovery::bound_cpu(scan, binding));
+        if let Some(core) = setup.session.cores.iter().find(|core| place(core).is_some_and(|used| used.core_id == cpu.core_id)) {
+            if choice.role.as_ref().is_some_and(|role| role != &core.role) {
+                return Err(format!("{} already runs {}. Ask the engineer to change that in Setup > Debug > CPUs & firmware", cpu.title(), core.label));
+            }
+            let image = match (&choice.image, core.images.as_slice()) {
+                (Some(wanted), images) => images.iter().find(|image| &image.id == wanted),
+                (None, [only]) => Some(only),
+                _ => None,
+            }.ok_or_else(|| format!("{} has these images: {}. Give one as image_id",
+                core.label, core.images.iter().map(|image| image.id.0.as_str()).collect::<Vec<_>>().join(", ")))?;
+            return Ok(if self.image_file(setup, core, image).as_ref() == Some(&elf) {
+                FirmwareChange::Nothing(cpu)
+            } else {
+                FirmwareChange::Place(FirmwareSlot::Image(core.role.clone(), image.id.clone()), cpu)
+            });
+        }
+        if let Some(image) = &choice.image {
+            return Err(format!("{} has no firmware yet, so it has no image {}. Leave out image_id", cpu.title(), image.0));
+        }
+        let placeholder = crate::setup_form::placeholder_core(setup);
+        let waiting: Vec<_> = setup.session.cores.iter().filter(|core| place(core).is_none() && Some(&core.role) != placeholder).collect();
+        let matching: Vec<_> = waiting.iter().filter(|core| choice.role.as_ref().is_none_or(|role| role == &core.role)
+            && core.images.iter().any(|image| self.image_file(setup, core, image).as_ref() == Some(&elf))).collect();
+        match matching.as_slice() {
+            [core] => Ok(FirmwareChange::Connect(core.role.clone(), cpu)),
+            [] if choice.role.is_some() => Err("No core with that core_role waits for a CPU with this file".into()),
+            [] if waiting.iter().any(|core| core.images.iter().any(|image| self.image_file(setup, core, image).is_none())) =>
+                Err("This project has cores whose build output Studio has not seen yet. Run bkpt_setup build, then cpu_firmware again".into()),
+            [] => Ok(FirmwareChange::Place(FirmwareSlot::Cpu(Some(cpu.core_id.clone())), cpu)),
+            several => Err(format!("Several cores wait for a CPU with this file: {}. Give the one that runs on {} as core_role; ask the engineer if the project does not say",
+                several.iter().map(|core| format!("{} ({})", core.role.0, core.label)).collect::<Vec<_>>().join(", "), cpu.title())),
+        }
+    }
+
+    /// Checks a firmware choice before anybody is asked about it. Returns the name of its CPU,
+    /// and whether the project has this choice already.
+    pub fn check_agent_firmware(&self, choice: &FirmwareChoice) -> Result<(String, bool), String> {
+        Ok(match self.firmware_change(choice)? {
+            FirmwareChange::Nothing(cpu) => (cpu.title(), true),
+            FirmwareChange::Place(_, cpu) | FirmwareChange::Connect(_, cpu) => (cpu.title(), false),
+        })
+    }
+
+    pub fn agent_choose_firmware(&mut self, choice: &FirmwareChoice, cx: &mut Context<Self>) -> Result<(), String> {
+        self.can_change_firmware()?;
+        match self.firmware_change(choice)? {
+            FirmwareChange::Nothing(_) => Ok(()),
+            FirmwareChange::Place(slot, _) => self.place_firmware(slot, choice.elf.clone(), cx),
+            FirmwareChange::Connect(role, cpu) => self.map_target_core(role, cpu.core_id, cx),
+        }
+    }
+
+    /// The CPUs of the last scan for the agent, each with the core that runs on it.
+    pub(crate) fn agent_cpus(&self, setup: &Setup) -> Vec<serde_json::Value> {
+        let Some(scan) = self.live.snapshot.scan.as_ref().filter(|_| !setup.uses_simulator()) else { return Vec::new() };
+        let free = discovery::unassigned_cpus(setup, scan);
+        discovery::target_cpus(scan).into_iter().map(|cpu| {
+            let core = setup.session.cores.iter().find(|core| setup.local.cores.get(&core.role)
+                .and_then(|binding| discovery::bound_cpu(scan, binding)).is_some_and(|used| used.core_id == cpu.core_id));
+            let (answer, detail) = match &cpu.answer {
+                CpuAnswer::Ready => ("ready", None),
+                CpuAnswer::NotReached => ("not_reached", Some(crate::live_targets::NOT_REACHED.to_owned())),
+                CpuAnswer::Unavailable(reason) => ("unavailable", Some(reason.clone())),
+            };
+            serde_json::json!({
+                "core_id": cpu.core_id, "name": cpu.name, "answer": answer, "detail": detail,
+                "core_role": core.map(|core| core.role.0.as_str()), "needs_firmware": free.contains(&cpu)
+                    || core.is_some_and(|core| Some(&core.role) == crate::setup_form::placeholder_core(setup)),
+            })
+        }).collect()
+    }
+
+    pub(crate) fn remove_cpu(&mut self, role: &CoreRole, cx: &mut Context<Self>) -> Result<(), String> {
+        self.can_change_firmware()?;
+        let mut setup = self.live.setup.clone().ok_or("Open a project first")?;
+        crate::setup_form::remove_firmware(&mut setup, role, None)?;
+        let selected = match setup.session.cores.as_slice() {
+            [only] => Some(only.role.clone()),
+            _ => self.live.single_core.clone().filter(|selected| selected != role),
+        };
+        self.save_firmware_choice(setup, self.live.next_launch.clone(), selected, cx)
+    }
+
     pub(crate) fn clear_image_path(&mut self, role: &CoreRole, image: &ImageId, cx: &mut Context<Self>) -> Result<(), String> {
         let mut setup = self.live.setup.clone().ok_or("Open a project first")?;
         crate::setup_form::clear_firmware(&mut setup, role, image)?;
@@ -520,7 +703,7 @@ impl DebugWorkspace {
         })).cloned()
     }
 
-    pub(crate) fn choose_elf(&mut self, role: CoreRole, image: ImageId, cx: &mut Context<Self>) {
+    pub(crate) fn choose_elf(&mut self, slot: FirmwareSlot, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -533,8 +716,9 @@ impl DebugWorkspace {
                 if let Some(path) = paths.into_iter().next() {
                     let _ = this.update(cx, |this, cx| {
                         if this.live.generation == generation {
-                            if let Err(reason) = this.set_image_path(role, image, path, cx) {
+                            if let Err(reason) = this.place_firmware(slot, path, cx) {
                                 this.live.snapshot.record_error(reason);
+                                cx.notify();
                             }
                         }
                     });

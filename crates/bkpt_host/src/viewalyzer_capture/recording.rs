@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bind one installed engine to a project's native recording views.
-use super::{CaptureControls, ShowTimeline, ShowTraces, connection::Attachment};
+use super::{CaptureControls, ShowLog, ShowTimeline, ShowTraces, connection::Attachment};
+use anyhow::{Context as _, ensure};
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{prelude::*, *};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
+use util::command::{Command as Process, Stdio, new_command};
 use va_view_session::{
-    RecordingSource,
+    LogLevel, LogLine, RecordingSource,
     wire::{Command, Data},
 };
 
@@ -71,7 +73,93 @@ async fn catalog(
     Ok((opened, os, lanes, channels))
 }
 
+/// What the ViewAlyzer app can do with the recording in these views.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AppState {
+    Ready,
+    /// The app was asked for a moment ago and its window is on the way.
+    Starting,
+    /// The file is complete once the recording has stopped and been saved.
+    Unsaved,
+}
+
+/// The start a double-click on the recording makes: same argument, same folder.
+fn app_command(app: &Path, recording: &Path) -> Process {
+    let mut command = new_command(app);
+    command.arg(recording).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if let Some(folder) = recording.parent() {
+        command.current_dir(folder);
+    }
+    command
+}
+
+/// The app runs on its own. Neither program closes with the other.
+async fn start_app(selected: PathBuf, recording: PathBuf, settle: impl Future<Output = ()>) -> anyhow::Result<()> {
+    let app = bkpt_debug_runtime::viewalyzer::app(&selected).with_context(|| {
+        format!("No ViewAlyzer app belongs to {}. Choose a complete ViewAlyzer installation in Setup under Tools", selected.display())
+    })?;
+    ensure!(recording.is_file(), "{} is no longer there", recording.display());
+    let mut child = app_command(&app, &recording).spawn().with_context(|| format!("Could not start {}", app.display()))?;
+    let ended = child.status().fuse();
+    let settle = settle.fuse();
+    futures::pin_mut!(ended, settle);
+    futures::select_biased! {
+        status = ended => {
+            let status = status?;
+            ensure!(status.success(), "ViewAlyzer closed right after it started ({status})");
+        }
+        () = settle => {}
+    }
+    Ok(())
+}
+
 impl CaptureControls {
+    /// `None` while these views hold nothing the app could open.
+    pub(super) fn app_state(&self, cx: &App) -> Option<AppState> {
+        if self.session.read(cx).recording().is_some() {
+            return Some(if self.app_start.is_some() { AppState::Starting } else { AppState::Ready });
+        }
+        let opening = self.recording_task.is_some() && !self.failed;
+        (self.stop_file.is_some() || opening).then_some(AppState::Unsaved)
+    }
+
+    /// Open the recording in these views in the ViewAlyzer app. `log` is the one
+    /// the engineer sees, which can belong to another core.
+    pub(super) fn open_in_app(
+        &mut self,
+        log: Entity<super::LogStore>,
+        window: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_start.is_some() {
+            return;
+        }
+        let Some(recording) = self.session.read(cx).recording().map(|s| dunce::simplified(&s.path).to_owned()) else {
+            return;
+        };
+        let root = self.root.clone();
+        // Long enough to hear of a program that cannot start, and for its window
+        // to appear before the button takes another click.
+        let settle = cx.background_executor().timer(Duration::from_secs(3));
+        self.app_start = Some(cx.spawn(async move |this, cx| {
+            let started = cx.background_spawn(async move {
+                start_app(super::capture_executable(root.as_deref())?, recording, settle).await
+            }).await;
+            let _ = this.update(cx, |c, cx| {
+                c.app_start = None;
+                if let Err(error) = started {
+                    log.update(cx, |log, cx| {
+                        log.append(false, LogLine::system(LogLevel::Error, &format!("{error:#}")));
+                        cx.notify();
+                    });
+                    cx.emit(ShowLog(window));
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     pub(super) fn choose_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = window.window_handle();
         let choose = cx.prompt_for_paths(PathPromptOptions {
@@ -221,5 +309,100 @@ impl CaptureControls {
             "cursor_ns":chart.cursor(),"painted":s.timeline_paint().map(|(view,summary,cursor)|json!({"view":view,"summary":summary,"cursor_ns":cursor})),
             "trace_painted":s.trace_paint().map(|(view,cursor,sample)|json!({"view":view,"cursor_ns":cursor,
                 "sample":sample.map(|(channel,t_ns,value)|json!({"channel":channel,"t_ns":t_ns,"value":value}))}))})
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::{AppState, app_command, start_app};
+    use crate::viewalyzer_capture::{CaptureControls, selected_executable};
+    use bkpt_debug_runtime::app_settings::AppSettings;
+    use gpui::{AppContext, Context, TestAppContext};
+    use std::{path::{Path, PathBuf}, sync::Arc};
+    use va_view_session::{RecordingSource, wire::Data};
+
+    /// Show a saved recording the way the finished `attach_recording` does.
+    pub(in crate::viewalyzer_capture) fn show(capture: &CaptureControls, path: &str, cx: &mut Context<CaptureControls>) {
+        let opened = Data::Opened {
+            path: path.into(), events: 1, start_ns: 0, end_ns: 10, disk_backed: false, settings: Default::default(),
+        };
+        let source = Arc::new(RecordingSource::new(opened, String::new(), Vec::new(), Vec::new(), |_| {}).unwrap());
+        capture.session.update(cx, |chart, cx| chart.open_recording(source, cx));
+    }
+
+    #[gpui::test]
+    fn only_a_saved_recording_can_go_to_the_app(cx: &mut TestAppContext) {
+        let capture = cx.new(CaptureControls::new);
+        capture.update(cx, |c, cx| {
+            assert_eq!(c.app_state(cx), None);
+            c.stop_file = Some("recording".into());
+            assert_eq!(c.app_state(cx), Some(AppState::Unsaved));
+            c.finalizing = true;
+            assert_eq!(c.app_state(cx), Some(AppState::Unsaved));
+            // Saved, and the views are opening the file.
+            (c.stop_file, c.finalizing) = (None, false);
+            c.recording_task = Some(gpui::Task::ready(()));
+            assert_eq!(c.app_state(cx), Some(AppState::Unsaved));
+            show(c, "saved.vadb", cx);
+            assert_eq!(c.app_state(cx), Some(AppState::Ready));
+            // A second click of a double-click starts no second app.
+            c.app_start = Some(gpui::Task::ready(()));
+            assert_eq!(c.app_state(cx), Some(AppState::Starting));
+            c.app_start = None;
+            // The views could not open the file, so there is nothing to hand over.
+            c.session.update(cx, |chart, cx| chart.reset(cx));
+            c.failed = true;
+            assert_eq!(c.app_state(cx), None);
+        });
+    }
+
+    #[test]
+    fn the_app_gets_the_recording_like_a_double_click_on_the_file() {
+        let recording = Path::new("traces").join("run 1").join("capture.vadb");
+        let command = app_command(Path::new("viewalyzer"), &recording);
+        assert_eq!(command.get_program(), "viewalyzer");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [recording.as_os_str()]);
+    }
+
+    #[gpui::test]
+    async fn a_missing_app_or_recording_is_named(_: &mut TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let program = |stem: &str| folder.path().join(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
+        let recording = folder.path().join("capture.vadb");
+        let start = |selected: PathBuf| start_app(selected, recording.clone(), std::future::ready(()));
+        let error = start(program("viewalyzer-cli")).await.unwrap_err().to_string();
+        assert!(error.contains("viewalyzer-cli") && error.contains("Setup"), "{error}");
+        let error = start(std::env::current_exe().unwrap()).await.unwrap_err().to_string();
+        assert!(error.contains("capture.vadb"), "{error}");
+    }
+
+    #[test]
+    fn the_program_chosen_in_setup_comes_before_the_installed_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let at = |name: &str| folder.path().join(name);
+        let (project, other, settings) = (at("project"), at("other"), at("settings.json"));
+        let (general, own, installed) = (at("general"), at("own"), at("installed"));
+        let program = |root: &Path| selected_executable(&settings, Some(root), || Some(installed.clone())).unwrap();
+        assert_eq!(program(&project), installed);
+
+        let mut saved = AppSettings { viewalyzer_path: Some(general.clone()), ..Default::default() };
+        let save = |saved: &AppSettings| std::fs::write(&settings, serde_json::to_vec(saved).unwrap()).unwrap();
+        save(&saved);
+        assert_eq!(program(&project), general);
+
+        // A project's choice counts once the user has accepted it on this computer.
+        let file = bkpt_build::settings::path(&project);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let tools = serde_json::json!({"debug": {"tools": {"paths": {"viewalyzerPath": own}}}});
+        std::fs::write(&file, serde_json::to_vec(&tools).unwrap()).unwrap();
+        assert_eq!(program(&project), general);
+        saved = saved.load_project_tools(Some(&project));
+        saved.trusted_tools.insert(AppSettings::project_key(&project), saved.project_tool_versions.clone());
+        save(&saved);
+        assert_eq!(program(&project), own);
+        assert_eq!(program(&other), general);
+        // Nothing chosen and nothing installed is said, not guessed.
+        let missing = selected_executable(&at("none.json"), None, || None).unwrap_err();
+        assert!(missing.to_string().contains("Setup"), "{missing}");
     }
 }

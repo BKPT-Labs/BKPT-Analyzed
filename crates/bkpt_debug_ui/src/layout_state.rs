@@ -302,7 +302,7 @@ impl DebugWorkspace {
         if saved.target_docks.len() > 64 { return Err("Too many saved target layouts".into()); }
         for dock in saved.target_docks.values() { dock.restore(|kind| Some(kind.primary()))?; }
         for (kind, view) in &saved.views {
-            if !(kind.inspection() || kind.viewalyzer())
+            if !(kind.has_core_lanes() || kind.viewalyzer())
                 || view.pane_roles.len() > 2
                 || (!kind.viewalyzer() && !view.pane_roles.is_empty())
                 || view.weights.len() > 256

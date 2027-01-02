@@ -73,6 +73,10 @@ impl State {
             events: BTreeMap::new(),
         })
     }
+    pub fn discard_symbols(&mut self) {
+        self.view.symbols.clear();
+        self.view.symbols_revision += 1;
+    }
     pub fn snapshot(&self) -> Snapshot {
         let mut view = self.view.clone();
         view.connection = self.model.connection().cloned();
@@ -273,6 +277,7 @@ impl State {
             EventBody::Opened(e) => Some(&e.session_id),
             EventBody::Closed(e) => Some(&e.session_id),
             EventBody::Lost(e) => Some(&e.session_id),
+            EventBody::Joined(e) => Some(&e.session_id),
             EventBody::CoreError(e) => Some(&e.session_id),
             _ => None,
         };
@@ -292,6 +297,7 @@ impl State {
         }
         match &event.body {
             EventBody::Core(e) => self.location(&e.core),
+            EventBody::Joined(e) => self.location(&e.core),
             EventBody::Opened(e) => {
                 for core in &e.cores {
                     self.location(core);
@@ -302,6 +308,12 @@ impl State {
         let mut scoped_effects = vec![];
         let cores = match &event.body {
             EventBody::Core(e) if e.session_id == id => vec![self.core(&e.core)?],
+            EventBody::Joined(e) if e.session_id == id => {
+                if let Some(error) = &e.error {
+                    self.view.record_error(error.to_string());
+                }
+                vec![self.core(&e.core)?]
+            }
             EventBody::Opened(e) if e.session_id == id => e
                 .cores
                 .iter()

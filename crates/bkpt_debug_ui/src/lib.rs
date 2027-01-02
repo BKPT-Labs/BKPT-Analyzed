@@ -66,7 +66,7 @@ pub use transport::{TRANSPORT_ICON_SIZE, transport_icon_button};
 mod setup_form;
 mod app_settings;
 mod target_actions;
-pub use target_actions::{ProbeChoice, architecture_for_probe, choose_probe};
+pub use target_actions::{FirmwareChoice, ProbeChoice, architecture_for_probe, choose_probe};
 mod build_launch;
 mod architecture_choice;
 mod simulators;

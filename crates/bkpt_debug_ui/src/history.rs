@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A bounded viewer of retained instruction histories, for ETM and N-Trace.
-use crate::{workspace::button, DebugWorkspace, PanelKind};
+use crate::{history_graph::HistoryGraph, workspace::button, CorePresentation, DebugWorkspace, PanelKind};
+use bkpt_debug_model::config::CoreRole;
 use bkpt_debug_runtime::history_query as q;
-use bkpt_debug_runtime::{Command, HistoryCommand as H};
+use bkpt_debug_runtime::{Command, HistoryCommand as H, HistoryRecording};
 use gpui::{prelude::*, *};
 use gpui_component::tooltip::Tooltip;
+use std::{collections::BTreeMap, sync::Arc};
 
 use va_gpui_kit::theme::{sp, Palette, MONO_FONT};
 
@@ -12,7 +14,10 @@ use va_gpui_kit::theme::{sp, Palette, MONO_FONT};
 pub(crate) struct HistoryUi {
     pub(crate) setup: crate::history_setup::HistorySetupUi,
     confirm_clear: Option<Option<std::path::PathBuf>>,
-    pub(crate) graph: Option<Entity<crate::history_graph::HistoryGraph>>,
+    pub(crate) graph: Option<Entity<HistoryGraph>>,
+    graph_core: Option<CoreRole>,
+    pub(crate) beside: BTreeMap<CoreRole, Entity<HistoryGraph>>,
+    pub(crate) focus_next: Option<(Arc<HistoryRecording>, i32)>,
     pub(crate) analysis: crate::history_analysis::AnalysisUi,
     pub(crate) navigation: crate::history_navigation::HistoryNavigation,
     pub(crate) selection_cleared: bool,
@@ -251,7 +256,63 @@ impl DebugWorkspace {
         }
         body.into_any_element()
     }
-    fn history_core_label(&self, role: &bkpt_debug_model::config::CoreRole) -> String {
+    pub(crate) fn shows_each_core_history(&self) -> bool {
+        self.layout.is_open(PanelKind::EtmHistory.primary())
+            && self.presentations.views.get(&PanelKind::EtmHistory)
+                .is_some_and(|view| view.mode != CorePresentation::Selected && view.slots.len() > 1)
+    }
+    /// The runtime opens the histories of all cores only while a view shows them.
+    pub(crate) fn sync_history_cores(&mut self, cx: &mut Context<Self>) {
+        let each_core = self.shows_each_core_history();
+        if self.recordings.active() {
+            if self.recordings.history_initialized && self.recordings.history_each_core != each_core {
+                self.sync_recorded_history(cx);
+            }
+        } else if self.live.runtime.is_some() && self.live.snapshot.history.each_core != each_core {
+            self.live.snapshot.history.each_core = each_core;
+            self.command(Command::History(H::EachCore(each_core)), cx);
+        }
+    }
+    /// A graph stays with its core, and so does its zoom, when another core comes to the front.
+    pub(crate) fn sync_history_front(&mut self, cx: &mut Context<Self>) {
+        let history = &self.live.snapshot.history;
+        let ui = &mut self.live.trace_ui.history;
+        if ui.graph_core != history.front {
+            let next = history.front.as_ref().and_then(|core| ui.beside.remove(core));
+            let previous = std::mem::replace(&mut ui.graph, next);
+            let previous_core = std::mem::replace(&mut ui.graph_core, history.front.clone());
+            if let (Some(core), Some(graph)) = (previous_core, previous) {
+                ui.beside.insert(core, graph.clone());
+                // The code view has left the position that this graph marks.
+                cx.defer(move |cx| graph.update(cx, |graph, cx| graph.cancel_follow(cx)));
+            }
+        }
+        ui.beside.retain(|core, _| history.beside.get(core).is_some_and(|beside| beside.recording.is_some()));
+        let focus_next = ui.focus_next.take_if(|(recording, _)| history.selected.as_ref()
+            .is_some_and(|selected| crate::history_graph::same_recording(selected, recording)));
+        if let Some((recording, function)) = focus_next {
+            self.focus_history_function(&recording, function, cx);
+        }
+    }
+    /// The graph of the recording in front, or of the one that this core has beside it.
+    fn history_graph(&mut self, beside: Option<&CoreRole>, recording: &Arc<HistoryRecording>, cx: &mut Context<Self>) -> Entity<HistoryGraph> {
+        let preferences = self.history_view_preferences;
+        let owner = cx.weak_entity();
+        let ui = &mut self.live.trace_ui.history;
+        let selection_cleared = ui.selection_cleared;
+        let open = match beside { Some(core) => ui.beside.get(core), None => ui.graph.as_ref() }.cloned();
+        if let Some(graph) = open {
+            graph.update(cx, |graph, cx| graph.sync(recording.clone(), preferences, selection_cleared, cx));
+            return graph;
+        }
+        let graph = cx.new(|_| HistoryGraph::new(owner, recording.clone(), preferences, selection_cleared));
+        match beside {
+            Some(core) => { ui.beside.insert(core.clone(), graph.clone()); }
+            None => ui.graph = Some(graph.clone()),
+        }
+        graph
+    }
+    fn history_core_label(&self, role: &CoreRole) -> String {
         self.live.setup.as_ref().and_then(|setup| setup.session.core(role)).map_or_else(|| role.0.clone(), |core| core.label.clone())
     }
     /// Which core the view follows. Only a chip on which several cores have histories needs it.
@@ -269,31 +330,134 @@ impl DebugWorkspace {
         }
         choice.into_any_element()
     }
+    fn history_facts(&self, recording: &HistoryRecording) -> Vec<String> {
+        let mut parts = vec![recording.summary.source.image_identities.keys().cloned().collect::<Vec<_>>().join(" / ")];
+        let meta = recording.summary.meta.as_ref();
+        if let Some(summary) = &recording.summary.summary {
+            parts.push(format!("{} calls · {} functions · {}", summary.invocations, summary.functions, meta.map_or("positions", |meta| meta.unit.as_str())));
+            if meta.is_some_and(|meta| meta.snapshot_wrapped == Some(true)) { parts.push("wrapped window".into()); }
+            parts.extend(recording.summary.health.iter()
+                .filter(|health| health.value != 0 && (health.key == "unmatched_returns"
+                    || ["error", "warning", "diagnostic", "gap", "loss"].iter().any(|part| health.key.contains(part))))
+                .map(|health| format!("{} {}", health.value, health.key.replace('_', " "))));
+        }
+        parts
+    }
+    fn history_following(&self, recording: &HistoryRecording) -> Option<String> {
+        recording.continuous().then(|| if self.live.snapshot.history.follow { "Continuous · following" } else { "Continuous · held for inspection" }.to_owned())
+    }
+    /// What the recording on the screen is, in one line.
+    fn history_title(&self) -> String {
+        let state = &self.live.snapshot.history;
+        let mut parts = Vec::new();
+        if let Some(recording) = &state.selected {
+            parts.extend(self.history_following(recording));
+            let source = &recording.summary.source;
+            parts.push(self.live.snapshot.connection.as_ref()
+                .and_then(|connection| connection.cores().iter().find(|(_, core)| core.endpoint == source.core_id).map(|(role, _)| role))
+                .or(state.front.as_ref())
+                .map_or_else(|| source.core_id.clone(), |role| self.history_core_label(role)));
+            parts.extend(self.history_facts(recording));
+        }
+        // It comes and goes while somebody zooms, so it must not move the rest.
+        if state.selected.as_ref().is_none_or(|recording| !recording.continuous()) { parts.extend(state.pending.clone()); }
+        parts.retain(|part| !part.is_empty());
+        parts.join(" · ")
+    }
+    /// Why a core has no graph.
+    fn history_missing(&self, core: &CoreRole) -> String {
+        let history = &self.live.snapshot.history;
+        if let Some(error) = history.beside.get(core).and_then(|beside| beside.error.as_ref()) {
+            return format!("Its history could not be opened: {error}");
+        }
+        if self.recordings.active() {
+            return "This core has no decoded history at this point of the recording.".into();
+        }
+        let capture = history.captures.get(core);
+        let newest = capture.and_then(|capture| capture.events.last());
+        if let Some(error) = newest.and_then(|event| event.error.as_ref()) {
+            return format!("Its last stop was not captured: {error}");
+        }
+        if newest.is_some_and(|event| matches!(event.stage.as_str(), "captured" | "decoding")) {
+            return "Decoding its newest history…".into();
+        }
+        if capture.is_some_and(|capture| capture.is_recording()) {
+            return "It is recording. Pause it to see its history.".into();
+        }
+        "No instruction history of this core yet. Enable its instruction trace in Hardware Trace, run, then pause.".into()
+    }
+    fn history_lane(&mut self, index: usize, core: &CoreRole, p: &Palette, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        let history = &self.live.snapshot.history;
+        let is_front = history.front.as_ref() == Some(core);
+        let recording = if is_front { history.selected.clone() } else { history.beside.get(core).and_then(|beside| beside.recording.clone()) };
+        let failed = history.captures.get(core).and_then(|capture| capture.events.last()?.error.as_ref()).is_some();
+        let mut parts = Vec::new();
+        if let Some(recording) = &recording {
+            parts.extend(self.history_following(recording));
+            parts.extend(self.history_facts(recording));
+        }
+        parts.retain(|part| !part.is_empty());
+        let facts = SharedString::from(parts.join(" · "));
+        let label = self.history_core_label(core);
+        let tip = SharedString::from(format!("{label}{}{facts}\n{}", if facts.is_empty() { "" } else { " · " }, if is_front {
+            "Code, Functions and Call Graph show this core."
+        } else {
+            "Click a call to show this core in Code, Functions and Call Graph."
+        }));
+        let selector = format!("history-lane-{}", core.0);
+        let header = div().id(("history-lane-header", index)).debug_selector(move || selector)
+            .h(sp(24.)).flex_shrink_0().px(sp(6.)).flex().items_center().gap(sp(6.)).bg(p.surface).border_b_1().border_color(p.border).text_size(sp(10.5))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(div().flex_shrink_0().text_color(if is_front { p.accent } else { p.text }).child(label))
+            .child(div().flex_1().min_w_0().truncate().text_color(p.text_dim).child(facts))
+            .when(failed && recording.is_some(), |header| header.child(div().flex_shrink_0().text_color(p.warn).child("last stop failed")))
+            .children(self.log_mark(PanelKind::EtmHistory, Some(core), p, cx));
+        let mut body = div().id(("history-lane-body", index)).flex_1().w_full().min_w_0().min_h_0().overflow_y_scroll().p(sp(6.)).flex().flex_col().gap(sp(4.));
+        body = match &recording {
+            Some(recording) => body.children(self.history_recording((!is_front).then_some(core), recording, p, cx)),
+            None => body.child(div().text_color(p.text_dim).child(self.history_missing(core))),
+        };
+        [header.into_any_element(), body.into_any_element()]
+    }
     pub(crate) fn history_view(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        self.sync_history_front(cx);
         let state = self.live.snapshot.history.clone();
+        // A file of a core that this project does not have belongs to no lane.
+        let lanes: Option<Vec<CoreRole>> = (self.shows_each_core_history() && (state.selected.is_none() || state.front.is_some()))
+            .then(|| self.presentations.views.get(&PanelKind::EtmHistory)
+                .map(|view| view.slots.iter().map(|(core, _)| core.clone()).collect()))
+            .flatten();
+        let title = SharedString::from(if lanes.is_some() { String::new() } else { self.history_title() });
+        let full = title.clone();
         let mut body = div()
             .id("instruction-history")
             .w_full()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .overflow_y_scroll()
-            .p(sp(8.))
+            .when(lanes.is_none(), |body| body.overflow_y_scroll())
+            .p(sp(6.))
             .flex()
             .flex_col()
-            .gap(sp(6.))
+            .gap(sp(4.))
             .bg(p.well)
             .text_size(sp(11.5));
         body = body.child(
             div()
                 .flex()
                 .flex_wrap()
+                .flex_shrink_0()
                 .items_center()
                 .gap(sp(6.))
-                .child(div().flex_1().text_ellipsis().child(if state.selected.as_ref().is_some_and(|recording| recording.continuous()) {
-                    if state.follow { "Continuous · following".to_owned() } else { "Continuous · held for inspection".to_owned() }
-                } else { state.pending.clone().unwrap_or_default() }))
+                .when(lanes.is_none(), |row| row.child(self.history_core_choice(p, cx)))
+                .child(div().id("history-title").flex_1().min_w(sp(120.)).truncate().text_color(p.text_dim)
+                    .when(!full.is_empty(), |line| line.tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx)))
+                    .child(title))
                 .children(self.log_mark(PanelKind::EtmHistory, None, p, cx))
+                // A file that was opened by hand stays until somebody asks for the newest histories again.
+                .when(lanes.is_some() && !state.follow && state.captures.values().any(|capture| !capture.events.is_empty()), |row| {
+                    row.child(button("history-follow", "Show newest", p).on_click(cx.listener(|this, _, _, cx| this.history_action(H::Follow, cx))))
+                })
                 .child(button("history-open-file", "Open recording…", p).on_click(
                     cx.listener(|this, _, _, cx| this.choose_history_recording(cx)),
                 ))
@@ -305,80 +469,29 @@ impl DebugWorkspace {
                     ),
                 ),
         );
-        body = body.child(self.history_core_choice(p, cx));
+        if let Some(lanes) = lanes {
+            let contents = lanes.iter().enumerate().map(|(index, core)| self.history_lane(index, core, p, cx)).collect();
+            let split = self.core_split(PanelKind::EtmHistory.primary(), contents, p, cx);
+            return body.child(div().relative().flex_1().w_full().min_h_0().child(div().absolute().inset_0().flex().child(split))).into_any_element();
+        }
         let Some(recording) = &state.selected else {
             return body.child(div().text_color(p.text_dim).child("Open a saved history.vadb to view its flame graph. Keep source.json and image.elf beside it. To capture new history, enable instruction trace in Hardware Trace, run, then pause.")).into_any_element();
         };
-        let source = &recording.summary.source;
-        body = body.child(div().text_color(p.text_dim).text_ellipsis().child(format!(
-                "History · {} · {}",
-                source.core_id,
-                source
-                    .image_identities
-                    .keys()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(" / ")
-            )));
-        let Some(summary) = &recording.summary.summary else {
-            return body.into_any_element();
-        };
-        let unit = recording
-            .summary
-            .meta
-            .as_ref()
-            .map(|m| m.unit.as_str())
-            .unwrap_or("positions");
-        body = body.child(div().text_color(p.text_dim).child(format!(
-                "{} calls · {} functions · {unit}{}",
-                summary.invocations,
-                summary.functions,
-                if recording
-                    .summary
-                    .meta
-                    .as_ref()
-                    .is_some_and(|m| m.snapshot_wrapped == Some(true))
-                {
-                    " · wrapped window"
-                } else {
-                    ""
-                }
-            )));
-        let health = recording
-            .summary
-            .health
-            .iter()
-            .filter(|h| {
-                h.value != 0
-                    && (h.key.contains("error")
-                        || h.key.contains("warning")
-                        || h.key.contains("diagnostic")
-                        || h.key.contains("gap")
-                        || h.key.contains("loss")
-                        || h.key == "unmatched_returns")
-            })
-            .map(|h| format!("{} {}", h.value, h.key.replace('_', " ")))
-            .collect::<Vec<_>>()
-            .join(" · ");
-        if !health.is_empty() {
-            body = body.child(div().text_color(p.text_dim).child(health));
+        body.children(self.history_recording(None, recording, p, cx)).into_any_element()
+    }
+    /// The graph of a recording and the details of the call that is selected in it.
+    fn history_recording(&mut self, beside: Option<&CoreRole>, recording: &Arc<HistoryRecording>, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut content = Vec::new();
+        if recording.summary.summary.is_none() {
+            return content;
         }
         if recording.window.is_some() {
-            let graph = if let Some(graph) = &self.live.trace_ui.history.graph {
-                graph.update(cx, |graph, cx| graph.sync(recording.clone(), self.history_view_preferences, self.live.trace_ui.history.selection_cleared, cx));
-                graph.clone()
-            } else {
-                let owner = cx.weak_entity();
-                let preferences = self.history_view_preferences;
-                let recording = recording.clone();
-                let graph = cx.new(|_| crate::history_graph::HistoryGraph::new(owner, recording, preferences, self.live.trace_ui.history.selection_cleared));
-                self.live.trace_ui.history.graph = Some(graph.clone());
-                graph
-            };
-            body = body.child(graph);
+            content.push(self.history_graph(beside, recording, cx).into_any_element());
         }
-        body=body.child(div().text_color(p.text_faint).child("Select a call block. Red lines mark trace gaps. History positions use the recording's unit; they are not an estimated wall clock."));
-        if !self.history_view_preferences.inspector || self.live.trace_ui.history.selection_cleared { return body.into_any_element(); }
+        let has_details = recording.disassembly.is_some() || recording.invocation.as_ref().is_some_and(|invocation| invocation.value.is_some());
+        if !has_details || !self.history_view_preferences.inspector || self.live.trace_ui.history.selection_cleared { return content; }
+        // The details of a call scroll by themselves and leave most of the view to the graph.
+        let mut body = div().id("history-details").flex_shrink_0().max_h(relative(0.4)).min_w_0().overflow_y_scroll().flex().flex_col().gap(sp(6.));
         if let Some(invocation) = recording.invocation.as_ref().and_then(|r| r.value.as_ref()) {
             let function = recording.functions.get(&invocation.r#fn);
             body = body.child(div().text_color(p.text).child(format!(
@@ -533,6 +646,7 @@ impl DebugWorkspace {
             }
             body = body.child(instructions);
         }
-        body.into_any_element()
+        content.push(body.into_any_element());
+        content
     }
 }

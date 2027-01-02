@@ -41,7 +41,7 @@ pub use peripherals::{PeripheralCatalog, PeripheralWatch, SvdRegister};
 mod hardware_trace;
 mod trace_history;
 mod history_store;
-pub use trace_history::{CaptureCommand, HistoryCapture, HistoryCommand, HistorySettings, HistoryState, HistoryStore, HistorySession, HistoryRecording, HistoryCursor, HistoryPrecision, HistoryAnalysis};
+pub use trace_history::{CaptureCommand, HistoryBeside, HistoryCapture, HistoryCommand, HistorySettings, HistoryState, HistoryStore, HistorySession, HistoryRecording, HistoryCursor, HistoryPrecision, HistoryAnalysis};
 pub use bkpt_client::protocol::{etm as history_protocol, etm_query as history_query};
 mod trace_setup;
 mod target_summary;
@@ -170,6 +170,8 @@ pub struct Snapshot {
     pub trace_settings: BTreeMap<CoreRole,TraceSettings>,
     pub trace_channels: BTreeMap<CoreRole,TraceChannels>,
     pub symbols: BTreeMap<model::PanelId, SymbolCatalog>,
+    /// Changes whenever the worker discards `symbols`, so that a view asks for its list again.
+    pub symbols_revision: u64,
     pub peripherals: BTreeMap<model::PanelId, Arc<PeripheralCatalog>>,
     pub live_watches: BTreeMap<CoreRole, LiveWatches>,
     /// Per-core RTOS awareness: kernel, task inventory and the saved task shown.

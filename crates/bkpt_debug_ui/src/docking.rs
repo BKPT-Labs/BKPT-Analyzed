@@ -137,7 +137,7 @@ impl DebugWorkspace {
         }
         let title = self.panel_title(kind);
         let mode = mode.filter(|mode| *mode != CorePresentation::Selected)?;
-        if !kind.inspection() && !kind.viewalyzer() {
+        if !kind.has_core_lanes() && !kind.viewalyzer() {
             return Some(format!("{title} shows one core at a time"));
         }
         if self.live.setup.as_ref().is_none_or(|setup| setup.session.cores.len() < 2) {

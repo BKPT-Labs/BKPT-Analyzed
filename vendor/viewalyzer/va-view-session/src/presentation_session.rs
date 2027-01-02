@@ -13,6 +13,8 @@ use va_presentation::traces::{
     TraceViewState,
 };
 type TraceSeries = va_presentation::traces::TraceSeries<Arc<crate::RecordingSource>>;
+/// Settings key of the value names a user gave a channel, before its name.
+const ENUM_MAP: &str = "EnumMap@";
 #[derive(Default)]
 pub(crate) struct Settings {
     toggles: HashSet<String>,
@@ -35,7 +37,7 @@ impl Settings {
         recorded: Option<&Rc<HashMap<i64, String>>>,
     ) -> Option<Rc<HashMap<i64, String>>> {
         self.named
-            .get(&format!("EnumMap@{name}"))
+            .get(&format!("{ENUM_MAP}{name}"))
             .and_then(|s| parse_enum_map(s))
             .or_else(|| recorded.cloned())
     }
@@ -96,17 +98,29 @@ pub struct PresentationSession {
 impl EventEmitter<crate::wire::TimelineSettings> for PresentationSession {}
 impl PresentationSession {
     pub fn reset(&mut self, cx: &mut Context<Self>) {
-        let generation = self.trace_gen.wrapping_add(1);
-        let overrides = std::mem::take(&mut self.timeline_overrides);
-        let panes = std::mem::take(&mut self.timeline_panes);
-        *self = Self::default();
-        self.timeline_panes = panes;
-        for pane in self.timeline_panes.values_mut() {
+        self.forget_recording();
+        cx.notify();
+    }
+    /// What the user arranged outlives the recorded data. The trace view itself
+    /// drops an arrangement that does not fit the channels of the next one.
+    fn forget_recording(&mut self) {
+        let mut kept = std::mem::take(self);
+        kept.trace_view.get_mut().reset_visible_sources();
+        kept.settings.toggles.clear();
+        kept.settings.named.retain(|key, _| key.starts_with(ENUM_MAP));
+        for pane in kept.timeline_panes.values_mut() {
             pane.demand = None;
         }
-        self.timeline_overrides = overrides;
-        self.trace_gen = generation;
-        cx.notify();
+        *self = Self {
+            trace_view: kept.trace_view,
+            trace_gen: kept.trace_gen.wrapping_add(1),
+            settings: kept.settings,
+            timeline_options_open: kept.timeline_options_open,
+            timeline_overrides: kept.timeline_overrides,
+            timeline_panes: kept.timeline_panes,
+            integrity_highlight: kept.integrity_highlight,
+            ..Self::default()
+        };
     }
     pub fn set_timeline_overrides(&mut self, settings: crate::wire::TimelineSettings) {
         self.timeline_overrides = settings;
@@ -179,7 +193,11 @@ impl PresentationSession {
         self.timeline_last = self.timeline_settings();
     }
     pub fn open_recording(&mut self, source: Arc<crate::RecordingSource>, cx: &mut Context<Self>) {
-        self.reset(cx);
+        self.install_recording(source);
+        cx.notify();
+    }
+    fn install_recording(&mut self, source: Arc<crate::RecordingSource>) {
+        self.forget_recording();
         self.apply_timeline_settings(&source.settings);
         self.navigation.viewport = Some(source.bounds);
         self.start = Some(source.bounds.0);
@@ -202,7 +220,6 @@ impl PresentationSession {
                 .then(|| Rc::new(c.style.enum_names.iter().cloned().collect()));
         }
         self.recording = Some(source);
-        cx.notify();
     }
     pub fn debugger_mode(&mut self) {
         self.halt_series = Some(Vec::new());
@@ -289,13 +306,27 @@ impl PresentationSession {
         source: Arc<crate::RecordingSource>,
         cx: &mut Context<Self>,
     ) {
+        self.install_finalized(source);
+        cx.notify();
+    }
+    fn install_finalized(&mut self, source: Arc<crate::RecordingSource>) {
         let previous = self.navigation.viewport;
         let hover = self.navigation.hover;
         let pinned = self.navigation.pinned;
         let markers = std::mem::take(&mut self.navigation.measurement_markers);
         let selection = self.navigation.analysis_sel;
         let full = source.bounds;
-        self.open_recording(source, cx);
+        // The same capture, so its lanes keep the identities they had live.
+        let captured = self.trace_gen;
+        let (of, hidden) = std::mem::take(&mut self.timeline_interaction.timeline_hidden_lanes);
+        let order = self.timeline_interaction.timeline_lane_order.take();
+        self.install_recording(source);
+        if of == captured {
+            self.timeline_interaction.timeline_hidden_lanes = (self.trace_gen, hidden);
+        }
+        self.timeline_interaction.timeline_lane_order = order
+            .filter(|(of, _)| *of == captured)
+            .map(|(_, lanes)| (self.trace_gen, lanes));
         self.navigation.viewport = previous
             .map(|(a, b)| va_presentation::time_controls::clamp_view(a, b, full))
             .or(Some(full));
@@ -345,11 +376,13 @@ impl PresentationSession {
             .selected_slice
             .and_then(|v| source.display().selected(v))
             .or(self.saved_selection);
-        source.receive(q, result);
+        let changed = source.receive(q, result);
         self.timeline_interaction.selected_slice = self
             .saved_selection
             .and_then(|event| source.display().locate(event));
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
     pub fn preview_timeline(&mut self, data: Result<crate::PreparedLiveTimeline, String>) {
         match data {
@@ -497,6 +530,8 @@ impl PresentationSession {
         s.display = c.display;
         s.unit = c.unit;
         s.domain = c.domain;
+        // Look up the value names the user gave a channel of this name.
+        self.dirty = true;
     }
     pub fn sample(&mut self, s: Sample) {
         if !self.indices.contains_key(&s.channel) {

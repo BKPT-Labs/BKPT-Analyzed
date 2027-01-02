@@ -35,6 +35,7 @@ mod viewalyzer_stream;
 mod theme_bridge;
 mod build_view;
 mod setup_agent;
+pub use bkpt_debug_ui::FirmwareChoice;
 pub use setup_agent::{AgentSetupRequest, ApproveSetup, SetupApproval, agent_setup};
 mod views_agent;
 pub use bkpt_debug_ui::CorePresentation;

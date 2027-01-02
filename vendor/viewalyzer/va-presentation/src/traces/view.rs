@@ -327,7 +327,7 @@ trait ChartRenderer: TraceController {
         let valid = first.filter(|s| kind == ChartType::Enum
             && click.generation == self.generation()
             && click.revision == self.trace_state().borrow().layout.revision
-            && s.id == click.actor && s.signal.as_ref().map(|src| src.version()) == click.source);
+            && s.id == click.actor && s.signal.as_ref().map(|src| src.identity()) == click.source);
         let Some(series) = valid else {
             self.trace_state().borrow_mut().pending_enum = None;
             return None;
@@ -1778,7 +1778,7 @@ trait ChartRenderer: TraceController {
                 | ChartType::Bar
                 | ChartType::Toggle
         );
-        let enum_source = enum_series.and_then(|s| s.signal.as_ref()).map(|source| source.version());
+        let enum_source = enum_series.and_then(|s| s.signal.as_ref()).map(|source| source.identity());
         let generation = self.generation();
         let marker_overlay = if !live && chart_type.is_time_based() {
             let measurements = self.time().measurement_markers.to_vec();

@@ -67,6 +67,15 @@ pub struct ControlState {
     pub pause_all: ActionAvailability,
     pub restart: ActionAvailability,
 }
+impl ControlState {
+    /// This core has not started yet. What it is asked for now is refused, so it has to wait.
+    pub fn waits_to_start(&self, role: &CoreRole) -> bool {
+        self.cores.get(role).is_some_and(|core| waits_to_start(&core.status))
+    }
+}
+pub(crate) fn waits_to_start(status: &str) -> bool {
+    matches!(status, "waiting-for-boot" | "reset-held")
+}
 
 #[derive(Default)]
 pub(crate) struct ExecutionState {

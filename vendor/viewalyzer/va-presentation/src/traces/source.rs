@@ -12,7 +12,13 @@ pub use va_view_data::series::{
 pub trait SeriesQueries: VisibleSeries {
     fn pending(&self) -> bool;
     fn error(&self) -> Option<String>;
+    /// Changes with everything that a drawing can show.
     fn version(&self) -> (usize, u64);
+    /// Changes only when a sample can have another value. A source that loads its charts
+    /// piece by piece gets a new version with each of them, and its samples stay.
+    fn identity(&self) -> (usize, u64) {
+        self.version()
+    }
     fn end(&self, actor: i64) -> Option<Ns>;
     fn round_trip(&self) -> Option<Duration>;
     fn envelope_toward(
@@ -45,6 +51,9 @@ impl<T: SeriesQueries + ?Sized> SeriesQueries for std::sync::Arc<T> {
     }
     fn version(&self) -> (usize, u64) {
         (**self).version()
+    }
+    fn identity(&self) -> (usize, u64) {
+        (**self).identity()
     }
     fn end(&self, actor: i64) -> Option<Ns> {
         (**self).end(actor)

@@ -46,6 +46,9 @@ pub(crate) struct CodeSources {
     pub documents: BTreeMap<PathBuf, Entity<Document>>,
     pub inputs: BTreeMap<CoreRole, Entity<InputState>>,
     pub requested: BTreeMap<CoreRole, SourceCursor>,
+    /// The engineer closed the file of this core's stop. It stays closed until the next
+    /// navigation, unless the split view has to show it.
+    pub closed: std::collections::BTreeSet<CoreRole>,
     pub applied: BTreeMap<CoreRole, SourceCursor>,
     pub errors: BTreeMap<CoreRole, String>,
     /// Ignore an outstanding automatic reveal for this stop after the engineer opens a file.
@@ -123,11 +126,18 @@ impl DebugWorkspace {
             cx.notify();
         });
         self.code_sources.subscriptions.insert(path.clone(), subscription);
+        for role in self.roles_in(&path) { self.code_sources.closed.remove(&role); }
         self.code_sources.documents.insert(path, document);
         self.sync_source_markers(cx);
         cx.notify();
     }
+    /// Whether the editor of this request may still open.
     pub fn source_request_current(&self, request: &SourceRequest) -> bool {
+        // One that was closed meanwhile does not come back.
+        let closed = !request.recorded && self.code_sources.closed.contains(&request.role) && !self.split_source_visible();
+        !closed && self.stands_at(request)
+    }
+    fn stands_at(&self, request: &SourceRequest) -> bool {
         if request.recorded != self.recordings.active() { return false; }
         if self.recordings.active() {
             return self.recordings.source_request.as_ref().is_some_and(|wanted|
@@ -152,10 +162,17 @@ impl DebugWorkspace {
                 self.source_path(&c.source.path) == path
             })
     }
+    /// The cores whose cursor stands in this file.
+    fn roles_in(&self, path: &std::path::Path) -> Vec<CoreRole> {
+        self.code_sources.state.cores.iter()
+            .filter(|(_, core)| core.cursor.as_ref().is_some_and(|cursor| self.source_matches(&cursor.source.path, path)))
+            .map(|(role, _)| role.clone()).collect()
+    }
     pub fn forget_document(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         self.code_sources.documents.remove(path);
         self.code_sources.subscriptions.remove(path);
-        self.code_sources.requested.clear();
+        let closed = self.roles_in(path);
+        self.code_sources.closed.extend(closed);
         self.code_sources.applied.clear();
         self.code_sources.inputs.clear();
         cx.notify();
@@ -181,7 +198,7 @@ impl DebugWorkspace {
 
     pub fn source_follows(&self, role: &CoreRole) -> bool {
         if self.code_sources.manual_file_at.as_ref().is_some_and(|request|
-            &request.role == role && self.source_request_current(request)) {
+            &request.role == role && self.stands_at(request)) {
             return false;
         }
         if self.recordings.active() {
@@ -280,14 +297,18 @@ impl DebugWorkspace {
                 path: path.clone(),
                 generation: self.live.generation,
             };
-            let requested = self.code_sources.requested.get(&role) == Some(&cursor);
+            // The end of a session changes the frame of a cursor, but that is no navigation.
+            let requested = self.code_sources.requested.get(&role).is_some_and(|last| last.navigation == cursor.navigation)
+                && !(self.code_sources.closed.contains(&role) && self.split_source_visible());
             let follow = self.source_follows(&role);
             let host_navigation = (role.clone(), cursor.clone());
             if self.source.is_some()
                 && (!requested
                     || (follow
-                        && self.code_sources.host_navigation.as_ref() != Some(&host_navigation)))
+                        && self.code_sources.host_navigation.as_ref().is_none_or(|(last, shown)|
+                            last != &role || shown.navigation != cursor.navigation)))
             {
+                self.code_sources.closed.remove(&role);
                 self.code_sources
                     .requested
                     .insert(role.clone(), cursor.clone());
@@ -357,6 +378,79 @@ impl DebugWorkspace {
 mod tests {
     use crate::{code_sources::SourceRequest, DebugWorkspace};
     use bkpt_debug_model::{config::CoreRole, SourceCursor, SourceLocation};
+    #[gpui::test]
+    fn a_closed_file_stays_closed_until_the_next_navigation(cx: &mut gpui::TestAppContext) {
+        use bkpt_debug_model::{CoreState, DebugSession, RunState};
+        use gpui::AppContext;
+        use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+        cx.update(gpui_component::init);
+        // The core that stays selected can be either of them.
+        for (own, other) in [("left", "right"), ("right", "left")] {
+            let (own, other) = (CoreRole::from(own), CoreRole::from(other));
+            let view = cx.new(|_| DebugWorkspace::new());
+            let opened = Rc::new(RefCell::new(Vec::new()));
+            let seen = opened.clone();
+            let _subscription = cx.update(|cx| cx.subscribe(&view, move |_, event, _| {
+                if let crate::DebugEvent::OpenLocation(request) = event { seen.borrow_mut().push(request.clone()); }
+            }));
+            let mut setup = bkpt_debug_runtime::config::Setup::draft(std::env::temp_dir());
+            setup.session.cores = ["left", "right"].map(|role| {
+                let mut core = setup.session.cores[0].clone();
+                core.role = role.into();
+                core
+            }).into();
+            let stop = |session: &str, stop_id| {
+                let mut model = DebugSession::new(setup.session.clone()).unwrap();
+                model.connect(session.into(), 0, ["left", "right"].map(|role| CoreState {
+                    role: role.into(), endpoint: role.into(), state: RunState::Halted, state_revision: stop_id, stop_id,
+                    source_revision: 1, artifacts: [("app".into(), "build".into())].into(), capabilities: Default::default(),
+                }).into()).unwrap();
+                model.connection().cloned().unwrap()
+            };
+            let halted: BTreeMap<_, _> = ["left", "right"].map(|role| (CoreRole::from(role), SourceLocation {
+                path: std::env::temp_dir().join(format!("{role}.c")).to_string_lossy().into_owned(), line: 7,
+            })).into();
+            let file = std::path::PathBuf::from(&halted[&own].path);
+            let window = cx.add_empty_window();
+            // What the next frame on the screen asks the editor to open.
+            let mut shown = |change: &mut dyn FnMut(&mut DebugWorkspace, &mut gpui::Context<DebugWorkspace>)| {
+                window.update(|window, cx| view.update(cx, |view, cx| {
+                    change(view, cx);
+                    view.code_inputs(window, cx);
+                    view.code_inputs(window, cx);
+                }));
+                opened.take()
+            };
+            let roles = |requests: Vec<SourceRequest>| requests.into_iter().map(|request| request.role).collect::<Vec<_>>();
+            let first = stop("first", 1);
+            let requests = shown(&mut |view, cx| {
+                view.live.setup = Some(setup.clone());
+                view.source = Some(cx.new(|_| gpui::Empty).into());
+                view.presentations.ensure(crate::PanelKind::Source, &["left".into(), "right".into()]);
+                view.presentations.views.get_mut(&crate::PanelKind::Source).unwrap().selected = Some(own.clone());
+                view.code_sources.state.observe(Some(&first), &halted);
+            });
+            assert_eq!(requests.len(), 2, "both cores stand in a file");
+            assert!(shown(&mut |view, cx| {
+                view.forget_document(&file, cx);
+                // The editor can be closed before the one that was asked for is open.
+                for request in &requests { assert_eq!(view.source_request_current(request), request.role != own); }
+            }).is_empty(), "closed while the core is halted");
+            // Another frame of the same stop is a wish to see it.
+            assert_eq!(roles(shown(&mut |view, _| view.code_sources.state.select(&own, halted[&own].clone(), 2))), [own.clone()]);
+            assert!(shown(&mut |view, cx| view.forget_document(&file, cx)).is_empty());
+            assert!(shown(&mut |view, _| view.code_sources.state.observe(None, &Default::default())).is_empty(), "the session ended");
+            // The split has no tabs. It needs the file and asks for it once.
+            let split = |mode| move |view: &mut DebugWorkspace, _: &mut gpui::Context<DebugWorkspace>|
+                view.presentations.views.get_mut(&crate::PanelKind::Source).unwrap().mode = mode;
+            assert_eq!(roles(shown(&mut split(crate::CorePresentation::Stacked))), [own.clone()]);
+            assert!(shown(&mut split(crate::CorePresentation::Selected)).is_empty());
+            let second = stop("second", 1);
+            let mut again = roles(shown(&mut |view, _| view.code_sources.state.observe(Some(&second), &halted)));
+            again.sort();
+            assert_eq!(again, ["left".into(), "right".into()] as [CoreRole; 2], "the next halt shows its file, also of {}", other.0);
+        }
+    }
     #[test]
     fn replay_shows_its_source_then_returns_to_the_project_split() {
         let mut view = DebugWorkspace::new();

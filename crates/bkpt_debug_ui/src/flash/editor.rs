@@ -178,6 +178,26 @@ fn line(text: String, cx: &App) -> Div {
         .child(text.replace('\\', "\\\u{200b}"))
 }
 
+/// What an argument can stand for, named the way the rest of Setup names it, with its placeholder.
+fn placeholders(setup: &Setup) -> Vec<(String, String)> {
+    let cores = &setup.session.cores;
+    let images = cores.iter().filter(|_| !setup.has_draft_firmware()).flat_map(|core| {
+        let shared = cores.iter().filter(|other| other.label == core.label).count() > 1;
+        let cpu = if shared { format!("{} ({})", core.label, core.role.0) } else { core.label.clone() };
+        core.images.iter().map(move |image| {
+            let elf = setup.local.cores.get(&core.role).and_then(|local| local.image_paths.get(&image.id)).unwrap_or(&image.elf);
+            let file = if bkpt_debug_runtime::launch::follows_build(image) {
+                "build output".into()
+            } else {
+                std::path::Path::new(elf).file_name().unwrap_or_default().to_string_lossy()
+            };
+            let name = if core.images.len() > 1 { format!("{cpu} · {} · {file}", image.id.0) } else { format!("{cpu} · {file}") };
+            (name, format!("${{image:{}/{}}}", core.role.0, image.id.0))
+        })
+    });
+    images.chain(std::iter::once(("Probe serial".into(), "${probeSerial}".into()))).collect()
+}
+
 pub(super) fn command_line(plan: &FlashPlan, cx: &App) -> Div {
     line(
         display_command(&plan.executable.to_string_lossy(), &plan.arguments),
@@ -510,7 +530,6 @@ impl DebugWorkspace {
                         cx.emit(DebugEvent::ReloadSetup);
                     })))
             })
-            .child(self.command_preview(setup, &profile, cx))
             .child("Name")
             .child(
                 div()
@@ -529,7 +548,7 @@ impl DebugWorkspace {
             .child(
                 div()
                     .text_color(p.text_dim)
-                    .child("One argument per row. Spaces stay inside the argument."),
+                    .child("One argument per row. Spaces stay inside the argument. A placeholder can also stand inside one: sn=${probeSerial}"),
             );
         for (index, field) in editor.arguments.iter().enumerate() {
             panel = panel.child(
@@ -575,18 +594,7 @@ impl DebugWorkspace {
             );
         }
         let owner = cx.weak_entity();
-        let tokens: Vec<_> = setup
-            .session
-            .cores
-            .iter()
-            .filter(|_| !setup.has_draft_firmware())
-            .flat_map(|core| {
-                core.images
-                    .iter()
-                    .map(move |image| format!("${{image:{}/{}}}", core.role.0, image.id.0))
-            })
-            .chain(std::iter::once("${probeSerial}".into()))
-            .collect();
+        let placeholders = placeholders(setup);
         panel
             .child(
                 div()
@@ -614,10 +622,10 @@ impl DebugWorkspace {
                             .dropdown_caret(true)
                             .disabled(disabled || count >= 4096)
                             .dropdown_menu(move |mut menu, _, _| {
-                                for (index, token) in tokens.iter().enumerate() {
+                                for (index, (label, token)) in placeholders.iter().enumerate() {
                                     let owner = owner.clone();
                                     let token = token.clone();
-                                    let label = token.clone();
+                                    let label = label.clone();
                                     menu =
                                         menu.item(
                                             PopupMenuItem::element(move |_, _| {
@@ -658,5 +666,32 @@ impl DebugWorkspace {
                     .child(editor.kind.render("flash-kind".into(), disabled))
                     .child(editor.serial.render("flash-serial".into(), disabled)),
             )
+            // Last, so that a command that grows while it is typed moves no field.
+            .child("This runs")
+            .child(div().debug_selector(|| "flash-command-preview".into()).child(self.command_preview(setup, &profile, cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{placeholders, Setup};
+
+    #[test]
+    fn placeholders_are_offered_by_cpu_and_file() {
+        let mut setup = Setup::draft(std::env::temp_dir());
+        assert_eq!(placeholders(&setup), [("Probe serial".to_owned(), "${probeSerial}".to_owned())], "no firmware is chosen yet");
+        let mut second = setup.session.cores[0].clone();
+        second.role = "core-1".into();
+        for (core, label) in setup.session.cores.iter_mut().chain([&mut second]).zip(["Cortex-M7", "Cortex-M4"]) { core.label = label.into(); }
+        setup.session.cores[0].images[0].elf = "build/CM7/freertos.elf".into();
+        setup.session.cores.push(second);
+        let image = setup.session.cores[1].images[0].id.clone();
+        setup.local.cores.entry("core-1".into()).or_default().image_paths.insert(image, "build/CM4/zephyr.elf".into());
+        let names = |setup: &Setup| placeholders(setup).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(names(&setup), ["Cortex-M7 · freertos.elf", "Cortex-M4 · zephyr.elf", "Probe serial"]);
+        assert_eq!(placeholders(&setup)[1].1, "${image:core-1/app}");
+
+        for core in &mut setup.session.cores { core.label = "Cortex-M33".into(); }
+        assert_eq!(names(&setup)[..2], ["Cortex-M33 (application) · freertos.elf", "Cortex-M33 (core-1) · zephyr.elf"]);
     }
 }

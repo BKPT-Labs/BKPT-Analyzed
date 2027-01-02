@@ -56,14 +56,12 @@ pub fn uses_build_managed_image(setup: &Setup, profile: &FlashProfile) -> bool {
     setup.session.cores.iter().any(|core| {
         core.images.iter().any(|image| {
             bkpt_debug_runtime::launch::follows_build(image)
-                && profile
-                    .arguments
-                    .contains(&format!("${{image:{}/{}}}", core.role.0, image.id.0))
+                && profile.image_references().any(|reference| reference.split_once('/') == Some((&core.role.0, &image.id.0)))
         })
     })
 }
 
-/// Every `${image:core/image}` argument names a configured core and image.
+/// Every `${image:core/image}` placeholder names a configured core and image.
 fn check_image_references(setup: &Setup, profile: &FlashProfile) -> Result<(), String> {
     for reference in profile.image_references() {
         let known = reference.split_once('/').is_some_and(|(role, id)| {
@@ -165,8 +163,10 @@ impl DebugWorkspace {
                     ),
                     Err(error) => (false, error),
                 };
+                let named = profile.image_references().next().is_some();
                 serde_json::json!({
                     "name": profile.name, "executable": profile.executable, "arguments": profile.arguments,
+                    "note": (!named).then_some("Names no image. The command decides itself what it writes: Studio cannot check those files, and the ELF chosen for a CPU does not change them."),
                     "probe": profile.probe.as_ref().map(|probe| serde_json::json!({"probe_kind": probe.kind, "serial": probe.serial})),
                     "ready": ready, "next": next,
                 })

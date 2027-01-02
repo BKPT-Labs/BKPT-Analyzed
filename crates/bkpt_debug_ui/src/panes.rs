@@ -107,6 +107,9 @@ impl DebugWorkspace {
             chrome.controls(self.pane_controls(id, panel, p, cx))
         };
         if kind == PanelKind::EtmHistory {
+            if let Some(menu) = self.core_layout_menu(panel, p, cx) {
+                chrome = chrome.trailing(menu);
+            }
             chrome = chrome.trailing(self.history_view_menu(cx));
         }
         let close = tiling::close(button(("debug-close", id), "×", p))

@@ -12,7 +12,8 @@ pub(super) type DisplayRows = Vec<(usize, u32, bool)>;
 pub(super) struct GeometryKey {
     pub revision: u64,
     pub range: Range,
-    pub top: u32,
+    /// How many rows are above the view. The first one can be cut.
+    pub top: f32,
     pub fold: bool,
     pub scale: u32,
     pub bounds: Bounds<Pixels>,
@@ -54,12 +55,12 @@ impl Geometry {
         self.gaps.clear();
         let Some(n) = nodes else { return };
         let count = node_count(n);
-        let visible_rows =
-            (f32::from(key.bounds.size.height) / f32::from(key.row_height).max(1.)).ceil() as u32;
-        let start = rows.partition_point(|(_, d, _)| *d < key.top);
+        let first = key.top.max(0.) as u32;
+        let end = (key.top.max(0.) + rows_in(key.bounds.size.height, key.row_height)).ceil() as u32;
+        let start = rows.partition_point(|(_, d, _)| *d < first);
         for &(i, depth, hidden) in rows[start..]
             .iter()
-            .take_while(|(_, d, _)| *d < key.top.saturating_add(visible_rows))
+            .take_while(|(_, d, _)| *d < end)
         {
             if i >= count
                 || hidden
@@ -69,7 +70,7 @@ impl Geometry {
             {
                 continue;
             }
-            let y = key.bounds.top() + key.row_height * (depth - key.top) as f32;
+            let y = key.bounds.top() + key.row_height * (depth as f32 - key.top);
             let x =
                 (n.t0[i].max(key.range.start) - key.range.start) as f64 / key.range.span() as f64;
             let width = (n.t1[i].min(key.range.end) - n.t0[i].max(key.range.start)) as f64
@@ -81,7 +82,7 @@ impl Geometry {
                     (key.bounds.size.width * width as f32)
                         .max(px(1.))
                         .min(key.bounds.right() - left),
-                    (key.row_height - key.spacing).min(key.bounds.bottom() - y),
+                    key.row_height - key.spacing,
                 ),
             );
             let row = self.rows.entry(depth).or_default();
@@ -116,9 +117,7 @@ impl Geometry {
         if !self.bounds.contains(&pos) {
             return None;
         }
-        let row = ((f32::from(pos.y - self.bounds.top()) / f32::from(key.row_height)).floor()
-            as u32)
-            .saturating_add(key.top);
+        let row = (rows_in(pos.y - self.bounds.top(), key.row_height) + key.top).max(0.) as u32;
         let row = self.rows.get(&row)?;
         let end = row
             .indices
@@ -135,6 +134,10 @@ impl Geometry {
         }
         None
     }
+}
+
+pub(super) fn rows_in(height: Pixels, row_height: Pixels) -> f32 {
+    f32::from(height) / f32::from(row_height).max(1.)
 }
 
 pub(super) fn node_count(n: &Nodes) -> usize {
@@ -225,7 +228,7 @@ mod tests {
         GeometryKey {
             revision: 1,
             range: Range::new(0, 1000),
-            top: 0,
+            top: 0.,
             fold: false,
             scale: 1,
             bounds: Bounds::new(point(px(10.), px(20.)), size(px(1000.), px(100.))),
@@ -279,7 +282,7 @@ mod tests {
         g.prepare(Some(&n), &rows, &[20], k);
         k.range = Range::new(0, 500);
         g.prepare(Some(&n), &rows, &[20], k);
-        k.top = 1;
+        k.top = 1.;
         g.prepare(Some(&n), &rows, &[20], k);
         k.fold = true;
         g.prepare(Some(&n), &rows, &[20], k);
@@ -306,7 +309,7 @@ mod tests {
             &[],
             GeometryKey {
                 range: Range::new(0, 100000),
-                top: 120,
+                top: 120.,
                 ..key()
             },
         );
@@ -314,6 +317,23 @@ mod tests {
         assert!(g.hits.iter().all(|(_, i)| n.depth[*i] >= 120));
         n.t1.truncate(4);
         assert_eq!(display_rows(Some(&n), true).len(), 4);
+    }
+    #[test]
+    fn a_row_that_is_scrolled_halfway_out_is_still_drawn_and_found() {
+        let mut n = nodes(40);
+        n.depth = (0..40).collect();
+        n.t0 = vec![0; 40];
+        n.t1 = vec![1000; 40];
+        let rows = display_rows(Some(&n), false);
+        let mut g = Geometry::default();
+        // Ten rows fit. Scrolled by three and a half, eleven of them are at least partly to be seen.
+        g.prepare(Some(&n), &rows, &[], GeometryKey { top: 3.5, ..key() });
+        assert_eq!(g.hits.iter().map(|(_, i)| *i).collect::<Vec<_>>(), (3..14).collect::<Vec<_>>());
+        assert!(g.hits.iter().all(|(rect, _)| rect.size.height == px(9.)), "A cut row keeps its height, so its name stays in place");
+        assert_eq!(g.hit(point(px(500.), px(22.))), Some(3));
+        assert_eq!(g.hit(point(px(500.), px(26.))), Some(4));
+        assert_eq!(g.hit(point(px(500.), px(118.))), Some(13));
+        assert_eq!(g.hit(point(px(500.), px(121.))), None, "Nothing is found outside the view");
     }
     #[test]
     fn recursion_fold_keeps_siblings_in_time_order_and_groups_visible() {

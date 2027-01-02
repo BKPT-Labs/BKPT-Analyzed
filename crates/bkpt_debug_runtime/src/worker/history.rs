@@ -259,15 +259,36 @@ async fn analysis(client: &Client, recording: &HistoryRecording) -> Result<(u64,
     }
     Ok((sequence, result))
 }
+fn core_of(recording: &HistoryRecording, connection: Option<&m::Connection>, setup: &crate::config::Setup) -> Option<m::config::CoreRole> {
+    let endpoint = &recording.summary.source.core_id;
+    connection.and_then(|connection| connection.cores().iter().find(|(_, core)| core.endpoint == *endpoint))
+        .map(|(role, _)| role.clone())
+        .or_else(|| crate::replay::role_for(setup, endpoint).ok())
+}
 
 impl Worker {
     pub(super) async fn history_command(&mut self, mut command: H) -> std::result::Result<(), String> {
+        // Only a zoom leaves the core in front where it is.
+        let mut window_of = None;
         if let H::Inspect { recording, action } = command {
             if !action.is_inspection() { return Err("Scoped history actions permit inspection only".into()); }
-            if self.state.view.history.selected.as_ref().is_none_or(|selected|
-                selected.path != recording.path || !selected.accepts(&recording.summary))
-            {
-                return Ok(());
+            let history = &mut self.state.view.history;
+            let is_open = |open: &Option<std::sync::Arc<HistoryRecording>>| open.as_ref()
+                .is_some_and(|open| open.path == recording.path && open.accepts(&recording.summary));
+            if !is_open(&history.selected) {
+                let Some((core, beside)) = history.beside.iter_mut().find(|(_, beside)| is_open(&beside.recording)) else {
+                    return Ok(());
+                };
+                let core = core.clone();
+                if let H::Window { start, end, pixels, max_depth } = *action {
+                    if history.pending.is_some() {
+                        beside.window_next = Some((start, end, pixels, max_depth));
+                        return Ok(());
+                    }
+                    window_of = Some(core);
+                } else {
+                    history.bring_to_front(&core);
+                }
             }
             command = *action;
         }
@@ -303,19 +324,31 @@ impl Worker {
             return Ok(());
         }
         if let H::Core { role, action: action @ (C::Discover | C::Disarm) } = &command {
-            // A question and a stop wait for their turn. Nobody asks for them twice.
-            if self.state.view.history.pending.is_some() || self.state.view.busy.is_some() {
+            // A question and a stop wait for their turn, and for a core that has not started.
+            // Nobody asks for them twice.
+            if self.state.view.history.pending.is_some() || self.state.view.busy.is_some() || self.waits_to_start(role) {
                 let capture = self.state.view.history.capture_mut(role);
                 if matches!(action, C::Disarm) { capture.off_at_halt = true; } else { capture.discover_due = true; }
                 return Ok(());
             }
         }
+        if let H::EachCore(each_core) = command {
+            self.state.view.history.show_each_core(each_core);
+            return Ok(());
+        }
+        if let H::ReplayBeside { histories, cores } = command {
+            let state = &mut self.state.view.history;
+            state.show_each_core(!histories.is_empty());
+            state.replay_beside = histories;
+            state.replay_cores = cores;
+            return Ok(());
+        }
         if let H::FollowCore(role) = command {
             let state = &mut self.state.view.history;
             state.chosen = Some(role.clone());
-            if state.followed.as_ref() != Some(&role) {
+            if state.followed.as_ref() != Some(&role) && !state.bring_to_front(&role) {
+                state.set_aside();
                 state.followed = Some(role);
-                state.selected = None;
                 state.clear_navigation();
             }
             command = H::SetFollow(true);
@@ -329,14 +362,14 @@ impl Worker {
         if let H::Replay(path) = command {
             if !self.state.view.recorded_mode { return Err("Open a session recording first".into()); }
             let state = &mut self.state.view.history;
+            state.clear_navigation();
+            state.beside.clear();
+            state.selected = None;
+            state.front = None;
             if state.pending.is_some() {
                 state.replay_next = Some(path);
-                state.clear_navigation();
-                state.selected = None;
                 return Ok(());
             }
-            state.clear_navigation();
-            state.selected = None;
             state.error = None;
             state.open_next = None;
             state.follow = false;
@@ -486,14 +519,12 @@ impl Worker {
             );
         }
         let lease = self.state.history_lease.clone();
-        let path = self
-            .state
-            .view
-            .history
-            .selected
-            .as_ref()
-            .map(|r| r.path.clone());
-        let selected = self.state.view.history.selected.clone();
+        let refresh_of = if let H::RefreshBeside(core) = &command { Some(core) } else { None };
+        let selected = match window_of.as_ref().or(refresh_of) {
+            Some(core) => self.state.view.history.beside.get(core).and_then(|beside| beside.recording.clone()),
+            None => self.state.view.history.selected.clone(),
+        };
+        let path = selected.as_ref().map(|r| r.path.clone());
         let cursor_cache = self.state.view.history.cursor_cache.clone();
         if matches!(command, H::Open(_) | H::OpenCaptured { .. }) {
             self.state.view.history.clear_navigation();
@@ -511,6 +542,10 @@ impl Worker {
         if self.state.view.history.analysis_job { self.state.view.history.analysis_error = None; }
         self.state.view.history.function_job = match &command {
             H::SelectFunction { ticket, .. } => Some(*ticket),
+            _ => None,
+        };
+        self.state.view.history.beside_job = match &command {
+            H::OpenBeside { core, .. } | H::RefreshBeside(core) => Some(core.clone()),
             _ => None,
         };
         self.state.view.history.pending_core = None;
@@ -660,13 +695,13 @@ impl Worker {
                         .await?;
                         Ok((0, HistoryReply::Deleted(deleted, errors)))
                     }
-                    H::Open(path) => open(&client, path)
+                    H::Open(path) | H::OpenBeside { path, .. } => open(&client, path)
                         .await
                         .map(|(s, v)| (s, HistoryReply::Open(v, None))),
                     H::OpenCaptured { path, role, stop_id } => open(&client, path)
                         .await
                         .map(|(s, v)| (s, HistoryReply::Open(v, Some((role, stop_id))))),
-                    H::RefreshLive => refresh_live(&client, selected.ok_or_else(|| failure("Open live history first"))?).await
+                    H::RefreshLive | H::RefreshBeside(_) => refresh_live(&client, selected.ok_or_else(|| failure("Open live history first"))?).await
                         .map(|(sequence, recording)| (sequence, HistoryReply::Live(recording))),
                     H::Cursor { position, ticket } => {
                         let recording = selected.ok_or_else(|| failure("Open a recording first"))?;
@@ -784,6 +819,7 @@ impl Worker {
         }
         let state = &mut self.state.view.history;
         let role = state.pending_core.take();
+        let beside_job = state.beside_job.take();
         state.pending = None;
         if state.replay_next.is_some() {
             state.function_job = None;
@@ -795,6 +831,15 @@ impl Worker {
         }
         if let Some(ticket) = state.function_job.take() {
             state.function_selection = Some((ticket, result.as_ref().err().map(ToString::to_string)));
+        }
+        // A core that came to the front in the meantime gets its reply there.
+        if let Some(core) = beside_job.clone().filter(|core| state.front.as_ref() != Some(core)) {
+            match result {
+                Ok((_, HistoryReply::Open(recording, _) | HistoryReply::Live(recording))) => state.show_beside(core, recording),
+                Ok(_) => {}
+                Err(error) => if let Some(beside) = state.beside.get_mut(&core) { beside.error = Some(error.to_string()); },
+            }
+            return;
         }
         let mut capture = role.as_ref().map(|role| state.captures.entry(role.clone()).or_default());
         let (configuring_revision, reconcile_on_error) = capture.as_mut()
@@ -827,6 +872,8 @@ impl Worker {
                     return;
                 }
                 capture.off_at_halt &= reply.result.owned;
+                // This says what the recorder can do, so nobody has to ask it any more.
+                capture.discover_due = false;
                 capture.cleanup_uncertain =
                     reply.result.native.cleanup_pending && !reply.result.owned;
                 if let Some(output) = &reply.result.output {
@@ -879,7 +926,13 @@ impl Worker {
                     .is_some_and(|selected| deleted.iter().any(|p| selected.path.starts_with(p)))
                 {
                     state.selected = None;
+                    state.front = None;
                     state.clear_navigation();
+                }
+                for beside in state.beside.values_mut() {
+                    if beside.recording.as_ref().is_some_and(|open| deleted.iter().any(|p| open.path.starts_with(p))) {
+                        (beside.recording, beside.analysis, beside.window_next) = (None, None, None);
+                    }
                 }
                 state.store.sessions.retain(|s| !deleted.contains(&s.path));
                 state
@@ -899,15 +952,20 @@ impl Worker {
                 state.refresh_due = true;
             }
             Ok((_, HistoryReply::Open(recording, stop))) => {
-                if stop.is_none_or(|(role, stop)| state.follow && state.followed.as_ref().is_none_or(|followed| *followed == role)
-                    && state.captures.get(&role).is_some_and(|capture| capture.newest_stop == stop))
+                if stop.as_ref().is_none_or(|(role, stop)| state.follow && state.followed.as_ref().is_none_or(|followed| followed == role)
+                    && state.captures.get(role).is_some_and(|capture| capture.newest_stop == *stop))
                 {
-                    if recording.continuous() && state.open_next.as_ref().is_some_and(|(path, _)| *path == recording.path) {
+                    let core = stop.map(|(role, _)| role).or(beside_job).or_else(|| if self.state.view.recorded_mode {
+                        state.replay_cores.get(&recording.summary.source.core_id).cloned()
+                    } else {
+                        core_of(&recording, self.state.model.connection(), &self.state.setup)
+                    });
+                    let is_growing = recording.continuous() && state.open_next.as_ref().is_some_and(|(path, _)| *path == recording.path);
+                    state.show(std::sync::Arc::new(recording), core);
+                    if is_growing {
                         state.open_next = None;
                         state.live_refresh_due = state.follow;
                     }
-                    state.clear_navigation();
-                    state.selected = Some(std::sync::Arc::new(recording));
                 }
             }
             Ok((_, HistoryReply::Live(recording))) => {
@@ -919,6 +977,10 @@ impl Worker {
                     }
                     state.selected = Some(std::sync::Arc::new(recording));
                     state.cursor_cache = Default::default();
+                } else if let Some(beside) = state.beside.values_mut().find(|beside| beside.recording.as_ref()
+                    .is_some_and(|open| open.path == recording.path && open.accepts(&recording.summary))) {
+                    // Another core came to the front in the meantime.
+                    beside.recording = Some(std::sync::Arc::new(recording));
                 }
             }
             Ok((_, HistoryReply::Cursor(cursor, cache))) => {
@@ -933,15 +995,20 @@ impl Worker {
                 }
             }
             Ok((_, HistoryReply::Analysis(analysis))) => {
-                if state.selected.as_ref().is_some_and(|selected| selected.path == analysis.path
-                    && serde_json::to_value(&selected.summary.source).ok() == serde_json::to_value(&analysis.source).ok()) {
+                let is_of = |open: &Option<std::sync::Arc<HistoryRecording>>| open.as_ref().is_some_and(|open| open.path == analysis.path
+                    && serde_json::to_value(&open.summary.source).ok() == serde_json::to_value(&analysis.source).ok());
+                if is_of(&state.selected) {
                     state.analysis = Some(std::sync::Arc::new(analysis));
+                } else if let Some(beside) = state.beside.values_mut().find(|beside| is_of(&beside.recording)) {
+                    beside.analysis = Some(std::sync::Arc::new(analysis));
                 } else {
                     state.error = Some("Frozen recording identity changed; reopen the recording".into());
                 }
             }
             Ok((_, HistoryReply::Queries(responses))) => {
-                let Some(selected) = &mut state.selected else {
+                let is_of = |open: &Option<std::sync::Arc<HistoryRecording>>| open.as_ref().is_some_and(|open| responses.iter().all(|r| open.accepts(r)));
+                let asked = if is_of(&state.selected) { None } else { state.beside.values_mut().map(|beside| &mut beside.recording).find(|open| is_of(open)) };
+                let Some(selected) = asked.or(Some(&mut state.selected)).and_then(Option::as_mut) else {
                     return;
                 };
                 if responses.iter().any(|r| !selected.accepts(r)) {
@@ -968,15 +1035,15 @@ impl Worker {
     }
     /// Whether the recorder of this core can be asked now.
     fn capture_ready(&self, role: &m::config::CoreRole) -> bool {
-        if self.can_read().is_err() || self.can_read_core(role).is_err() {
+        if self.can_read().is_err() || self.can_read_core(role).is_err() || self.waits_to_start(role) {
             return false;
         }
         let Some(connection) = self.state.model.connection().filter(|connection| connection.cores().contains_key(role)) else {
             return false;
         };
-        // Without that report, the automatic requests wait until everything is halted.
+        // Without that report, the automatic requests wait until nothing runs any more.
         self.state.works_while_running(role, "etm") || connection.cores().iter().all(|(role, core)| {
-            core.state == m::RunState::Halted && self.can_read_core(role).is_ok()
+            self.waits_to_start(role) || core.state == m::RunState::Halted && self.can_read_core(role).is_ok()
         })
     }
     pub(super) async fn pump_history(&mut self) {
@@ -1006,6 +1073,7 @@ impl Worker {
         let to_read = find(|capture| capture.status_due);
         let to_discover = find(|capture| capture.discover_due);
         let mut configuring = None;
+        let is_following = self.state.view.history.follow;
         let command = if let Some(path) = self.state.view.history.replay_next.take() {
             Some(H::Replay(path))
         } else if let Some(role) = to_configure {
@@ -1034,6 +1102,9 @@ impl Worker {
             Some(action)
         } else if let Some((start, end, pixels, max_depth)) = self.state.view.history.window_next.take() {
             Some(H::Window { start, end, pixels, max_depth })
+        } else if let Some((recording, (start, end, pixels, max_depth))) = self.state.view.history.beside.values_mut()
+            .find_map(|beside| beside.recording.clone().zip(beside.window_next.take())) {
+            Some(H::Window { start, end, pixels, max_depth }.for_recording(recording))
         } else if let Some((position, ticket)) = self.state.view.history.cursor_next.take() {
             Some(H::Cursor { position, ticket })
         } else if let Some(role) = to_read {
@@ -1049,12 +1120,21 @@ impl Worker {
                 Some((role, stop_id)) => H::OpenCaptured { path, role, stop_id },
                 None => H::Open(path),
             })
+        } else if let Some((core, path)) = self.state.view.history.beside_next(self.state.view.recorded_mode) {
+            self.state.view.history.beside.entry(core.clone()).or_default().opened = Some(path.clone());
+            Some(H::OpenBeside { core, path })
         } else if self.state.view.history.live_refresh_due && self.state.view.history.follow
             && self.state.view.history.live_refreshed_at.is_none_or(|last| last.elapsed() >= Duration::from_millis(500))
         {
             self.state.view.history.live_refresh_due = false;
             self.state.view.history.live_refreshed_at = Some(std::time::Instant::now());
             Some(H::RefreshLive)
+        } else if let Some((core, beside)) = self.state.view.history.beside.iter_mut().find(|(_, beside)| beside.refresh_due && is_following
+            && beside.refreshed_at.is_none_or(|last| last.elapsed() >= Duration::from_millis(500)))
+        {
+            beside.refresh_due = false;
+            beside.refreshed_at = Some(std::time::Instant::now());
+            Some(H::RefreshBeside(core.clone()))
         } else if std::mem::take(&mut self.state.view.history.refresh_due) {
             Some(H::RefreshRecordings)
         } else {
@@ -1205,6 +1285,80 @@ mod tests {
         assert_eq!((&request["op"], &request["scope"]["core_id"]), (&json!("etm.arm"), &json!("ap3")));
         assert!(capture(&mut worker).configuration_pending && capture(&mut worker).error.is_none());
         connection.close().await;
+    }
+
+    /// The next request that a recorder gets. What only looks at files on the disk comes in between.
+    async fn next_for_a_core(worker: &mut Worker, peer: &mut Peer) -> Value {
+        loop {
+            worker.pump_history().await;
+            if worker.state.view.history.pending_core.is_some() { return peer.request().await; }
+            let job = tokio::time::timeout(Duration::from_secs(3), worker.tasks.join_next()).await.unwrap()
+                .expect("Nothing is due for any core").unwrap();
+            worker.finish(job);
+        }
+    }
+
+    #[tokio::test]
+    async fn trace_choices_of_a_core_that_has_not_started_are_carried_out_when_it_has() {
+        // Either core of the chip can be the one that starts the other.
+        for (late, core, other) in [("worker", "ap3", "ap0"), ("control", "ap0", "ap3")] {
+            for waits in ["waiting-for-boot", "reset-held"] {
+                let project = Project::new();
+                let mut worker = worker(&project).await;
+                let (connection, mut peer) = transport(&mut worker).await;
+                both_run(&mut worker, &["ap0", "ap3"]);
+                let role = m::config::CoreRole::from(late);
+                worker.state.execution.observed.insert(role.clone(), waits.into());
+                worker.history_command(C::Discover.on(late)).await.unwrap();
+                worker.history_command(C::Configure(Some(crate::HistorySettings { cpu_hz: 64_000_000, ..Default::default() })).on(late)).await.unwrap();
+                worker.pump_history().await;
+                let capture = &worker.state.view.history.captures[&role];
+                assert!(capture.configuration_pending && capture.error.is_none(), "The choice is kept and nothing is refused");
+                // Meanwhile the other core is not held up.
+                let started = if late == "worker" { "control" } else { "worker" };
+                worker.history_command(C::Discover.on(started)).await.unwrap();
+                let request = next_for_a_core(&mut worker, &mut peer).await;
+                assert_eq!((&request["op"], &request["scope"]["core_id"]), (&json!("etm.discover"), &json!(other)));
+                peer.send(json!({"id":request["id"],"ok":true,"session_id":"session","scope":{"core_id":other},"state_revision":8,"stop_id":3,
+                    "result":etm_status(false, &Value::Null)})).await;
+                let job = worker.tasks.join_next().await.unwrap().unwrap();
+                worker.finish(job);
+                worker.pump_history().await;
+                assert!(worker.state.view.history.pending_core.is_none(), "It still waits");
+                worker.state.execution.observed.insert(role.clone(), "running".into());
+                let request = next_for_a_core(&mut worker, &mut peer).await;
+                assert_eq!((&request["op"], &request["scope"]["core_id"]), (&json!("etm.arm"), &json!(core)));
+                peer.send(json!({"id":request["id"],"ok":true,"session_id":"session","scope":{"core_id":core},"state_revision":8,"stop_id":3,
+                    "result":etm_status(true, &request["args"]["output"])})).await;
+                let job = worker.tasks.join_next().await.unwrap().unwrap();
+                worker.finish(job);
+                let capture = &worker.state.view.history.captures[&role];
+                assert!(capture.status.as_ref().unwrap().owned && !capture.configuration_pending, "It records");
+                assert!(!capture.discover_due, "Its status has answered the question, and a recorder that records refuses it");
+                connection.close().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_halted_core_is_set_up_while_another_one_has_not_started() {
+        // Nothing reports here that the recorders work while a core runs.
+        for (late, late_core, started, core) in [("worker", "ap3", "control", "ap0"), ("control", "ap0", "worker", "ap3")] {
+            let project = Project::new();
+            let mut worker = worker(&project).await;
+            let (connection, mut peer) = transport(&mut worker).await;
+            both_run(&mut worker, &[]);
+            let mut status = crate::tests::status(0);
+            status.result.cores = ["ap0", "ap3"].map(|core| serde_json::from_value(crate::tests::core(core, core == late_core)).unwrap()).into();
+            worker.state.status(status).unwrap();
+            worker.history_command(C::Configure(Some(crate::HistorySettings { cpu_hz: 64_000_000, ..Default::default() })).on(started)).await.unwrap();
+            worker.pump_history().await;
+            assert!(worker.state.view.history.pending_core.is_none(), "The other core runs");
+            worker.state.execution.observed.insert(late.into(), "waiting-for-boot".into());
+            let request = next_for_a_core(&mut worker, &mut peer).await;
+            assert_eq!((&request["op"], &request["scope"]["core_id"]), (&json!("etm.arm"), &json!(core)));
+            connection.close().await;
+        }
     }
 
     #[tokio::test]
@@ -1778,6 +1932,63 @@ mod tests {
             worker.state.view.history.selected.as_ref().unwrap().path,
             latest
         );
+        connection.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_zoom_beside_reads_its_own_recording_and_a_click_brings_it_to_the_front() {
+        let project = Project::new();
+        let mut worker = worker(&project).await;
+        let (connection, mut peer) = transport(&mut worker).await;
+        let (front, other) = (project.0.join("control/decoded"), project.0.join("worker/decoded"));
+        worker.history_command(H::EachCore(true)).await.unwrap();
+        let history = &mut worker.state.view.history;
+        history.show(std::sync::Arc::new(recording(front.clone())), Some("control".into()));
+        history.show_beside("worker".into(), recording(other.clone()));
+        let beside = history.beside[&"worker".into()].recording.clone().unwrap();
+        worker.history_command(H::Window { start: 10, end: 50, pixels: 1200, max_depth: 8 }.for_recording(beside.clone())).await.unwrap();
+        let request = peer.request().await;
+        assert_eq!(request["args"]["recording"], serde_json::to_value(&other).unwrap());
+        peer.send(json!({"id":request["id"],"ok":true,"result":response(q::Part::NodesWindow, &other)})).await;
+        finish_job(&mut worker).await;
+        let history = &worker.state.view.history;
+        assert_eq!(history.front, Some("control".into()));
+        assert!(history.beside[&"worker".into()].recording.as_ref().unwrap().window.is_some());
+        assert!(history.selected.as_ref().unwrap().window.is_none() && history.error.is_none());
+
+        worker.history_command(H::SelectInvocation(7).for_recording(beside)).await.unwrap();
+        for part in [q::Part::Invocation, q::Part::Stack, q::Part::Branches] {
+            let request = peer.request().await;
+            assert_eq!(request["args"]["recording"], serde_json::to_value(&other).unwrap());
+            peer.send(json!({"id":request["id"],"ok":true,"result":response(part, &other)})).await;
+        }
+        finish_job(&mut worker).await;
+        let history = &worker.state.view.history;
+        assert_eq!((history.front.clone(), &history.selected.as_ref().unwrap().path), (Some("worker".into()), &other));
+        assert_eq!(history.beside[&"control".into()].recording.as_ref().unwrap().path, front);
+        assert!(history.error.is_none());
+        connection.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_newer_history_arrives_although_its_core_came_to_the_front_meanwhile() {
+        let project = Project::new();
+        let mut worker = worker(&project).await;
+        let (connection, mut peer) = transport(&mut worker).await;
+        let (front, older, newer) = (project.0.join("control/decoded"), project.0.join("worker/first"), project.0.join("worker/second"));
+        worker.history_command(H::EachCore(true)).await.unwrap();
+        let history = &mut worker.state.view.history;
+        history.show(std::sync::Arc::new(recording(front)), Some("control".into()));
+        history.show_beside("worker".into(), recording(older));
+        let clicked = history.beside[&"worker".into()].recording.clone().unwrap();
+        history.beside.get_mut(&"worker".into()).unwrap().opened = Some(newer.clone());
+        worker.history_command(H::OpenBeside { core: "worker".into(), path: newer.clone() }).await.unwrap();
+        worker.history_command(H::SelectInvocation(7).for_recording(clicked)).await.unwrap();
+        assert_eq!(worker.state.view.history.front, Some("worker".into()));
+        peer.finish_open(&mut worker, &newer).await;
+        let history = &worker.state.view.history;
+        assert_eq!((history.front.clone(), &history.selected.as_ref().unwrap().path), (Some("worker".into()), &newer));
+        assert!(history.beside.contains_key(&"control".into()) && history.error.is_none());
         connection.close().await;
     }
 

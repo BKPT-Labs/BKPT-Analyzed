@@ -150,6 +150,13 @@ impl DebugWorkspace {
                 }
             }
         }
+        for (role, beside) in &history.beside {
+            let key = |what: &str| format!("{}:history-beside-{what}", role.0);
+            if let Some(error) = &beside.error { add(key("error"), &[PanelKind::EtmHistory], Some(role), error, true); }
+            if let Some(warning) = beside.recording.as_ref().and_then(|recording| recording.summary.summary.as_ref()?.warning.as_ref()) {
+                add(key("recording"), &[PanelKind::EtmHistory], Some(role), warning, false);
+            }
+        }
         if let Some(recording) = &history.selected {
             if let Some(warning) = recording.summary.summary.as_ref().and_then(|summary| summary.warning.as_ref()) {
                 add("history-recording".into(), &[PanelKind::EtmHistory], None, warning, false);

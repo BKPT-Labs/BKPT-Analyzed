@@ -7,6 +7,10 @@ use gpui_component::{input::Input, tooltip::Tooltip};
 use va_gpui_kit::theme::{sp, Palette, MONO_FONT};
 
 impl PanelKind {
+    /// One lane for each core. The instruction history draws its own and sends no inspections.
+    pub(crate) fn has_core_lanes(self) -> bool {
+        self.inspection() || self == Self::EtmHistory
+    }
     pub(crate) fn inspection(self) -> bool {
         matches!(
             self,

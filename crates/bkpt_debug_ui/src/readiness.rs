@@ -7,6 +7,7 @@
 use crate::{DebugEvent, DebugWorkspace, live_targets::TargetSection};
 use bkpt_debug_model::config::CoreRole;
 use bkpt_debug_runtime::config::{Setup, ToolkitLocation};
+use bkpt_debug_runtime::discovery::{self, CpuAnswer};
 use bkpt_debug_runtime::Snapshot;
 use gpui::{prelude::*, *};
 use va_gpui_kit::theme::{sp, Palette};
@@ -201,10 +202,10 @@ pub(crate) fn checks(setup: &Setup, snapshot: &Snapshot, single_core: Option<&Co
             });
         }
         out.push(if h.serial.trim().is_empty() {
-            let detail = if snapshot.probes.is_empty() {
-                "No probe chosen; none detected yet".to_owned()
-            } else {
-                format!("No probe chosen; {} detected", snapshot.probes.len())
+            // The list below shows the probes of the chosen kind only.
+            let detail = match snapshot.probes.iter().filter(|probe| probe.kind == h.probe_kind).count() {
+                0 => "No probe chosen; none of this kind detected yet".to_owned(),
+                listed => format!("No probe chosen; {listed} detected"),
             };
             check(TargetSection::Probe, "Probe", false, detail, "Refresh probes, then pick one from the list")
         } else {
@@ -289,7 +290,7 @@ pub(crate) fn checks(setup: &Setup, snapshot: &Snapshot, single_core: Option<&Co
     } else if found > 0 {
         check(TargetSection::Firmware, "Firmware image", true, format!("{found} ELF file(s) found"), "")
     } else {
-        check(TargetSection::Firmware, "Firmware image", false, "No image configured", "Add cores and firmware images under Edit firmware & peripherals")
+        check(TargetSection::Firmware, "Firmware image", false, "No image configured", "Choose an ELF for each CPU under CPUs & firmware")
     });
 
     let candidates: Vec<_> = snapshot
@@ -314,44 +315,56 @@ pub(crate) fn checks(setup: &Setup, snapshot: &Snapshot, single_core: Option<&Co
         let mut detail = candidates
             .iter()
             .map(|c| c.name.clone())
+            .chain(snapshot.scan.iter().flat_map(discovery::target_cpus)
+                .filter(|cpu| cpu.answer == CpuAnswer::NotReached).map(|cpu| format!("{} (did not answer)", cpu.name)))
             .collect::<Vec<_>>()
             .join(", ");
         if snapshot.scan_restored { detail = format!("Saved discovery · {detail}"); }
         check(TargetSection::Discovery, "Target discovered", true, detail, "")
     });
 
-    let endpoint = |role: &CoreRole| {
-        let binding = setup.local.cores.get(role)?;
-        let endpoint = binding.endpoint.as_deref()?;
-        if !setup.uses_simulator() {
-            if let Some(scan) = &snapshot.scan {
-                let resolved = bkpt_debug_runtime::discovery::scan_core(scan, endpoint, binding.cpuid)?;
-                if !scan.attach_candidates.iter().any(|candidate| candidate.core_id == resolved && candidate.available) {
-                    return None;
-                }
-            }
+    // `Err` says what is wrong with a CPU that somebody has chosen, or nothing when nobody has.
+    let place = |label: &str, role: &CoreRole| -> Result<String, Option<String>> {
+        let binding = setup.local.cores.get(role).ok_or(None)?;
+        let endpoint = binding.endpoint.clone().ok_or(None)?;
+        let Some(scan) = snapshot.scan.as_ref().filter(|_| !setup.uses_simulator()) else { return Ok(endpoint) };
+        let cpu = discovery::bound_cpu(scan, binding).ok_or(None)?;
+        let problem = match &cpu.answer {
+            CpuAnswer::Ready => return Ok(endpoint),
+            CpuAnswer::Unavailable(reason) => format!("not available: {reason}"),
+            CpuAnswer::NotReached => "did not answer".into(),
+        };
+        // Toolkit opens a core by its place and its CPUID. With both known, one bad scan must
+        // not stand in the way: Toolkit sees at the start whether the core is there.
+        if binding.cpuid.is_some() {
+            Ok(format!("{endpoint} (last scan: {problem})"))
+        } else {
+            let name = if label.contains(&cpu.core_id) { label.to_owned() } else { format!("{label} ({})", cpu.core_id) };
+            Err(Some(format!("{name} has not been read by a scan yet (last scan: {problem})")))
         }
-        Some(endpoint.to_owned())
     };
-    let unmapped: Vec<_> = cores
-        .iter()
-        .filter(|c| endpoint(&c.role).is_none())
-        .map(|c| c.label.clone())
-        .collect();
+    let places: Vec<_> = cores.iter().map(|core| (core.label.as_str(), place(&core.label, &core.role))).collect();
+    let unmapped: Vec<_> = places.iter().filter(|(_, place)| matches!(place, Err(None))).map(|(label, _)| *label).collect();
+    let silent: Vec<_> = places.iter().filter_map(|(_, place)| place.as_ref().err().cloned().flatten()).collect();
     out.push(if cores.is_empty() {
         check(TargetSection::Cores, "CPU selection", false, "The project has no core", "Add firmware under CPUs & firmware")
-    } else if unmapped.is_empty() {
-        let detail = cores
-            .iter()
-            .map(|c| format!("{} → {}", c.label, endpoint(&c.role).unwrap_or_default()))
+    } else if unmapped.is_empty() && silent.is_empty() {
+        let detail = places.iter().filter_map(|(label, place)| place.as_ref().ok().map(|place| format!("{label} → {place}")))
             .collect::<Vec<_>>()
             .join(", ");
         check(TargetSection::Cores, "CPU selection", true, detail, "")
+    } else if unmapped.is_empty() {
+        check(
+            TargetSection::Cores, "CPU selection",
+            false,
+            silent.join(", "),
+            "Scan again while this CPU runs. After flashing, press the board's reset button first: the firmware of another CPU may have to start this one. Or debug the other CPUs alone.",
+        )
     } else {
         check(
             TargetSection::Cores, "CPU selection",
             false,
-            format!("CPU not selected: {}", unmapped.join(", ")),
+            std::iter::once(format!("CPU not selected: {}", unmapped.join(", "))).chain(silent).collect::<Vec<_>>().join(", "),
             "Choose which CPU runs each firmware under CPUs & firmware",
         )
     });
@@ -393,6 +406,8 @@ fn simulator_checks(setup: &Setup, exists: &dyn Fn(&std::path::Path) -> bool) ->
 
 /// What an agent does about a missing Setup step: a `bkpt_setup` operation
 /// when one covers it, otherwise what to ask the engineer.
+const CPU_FIRMWARE: &str = "Run bkpt_setup cpu_firmware for each CPU in debug_setup.cpus that the project builds firmware for. Take the CPU of each ELF from the project's build files or documentation, never from names or order. A CPU that has not answered yet needs one more scan while it runs";
+
 pub(crate) fn agent_next_step(section: Option<TargetSection>, simulated: bool) -> &'static str {
     match section {
         None => "File checks are still running; run status again",
@@ -401,11 +416,12 @@ pub(crate) fn agent_next_step(section: Option<TargetSection>, simulated: bool) -
         Some(TargetSection::Simulators) => "Ask the engineer to fix the simulator registration in Setup > Tools > Simulators",
         Some(TargetSection::Probe) if simulated => "The project targets a simulator. To use hardware, run bkpt_setup select_probe with probe_kind",
         Some(TargetSection::Probe) => "Run bkpt_setup probes, then bkpt_setup select_probe",
-        Some(TargetSection::Firmware) => "Run bkpt_setup build for missing build outputs. For a missing file, ask the engineer to choose an ELF. Use follow_build only when asked to restore the build output.",
+        Some(TargetSection::Firmware) if simulated => "Run bkpt_setup build for missing build outputs. For a missing file, ask the engineer to choose an ELF. Use follow_build only when asked to restore the build output.",
+        Some(TargetSection::Firmware) => "Run bkpt_setup build for missing build outputs. For a file, run bkpt_setup cpu_firmware with the ELF that the project builds for that CPU. Use follow_build only when asked to restore the build output.",
         Some(TargetSection::Discovery) if simulated => "",
         Some(TargetSection::Discovery) => "Run bkpt_setup scan to read the target's CPUs over the selected probe",
         Some(TargetSection::Cores) if simulated => "Ask the engineer to choose the core this session debugs in Setup > CPUs & firmware",
-        Some(TargetSection::Cores) => "Run bkpt_setup scan; it assigns a single-CPU target. With several CPUs, ask the engineer to choose the CPU for each firmware in Setup > CPUs & firmware",
+        Some(TargetSection::Cores) => "Run bkpt_setup scan; it assigns a single-CPU target. With several CPUs, run bkpt_setup cpu_firmware for each one",
         Some(TargetSection::Recorder) => "",
     }
 }
@@ -476,7 +492,7 @@ impl DebugWorkspace {
                         }
                     })));
             } else if !check.hint.is_empty() {
-                warning = warning.child(div().text_color(p.text_dim).child(check.hint));
+                warning = warning.child(div().w_full().text_color(p.text_dim).child(check.hint));
             }
             list = list.child(warning);
         }
@@ -588,12 +604,17 @@ impl DebugWorkspace {
         let scanned = snapshot.connection.is_some() || (snapshot.scan.is_some()
             && !(snapshot.scan_restored && missing(TargetSection::Discovery)));
         let needs_probe = !simulated && setup.local.hardware.serial.trim().is_empty();
-        let next_debug_operation = if simulated || draft || projected.is_err() || self.live.file_readiness.pending {
+        let cpus = self.agent_cpus(setup);
+        // A prepared build still has to be tied to the first CPU, which its own guidance covers.
+        let build_waits = draft && self.live.next_launch.is_some();
+        let next_debug_operation = if simulated || build_waits || projected.is_err() || self.live.file_readiness.pending {
             None
         } else if needs_probe {
             Some("probes")
         } else if !scanned && missing(TargetSection::Cores) {
             Some("scan")
+        } else if !cpus.is_empty() && (draft || missing(TargetSection::Cores) && cpus.iter().any(|cpu| cpu["needs_firmware"] == true)) {
+            Some("cpu_firmware")
         } else {
             None
         };
@@ -606,7 +627,7 @@ impl DebugWorkspace {
                 Some(TargetSection::Discovery) if !simulated && scanned =>
                     "Check the Device Scan result in Setup > Debug > Target before retrying",
                 Some(TargetSection::Cores) if !simulated && scanned =>
-                    "Ask the engineer to choose the CPU for each firmware in Setup > Debug > CPUs & firmware",
+                    CPU_FIRMWARE,
                 section => agent_next_step(section, simulated),
             };
             let mut item = serde_json::json!({
@@ -630,7 +651,11 @@ impl DebugWorkspace {
         });
         let mapping = (draft && setup.effective_config().is_ok()).then(|| {
             self.live.next_launch.as_ref().map(|build| build.follow_guidance(setup))
-                .unwrap_or_else(|| "Run bkpt_setup build for the configured project, or choose an ELF in Setup > Debug > CPUs & firmware.".into())
+                .unwrap_or_else(|| if simulated {
+                    "Run bkpt_setup build for the configured project, or ask the engineer to choose an ELF in Setup > Debug > CPUs & firmware".into()
+                } else if cpus.is_empty() {
+                    "Run bkpt_setup build for a managed build. For ELF files from a task or another build, select the probe, run bkpt_setup scan and then cpu_firmware for each CPU".into()
+                } else { CPU_FIRMWARE.to_owned() })
         }).map(serde_json::Value::from);
         let next = mapping.or_else(|| projected.as_ref().err().map(|error|
             serde_json::Value::from(format!("Ask the engineer to fix the debug configuration in Setup: {error}"))))
@@ -651,6 +676,7 @@ impl DebugWorkspace {
             "checks_pending": self.live.file_readiness.pending,
             "items": items,
             "flash": flash,
+            "cpus": cpus,
             "firmware": firmware,
             "prepared_build": prepared,
             "firmware_selection_required": draft,

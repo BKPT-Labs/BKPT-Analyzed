@@ -132,7 +132,7 @@ impl Worker {
         }
         // The old teardown report is not a warning about this new connection.
         self.state.view.cleanup = None;
-        self.adopt_saved_breakpoints(installed);
+        self.adopt_saved_breakpoints(installed, None);
         self.effects(effects);
         // Toolkit prepares symbols/breakpoints at a halt. Attach then continues via
         // the same capability-gated, per-core outcome handling as Continue All.
@@ -142,9 +142,25 @@ impl Worker {
         Ok(())
     }
 
-    fn adopt_saved_breakpoints(&mut self, installed: BTreeMap<String, Vec<r::PresetBreakpoint>>) {
+    pub(super) fn event(&mut self, event: bkpt_client::Event) -> std::result::Result<Vec<m::Effect>, String> {
+        let joined = match &event.body {
+            bkpt_client::EventBody::Joined(own) => Some((own.core.core_id.clone(), own.breakpoints.clone())),
+            _ => None,
+        };
+        let is_new = self.state.model.connection().is_some_and(|connection| event.sequence > connection.sequence());
+        let effects = self.state.event(event)?;
+        // Toolkit sets the saved breakpoints of a CPU that was off at the open when it starts.
+        if let Some((endpoint, rows)) = joined.filter(|_| is_new) {
+            self.adopt_saved_breakpoints([(endpoint.clone(), rows)].into(), Some(&endpoint));
+        }
+        Ok(effects)
+    }
+
+    /// With `joined`, only the breakpoints of this CPU, which has come after the open.
+    fn adopt_saved_breakpoints(&mut self, installed: BTreeMap<String, Vec<r::PresetBreakpoint>>, joined: Option<&str>) {
         use crate::{SavedBreakpointResult, SourceBreakpointBinding, SourceContext};
-        self.state.view.saved_breakpoints.clear();
+        let is_other = |endpoint: &str| joined.is_some_and(|joined| joined != endpoint);
+        self.state.view.saved_breakpoints.retain(|row| is_other(&row.context.endpoint));
         let Some(connection) = self.state.model.connection() else {
             return;
         };
@@ -159,6 +175,9 @@ impl Worker {
                     else {
                         continue;
                     };
+                    if is_other(&context.endpoint) {
+                        continue;
+                    }
                     let requested = m::SourceLocation {
                         path: self
                             .state
@@ -170,12 +189,15 @@ impl Worker {
                     };
                     let location = self.state.setup.breakpoint_path(target, &saved.source)
                         .map(|path| format!("{}:{}", path.display(), requested.line));
-                    let row = installed
-                        .get(&context.endpoint)
-                        .and_then(|rows| rows.get(index))
-                        .filter(|r| {
-                            location.as_ref().is_ok_and(|location| &r.location == location) && r.image_id.as_deref() == Some(&context.image)
-                        });
+                    let is_it = |r: &&r::PresetBreakpoint| {
+                        location.as_ref().is_ok_and(|location| &r.location == location) && r.image_id.as_deref() == Some(&context.image)
+                    };
+                    let rows = installed.get(&context.endpoint);
+                    // Somebody can have changed the list while the CPU was off.
+                    let row = match joined {
+                        Some(_) => rows.and_then(|rows| rows.iter().find(is_it)),
+                        None => rows.and_then(|rows| rows.get(index)).filter(is_it),
+                    };
                     index += 1;
                     let point = row
                         .and_then(|r| r.breakpoint.as_ref())

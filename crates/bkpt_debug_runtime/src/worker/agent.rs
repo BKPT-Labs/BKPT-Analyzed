@@ -312,6 +312,7 @@ impl Command {
                 | Self::Symbols { .. }
                 | Self::Peripherals { .. }
                 | Self::Rtos(crate::RtosCommand::Detect { .. } | crate::RtosCommand::Tasks { .. })
+                | Self::History(crate::HistoryCommand::EachCore(_) | crate::HistoryCommand::ReplayBeside { .. })
         )
     }
 }

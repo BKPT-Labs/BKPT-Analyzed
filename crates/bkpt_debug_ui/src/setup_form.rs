@@ -2,7 +2,7 @@
 //! Editable configuration draft. Reading or saving a draft never touches a probe.
 use crate::{live::parse_address, workspace::button};
 use bkpt_debug_model::config::{CoreConfig, CoreRole, Extra, ImageConfig, ImageId, ImageTarget};
-use bkpt_debug_runtime::config::*;
+use bkpt_debug_runtime::{config::*, discovery::TargetCpu};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{button::Button, menu::{DropdownMenu, PopupMenuItem}, Sizable};
@@ -298,10 +298,8 @@ impl SetupForm {
         let mut setup = self.draft(cx)?;
         let role = match action {
             FileAction::AddCore => {
-                if setup.session.cores.len() >= 16 { return Err("At most 16 CPUs can be configured".into()); }
-                let role = next_core_role(&setup, &self.reserved_images)?;
-                setup.session.cores.push(CoreConfig { role: role.clone(), label: format!("CPU {}", setup.session.cores.len() + 1), images: Vec::new(), primary_image: "app".into(), run_to: None, extra: Extra::new() });
-                role
+                let label = next_core_label(&setup);
+                push_core(&mut setup, &self.reserved_images, label)?
             }
             FileAction::AddImage(role) => role,
             FileAction::Replace(_) => return Err("Unsupported file field".into()),
@@ -344,6 +342,64 @@ fn next_core_role(setup: &Setup, reserved: &std::collections::BTreeSet<ImageTarg
         .ok_or_else(|| "No unused CPU identifier available".into())
 }
 
+fn next_core_label(setup: &Setup) -> String {
+    let taken = |label: &String| setup.session.cores.iter().any(|core| &core.label == label);
+    (setup.session.cores.len() + 1..).map(|number| format!("CPU {number}")).find(|label| !taken(label)).unwrap_or_default()
+}
+
+fn push_core(setup: &mut Setup, reserved: &std::collections::BTreeSet<ImageTarget>, label: String) -> Result<CoreRole, String> {
+    let role = next_core_role(setup, reserved)?;
+    setup.session.cores.push(CoreConfig { role: role.clone(), label, images: Vec::new(), primary_image: "app".into(), run_to: None, extra: Extra::new() });
+    Ok(role)
+}
+
+/// The first CPU of a new project, as long as nobody has given it firmware.
+pub(crate) fn placeholder_core(setup: &Setup) -> Option<&CoreRole> {
+    setup.session.cores.first().filter(|_| setup.has_draft_firmware()).map(|core| &core.role)
+}
+
+/// The same, as long as it has no CPU either.
+pub(crate) fn untouched_core(setup: &Setup) -> Option<&CoreRole> {
+    placeholder_core(setup).filter(|_| setup.local.cores.values().all(|binding| binding.endpoint.is_none()))
+}
+
+/// Gives firmware to a CPU that the project does not use yet. `cpu` is the one that Toolkit
+/// reports, or `None` for one that no scan has named. `twins` says that another CPU of the
+/// target has the same name.
+pub(crate) fn add_cpu_firmware(
+    setup: &mut Setup, reserved: &std::collections::BTreeSet<ImageTarget>, cpu: Option<(&TargetCpu, bool)>, path: String,
+) -> Result<CoreRole, String> {
+    let label = match cpu {
+        Some((cpu, twins)) if twins || setup.session.cores.iter().any(|core| core.label == cpu.name) => cpu.title(),
+        Some((cpu, _)) => cpu.name.clone(),
+        None => next_core_label(setup),
+    };
+    let role = match untouched_core(setup).cloned().filter(|_| cpu.is_some()) {
+        Some(role) => {
+            let core = setup.session.cores.iter_mut().find(|core| core.role == role).ok_or("CPU no longer exists")?;
+            core.label = label;
+            role
+        }
+        None => {
+            let role = push_core(setup, reserved, label)?;
+            let core = setup.session.cores.iter_mut().find(|core| core.role == role).ok_or("CPU no longer exists")?;
+            // Another computer has its own file. It gets this path as the one to look for.
+            let inside = !std::path::Path::new(&path).is_absolute();
+            let elf = if inside { path.replace('\\', "/") } else { format!("bkpt-build:{}/app", role.0) };
+            core.images.push(ImageConfig { id: "app".into(), elf, extra: Extra::new() });
+            role
+        }
+    };
+    set_manual_firmware(setup, &role, &"app".into(), path)?;
+    if let Some((cpu, _)) = cpu {
+        let binding = setup.local.cores.entry(role.clone()).or_default();
+        binding.endpoint = Some(cpu.core_id.clone());
+        binding.cpuid = cpu.cpuid;
+    }
+    setup.effective_config()?;
+    Ok(role)
+}
+
 fn next_image_id(core: &CoreConfig, reserved: &std::collections::BTreeSet<ImageTarget>) -> Result<ImageId, String> {
     let candidates = std::iter::once(ImageId::from("app")).chain((1..=1024).map(|number| ImageId(format!("image-{number}"))));
     candidates.into_iter().find(|id| !core.images.iter().any(|image| &image.id == id)
@@ -365,7 +421,12 @@ fn set_manual_firmware(setup: &mut Setup, role: &CoreRole, image: &ImageId, path
     Ok(())
 }
 
-fn remove_firmware(setup: &mut Setup, role: &CoreRole, image: Option<&ImageId>) -> Result<(), String> {
+/// Every save puts a core of the build configuration back.
+pub(crate) fn build_owns(core: &CoreConfig) -> bool {
+    core.extra.contains_key("bkptBuildLabel")
+}
+
+pub(crate) fn remove_firmware(setup: &mut Setup, role: &CoreRole, image: Option<&ImageId>) -> Result<(), String> {
     if let Some(image_id) = image {
         let core = setup.session.cores.iter_mut().find(|core| &core.role == role).ok_or("CPU no longer exists")?;
         if core.images.len() <= 1 { return Err("Keep one firmware image for this CPU, or remove the CPU configuration".into()); }
@@ -378,7 +439,10 @@ fn remove_firmware(setup: &mut Setup, role: &CoreRole, image: Option<&ImageId>) 
         if let Some(binding) = setup.local.cores.get_mut(role) { binding.image_paths.remove(image_id); }
     } else {
         if setup.session.cores.len() <= 1 { return Err("Keep at least one CPU configuration".into()); }
-        if setup.session.core(role).is_none() { return Err("CPU no longer exists".into()); }
+        let core = setup.session.core(role).ok_or("CPU no longer exists")?;
+        if build_owns(core) {
+            return Err(format!("{} is a CPU of this project's build, so it comes back with every save. To debug without it, choose the other CPUs under Cores.", core.label));
+        }
         setup.session.cores.retain(|core| &core.role != role);
         setup.local.cores.remove(role);
     }

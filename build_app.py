@@ -604,7 +604,7 @@ def stage_firmware(arguments, config, env):
 # another; a test run is narrowed by target and test name, which change nothing.
 TEST_PACKAGES = ('agent_skills', 'bkpt_agent', 'bkpt_build', 'bkpt-client', 'bkpt-debug-model', 'bkpt-debug-runtime',
                  'bkpt-debug-ui', 'bkpt_firmware_client', 'bkpt_host', 'bkpt_process', 'bkpt-protocol', 'bkpt_system_graph',
-                 'bkpt_toolkit_client', 'va-gpui-kit')
+                 'bkpt_toolkit_client', 'va-gpui-kit', 'va-view-session')
 TEST_FEATURES = 'bkpt_host/automation'
 APP_FEATURES = {'bkpt-automation', 'zed/bkpt-automation'}
 STANDARD_PACKAGES = {'build': {'zed', 'cli'}, 'run': {'zed'}, 'test': set(TEST_PACKAGES)}

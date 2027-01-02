@@ -348,6 +348,12 @@ pub fn validate_bindings(config: &SessionConfig, local: &LocalBindings) -> Resul
 }
 
 pub fn executable(value: &str, root: &Path) -> Result<PathBuf, String> {
+    std::fs::canonicalize(find_executable(value, root)?).map_err(|e| e.to_string())
+}
+
+/// A program in `root` or, by its bare name, on the PATH. Links stay as they are, because
+/// some programs (a Python environment, for one) go by the name they were started with.
+pub fn find_executable(value: &str, root: &Path) -> Result<PathBuf, String> {
     let name = Path::new(value);
     if value.trim().is_empty()
         || value.chars().any(char::is_control)
@@ -371,7 +377,7 @@ pub fn executable(value: &str, root: &Path) -> Result<PathBuf, String> {
             path
         };
         if path.is_file() {
-            return std::fs::canonicalize(path).map_err(|e| e.to_string());
+            return std::path::absolute(path).map_err(|e| e.to_string());
         }
     }
     Err(format!(

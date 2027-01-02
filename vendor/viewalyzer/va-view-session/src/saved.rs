@@ -2,6 +2,7 @@
 //! Per-attachment display cache. All expensive or historical reads go to the
 //! installed engine through the host callback. Each request slot is bounded.
 use crate::{
+    envelopes::Envelopes,
     headroom,
     timeline::Display,
     wire::{self, Command, Data},
@@ -23,7 +24,7 @@ pub enum Slot {
     Gutter(wire::GutterKind),
     GutterValue(wire::GutterKind),
     Timeline(wire::Layer),
-    Envelope(i64),
+    Envelope(i64, Ns, Ns),
     Summary(i64, usize),
     Samples(i64),
 }
@@ -33,7 +34,9 @@ pub fn slot(q: &Command) -> Option<Slot> {
         Command::Gutter { row, .. } => Slot::Gutter(*row),
         Command::GutterValue { row, .. } => Slot::GutterValue(*row),
         Command::Timeline { layer, .. } => Slot::Timeline(*layer),
-        Command::Envelope { channel, .. } => Slot::Envelope(*channel),
+        Command::Envelope { channel, start_ns, end_ns, .. } => {
+            Slot::Envelope(*channel, *start_ns, *end_ns)
+        }
         Command::Summary { channel, bins, .. } => Slot::Summary(*channel, *bins),
         Command::Samples { channel, .. } => Slot::Samples(*channel),
         _ => return None,
@@ -71,12 +74,11 @@ pub struct RecordingSource {
     terminal: RefCell<Option<String>>,
     visible: Cell<(Ns, Ns)>,
     plot_columns: Cell<usize>,
-    sizes: RefCell<HashMap<i64, u64>>,
     display: RefCell<Rc<Display>>,
     // The front page is displayed. Keep two previous lane bands for return
     // scrolls within the same time range and resolution of this attachment.
     layers: RefCell<HashMap<wire::Layer, VecDeque<Received<Display>>>>,
-    envelopes: RefCell<HashMap<i64, Received<Vec<wire::TraceBin>>>>,
+    envelopes: RefCell<Envelopes>,
     summaries: RefCell<HashMap<(i64, usize), Received<Summary>>>,
     samples: RefCell<HashMap<i64, Received<Vec<(Ns, Option<f64>)>>>>,
     pub(crate) timeline_painted: Cell<Option<((Ns, Ns), bool, Option<Ns>)>>,
@@ -107,6 +109,7 @@ impl RecordingSource {
             start_ns,
             Arc::clone(&names),
         ));
+        let bounds = (start_ns, end_ns.max(start_ns.saturating_add(1)));
         Ok(Self {
             settings,
             choices: Default::default(),
@@ -116,24 +119,23 @@ impl RecordingSource {
             os,
             path,
             events,
-            bounds: (start_ns, end_ns.max(start_ns.saturating_add(1))),
+            bounds,
             disk: disk_backed,
             lanes,
-            channels,
             names,
             send: Box::new(send),
             pending: Default::default(),
             errors: Default::default(),
-            sizes: Default::default(),
             terminal: Default::default(),
             visible: Cell::new((start_ns, end_ns)),
             plot_columns: Cell::new(1),
             display: RefCell::new(initial),
-            envelopes: Default::default(),
+            envelopes: RefCell::new(Envelopes::new(bounds, &channels)),
             summaries: Default::default(),
             samples: Default::default(),
             timeline_painted: Default::default(),
             trace_painted: Default::default(),
+            channels,
         })
     }
     fn request(&self, q: Command) {
@@ -151,10 +153,28 @@ impl RecordingSource {
         self.pending.borrow_mut().insert(s, q.clone());
         (self.send)(q);
     }
-    pub fn receive(&self, q: Command, result: Result<Data, String>) {
-        let Some(s) = slot(&q) else { return };
+    fn load_envelopes(&self) {
+        while self.terminal.borrow().is_none() {
+            let next = self.envelopes.borrow_mut().next();
+            let Some(query) = next else { return };
+            (self.send)(query);
+        }
+    }
+    /// Keep a reply. True if it changes what the views show.
+    pub fn receive(&self, q: Command, result: Result<Data, String>) -> bool {
+        if matches!(q, Command::Envelope { .. }) {
+            let bins = match result {
+                Ok(Data::Envelope { bins, .. }) => Ok(bins),
+                Err(error) | Ok(Data::Invalidated { message: error }) => Err(error),
+                Ok(_) => Err("Unexpected recording response".into()),
+            };
+            let changed = self.envelopes.borrow_mut().receive(&q, bins);
+            self.load_envelopes();
+            return changed;
+        }
+        let Some(s) = slot(&q) else { return false };
         if self.pending.borrow().get(&s) != Some(&q) {
-            return;
+            return false;
         }
         self.pending.borrow_mut().remove(&s);
         self.errors.borrow_mut().remove(&s);
@@ -182,7 +202,7 @@ impl RecordingSource {
             }
             Ok(Data::Timeline { frame }) => {
                 let Command::Timeline { layer, .. } = &q else {
-                    return;
+                    return true;
                 };
                 let held = self.display();
                 let occupancy = matches!(layer, wire::Layer::Occupancy | wire::Layer::All);
@@ -190,7 +210,7 @@ impl RecordingSource {
                     && covered_width(frame.range, self.visible.get())
                         < covered_width(held.range, self.visible.get())
                 {
-                    return;
+                    return true;
                 }
                 let update = Display::new(frame, self.bounds.0, self.names.clone());
                 let mut layers = self.layers.borrow_mut();
@@ -199,16 +219,6 @@ impl RecordingSource {
                 pages.truncate(2);
                 *self.display.borrow_mut() = Rc::new(held.with_layers(*layer, update.clone()));
                 pages.push_front(Received { key: q, value: update });
-            }
-            Ok(Data::Envelope { channel, bins, .. }) => {
-                self.envelopes.borrow_mut().insert(
-                    channel,
-                    Received {
-                        key: q,
-                        value: bins,
-                    },
-                );
-                *self.sizes.borrow_mut().entry(channel).or_default() += 1;
             }
             Ok(Data::Samples { channel, points }) => {
                 self.samples.borrow_mut().insert(
@@ -226,7 +236,7 @@ impl RecordingSource {
                 ..
             }) => {
                 let Command::Summary { bins, .. } = &q else {
-                    return;
+                    return true;
                 };
                 let stats = statistics.map(|v| v.unwrap_or(f64::NAN));
                 self.summaries.borrow_mut().insert(
@@ -253,6 +263,7 @@ impl RecordingSource {
                 self.errors.borrow_mut().insert(s, (q, msg));
             }
         }
+        true
     }
     pub(crate) fn display(&self) -> Rc<Display> {
         self.display.borrow().clone()
@@ -267,9 +278,10 @@ impl RecordingSource {
     pub fn status(&self) -> Option<String> {
         self.stopped()
             .or_else(|| self.errors.borrow().values().next().map(|e| e.1.clone()))
+            .or_else(|| self.envelopes.borrow().error())
     }
     pub fn busy(&self) -> bool {
-        !self.pending.borrow().is_empty()
+        !self.pending.borrow().is_empty() || self.envelopes.borrow().busy()
     }
     pub fn timeline_state(&self) -> (usize, usize, bool, (Ns, Ns)) {
         let d = self.display();
@@ -467,6 +479,9 @@ impl SeriesQueries for RecordingSource {
         self.status()
     }
     fn version(&self) -> (usize, u64) {
+        (self as *const _ as usize, self.envelopes.borrow().revision())
+    }
+    fn identity(&self) -> (usize, u64) {
         (self as *const _ as usize, 0)
     }
     fn end(&self, id: i64) -> Option<Ns> {
@@ -486,42 +501,9 @@ impl SeriesQueries for RecordingSource {
         columns: usize,
         travel: i128,
     ) -> Option<Envelope> {
-        let cache = self.envelopes.borrow();
-        let old = cache.get(&id);
-        let held = old.and_then(|r| match r.key {
-            Command::Envelope {
-                start_ns, end_ns, ..
-            } => Some((start_ns, end_ns)),
-            _ => None,
-        });
-        let range = headroom::window_toward((a, b), held, self.bounds, travel);
-        let columns = headroom::columns(columns, (a, b), range, wire::MAX_COLUMNS);
-        let q = Command::Envelope {
-            channel: id,
-            start_ns: range.0,
-            end_ns: range.1,
-            columns,
-        };
-        let pending = old.is_none_or(|r| r.key != q);
-        if pending {
-            self.request(q);
-        }
-        Some(Envelope {
-            bins: old?
-                .value
-                .iter()
-                .map(|b| Bin {
-                    at: b.at,
-                    min: b.min.unwrap_or(f64::NAN),
-                    max: b.max.unwrap_or(f64::NAN),
-                    gap: b.gap,
-                })
-                .collect(),
-            range: held?,
-            revision: self.sizes.borrow().get(&id).copied(),
-            pending,
-            failed: false,
-        })
+        let envelope = self.envelopes.borrow_mut().view(id, (a, b), columns, travel);
+        self.load_envelopes();
+        envelope
     }
     fn request_summary(&self, id: i64, start: Ns, end: Ns, bins: usize) -> Option<Summary> {
         let bins = bins.clamp(1, wire::MAX_COLUMNS);

@@ -9,6 +9,7 @@ use va_view_data::{
 };
 pub use va_view_data::{itm_line::ItmLine, wire};
 type Ns = i64;
+mod envelopes;
 mod gutters;
 mod hosted_log;
 mod live;

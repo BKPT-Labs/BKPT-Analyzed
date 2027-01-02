@@ -235,7 +235,7 @@ impl Worker {
             }
             // Stale ELF catalogs are fenced by the worker-wide request counter.
             // Keep unrelated offline History work and its completion replies.
-            self.state.view.symbols.clear();
+            self.state.discard_symbols();
             self.state.symbol_points.clear();
             self.state.view.resources.clear();
             self.state.model.reconfigure(setup.effective_config()?)?;
@@ -478,7 +478,7 @@ impl Worker {
                 return Ok(());
             }
             if self.state.view.phase == Phase::Attached
-                && (self.can_read().is_err() || self.recorder_waits_for_core(role)) {
+                && (self.can_read().is_err() || self.waits_to_start(role)) {
                 self.deferred_recorder_starts.insert(role.clone(), (self.state.view.session_epoch, command));
                 return Ok(());
             }
@@ -553,6 +553,7 @@ impl Worker {
             Command::Open { .. } | Command::Attach(_) | Command::Scan(_) |
             Command::Run(..) | Command::RunGroup(_) | Command::RefreshStatus | Command::Disconnect |
             Command::SetSymbolWatches{..} | Command::ConfigureTrace{..} | Command::ConfigureCapture{..} | Command::History(_))
+            && !matches!(&command, Command::History(crate::HistoryCommand::EachCore(_)))
         {
             self.state.view.error = None;
         }
@@ -1137,7 +1138,7 @@ impl Worker {
         let config = proposed.effective_config()?;
         // Discard symbol results if the optional preview no longer applies.
         if self.state.setup.effective_config()? != config {
-            self.state.view.symbols.clear();
+            self.state.discard_symbols();
         }
         self.state.model.reconfigure(config)?;
         self.state.setup = proposed.clone();
@@ -1235,7 +1236,7 @@ pub(crate) async fn run(
             event = event(&mut worker.process) => {
                 let was_connected = worker.state.model.connection().is_some();
                 stream_only = event.as_ref().is_some_and(|e| worker.state.is_stream_update(e));
-                let result = event.ok_or_else(|| "Toolkit event stream closed".to_string()).and_then(|e| worker.state.event(e));
+                let result = event.ok_or_else(|| "Toolkit event stream closed".to_string()).and_then(|e| worker.event(e));
                 match result { Ok(effects) => {
                     stream_only &= effects.is_empty();
                     worker.effects(effects);

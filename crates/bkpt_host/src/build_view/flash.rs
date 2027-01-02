@@ -243,7 +243,7 @@ fn run_flash(
         environment.insert("BKPT_ELF".into(), image.path.to_string_lossy().into_owned());
     }
     let spec = CommandSpec {
-        executable: plan.executable.clone(),
+        executable: plan.program().map_err(anyhow::Error::msg)?,
         arguments: plan.arguments.clone(),
         directory: plan.root.clone(),
         environment,

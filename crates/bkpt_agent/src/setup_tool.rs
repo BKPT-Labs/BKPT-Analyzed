@@ -27,6 +27,7 @@ enum Operation {
     Scan,
     FollowBuild,
     FlashCommand,
+    CpuFirmware,
 }
 
 /// A vendor command line programmer that `bkpt_debug` flash runs.
@@ -37,7 +38,7 @@ pub struct FlashCommandInput {
     name: String,
     /// Absolute path of the installed programmer, verified to exist.
     executable: String,
-    /// In execution order. Whole-argument placeholders: ${image:CORE/IMAGE} and ${probeSerial}.
+    /// In execution order. Placeholders, also inside an argument (sn=${probeSerial}): ${image:CORE/IMAGE} and ${probeSerial}.
     #[serde(default)]
     arguments: Vec<String>,
     /// Optional probe for this command only; give both or neither. Omit to use select_probe's probe.
@@ -56,6 +57,8 @@ pub struct FlashCommandInput {
 /// and a serial when several probes match. Ask the engineer if the serial is ambiguous.
 /// For full setup, follow debug_setup.next_debug_operation after the build and
 /// status.next_debug_operation after select_probe. Run scan when indicated.
+/// A target with several CPUs needs cpu_firmware once for each CPU that the project builds
+/// firmware for. debug_setup.cpus lists them, also those that did not answer the scan.
 /// Use flash_command to save a programmer command. Finish by checking status
 /// for ready_to_debug and ready_to_flash separately. Setup stops before execution.
 /// Read the bkpt-setup and bkpt-import skills. Use Setup for probe, debug and flash settings.
@@ -78,8 +81,15 @@ pub struct SetupInput {
     architecture: Option<String>,
     /// follow_build: use the exact core_role and image_id from prepared_build.
     /// Never substitute a draft debug row or infer either ID from the CPU name.
+    /// cpu_firmware: only when several cores wait for a CPU with the same file.
     core_role: Option<String>,
+    /// cpu_firmware: only when that CPU already has several images.
     image_id: Option<String>,
+    /// cpu_firmware: the exact core_id from debug_setup.cpus.
+    core_id: Option<String>,
+    /// cpu_firmware: the ELF that this CPU runs, relative to project_folder or absolute.
+    /// The project's build files or documentation must tie it to this CPU.
+    elf: Option<PathBuf>,
     /// flash_command: the command to add or replace.
     flash_command: Option<FlashCommandInput>,
 }
@@ -97,6 +107,7 @@ impl Operation {
             Operation::Scan => "scan",
             Operation::FollowBuild => "follow_build",
             Operation::FlashCommand => "flash_command",
+            Operation::CpuFirmware => "cpu_firmware",
         }
     }
 }
@@ -113,7 +124,8 @@ impl SetupInput {
             (uses(!self.configuration.is_empty(), &[Operation::Status, Operation::Configure, Operation::Build, Operation::Prepare]), "configuration"),
             (uses(!self.output_directories.is_empty(), &[Operation::Status, Operation::Configure, Operation::Build, Operation::Prepare]), "output_directories"),
             (uses(self.probe_kind.is_some() || self.serial.is_some() || self.architecture.is_some(), &[Operation::SelectProbe]), "probe_kind, serial and architecture"),
-            (uses(self.core_role.is_some() || self.image_id.is_some(), &[Operation::FollowBuild]), "core_role and image_id"),
+            (uses(self.core_role.is_some() || self.image_id.is_some(), &[Operation::FollowBuild, Operation::CpuFirmware]), "core_role and image_id"),
+            (uses(self.core_id.is_some() || self.elf.is_some(), &[Operation::CpuFirmware]), "core_id and elf"),
             (uses(self.flash_command.is_some(), &[Operation::FlashCommand]), "flash_command"),
         ];
         if let Some((_, fields)) = checks.iter().find(|(allowed, _)| !allowed) {
@@ -137,6 +149,14 @@ impl SetupInput {
             Operation::FollowBuild => {
                 if self.core_role.is_none() || self.image_id.is_none() || !bounded(&self.core_role, 128) || !bounded(&self.image_id, 128) {
                     return Err("follow_build requires core_role and image_id from status".into());
+                }
+                Ok(())
+            }
+            Operation::CpuFirmware => {
+                if self.core_id.is_none() || !bounded(&self.core_id, 128) || !bounded(&self.image_id, 128) || !bounded(&self.core_role, 128)
+                    || self.elf.as_ref().is_none_or(|elf| elf.as_os_str().is_empty())
+                {
+                    return Err("cpu_firmware requires core_id from debug_setup.cpus and elf".into());
                 }
                 Ok(())
             }
@@ -188,6 +208,12 @@ impl SetupInput {
                     }),
                 })
             }
+            Operation::CpuFirmware => bkpt_host::AgentSetupRequest::CpuFirmware(bkpt_host::FirmwareChoice {
+                core_id: text(&self.core_id)?,
+                elf: self.elf.clone()?,
+                image: text(&self.image_id).map(|image| image.as_str().into()),
+                role: text(&self.core_role).map(|role| role.as_str().into()),
+            }),
             Operation::Status | Operation::Configure | Operation::Build | Operation::Prepare => return None,
         })
     }
@@ -257,6 +283,7 @@ impl AgentTool for SetupTool {
             Ok(Operation::Scan) => "Read the target's CPUs",
             Ok(Operation::FollowBuild) => "Use the build output for debugging",
             Ok(Operation::FlashCommand) => "Save a flash command",
+            Ok(Operation::CpuFirmware) => "Choose a CPU's firmware",
             _ => "Read Studio setup checks",
         }
         .into()
@@ -411,6 +438,7 @@ mod tests {
         for operation in [
             Operation::Status, Operation::Configure, Operation::Build, Operation::Prepare, Operation::Probes,
             Operation::SelectProbe, Operation::Scan, Operation::FollowBuild, Operation::FlashCommand,
+            Operation::CpuFirmware,
         ] {
             assert_eq!(serde_json::to_value(operation).unwrap(), operation.name());
         }
@@ -435,6 +463,18 @@ mod tests {
         assert!(input(json!({"operation":"select_probe","project_folder":folder,"probe_kind":"kind-a","serial":"  "})).is_err());
         assert!(input(json!({"operation":"follow_build","project_folder":folder,"core_role":"application"})).is_err());
         assert!(input(json!({"operation":"follow_build","project_folder":folder,"core_role":"application","image_id":"app"})).is_ok());
+    }
+
+    #[test]
+    fn firmware_of_a_cpu_needs_its_place_and_a_file() {
+        let folder = "/project";
+        let chosen = input(json!({"operation":"cpu_firmware","project_folder":folder,"core_id":"ap3:0xe000e000","elf":"build/b.elf"})).unwrap();
+        assert!(matches!(chosen.debug_request(), Some(bkpt_host::AgentSetupRequest::CpuFirmware(choice))
+            if choice.core_id == "ap3:0xe000e000" && choice.elf == std::path::Path::new("build/b.elf") && choice.role.is_none() && choice.image.is_none()));
+        assert!(input(json!({"operation":"cpu_firmware","project_folder":folder,"elf":"build/b.elf"})).is_err());
+        assert!(input(json!({"operation":"cpu_firmware","project_folder":folder,"core_id":"ap3:0xe000e000"})).is_err());
+        assert!(input(json!({"operation":"cpu_firmware","project_folder":folder,"core_id":"ap3:0xe000e000","elf":"b.elf","core_role":" "})).is_err());
+        assert!(input(json!({"operation":"scan","project_folder":folder,"elf":"b.elf"})).unwrap_err().contains("do not apply"));
     }
 
     #[test]

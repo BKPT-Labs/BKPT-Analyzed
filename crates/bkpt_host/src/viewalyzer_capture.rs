@@ -93,6 +93,7 @@ pub(super) struct CaptureControls {
     failed: bool,
     stream_error: Option<String>,
     recording_task:Option<Task<()>>,
+    app_start:Option<Task<()>>,
     save_timeline:Option<Task<()>>,
     binding: Option<Task<()>>,
     binding_busy: bool,
@@ -168,6 +169,7 @@ impl CaptureControls {
             stream_error: None,
             binding: None,
             recording_task:None,
+            app_start:None,
             binding_busy: false,
             debug_mode: false,
             replay_stop: None, replay_focus: None, replay_task: None,
@@ -718,9 +720,14 @@ fn capture_serial(kind: &str, configured: &str, hardware: Option<&bkpt_debug_run
 }
 
 fn capture_executable(root: Option<&Path>) -> Result<PathBuf> {
-    AppSettings::load(&super::preferences::path()).map_err(anyhow::Error::msg)?.for_project(root)
+    selected_executable(&super::preferences::path(), root, bkpt_debug_runtime::viewalyzer::installed_cli)
+}
+
+/// The project's own choice, then the one for every project, then the installed program.
+fn selected_executable(settings: &Path, root: Option<&Path>, installed: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf> {
+    AppSettings::load(settings).map_err(anyhow::Error::msg)?.for_project(root)
         .viewalyzer_path
-        .or_else(bkpt_debug_runtime::viewalyzer::installed_cli)
+        .or_else(installed)
         .context("Install ViewAlyzer or choose its executable in Setup under Tools")
 }
 

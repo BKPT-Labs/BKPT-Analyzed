@@ -3,7 +3,49 @@
 use crate::{config::Setup, launch::{LaunchArtifacts, resolve_image}};
 use bkpt_debug_model::config::ImageTarget;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fs::File, path::PathBuf, sync::atomic::AtomicBool};
+use std::{collections::BTreeSet, fs::File, path::{Path, PathBuf}, sync::atomic::AtomicBool};
+
+const PROBE_SERIAL: &str = "${probeSerial}";
+const IMAGE: &str = "${image:";
+
+enum Piece<'a> {
+    Text(&'a str),
+    ProbeSerial,
+    Image { reference: &'a str, core: &'a str, image: &'a str },
+}
+
+/// Programmers expect a serial or a file also inside an argument, as in `sn=SERIAL`.
+fn pieces(argument: &str) -> Result<Vec<Piece<'_>>, String> {
+    let mut pieces = Vec::new();
+    let mut rest = argument;
+    while let Some(start) = [PROBE_SERIAL, IMAGE].iter().filter_map(|mark| rest.find(mark)).min() {
+        let (text, placeholder) = rest.split_at(start);
+        if !text.is_empty() {
+            pieces.push(Piece::Text(text));
+        }
+        if let Some(after) = placeholder.strip_prefix(PROBE_SERIAL) {
+            pieces.push(Piece::ProbeSerial);
+            rest = after;
+            continue;
+        }
+        let (reference, after) = placeholder
+            .strip_prefix(IMAGE)
+            .and_then(|placeholder| placeholder.split_once('}'))
+            .ok_or("Write an image placeholder as ${image:CORE/IMAGE}")?;
+        let (core, image) = reference
+            .split_once('/')
+            .filter(|(core, image)| {
+                bkpt_debug_model::config::valid_id(core) && bkpt_debug_model::config::valid_id(image)
+            })
+            .ok_or("Write an image placeholder as ${image:CORE/IMAGE}")?;
+        pieces.push(Piece::Image { reference, core, image });
+        rest = after;
+    }
+    if !rest.is_empty() {
+        pieces.push(Piece::Text(rest));
+    }
+    Ok(pieces)
+}
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FlashProfile {
@@ -94,7 +136,10 @@ pub fn select_profile(
 
 impl FlashProfile {
     pub fn image_references(&self) -> impl Iterator<Item = &str> {
-        self.arguments.iter().filter_map(|arg| arg.strip_prefix("${image:")?.strip_suffix('}'))
+        self.arguments.iter().filter_map(|argument| pieces(argument).ok()).flatten().filter_map(|piece| match piece {
+            Piece::Image { reference, .. } => Some(reference),
+            Piece::Text(_) | Piece::ProbeSerial => None,
+        })
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -113,21 +158,7 @@ impl FlashProfile {
             if arg.contains(char::from(0)) {
                 return Err("Command arguments cannot contain NUL".into());
             }
-            if arg.contains("${image:") {
-                let parts = arg
-                    .strip_prefix("${image:")
-                    .and_then(|s| s.strip_suffix('}'))
-                    .and_then(|s| s.split_once('/'));
-                if !parts.is_some_and(|(core, image)| {
-                    bkpt_debug_model::config::valid_id(core)
-                        && bkpt_debug_model::config::valid_id(image)
-                }) {
-                    return Err("Use a complete core/image placeholder as one argument".into());
-                }
-            }
-            if arg.contains("${probeSerial}") && arg != "${probeSerial}" {
-                return Err("Put the probe serial placeholder in its own argument".into());
-            }
+            pieces(arg)?;
         }
         if self.arguments.len() > 4096 {
             return Err("Too many command arguments".into());
@@ -170,7 +201,7 @@ impl FlashProfile {
             target_key: Sha256::digest(target).into(),
             profile: self.clone(),
             root: setup.root.clone(),
-            executable: setup.path(&self.executable),
+            executable: if is_bare_name(&self.executable) { PathBuf::from(&self.executable) } else { setup.path(&self.executable) },
             kind: kind.clone(),
             serial: serial.clone(),
             arguments: Vec::new(),
@@ -179,18 +210,20 @@ impl FlashProfile {
         };
         let mut effective = setup.bound_config()?;
         let mut seen = BTreeSet::new();
-        for arg in &self.arguments {
-            if arg == "${probeSerial}" {
-                plan.arguments.push(serial.clone());
-                continue;
-            }
-            let path = if let Some(reference) = arg
-                .strip_prefix("${image:")
-                .and_then(|arg| arg.strip_suffix('}'))
-            {
-                let (role, id) = reference
-                    .split_once('/')
-                    .ok_or("Image arguments use ${image:core/image}")?;
+        for argument in &self.arguments {
+            let mut resolved = String::new();
+            for piece in pieces(argument)? {
+                let (reference, role, id) = match piece {
+                    Piece::Text(text) => {
+                        resolved.push_str(text);
+                        continue;
+                    }
+                    Piece::ProbeSerial => {
+                        resolved.push_str(serial);
+                        continue;
+                    }
+                    Piece::Image { reference, core, image } => (reference, core, image),
+                };
                 let core = effective
                     .cores
                     .iter_mut()
@@ -219,21 +252,33 @@ impl FlashProfile {
                         security: image.extra.get("security").and_then(|value| value.as_str()).map(str::to_owned),
                     });
                 }
-                path.to_string_lossy().into_owned()
-            } else {
-                if arg.contains("${image:") || arg.contains("${probeSerial}") {
-                    return Err("Put each image or probe placeholder in its own argument".into());
-                }
-                arg.clone()
-            };
-            plan.arguments.push(path);
+                resolved.push_str(&path.to_string_lossy());
+            }
+            plan.arguments.push(resolved);
         }
         effective.validate()?;
         Ok(plan)
     }
 }
 
+fn is_bare_name(executable: &str) -> bool {
+    Path::new(executable).components().count() == 1
+}
+
 impl FlashPlan {
+    /// The program to start. A bare name is a file in the project folder or, like in a
+    /// terminal, a program on the PATH. This reads the disk: call it off the UI thread.
+    pub fn program(&self) -> Result<PathBuf, String> {
+        let path = self.root.join(&self.executable);
+        let name = self.executable.to_string_lossy();
+        if path.is_file() || !is_bare_name(&name) {
+            return Ok(path);
+        }
+        crate::config::find_executable(&name, &self.root).map_err(|_| {
+            format!("{name} is neither in the project folder nor on the PATH. Enter its full path in Setup > Tools > Flash commands.")
+        })
+    }
+
     /// Local confirmation applies to this recipe and target. Prepared copies can
     /// move between builds, so identify those images by their source artifacts.
     pub fn confirmation_key(&self) -> Option<String> {
@@ -471,10 +516,62 @@ mod tests {
         assert_eq!(plan.arguments, ["fixture"]);
         profile.arguments = vec!["${image:missing/app}".into()];
         assert!(profile.plan(&setup, None).is_err());
-        profile.arguments = vec!["${image:app}".into()];
-        assert!(profile.validate().is_err());
+        for incomplete in ["${image:app}", "file=${image:app}", "${image:cpu/app", "${image:/app}"] {
+            profile.arguments = vec![incomplete.into()];
+            assert!(profile.validate().unwrap_err().contains("${image:CORE/IMAGE}"), "{incomplete}");
+        }
         profile.arguments.clear();
         setup.local.hardware.probe_kind = "simulator".into();
         assert!(profile.plan(&setup, None).is_err());
+    }
+
+    #[test]
+    fn placeholders_also_work_inside_an_argument_for_both_cpus() {
+        let mut setup = Setup::draft(std::env::temp_dir().join("flash project"));
+        setup.local.hardware.serial = "0039".into();
+        let mut second = setup.session.cores[0].clone();
+        second.role = "radio".into();
+        setup.session.cores[0].images[0].elf = "first.elf".into();
+        second.images[0].elf = "second.elf".into();
+        setup.session.cores.push(second);
+        for (role, endpoint) in [("application", "ap0:0xe000e000"), ("radio", "ap3:0xe000e000")] {
+            setup.local.cores.entry(role.into()).or_default().endpoint = Some(endpoint.into());
+        }
+        let profile = FlashProfile {
+            name: "Both".into(),
+            executable: "programmer".into(),
+            arguments: [
+                "sn=${probeSerial}", "--write=${image:radio/app}@${probeSerial}", "${image:application/app}", "${other}", "",
+            ].map(String::from).to_vec(),
+            probe: None,
+        };
+        assert_eq!(profile.image_references().collect::<Vec<_>>(), ["radio/app", "application/app"]);
+        let plan = profile.plan(&setup, None).unwrap();
+        let file = |name: &str| setup.path(name).to_string_lossy().into_owned();
+        assert_eq!(plan.arguments, [
+            "sn=0039".to_owned(), format!("--write={}@0039", file("second.elf")), file("first.elf"), "${other}".into(), String::new(),
+        ]);
+        assert_eq!(plan.images.iter().map(|image| image.target.core_role.0.as_str()).collect::<Vec<_>>(), ["radio", "application"]);
+    }
+
+    #[test]
+    fn a_bare_program_name_is_looked_up_in_the_project_and_then_on_the_path() {
+        let project = tempfile::tempdir().unwrap();
+        let mut setup = Setup::draft(project.path().to_owned());
+        setup.local.hardware.serial = "0039".into();
+        let plan = |executable: &str| FlashProfile {
+            name: "Flash".into(), executable: executable.into(), arguments: Vec::new(), probe: None,
+        }.plan(&setup, None).unwrap();
+
+        // Cargo is on the PATH of every test run.
+        let found = plan("cargo").program().unwrap();
+        assert!(found.is_absolute() && found.is_file(), "{}", found.display());
+        assert!(!found.starts_with(project.path()));
+        let error = plan("no-such-programmer").program().unwrap_err();
+        assert!(error.contains("no-such-programmer") && error.contains("PATH"), "{error}");
+
+        std::fs::write(project.path().join("cargo"), "").unwrap();
+        assert_eq!(plan("cargo").program().unwrap(), project.path().join("cargo"));
+        assert_eq!(plan("tools/cargo").program().unwrap(), setup.path("tools/cargo"));
     }
 }

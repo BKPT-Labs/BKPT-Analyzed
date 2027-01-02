@@ -66,6 +66,10 @@ impl State {
         let same = |id: &str| session.as_deref() == Some(id);
         match body {
             EventBody::Core(event) if same(&event.session_id) => self.journal_core(&event.core),
+            EventBody::Joined(event) if same(&event.session_id) => {
+                let detail = event.note.clone().unwrap_or_else(|| "This CPU has started and is part of the session now".into());
+                self.view.events.push(JournalEvent::new(K::Session, "Debugger", detail, self.journal_scope(Some(&event.core.core_id))));
+            }
             EventBody::Opened(event) if same(&event.session_id) => for core in &event.cores { self.journal_core(core); },
             EventBody::Closed(event) if same(&event.session_id) => self.view.events.push(JournalEvent::new(K::Session, "Debugger", "Session ended", self.journal_scope(None))),
             EventBody::Sample(event) if same(&event.session_id) => self.journal_sample(&event.activity_id, &event.sample),

@@ -197,6 +197,16 @@ impl DebugWorkspace {
             })
             .into_any_element()
     }
+    pub(crate) fn core_layout_menu(&self, panel: PanelInstance, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let kind = panel.kind;
+        let view = self.presentations.views.get(&kind).filter(|view| view.slots.len() > 1)?;
+        Some(view.mode.menu(
+            format!("core-presentation-{}", panel.id.0).into(),
+            cx.weak_entity(),
+            move |this, mode, cx| this.set_presentation(kind, mode, cx),
+            p,
+        ))
+    }
     pub(crate) fn inspection_header(
         &self,
         panel: PanelInstance,
@@ -215,17 +225,8 @@ impl DebugWorkspace {
                 controls = controls.child(self.lane_controls(*lane, p, cx));
             }
         }
-        if view.slots.len() > 1 {
-            controls = controls.child(
-                mode.menu(
-                    format!("core-presentation-{}", panel.id.0).into(),
-                    cx.weak_entity(),
-                    move |this, mode, cx| this.set_presentation(kind, mode, cx),
-                    p,
-                ),
-            );
-        }
         controls
+            .children(self.core_layout_menu(panel, p, cx))
             .child(
                 Button::new(("inspection-refresh", panel.id.0))
                     .ghost()
@@ -366,37 +367,9 @@ impl DebugWorkspace {
                 .map(|lane| self.inspection(*lane, p, cx))
                 .unwrap_or_else(|| self.inspection(panel, p, cx));
         }
-        let horizontal = view.mode == CorePresentation::SideBySide;
-        let owner = cx.entity_id();
         let kind = panel.kind;
-        let mut body = div()
-            .id(("core-split", panel.id.0))
-            .size_full()
-            .flex()
-            .min_w_0()
-            .min_h_0()
-            .when(!horizontal, |d| d.flex_col())
-            .on_drag_move(
-                cx.listener(move |this, e: &DragMoveEvent<LaneResize>, _, cx| {
-                    let drag = e.drag(cx);
-                    if drag.owner != owner || drag.kind != kind {
-                        return;
-                    }
-                    let position = if horizontal {
-                        f32::from(e.event.position.x - e.bounds.origin.x)
-                            / f32::from(e.bounds.size.width).max(1.0)
-                    } else {
-                        f32::from(e.event.position.y - e.bounds.origin.y)
-                            / f32::from(e.bounds.size.height).max(1.0)
-                    };
-                    if let Some(view) = this.presentations.views.get_mut(&kind) {
-                        view.resize(drag.index, position);
-                    }
-                    cx.notify();
-                }),
-            );
+        let mut contents = Vec::new();
         for (index, lane) in lanes.iter().copied().enumerate() {
-            let last = index + 1 == lanes.len();
             let role = &view.slots[index].0;
             let state = self
                 .live
@@ -438,6 +411,51 @@ impl DebugWorkspace {
                         .px(sp(4.))
                         .on_click(cx.listener(move |this, _, _, cx| this.refresh(lane, cx))),
                 );
+            contents.push(if kind == PanelKind::Source {
+                [self.code_lane_header(lane, role, p, cx), self.code_lane(lane, p, cx)]
+            } else {
+                [header.into_any_element(), self.inspection(lane, p, cx)]
+            });
+        }
+        self.core_split(panel, contents, p, cx)
+    }
+    /// The header and the body of each core, next to or above each other, with handles to resize them.
+    pub(crate) fn core_split(&self, panel: PanelInstance, contents: Vec<[AnyElement; 2]>, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let kind = panel.kind;
+        let Some(view) = self.presentations.views.get(&kind) else {
+            return div().into_any_element();
+        };
+        let horizontal = view.mode == CorePresentation::SideBySide;
+        let owner = cx.entity_id();
+        let mut body = div()
+            .id(("core-split", panel.id.0))
+            .size_full()
+            .flex()
+            .min_w_0()
+            .min_h_0()
+            .when(!horizontal, |d| d.flex_col())
+            .on_drag_move(
+                cx.listener(move |this, e: &DragMoveEvent<LaneResize>, _, cx| {
+                    let drag = e.drag(cx);
+                    if drag.owner != owner || drag.kind != kind {
+                        return;
+                    }
+                    let position = if horizontal {
+                        f32::from(e.event.position.x - e.bounds.origin.x)
+                            / f32::from(e.bounds.size.width).max(1.0)
+                    } else {
+                        f32::from(e.event.position.y - e.bounds.origin.y)
+                            / f32::from(e.bounds.size.height).max(1.0)
+                    };
+                    if let Some(view) = this.presentations.views.get_mut(&kind) {
+                        view.resize(drag.index, position);
+                    }
+                    cx.notify();
+                }),
+            );
+        let count = contents.len();
+        for (index, (content, ((_, lane), weight))) in contents.into_iter().zip(view.slots.iter().zip(&view.weights)).enumerate() {
+            let last = index + 1 == count;
             body = body.child(
                 div()
                     .flex()
@@ -446,22 +464,9 @@ impl DebugWorkspace {
                     .min_h_0()
                     .overflow_hidden()
                     .when(last, |d| d.flex_1())
-                    .when(!last && horizontal, |d| {
-                        d.w(relative(view.weights[index])).h_full()
-                    })
-                    .when(!last && !horizontal, |d| {
-                        d.h(relative(view.weights[index])).w_full()
-                    })
-                    .child(if kind == PanelKind::Source {
-                        self.code_lane_header(lane, role, p, cx)
-                    } else {
-                        header.into_any_element()
-                    })
-                    .child(if kind == PanelKind::Source {
-                        self.code_lane(lane, p, cx)
-                    } else {
-                        self.inspection(lane, p, cx)
-                    }),
+                    .when(!last && horizontal, |d| d.w(relative(*weight)).h_full())
+                    .when(!last && !horizontal, |d| d.h(relative(*weight)).w_full())
+                    .children(content),
             );
             if !last {
                 body = body.child(va_gpui_kit::divider::divider(

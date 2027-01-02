@@ -93,6 +93,10 @@ impl DebugWorkspace {
         if self.live.snapshot.busy.is_some() {
             return;
         }
+        let revision = self.live.snapshot.symbols_revision;
+        if std::mem::replace(&mut self.live.symbols_revision, revision) != revision {
+            self.live.symbol_requested.clear();
+        }
         for panel in self
             .visible_lanes()
             .into_iter()
@@ -128,7 +132,9 @@ impl DebugWorkspace {
             return;
         };
         let session = connection.session_id().to_owned();
-        let roles: Vec<_> = connection.cores().keys().cloned().collect();
+        // A core that has not started takes its watches and its capture when it has.
+        let roles: Vec<_> = connection.cores().keys()
+            .filter(|role| !self.live.snapshot.controls.waits_to_start(role)).cloned().collect();
         for role in roles {
             if self
                 .live
@@ -596,5 +602,14 @@ mod tests {
                 );
             });
         }
+        workspace.update(cx, |ws, cx| {
+            ws.live.snapshot.symbols.clear();
+            ws.sync_symbols(cx);
+            assert!(ws.live.snapshot.symbols.is_empty(), "the list was asked for and is on its way");
+            // The worker threw its lists away, for example because Setup has another ELF now.
+            ws.live.snapshot.symbols_revision += 1;
+            ws.sync_symbols(cx);
+            assert!(ws.live.snapshot.symbols.contains_key(&panel.id));
+        });
     }
 }

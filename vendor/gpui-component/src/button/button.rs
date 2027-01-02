@@ -1,4 +1,5 @@
 // BKPT modification (2026-10-25): adapt button styling and placement to GPUI.
+// BKPT modification (2026-12-31): no tooltip over the button's own open menu.
 use std::rc::Rc;
 
 use crate::{
@@ -387,6 +388,13 @@ impl Selectable for Button {
 
     fn is_selected(&self) -> bool {
         self.selected
+    }
+
+    fn popover_open(mut self, open: bool) -> Self {
+        if open {
+            self.tooltip = None;
+        }
+        self
     }
 }
 

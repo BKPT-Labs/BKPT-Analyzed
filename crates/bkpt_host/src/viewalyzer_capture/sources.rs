@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{CaptureControls, CaptureToolbar, ShowLog, ShowTimeline, ShowTraces};
+use super::{CaptureControls, CaptureToolbar, ShowLog, ShowTimeline, ShowTraces, recording::AppState};
 use bkpt_debug_ui::{CorePresentation as Layout, DebugWorkspace, PanelKind, ViewAlyzerTools};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Disableable, Selectable, Sizable,
+    Disableable, Icon, Selectable, Sizable,
     button::{Button, ButtonVariants},
 };
 use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf, sync::{Arc, atomic::AtomicBool}};
@@ -34,6 +34,34 @@ fn source_button(selector: String, label: impl Into<SharedString>, selected: boo
                 .child(label.into()),
         )
         .debug_selector(move || selector.clone().into())
+}
+
+/// Studio shows a part of what the ViewAlyzer app shows of a recording.
+fn app_button(selector: String, state: AppState) -> Button {
+    Button::new(SharedString::from(selector.clone()))
+        .ghost()
+        .xsmall()
+        .disabled(state != AppState::Ready)
+        .rounded(sp(2.))
+        .h(sp(22.))
+        .px(sp(6.))
+        .ml_auto()
+        .tooltip(match state {
+            AppState::Ready => "Open this recording in the ViewAlyzer app, which has all the views",
+            AppState::Starting => "ViewAlyzer is starting",
+            AppState::Unsaved => "ViewAlyzer can open this recording once it has stopped and been saved",
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(sp(4.))
+                .text_size(sp(11.))
+                .line_height(relative(1.))
+                .child("Open in ViewAlyzer")
+                .child(Icon::default().path("icons/arrow_up_right.svg").with_size(sp(11.))),
+        )
+        .debug_selector(move || selector.clone())
 }
 
 pub(in crate::viewalyzer_capture) struct Source {
@@ -438,7 +466,20 @@ impl SourceView {
                 );
             }
         }
-        let show_header = sources.multi();
+        let app = matches!(self.panel, PanelKind::ViewAlyzerTraces | PanelKind::ViewAlyzerTimeline)
+            .then(|| capture.read(cx).app_state(cx))
+            .flatten();
+        let show_header = sources.multi() || app.is_some();
+        if let Some(state) = app {
+            let (sources, capture) = (self.sources.clone(), capture.clone());
+            // A narrow pane puts the button on a line of its own.
+            header = header.flex_wrap().child(app_button(format!("va-{}-app-{index}", self.kind), state).on_click(
+                move |_, window, cx| {
+                    let log = sources.read(cx).selected().read(cx).log.clone();
+                    capture.update(cx, |c, cx| c.open_in_app(log, window.window_handle(), cx));
+                },
+            ));
+        }
         let id = capture.entity_id();
         if self.shown[index].as_ref().map(|(key, _)| *key) != Some(id) {
             self.shown[index] = Some((id, (self.create)(capture, cx)));
@@ -712,6 +753,60 @@ mod clear_tests {
             assert!(capture.read(cx).debug_mode());
             capture.update(cx, |c, _| c.stop_file = None);
         });
+    }
+
+    #[gpui::test]
+    fn each_core_has_its_own_button_for_the_app_and_a_single_core_needs_no_tabs(cx: &mut TestAppContext) {
+        use super::{AppState, Layout, PanelKind, SourceView};
+        use crate::viewalyzer_capture::recording::tests::show;
+
+        cx.update(gpui_component::init);
+        for (kind, panel, [first_app, second_app, first_tab, second_tab]) in [
+            ("traces", PanelKind::ViewAlyzerTraces,
+                ["va-traces-app-0", "va-traces-app-1", "va-traces-pane-0-m4", "va-traces-pane-1-m7"]),
+            ("timeline", PanelKind::ViewAlyzerTimeline,
+                ["va-timeline-app-0", "va-timeline-app-1", "va-timeline-pane-0-m4", "va-timeline-pane-1-m7"]),
+        ] {
+            let workspace = cx.new(|_| super::DebugWorkspace::new());
+            let sources = cx.new(CaptureSources::new);
+            let dock = workspace.downgrade();
+            let owner = sources.clone();
+            let (view, cx) = cx.add_window_view(move |_, cx| {
+                SourceView::new(kind, panel, dock, owner, |_, cx| cx.new(|_| gpui::Empty).into(), cx)
+            });
+            let drawn = |selector: &'static str, cx: &mut gpui::VisualTestContext| {
+                cx.run_until_parked();
+                cx.debug_bounds(selector)
+            };
+            assert_eq!(drawn(first_app, cx), None);
+            sources.read_with(cx, |s, _| s.regular.capture.clone())
+                .update(cx, |c, cx| { show(c, "single.vadb", cx); cx.notify(); });
+            assert!(drawn(first_app, cx).is_some());
+
+            sources.update(cx, |sources, cx| {
+                for role in ["m4", "m7"] {
+                    let source = CaptureSources::source(None, true, cx);
+                    sources.cores.insert(role.into(), source);
+                    sources.available.push((role.into(), role.to_uppercase()));
+                }
+                sources.selected = Some("m4".into());
+                let m7 = sources.cores["m7"].capture.clone();
+                m7.update(cx, |c, cx| { show(c, "m7.vadb", cx); cx.notify(); });
+                cx.notify();
+            });
+            // The M4 has no recording yet. The one of the M7 is not offered for it.
+            assert!(drawn(first_tab, cx).is_some());
+            assert_eq!(drawn(first_app, cx), None);
+            view.update(cx, |view, cx| view.set_layout(Layout::SideBySide, cx));
+            let app = drawn(second_app, cx).expect("the button over the M7's recording");
+            assert_eq!(drawn(first_app, cx), None);
+            let tab = drawn(second_tab, cx).unwrap();
+            assert!(app.left() >= tab.right(), "{app:?} {tab:?}");
+            sources.read_with(cx, |s, cx| {
+                assert_eq!(s.cores["m4"].capture.read(cx).app_state(cx), None);
+                assert_eq!(s.cores["m7"].capture.read(cx).app_state(cx), Some(AppState::Ready));
+            });
+        }
     }
 
     #[gpui::test]

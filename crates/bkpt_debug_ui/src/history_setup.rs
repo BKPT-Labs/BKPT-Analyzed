@@ -367,6 +367,7 @@ impl DebugWorkspace {
         let Some(connection) = &snapshot.connection else { return };
         let next = connection.cores().iter().find(|(role, core)| {
             !ui.history.setup.discovered.contains(*role)
+                && !snapshot.controls.waits_to_start(role)
                 && self.core_feature_visible(Some(role), "etm")
                 && snapshot.works_while_running(&core.endpoint, "etm")
                 && snapshot.history.captures.get(*role).is_none_or(|capture| capture.status.is_none() && !capture.configuration_pending)
@@ -571,7 +572,15 @@ impl DebugWorkspace {
                 self.history_choice(role, id, label, settings.continuous == continuous, p, cx, move |settings| settings.continuous = continuous));
             card = card.child(div().flex().gap(sp(4.)).items_center().child("Capture").children(modes));
         }
-        card = self.history_recorder_state(card, capture, while_running, core.is_some_and(|core| core.state == RunState::Running), p);
+        if self.live.snapshot.controls.waits_to_start(role) {
+            card = card.child(div().text_color(p.text_dim).child(if settings.enabled {
+                "This CPU has not started yet. Recording begins when it has."
+            } else {
+                "This CPU has not started yet. Its trace unit can be read when it has."
+            }));
+        } else {
+            card = self.history_recorder_state(card, capture, while_running, core.is_some_and(|core| core.state == RunState::Running), p);
+        }
         let mut fields = vec![Field::CoreClock];
         if riscv && settings.continuous { fields.extend([Field::KeepSeconds, Field::KeepMegabytes]); }
         card = card.child(div().flex().flex_wrap().items_start().gap(sp(6.)).children(fields.into_iter().map(|field| self.history_field(role, field, p, cx)))

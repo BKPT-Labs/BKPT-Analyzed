@@ -1128,3 +1128,18 @@ async fn rtos_raw_samples_feed_enum_series_without_stealing_symbol_values() {
     watches.sample("watch-1", &reading, Some(connection));
     assert!(watches.rows[0].value.as_ref().unwrap().value.scalar.is_none());
 }
+
+#[tokio::test]
+async fn a_changed_setup_tells_the_views_that_their_symbol_lists_are_gone() {
+    let mut worker = worker().await;
+    worker.state.model.disconnect();
+    let revision = worker.state.view.symbols_revision;
+    let mut setup = worker.state.setup.clone();
+    worker.prepare_configuration(setup.clone()).await.unwrap();
+    assert_eq!(worker.state.view.symbols_revision, revision, "nothing changed");
+
+    setup.session.cores[0].images[0].elf = "another.elf".into();
+    worker.prepare_configuration(setup).await.unwrap();
+    assert!(worker.state.view.symbols.is_empty());
+    assert_ne!(worker.state.view.symbols_revision, revision);
+}

@@ -151,7 +151,7 @@ fn check_continuous_graph(cx: &mut gpui::TestAppContext) {
     let graph = cx.new(|_| HistoryGraph::new(owner.downgrade(), Arc::new(original.clone()), HistoryViewPreferences::default(), false));
     graph.update(cx, |graph, cx| {
         graph.range = Range::new(70, 100);
-        graph.back.push((Range::new(0, 100), 0));
+        graph.back.push((Range::new(0, 100), 0.));
         let mut growing = original.clone();
         growing.summary.summary.as_mut().unwrap().t1 = 200;
         graph.sync(Arc::new(growing.clone()), HistoryViewPreferences::default(), false, cx);
@@ -257,4 +257,117 @@ fn shift_scrub_keeps_exact_large_positions_and_boundary_calls_visible() {
     scrub.advance(position - 1);
     assert_eq!(scrub.earliest, position - 1);
     assert!(scrub.dimmed(position, u64::MAX));
+}
+
+/// A call stack that is this deep, each call inside the one before.
+fn nested(depth: u32) -> HistoryRecording {
+    let mut r = recording();
+    r.summary.summary.as_mut().unwrap().max_depth = depth - 1;
+    r.window.as_mut().unwrap().nodes = Some(q::Nodes {
+        id: (0..depth as i32).collect(),
+        r#fn: vec![1; depth as usize],
+        parent: (0..depth as i32).map(|i| i - 1).collect(),
+        depth: (0..depth).collect(),
+        t0: vec![0; depth as usize],
+        t1: vec![100; depth as usize],
+        kind: vec![0; depth as usize],
+        weight: vec![1; depth as usize],
+    });
+    r
+}
+
+#[gpui::test]
+fn the_wheel_scrolls_rows_that_do_not_fit_and_zooms_with_control(cx: &mut gpui::TestAppContext) {
+    use super::{HistoryGraph, HistoryViewPreferences};
+    use gpui::{AppContext, Bounds, Modifiers, ScrollDelta, ScrollEvent, point, px, size};
+    use std::sync::Arc;
+    let owner = cx.new(|_| crate::DebugWorkspace::new());
+    let wheel = |dy: f32, modifiers| ScrollEvent {
+        position: point(px(50.), px(50.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+        modifiers,
+        ..Default::default()
+    };
+    let control = Modifiers { control: true, ..Default::default() };
+    for depth in [40, 3] {
+        let graph = cx.new(|_| HistoryGraph::new(owner.downgrade(), Arc::new(nested(depth)), HistoryViewPreferences::default(), false));
+        graph.update(cx, |graph, cx| {
+            let row = graph.row_height();
+            graph.geometry.borrow_mut().bounds = Bounds::new(point(px(0.), px(0.)), size(px(100.), row * 10.));
+            let all = graph.range;
+            if depth == 3 {
+                graph.wheel(&wheel(45., Modifiers::default()), cx);
+                assert_eq!(graph.top.get(), 0., "everything fits");
+                assert!(graph.range.span() < all.span());
+                return;
+            }
+            graph.wheel(&wheel(f32::from(row) * -2.5, Modifiers::default()), cx);
+            assert_eq!((graph.top.get(), graph.range), (2.5, all));
+            graph.wheel(&wheel(40., control), cx);
+            assert!(graph.range.span() < all.span());
+            assert_eq!(graph.top.get(), 2.5, "zooming leaves the rows where they are");
+            graph.wheel(&wheel(-5000., Modifiers::default()), cx);
+            assert_eq!(graph.top.get(), 30., "the last row stands at the lower edge");
+            graph.wheel(&wheel(5000., Modifiers::default()), cx);
+            assert_eq!(graph.top.get(), 0.);
+            graph.reveal(graph.range, 35, cx);
+            assert_eq!(graph.top.get(), 30., "a call that somebody looks for is in the view");
+            graph.fit(cx);
+            assert_eq!((graph.top.get(), graph.range), (0., all));
+        });
+    }
+}
+
+#[gpui::test]
+fn the_graph_fills_its_view_and_its_rows_have_space_for_names(cx: &mut gpui::TestAppContext) {
+    use gpui::{AppContext, ParentElement, Styled, div, px};
+    use std::sync::Arc;
+    use va_gpui_kit::theme::{current_palette, sp};
+    cx.update(gpui_component::init);
+    let owner = cx.new(|_| crate::DebugWorkspace::new());
+    struct View(gpui::Entity<crate::DebugWorkspace>);
+    impl gpui::Render for View {
+        fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+            let view = self.0.update(cx, |owner, cx| owner.history_view(&current_palette(cx), cx));
+            div().w(px(900.)).h(px(400.)).flex().flex_col().child(view)
+        }
+    }
+    let window = cx.add_window({
+        let owner = owner.clone();
+        move |_, _| View(owner)
+    });
+    let mut height = 0.;
+    for (depth, selected) in [(40, false), (3, false), (40, true)] {
+        let mut shown = nested(depth);
+        if selected {
+            let mut invocation = shown.summary.clone();
+            invocation.value = Some(q::Invocation { id: 1, r#fn: 1, parent: -1, depth: 0, t0: 0, t1: 100, site_pc: 0,
+                site_file: String::new(), site_line: 0, kind: 0, gap_reconstructed: false });
+            shown.invocation = Some(invocation);
+        }
+        let shown = Arc::new(shown);
+        owner.update(cx, |owner, _| owner.live.snapshot.history.selected = Some(shown.clone()));
+        // The second time it knows its size, as it does on the screen.
+        for _ in 0..2 {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            }).unwrap();
+            cx.run_until_parked();
+        }
+        let graph = owner.read_with(cx, |owner, _| owner.live.trace_ui.history.graph.clone().unwrap());
+        graph.read_with(cx, |graph, _| {
+            let geometry = graph.geometry.borrow();
+            let drawn = f32::from(geometry.bounds.size.height);
+            assert!(geometry.hits.iter().all(|(rect, _)| rect.size.height >= sp(16.)), "a name needs this much");
+            assert_eq!(graph.scrolls.get(), depth == 40);
+            if depth == 3 { assert_eq!(geometry.hits.len(), 3); }
+            if selected {
+                assert!(drawn >= height * 0.5, "the details of a call leave most of the view to the graph: {drawn} of {height}");
+            } else {
+                assert!(drawn >= 320., "{drawn} of 400 pixels show calls");
+                height = drawn;
+            }
+        });
+    }
 }

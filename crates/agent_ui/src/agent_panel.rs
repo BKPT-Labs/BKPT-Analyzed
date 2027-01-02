@@ -472,7 +472,7 @@ fn setup_project_request(folder: &std::path::Path) -> String {
     format!(
         "Set up Build, Debug and Flash for this folder only using the bkpt-setup skill.\n{}\n\n\
          Check bkpt_setup status and the project’s build instructions. Reuse existing tasks, CMake presets or SDK commands. Keep sources and flags in the project. Use saved paths or Studio defaults. Ask only about missing or conflicting choices.\n\n\
-         Verify the build and identify each ELF. Preserve manual firmware, tools and simulator settings. For hardware, use Studio’s permission flow for Device Scan when needed. Show me how to rebuild and report Debug and Flash readiness separately. Stop before programming, resetting or starting a debug session.",
+         Verify the build and identify each ELF. On a target with several CPUs, give every CPU that this project builds firmware for its own ELF. Preserve manual firmware, tools and simulator settings. For hardware, use Studio’s permission flow for Device Scan when needed. Show me how to rebuild and report Debug and Flash readiness separately. Stop before programming, resetting or starting a debug session.",
         folder.display()
     )
 }

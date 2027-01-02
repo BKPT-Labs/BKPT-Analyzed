@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Match observed hardware to project CPUs without creating firmware or roles.
-use crate::config::Setup;
-#[cfg(test)]
-use crate::config::CoreBinding;
+use crate::config::{CoreBinding, Setup};
 use bkpt_client::protocol::discovery::{AttachCandidate, ScanResult};
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -77,6 +75,71 @@ pub fn scan_core<'a>(scan: &'a ScanResult, endpoint: &str, cpuid: Option<u32>) -
     (scan.topology.complete_within_bounds && candidate.available
         && cpuid.is_none_or(|id| candidate.cpuid == Some(id)))
         .then_some(candidate.core_id.as_str())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CpuAnswer {
+    Ready,
+    /// Toolkit found the CPU and says why a session cannot have it.
+    Unavailable(String),
+    /// Toolkit knows that the chip has this CPU, and the scan got no answer from it.
+    NotReached,
+}
+
+/// One CPU of a scanned target, with the identity that Toolkit gives it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TargetCpu {
+    pub core_id: String,
+    pub name: String,
+    pub cpuid: Option<u32>,
+    pub answer: CpuAnswer,
+}
+
+impl TargetCpu {
+    /// Two CPUs of one chip can have the same name, so the place is always part of it.
+    pub fn title(&self) -> String {
+        format!("{} · {}", self.name, self.core_id)
+    }
+}
+
+/// Every CPU that Toolkit reports for the target, also those that did not answer the scan.
+pub fn target_cpus(scan: &ScanResult) -> Vec<TargetCpu> {
+    let mut cpus: Vec<_> = scan.attach_candidates.iter().map(|candidate| TargetCpu {
+        core_id: candidate.core_id.clone(),
+        name: candidate.name.clone(),
+        cpuid: candidate.cpuid,
+        answer: if candidate.available { CpuAnswer::Ready } else {
+            CpuAnswer::Unavailable(candidate.reason.clone().unwrap_or_else(|| "Toolkit gave no reason".into()))
+        },
+    }).collect();
+    for core in scan.debug_profile.iter().flat_map(|profile| &profile.cores) {
+        // The profile has no finished core id. This is the one spelling that
+        // `Topology::validate` accepts for an access port and its base.
+        let core_id = format!("ap{}:{}", core.ap, core.scs_base.to_ascii_lowercase());
+        if cpus.iter().all(|cpu| cpu.core_id != core_id) {
+            cpus.push(TargetCpu { core_id, name: core.label.clone(), cpuid: None, answer: CpuAnswer::NotReached });
+        }
+    }
+    cpus
+}
+
+/// The CPU of the scanned target that a core of the project is bound to.
+pub fn bound_cpu(scan: &ScanResult, binding: &CoreBinding) -> Option<TargetCpu> {
+    let endpoint = binding.endpoint.as_deref()?;
+    let core_id = if endpoint == "default" { scan_core(scan, endpoint, binding.cpuid)? } else { endpoint };
+    target_cpus(scan).into_iter().find(|cpu| cpu.core_id == core_id)
+}
+
+/// The CPUs of the scanned target that no core of the project is bound to.
+pub fn unassigned_cpus(setup: &Setup, scan: &ScanResult) -> Vec<TargetCpu> {
+    if setup.uses_simulator()
+        || scan.probe.serial != setup.local.hardware.serial
+        || scan.probe.kind != setup.local.hardware.probe_kind
+    {
+        return Vec::new();
+    }
+    let bound: Vec<_> = setup.local.cores.values().filter_map(|binding| bound_cpu(scan, binding)).collect();
+    target_cpus(scan).into_iter().filter(|cpu| bound.iter().all(|used| used.core_id != cpu.core_id)).collect()
 }
 
 pub fn probe_selected_candidate<'a>(setup: &Setup, scan: &'a ScanResult) -> Option<&'a AttachCandidate> {
@@ -281,6 +344,34 @@ mod scan_regressions {
             &setup, setup.restored_discovery().as_ref(), role).unwrap();
         assert_eq!(clocks.trace_hz, 170_000_000);
         assert_eq!(clocks.swo_hz, 10_000_000);
+    }
+
+    #[test]
+    fn a_cpu_that_did_not_answer_keeps_the_identity_toolkit_gives_it() {
+        let mut scan = scan_fixture();
+        let found = &scan.topology.cores[0];
+        scan.debug_profile = Some(serde_json::from_value(serde_json::json!({
+            "id":"chip","label":"Chip","confirmed":false,
+            "cores":[{"id":"first","label":"First","ap":found.ap,"scsBase":found.scs_base,"discovered":0},
+                {"id":"second","label":"Second","ap":3,"scsBase":"0xE000E000","discovered":-1}],
+            "reset":{"available":true,"scope":"target","reason":""},
+            "swo":{"available":false,"mode":"single-source","clockCore":-1,"reason":""}
+        })).unwrap());
+        let cpus = target_cpus(&scan);
+        assert_eq!(cpus.iter().map(|cpu| (cpu.core_id.as_str(), cpu.name.as_str(), &cpu.answer)).collect::<Vec<_>>(),
+            [(found.id.as_str(), "Cortex-M4", &CpuAnswer::Ready), ("ap3:0xe000e000", "Second", &CpuAnswer::NotReached)]);
+
+        let mut setup = Setup::draft(std::env::temp_dir());
+        assert!(unassigned_cpus(&setup, &scan).is_empty(), "the scan of another probe says nothing about this target");
+        setup.local.hardware.serial = scan.probe.serial.clone();
+        assert_eq!(unassigned_cpus(&setup, &scan), cpus);
+        let binding = setup.local.cores.entry("application".into()).or_default();
+        binding.endpoint = Some("ap3:0xe000e000".into());
+        assert_eq!(bound_cpu(&scan, binding).as_ref(), Some(&cpus[1]));
+        assert_eq!(unassigned_cpus(&setup, &scan), cpus[..1]);
+        scan.attach_candidates[0].available = false;
+        scan.attach_candidates[0].reason = Some("nobody could read it".into());
+        assert_eq!(target_cpus(&scan)[0].answer, CpuAnswer::Unavailable("nobody could read it".into()));
     }
 
     #[test]

@@ -90,6 +90,8 @@ pub(crate) struct Live {
     pub studio_log: crate::studio_log::StudioLog,
     pub trace_ui:crate::hardware_trace::TraceUi,
     pub symbol_requested: BTreeMap<m::PanelId, (bkpt_debug_runtime::SymbolContext, String)>,
+    /// The worker's `symbols_revision` that `symbol_requested` belongs to.
+    pub symbols_revision: u64,
     pub symbol_searches: BTreeMap<m::PanelId, Option<Task<()>>>,
     pub symbol_scroll: BTreeMap<m::PanelId,UniformListScrollHandle>,
     pub watch_restored: std::collections::BTreeSet<(String,CoreRole)>,
@@ -325,12 +327,13 @@ impl DebugWorkspace {
                         this.live.agent_feedback.take(generation, &snapshot);
                         this.live.agent_feedback.clear();
                         if snapshot.history.selected.as_ref().is_some_and(|selected|
-                            this.recordings.history_path.as_ref() == Some(&selected.path)) {
+                            this.recordings.history_path.iter().chain(this.recordings.history_beside.values()).any(|path| *path == selected.path)) {
                             this.live.snapshot.history = snapshot.history.clone();
                             this.live.snapshot.history.error = this.live.snapshot.history.error.clone().or_else(|| this.recordings.history_note.clone());
                             this.apply_history_cursor(cx);
                             cx.notify();
-                        } else if snapshot.history.selected.is_none() && this.recordings.history_path.is_some() {
+                        } else if snapshot.history.selected.is_none()
+                            && (this.recordings.history_path.is_some() || !this.recordings.history_beside.is_empty()) {
                             this.live.snapshot.history = snapshot.history.clone();
                             this.live.snapshot.history.error = this.live.snapshot.history.error.clone().or_else(|| this.recordings.history_note.clone());
                             cx.notify();
@@ -555,7 +558,7 @@ impl DebugWorkspace {
     pub fn setup(&self) -> Option<&Setup> {
         self.live.setup.as_ref()
     }
-    fn adopt_discovered_setup(&mut self, proposed: &Setup, cx: &mut Context<Self>) -> Result<bool, String> {
+    pub(crate) fn adopt_discovered_setup(&mut self, proposed: &Setup, cx: &mut Context<Self>) -> Result<bool, String> {
         if self.live.saving || self.live.applied_scan.as_ref() == Some(proposed) {
             return Ok(false);
         }
@@ -699,7 +702,7 @@ impl DebugWorkspace {
             .iter()
             .map(|c| c.role.clone())
             .collect::<Vec<_>>();
-        for panel in self.panels().into_iter().filter(|p| p.kind.inspection()) {
+        for panel in self.panels().into_iter().filter(|p| p.kind.has_core_lanes()) {
             for removed in self.presentations.ensure(panel.kind, &roles) {
                 self.close_lane(removed, true, cx);
             }
@@ -708,8 +711,9 @@ impl DebugWorkspace {
         let slots = self
             .presentations
             .views
-            .values()
-            .flat_map(|v| v.slots.clone())
+            .iter()
+            .filter(|(kind, _)| kind.inspection())
+            .flat_map(|(_, v)| v.slots.clone())
             .collect::<Vec<_>>();
         for (role, panel) in slots {
             self.live
@@ -853,7 +857,7 @@ impl DebugWorkspace {
         }
         kinds
             .iter()
-            .filter(|kind| **kind != PanelKind::Source || self.code_mode != crate::CodeMode::Source)
+            .filter(|kind| kind.inspection() && (**kind != PanelKind::Source || self.code_mode != crate::CodeMode::Source))
             .filter_map(|kind| self.presentations.views.get(kind))
             .flat_map(|v| v.visible())
             .filter(|lane| lane.kind != PanelKind::Source || !self.history_code_for(
@@ -870,6 +874,7 @@ impl DebugWorkspace {
         for lane in visible.iter().filter(|p| !previous.contains(p)) {
             self.refresh_automatic(*lane, cx);
         }
+        self.sync_history_cores(cx);
     }
     pub(crate) fn refresh_automatic(&mut self, panel: PanelInstance, cx: &mut Context<Self>) {
         if self.recordings.active() { self.refresh(panel, cx); return; }
