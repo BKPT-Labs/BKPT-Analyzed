@@ -1641,7 +1641,7 @@ impl Block {
     /// What a review of changes says on it. `changed` are the cards with a
     /// change in them.
     fn change(&self, report: &super::super::super::changes::Report, changed: &HashSet<String>) -> Option<&'static str> {
-        if let Some(module) = report.modules.get(self.id.as_ref()) {
+        if let Some(module) = report.modules.get(self.id.as_ref()).filter(|m| !m.reviewed) {
             return Some(if module.added { "Added" } else { "Δ" });
         }
         let file = self.inside.as_ref().is_some_and(|card| card.file().is_some());
@@ -8426,6 +8426,22 @@ mod tests {
             "scenes":[scene("top", &[]), scene("node", &["A", "B"])],
             "connections":connections
         }))?)
+    }
+
+    #[test]
+    fn a_reviewed_module_only_shows_changes_still_pending_inside() -> Result<()> {
+        let (_, drawn) = overview(&chained(2)?, "top")?;
+        let block = &drawn.plan.blocks[0];
+        let id = block.id.to_string();
+        let mut report = crate::system_graph::changes::Report::default();
+        let mut changed = HashSet::from([id.clone()]);
+        report.modules.entry(id.clone()).or_default().added = true;
+        assert_eq!(block.change(&report, &changed), Some("Added"));
+        report.modules.entry(id).or_default().reviewed = true;
+        assert_eq!(block.change(&report, &changed), Some("Δ inside"));
+        changed.clear();
+        assert_eq!(block.change(&report, &changed), None);
+        Ok(())
     }
 
     #[test]

@@ -193,12 +193,13 @@ pub(super) fn mapped_changes(
     old: &ReviewMap,
     files: BTreeMap<String, FileFact>,
     design_paths: &[String],
+    report: Report,
 ) -> Result<Report> {
     let mut report = Report {
         unmapped: files.keys().cloned().collect(),
         files,
         invalid_links: now.invalid,
-        ..Default::default()
+        ..report
     };
     let mut definitions: BTreeMap<&[String; 2], Vec<&str>> = BTreeMap::new();
     for (id, module) in &now.modules {
@@ -406,6 +407,7 @@ pub(super) fn mapped_changes(
     };
     let previous = index_edges(old);
     let current = index_edges(now);
+    let mut changed_edges = Vec::new();
     for (edge, removed) in now.edges.iter().map(|e| (e, false)).chain(
         old.edges
             .iter()
@@ -424,13 +426,8 @@ pub(super) fn mapped_changes(
         } else {
             None
         };
-        let direct = relations.contains(&(edge.owner.as_str(), edge.relation.as_str()))
-            || edge
-                .ends
-                .iter()
-                .any(|end| contacts.contains(&(end.instance.as_str(), end.contact.as_str())));
-        if !removed && (direct || change.is_some()) {
-            report.mark_edge(edge, change.is_some());
+        if !removed && change.is_some() {
+            changed_edges.push(edge);
         }
         if let Some(action) = change {
             let owner = now
@@ -565,7 +562,7 @@ pub(super) fn mapped_changes(
             }
         }
     }
-    for change in report.modules.values_mut() {
+    for (id, change) in &mut report.modules {
         let mut hash = Sha256::new();
         hash.update(serde_json::to_vec(&(
             &change.files,
@@ -590,6 +587,31 @@ pub(super) fn mapped_changes(
             }
         }
         change.fingerprint = format!("{:x}", hash.finalize());
+        if let Some(entry) = report.annotations.get(id).filter(|e| {
+            change.readable && e.base == report.base && e.fingerprint == change.fingerprint
+        }) {
+            change.note.clone_from(&entry.note);
+            change.reviewed = entry.reviewed;
+            report.reviewed += usize::from(entry.reviewed);
+        }
+    }
+    // A wire can have separate reviews for the diagram, relation and endpoint files.
+    // Combine their markers only after validating each review against this comparison.
+    let pending = |id: &str| !report.modules.get(id).is_some_and(|change| change.reviewed);
+    contacts.retain(|(id, _)| pending(id));
+    relations.retain(|(id, _)| pending(id));
+    changed_edges.retain(|edge| pending(&edge.owner));
+    for edge in changed_edges {
+        report.mark_edge(edge, true);
+    }
+    if !contacts.is_empty() || !relations.is_empty() {
+        for edge in &now.edges {
+            if relations.contains(&(edge.owner.as_str(), edge.relation.as_str()))
+                || edge.ends.iter().any(|end| contacts.contains(&(end.instance.as_str(), end.contact.as_str())))
+            {
+                report.mark_edge(edge, false);
+            }
+        }
     }
     report.order = review_layout(now)
         .order

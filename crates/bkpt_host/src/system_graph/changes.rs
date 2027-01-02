@@ -231,6 +231,37 @@ pub(super) struct Report {
     pairs: BTreeMap<String, BTreeMap<String, [Option<bool>; 2]>>,
 }
 
+impl Report {
+    /// Keep reviewed entries available for notes, diffs and clearing a review.
+    /// Only pending work and independently stale diagrams light up the graph.
+    fn pending_marks<'a>(
+        &self,
+        linked_at: impl Fn(&str) -> &'a [String],
+        stale: &'a [String],
+        parent: impl Fn(&str) -> Option<String>,
+    ) -> HashSet<String> {
+        let pending = self.modules.iter().filter_map(|(id, change)| {
+            (!change.reviewed).then_some(id.as_str())
+        });
+        let mut marks = super::proposals::pending_marks(
+            pending.chain(stale.iter().map(|card| inside::owner(card))),
+            parent,
+        );
+        // The same file can also appear under other callers with no link to review.
+        for path in self.files.keys() {
+            for card in linked_at(path) {
+                if self.modules.get(inside::owner(card)).is_some_and(|change| {
+                    !change.reviewed && change.files.contains_key(path)
+                }) {
+                    marks.extend(inside::chain(card).map(str::to_owned));
+                }
+            }
+        }
+        marks.extend(stale.iter().flat_map(|card| inside::chain(card)).map(str::to_owned));
+        marks
+    }
+}
+
 fn unix(path: &Path) -> Result<String> {
     Ok(path
         .to_str()
@@ -415,13 +446,12 @@ impl SystemGraphView {
         let topology = self.topology.latest();
         let atlas = self.atlas().clone();
         if self.changes.topology.as_ptr() != Arc::as_ptr(topology) || !self.changes.atlas.ptr_eq(&atlas.known()) {
-            let stale = atlas.stale();
-            let mut marks = super::proposals::pending_marks(
-                self.changes.report.modules.keys().map(String::as_str).chain(stale.iter().map(|card| inside::owner(card))),
+            let report = &self.changes.report;
+            let marks = report.pending_marks(
+                |path| atlas.linked_at(path),
+                atlas.stale(),
                 |id| topology.parent(id).map(str::to_owned),
             );
-            let cards = self.changes.report.files.keys().flat_map(|path| atlas.linked_at(path)).chain(stale);
-            marks.extend(cards.flat_map(|card| inside::chain(card)).map(str::to_owned));
             self.changes.marks = Rc::new(marks);
             self.changes.topology = Arc::downgrade(topology);
             self.changes.atlas = atlas.known();
@@ -530,7 +560,7 @@ impl SystemGraphView {
             format!("{} ({commit})", r.reference)
         };
         let mut text = format!(
-            "Saved files against {against}. Green lines have a changed file link. Faint green lines join changed modules. Blue dashed lines show changed connections in the design."
+            "Saved files against {against}. Highlights show pending reviews. Green lines have a changed file link. Faint green lines join changed modules. Blue dashed lines show changed connections in the design."
         );
         if let Some(warning) = &r.coverage_warning {
             text.push_str(&format!(" {warning}"));
@@ -615,7 +645,9 @@ impl SystemGraphView {
     }
 
     pub(super) fn prepend_changes(&mut self, panel: &mut super::context_panel::Panel) {
-        if !self.changes.marks.contains(&panel.instance) {
+        if !self.changes.marks.contains(&panel.instance)
+            && !self.changes.report.modules.contains_key(&panel.instance)
+        {
             return;
         }
         if let Some((id, old, report, rows)) = &self.changes.rows

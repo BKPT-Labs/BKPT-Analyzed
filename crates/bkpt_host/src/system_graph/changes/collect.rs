@@ -279,8 +279,7 @@ pub(super) async fn collect(
         &mut cache,
     )
     .await;
-    let mut report = mapped_changes(&now, &old, files, &design_paths)?;
-    report.coverage_warning = coverage_warning;
+    let mut report = Report { base, reference, coverage_warning, ..Default::default() };
     report.outside_repository = linked
         .iter()
         .filter(|p| {
@@ -288,23 +287,13 @@ pub(super) async fn collect(
             !abs.starts_with(&key.repo) || key.nested_repos.iter().any(|r| abs.starts_with(r))
         })
         .count();
-    report.base = base;
-    report.reference = reference;
     match annotations(&key.design, &key.root) {
         Ok((notes, _)) => {
             report.annotations = notes.for_base(key.branch_base(), &report.base);
         }
         Err(error) => report.notes_error = Some(format!("Cannot read change notes: {error:#}")),
     }
-    for (id, change) in &mut report.modules {
-        if let Some(entry) = report.annotations.get(id).filter(|e| {
-            change.readable && e.base == report.base && e.fingerprint == change.fingerprint
-        }) {
-            change.note.clone_from(&entry.note);
-            change.reviewed = entry.reviewed;
-            report.reviewed += usize::from(entry.reviewed);
-        }
-    }
+    let report = mapped_changes(&now, &old, files, &design_paths, report)?;
     Ok((report, cache))
 }
 

@@ -1,11 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{
     Annotation, FileFact, Key, ModuleChange, Report, ReviewMap, State, WorktreeChangeBase, Write,
-    annotations, digest, mapped_changes, obsolete_annotations, short_ref,
+    annotations, digest, inside, obsolete_annotations, short_ref,
 };
 use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+fn mapped_changes(
+    now: &ReviewMap,
+    old: &ReviewMap,
+    files: BTreeMap<String, FileFact>,
+    paths: &[String],
+) -> Result<Report> {
+    super::mapped_changes(now, old, files, paths, Report::default())
+}
 
 fn harness() -> Value {
     let module = |parent: Option<&str>, definition: &str, revision: &str| json!({"parent":parent,"label":definition,"definition":[definition,revision]});
@@ -95,6 +104,94 @@ fn shared_files_keep_revision_and_connection_scope_and_unrelated_edits_keep_revi
         report.modules["root/a"].fingerprint,
         unrelated.modules["root/a"].fingerprint
     );
+    Ok(())
+}
+
+#[test]
+fn reviewed_changes_clear_only_their_own_cards_and_wires_until_the_next_edit() -> Result<()> {
+    let map: ReviewMap = serde_json::from_value(harness())?;
+    let changed = |source: &str, annotations| {
+        let report = Report { base: "head".into(), annotations, ..Default::default() };
+        super::mapped_changes(
+            &map,
+            &map,
+            files(&[("manual.pdf", "shared"), ("transfer.c", source), ("supply.c", "power")]),
+            &[],
+            report,
+        )
+    };
+    let first = changed("one", BTreeMap::new())?;
+    let reviews = |ids: &[&str]| -> BTreeMap<String, Annotation> {
+        ids.iter().map(|&id| (id.to_owned(), Annotation {
+            base: first.base.clone(),
+            fingerprint: first.modules[id].fingerprint.clone(),
+            note: Some("Checked".into()),
+            reviewed: true,
+        })).collect()
+    };
+    let cards = ["root/a", "root/b", "root/c", "root"].map(|id| {
+        inside::below(id, &inside::Stop::File { path: "manual.pdf".into() })
+    });
+    let marks = |report: &Report, stale: &[String]| {
+        report.pending_marks(
+            |path| if path == "manual.pdf" { &cards } else { &[] },
+            stale,
+            |id| map.modules[id].parent.clone(),
+        )
+    };
+    let initial = marks(&first, &[]);
+    assert!(initial.contains(&cards[0]) && initial.contains(&cards[1]));
+    assert!(!initial.contains(&cards[2]) && !initial.contains(&cards[3]));
+    let partial = changed("one", reviews(&["root", "root/a"]))?;
+    let pending = marks(&partial, &[]);
+    assert!(pending.contains("root") && pending.contains("root/b"));
+    assert!(!pending.contains("root/a") && !pending.contains(&cards[0]));
+    assert!(pending.contains(&cards[1]));
+    assert!(!partial.strong("root/a", "root/b", true));
+    assert!(!partial.strong("root/b", "root/c", false));
+
+    let all = reviews(&["root", "root/a", "root/b"]);
+    let done = changed("one", all.clone())?;
+    assert!(marks(&done, &[]).is_empty());
+    assert_eq!(done.reviewed, 3);
+    assert_eq!(done.order, first.order);
+    assert_eq!(done.modules["root/a"].note.as_deref(), Some("Checked"));
+    assert!(marks(&done, &cards[..1]).contains("root/a"));
+
+    let again = changed("two", all)?;
+    assert_eq!(again.reviewed, 2);
+    let pending = marks(&again, &[]);
+    assert!(pending.contains("root") && pending.contains("root/a"));
+    assert!(!pending.contains("root/b") && !pending.contains(&cards[1]));
+    assert!(again.strong("root/a", "root/b", true));
+    assert!(!again.strong("root/b", "root/c", false));
+    Ok(())
+}
+
+#[test]
+fn reviewing_a_changed_flow_keeps_a_pending_contact_highlight() -> Result<()> {
+    let old = serde_json::from_value(harness())?;
+    let mut edited = harness();
+    edited["edges"][0]["metadata"] = json!("new revision");
+    let now = serde_json::from_value(edited)?;
+    let changes = |report| super::mapped_changes(&now, &old, files(&[("transfer.c", "edit")]), &[], report);
+    let first = changes(Report::default())?;
+    assert_eq!(first.edge_change("root/a", "root/b", true), Some(true));
+    let mut report = Report::default();
+    report.annotations.insert("root".into(), Annotation {
+        fingerprint: first.modules["root"].fingerprint.clone(),
+        reviewed: true,
+        ..Default::default()
+    });
+    let partial = changes(report)?;
+    assert_eq!(partial.edge_change("root/a", "root/b", true), Some(false));
+    let mut report = Report { annotations: partial.annotations, ..Default::default() };
+    report.annotations.insert("root/a".into(), Annotation {
+        fingerprint: first.modules["root/a"].fingerprint.clone(),
+        reviewed: true,
+        ..Default::default()
+    });
+    assert_eq!(changes(report)?.edge_change("root/a", "root/b", true), None);
     Ok(())
 }
 
