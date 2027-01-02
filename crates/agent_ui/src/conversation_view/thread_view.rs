@@ -4706,6 +4706,7 @@ impl ThreadView {
         v_flex()
             .id(format!("generic-permission-{request_id:?}"))
             .debug_selector(|| format!("generic-permission-{request_id:?}"))
+            .bg(Self::permission_background(cx))
             .p_2()
             .gap_2()
             .w_full()
@@ -4720,6 +4721,7 @@ impl ThreadView {
             .child(
                 div()
                     .debug_selector(|| format!("generic-permission-title-{}", request.title))
+                    .text_color(cx.theme().status().warning)
                     .child(request.title.clone()),
             )
             .children(request.description.as_ref().map(|description| {
@@ -4826,11 +4828,12 @@ impl ThreadView {
                         .w_full()
                         .gap_1()
                         .border_b_1()
-                        .border_color(cx.theme().colors().border)
+                        .border_color(cx.theme().status().warning)
+                        .bg(Self::permission_background(cx))
                         .child(
                             Label::new("Subagents Awaiting Permission:")
                                 .size(LabelSize::Small)
-                                .color(Color::Muted),
+                                .color(Color::Warning),
                         )
                         .child(Label::new(item_count.to_string()).size(LabelSize::Small)),
                 )
@@ -4958,7 +4961,8 @@ impl ThreadView {
             .gap_1p5()
             .justify_between()
             .border_b_1()
-            .border_color(cx.theme().colors().border)
+            .border_color(cx.theme().status().warning)
+            .bg(Self::permission_background(cx))
             .child(
                 h_flex()
                     .gap_1p5()
@@ -4968,7 +4972,7 @@ impl ThreadView {
                             .justify_center()
                             .child(GeneratingSpinnerElement::new(SpinnerVariant::Sand)),
                     )
-                    .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
+                    .child(Label::new(label).size(LabelSize::Small).color(Color::Warning)),
             )
             .child(
                 Button::new("main-agent-permission-scroll-to", "Scroll")
@@ -9797,7 +9801,11 @@ impl ThreadView {
             "terminal-tool-header-group-{}",
             terminal.entity_id()
         ));
-        let border_color = cx.theme().colors().border.opacity(0.6);
+        let border_color = if needs_confirmation {
+            cx.theme().status().warning
+        } else {
+            cx.theme().colors().border.opacity(0.6)
+        };
 
         let working_dir = working_dir
             .as_ref()
@@ -10412,6 +10420,14 @@ impl ThreadView {
             None
         };
 
+        let header_bg = if needs_confirmation {
+            cx.theme()
+                .colors()
+                .editor_background
+                .blend(Self::permission_background(cx))
+        } else {
+            self.tool_card_header_bg(cx)
+        };
         let body = v_flex()
             .map(|this| {
                 if is_terminal_tool {
@@ -10423,7 +10439,7 @@ impl ThreadView {
                             window,
                             cx,
                         )
-                        .bg(self.tool_card_header_bg(cx)),
+                        .bg(header_bg),
                     )
                 } else {
                     this.child(
@@ -10435,7 +10451,7 @@ impl ThreadView {
                             .when(use_card_layout, |this| {
                                 this.p_0p5()
                                     .rounded_t(rems_from_px(5_f32))
-                                    .bg(self.tool_card_header_bg(cx))
+                                    .bg(header_bg)
                             })
                             .child(self.render_tool_call_label(
                                 entry_ix,
@@ -10443,7 +10459,8 @@ impl ThreadView {
                                 is_edit,
                                 is_cancelled_edit,
                                 has_diff_changes,
-                                use_card_layout,
+                                use_card_layout.then_some(header_bg),
+                                needs_confirmation,
                                 window,
                                 cx,
                             ))
@@ -10626,7 +10643,11 @@ impl ThreadView {
                         .rounded_md()
                         .border_1()
                         .when(failed_or_canceled, |this| this.border_dashed())
-                        .border_color(self.tool_card_border_color(cx))
+                        .border_color(if needs_confirmation {
+                            cx.theme().status().warning
+                        } else {
+                            self.tool_card_border_color(cx)
+                        })
                         .bg(cx.theme().colors().editor_background)
                         .overflow_hidden()
                 } else {
@@ -11282,6 +11303,9 @@ impl ThreadView {
                 cx,
             ),
         }
+        .bg(Self::permission_background(cx))
+        .border_t_1()
+        .border_color(cx.theme().status().warning.opacity(0.5))
     }
 
     fn render_permission_buttons_with_dropdown(
@@ -11355,8 +11379,6 @@ impl ThreadView {
             .p_1()
             .gap_2()
             .justify_between()
-            .border_t_1()
-            .border_color(self.tool_card_border_color(cx))
             .child(
                 h_flex()
                     .gap_0p5()
@@ -11694,8 +11716,6 @@ impl ThreadView {
 
         div()
             .p_1()
-            .border_t_1()
-            .border_color(self.tool_card_border_color(cx))
             .w_full()
             .v_flex()
             .gap_0p5()
@@ -11859,20 +11879,29 @@ impl ThreadView {
         is_edit: bool,
         has_failed: bool,
         has_diff_changes: bool,
-        use_card_layout: bool,
+        header_bg: Option<Hsla>,
+        needs_confirmation: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        let use_card_layout = header_bg.is_some();
+        let label_color = if needs_confirmation {
+            Color::Warning
+        } else {
+            Color::Muted
+        };
+        let mut label_style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
+        label_style.base_text_style.color = label_color.color(cx);
         let has_location = tool_call.locations.len() == 1;
         let is_file = matches!(tool_call.kind(), acp_v2::ToolKind::Edit) && has_location;
         let is_subagent_tool_call = tool_call.is_subagent();
 
         let file_icon = if has_location {
             FileIcons::get_icon(&tool_call.locations[0].path, cx)
-                .map(|from_path| Icon::from_path(from_path).color(Color::Muted))
-                .unwrap_or(Icon::new(IconName::ToolPencil).color(Color::Muted))
+                .map(|from_path| Icon::from_path(from_path).color(label_color))
+                .unwrap_or(Icon::new(IconName::ToolPencil).color(label_color))
         } else {
-            Icon::new(IconName::ToolPencil).color(Color::Muted)
+            Icon::new(IconName::ToolPencil).color(label_color)
         };
 
         let interrupted_edit = is_file && has_failed && has_diff_changes;
@@ -11899,7 +11928,7 @@ impl ThreadView {
         } else if is_subagent_tool_call {
             Icon::new(self.agent_icon)
                 .size(IconSize::Small)
-                .color(Color::Muted)
+                .color(label_color)
                 .into_any_element()
         } else {
             Icon::new(match tool_call.kind() {
@@ -11915,35 +11944,23 @@ impl ThreadView {
                 _ => IconName::ToolHammer,
             })
             .size(IconSize::Small)
-            .color(Color::Muted)
+            .color(label_color)
             .into_any_element()
         };
 
         let gradient_overlay = {
+            let background = header_bg.unwrap_or(cx.theme().colors().panel_background);
             div()
                 .absolute()
                 .top_0()
                 .right_0()
                 .w_12()
                 .h_full()
-                .map(|this| {
-                    if use_card_layout {
-                        this.bg(linear_gradient(
-                            90.,
-                            linear_color_stop(self.tool_card_header_bg(cx), 1.),
-                            linear_color_stop(self.tool_card_header_bg(cx).opacity(0.2), 0.),
-                        ))
-                    } else {
-                        this.bg(linear_gradient(
-                            90.,
-                            linear_color_stop(cx.theme().colors().panel_background, 1.),
-                            linear_color_stop(
-                                cx.theme().colors().panel_background.opacity(0.2),
-                                0.,
-                            ),
-                        ))
-                    }
-                })
+                .bg(linear_gradient(
+                    90.,
+                    linear_color_stop(background, 1.),
+                    linear_color_stop(background.opacity(0.2), 0.),
+                ))
         };
 
         h_flex()
@@ -11988,8 +12005,7 @@ impl ThreadView {
                             tool_call.label.clone(),
                             MarkdownStyle {
                                 prevent_mouse_interaction: true,
-                                ..MarkdownStyle::themed(MarkdownFont::Agent, window, cx)
-                                    .with_muted_text(cx)
+                                ..label_style
                             },
                             cx,
                         ),
@@ -12002,11 +12018,7 @@ impl ThreadView {
             } else {
                 h_flex()
                     .w_full()
-                    .child(self.render_markdown(
-                        tool_call.label.clone(),
-                        MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_muted_text(cx),
-                        cx,
-                    ))
+                    .child(self.render_markdown(tool_call.label.clone(), label_style, cx))
                     .into_any()
             })
             .when(!is_edit, |this| this.child(gradient_overlay))
@@ -13093,6 +13105,16 @@ impl ThreadView {
             .h_56()
             .child(overlay)
             .into_any_element()
+    }
+
+    fn permission_background(cx: &App) -> Hsla {
+        let status = cx.theme().status();
+        // Fallback themes use the same opaque color for both warning tokens.
+        if status.warning_background == status.warning {
+            status.warning.opacity(0.14)
+        } else {
+            status.warning_background
+        }
     }
 
     fn tool_card_header_bg(&self, cx: &Context<Self>) -> Hsla {
