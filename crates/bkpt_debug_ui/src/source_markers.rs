@@ -362,7 +362,7 @@ impl DebugWorkspace {
         let newer = index.images.values().filter_map(|image| image.as_ref().ok()?.built).min()
             .is_some_and(|oldest| self.code_sources.documents.values()
                 .any(|document| document.read(cx).saved_at(cx).is_some_and(|saved| saved > oldest)));
-        if !failed && !newer {
+        if !failed && !newer && !self.disassembly_visible() {
             return None;
         }
         let setup = self.source_setup()?;
@@ -378,8 +378,8 @@ impl DebugWorkspace {
             })
             .collect())
     }
-    /// A build outside Studio rewrites the ELF without telling it. While a file
-    /// is newer than its build, look at the ELF times every two seconds, off the
+    /// A build outside Studio rewrites the ELF without telling it. While inspecting compiled code
+    /// or when a file is newer than its build, look at the ELF times every two seconds, off the
     /// UI thread. A changed ELF reloads the source index once two reads agree,
     /// so a link in progress is not read half written; the reload clears the
     /// strip and picks up the new functions and files.
@@ -800,7 +800,7 @@ mod tests {
             let other = setup.root.join("producer").join("main.c");
             let shared = setup.root.join("shared.h");
             let files = |paths: &[&Path]| Ok(ImageSources {
-                identity: "build".into(),
+                code: Default::default(), ambiguous_zero: Default::default(), identity: "build".into(),
                 files: paths.iter().map(|path| source_path(&path.to_string_lossy())).collect(),
                 functions: Default::default(), built: None,
             });
@@ -842,7 +842,7 @@ mod tests {
                 path: path.to_string_lossy().into_owned(), line: 50,
             })].into());
             workspace.code_sources.index = Some(SourceIndex { images: [((role.clone(), "app".into()), Ok(ImageSources {
-                identity: "build".into(), files: [source_path(&path.to_string_lossy())].into(), functions: Default::default(), built: None,
+                code: Default::default(), ambiguous_zero: Default::default(), identity: "build".into(), files: [source_path(&path.to_string_lossy())].into(), functions: Default::default(), built: None,
             }))].into() });
             assert_eq!(workspace.source_image(&role).as_deref(), Some("app"));
             workspace.recordings.path = Some(std::env::temp_dir().join("recorded-session"));

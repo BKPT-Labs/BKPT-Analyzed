@@ -156,6 +156,10 @@ pub struct WorkspaceLayout {
     #[serde(default)]
     trace_settings: crate::hardware_trace::TracePreferences,
     #[serde(default)]
+    fault_preferences: bkpt_debug_runtime::FaultPreferences,
+    #[serde(default = "default_follow_source")]
+    follow_source: bool,
+    #[serde(default)]
     capture_settings: crate::trace_capture::CapturePreferences,
     #[serde(default)]
     history_settings: BTreeMap<String, bkpt_debug_runtime::HistorySettings>,
@@ -166,6 +170,7 @@ pub struct WorkspaceLayout {
     #[serde(default)]
     trace_charts: BTreeMap<String, crate::trace_charts::SavedCharts>,
 }
+fn default_follow_source() -> bool { true }
 fn default_code_ratio() -> f32 {
     0.6
 }
@@ -285,6 +290,8 @@ impl DebugWorkspace {
             symbol_watches: self.symbol_preferences.clone(),
             inline_watches: self.inline_watches.clone(),
             trace_settings: self.trace_preferences.clone(),
+            fault_preferences: self.fault_preferences.as_ref().clone(),
+            follow_source: self.follow_source,
             capture_settings: self.capture_preferences.clone(),
             history_settings: self.history_preferences.workspaces.clone(),
             core_history_settings: self.history_preferences.cores.clone(),
@@ -330,6 +337,8 @@ impl DebugWorkspace {
         self.symbol_preferences=saved.symbol_watches;
         self.inline_watches = saved.inline_watches;
         self.trace_preferences=saved.trace_settings;
+        self.fault_preferences = saved.fault_preferences.into();
+        self.follow_source = saved.follow_source;
         self.capture_preferences=saved.capture_settings;
         self.code_mode = saved.code_mode;
         self.stack_preferences = saved.expressions;
@@ -353,6 +362,8 @@ impl DebugWorkspace {
         Ok(())
     }
     pub fn persist_layout_at(&mut self, path: PathBuf) {
+        self.fault_preferences = Default::default();
+        self.follow_source = default_follow_source();
         self.live.flash_preferences = Default::default();
         self.default_layout_error = None;
         for mode in LayoutMode::ALL {
@@ -627,6 +638,29 @@ mod tests {
         restored.layout.close(impact);
         assert!(restored.layout.is_open(source));
     }
+    #[test]
+    fn workspace_restores_follow_and_confirmed_fault_choices_with_first_launch_defaults() {
+        let mut workspace = DebugWorkspace::new();
+        assert!(workspace.follow_source);
+        let mut legacy = serde_json::to_value(workspace.saved_layout()).unwrap();
+        legacy.as_object_mut().unwrap().remove("fault_preferences");
+        legacy.as_object_mut().unwrap().remove("follow_source");
+        workspace.follow_source = false;
+        let choices = serde_json::json!([{
+            "project":"project-a","architecture":"arm","board":"board","simulator":"",
+            "endpoint":"ap3","classes":["bus"]
+        }]);
+        workspace.fault_preferences = std::sync::Arc::new(serde_json::from_value(choices.clone()).unwrap());
+        let bytes = serde_json::to_vec(&workspace.saved_layout()).unwrap();
+        let mut restored = DebugWorkspace::new();
+        restored.restore_layout(serde_json::from_slice(&bytes).unwrap()).unwrap();
+        assert!(!restored.follow_source);
+        assert_eq!(serde_json::to_value(restored.fault_preferences.as_ref()).unwrap(), choices);
+        restored.restore_layout(serde_json::from_value(legacy).unwrap()).unwrap();
+        assert!(restored.follow_source);
+        assert_eq!(restored.fault_preferences.as_ref(), &bkpt_debug_runtime::FaultPreferences::default());
+    }
+
     #[test]
     fn capture_preferences_restore_per_workspace_and_role_without_arming() {
         let mut workspace = DebugWorkspace::new();

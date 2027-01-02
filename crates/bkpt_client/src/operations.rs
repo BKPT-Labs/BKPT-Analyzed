@@ -57,6 +57,7 @@ bindings! {
     SymbolInfo: "symbol.info", bkpt_protocol::inspection::SymbolInfo => bkpt_protocol::inspection::SymbolResult;
     MemoryResolve: "memory.resolve", bkpt_protocol::inspection::ResolveAddress => bkpt_protocol::inspection::Address;
     SymbolsList: "symbols.list", bkpt_protocol::inspection::SymbolsList => bkpt_protocol::inspection::Symbols;
+    ElfDisassemble: "elf.disassemble", bkpt_protocol::inspection::ElfDisassemble => bkpt_protocol::results::ElfDisassembly;
     ElfSymbols: "elf.symbols", bkpt_protocol::inspection::ElfSymbols => bkpt_protocol::inspection::FileSymbols;
     SvdRegisters: "svd.registers", a::SvdRegisters => r::SvdRegisters;
     WatchStart: "watch.start", a::WatchStart => r::ActivityStatus;

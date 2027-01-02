@@ -105,6 +105,7 @@ pub(crate) struct Live {
     pub inline_symbols: Option<m::PanelId>,
     pub inline_lookup: Option<Task<()>>,
     pub memory: crate::memory::MemoryView,
+    pub registers: BTreeMap<m::PanelId, crate::inspection::registers::RegisterPane>,
     pub value_ticket: u64,
     pub setup: Option<Setup>,
     // The editable setup may already include pending changes when a save is emitted.
@@ -188,6 +189,14 @@ impl DebugWorkspace {
         self.message_banner.set_local(None);
         let generation = self.live.generation;
         let previous = self.live.runtime.take();
+        if let Some(runtime) = previous.as_ref().filter(|_| same_project || setup.is_none()) {
+            // Flush a confirmed choice even if reload beats the UI snapshot task.
+            let choices = runtime.snapshots().borrow().fault_preferences.clone();
+            if !Arc::ptr_eq(&choices, &self.fault_preferences) {
+                self.fault_preferences = choices;
+                self.save_layout();
+            }
+        }
         self.live.receiver.take();
         self.live.snapshot = Snapshot::default();
         self.live.simulator_providers_requested = false;
@@ -199,6 +208,7 @@ impl DebugWorkspace {
         self.live.symbol_searches.clear();
         self.peripheral_ui = Default::default();
         self.live.memory = Default::default();
+        self.live.registers.clear();
         // Bench readings are not part of the debug setup, and their source keeps reporting.
         let previous_trace_ui = std::mem::take(&mut self.live.trace_ui);
         self.live.trace_ui.charts.get_mut().carry_instruments_from(previous_trace_ui.charts.into_inner());
@@ -280,7 +290,7 @@ impl DebugWorkspace {
                     this.live.snapshot.record_error(report.message);
                 }
                 if let Some(setup) = setup {
-                    match Runtime::new(setup) {
+                    match Runtime::with_fault_preferences(setup, this.fault_preferences.clone()) {
                         Ok(runtime) => this.bind_runtime(Arc::new(runtime), generation, cx),
                         Err(reason) => this.live.snapshot.record_error(reason),
                     }
@@ -323,6 +333,10 @@ impl DebugWorkspace {
                     }
                     this.perf.record(crate::perf::Scope::SnapshotClone, clone_elapsed);
                     let _apply = this.perf.scope(crate::perf::Scope::SnapshotApply);
+                    if !Arc::ptr_eq(&this.fault_preferences, &snapshot.fault_preferences) {
+                        this.fault_preferences = snapshot.fault_preferences.clone();
+                        this.save_layout();
+                    }
                     if this.recordings.active() {
                         this.live.agent_feedback.take(generation, &snapshot);
                         this.live.agent_feedback.clear();
@@ -356,6 +370,9 @@ impl DebugWorkspace {
                         this.live.value_editor = None;
                         this.live.memory.editor = None;
                         this.live.watch_restored.clear();
+                        for pane in this.live.registers.values_mut() {
+                            pane.reset_history();
+                        }
                         this.live.pending_symbol_watches.clear();
                         this.live.breakpoint_revisions.clear();
                         this.live.stack_inspectors.clear();
@@ -414,6 +431,7 @@ impl DebugWorkspace {
                     snapshot.panels.retain(|id, state| {
                         (this.live.value_editor.as_ref().is_some_and(|e|e.read==*id) || visible.iter().any(|p| p.id == *id
                             || this.live.memory.owns(p.id, *id)
+                            || this.live.registers.get(&p.id).is_some_and(|pane| pane.secondary == *id)
                             || this.live.stack_inspectors.iter().any(|((parent, _), i)| *parent == p.id && i.includes(*id))))
                             && this.live.intents.accepts(
                                 *id,
@@ -426,6 +444,7 @@ impl DebugWorkspace {
                         this.live.simulator_providers_requested = false;
                     }
                     let caught_fault = crate::fault_analyzer::new_catch(&this.live.snapshot, &snapshot);
+                    this.observe_registers(&visible, &snapshot);
                     let has_new_facts = !this.live.snapshot.probe_facts.says_the_same(&snapshot.probe_facts);
                     if let Some(setup) = &mut this.live.setup { setup.probes = snapshot.probe_facts.clone(); }
                     this.live.snapshot = snapshot;
@@ -468,8 +487,11 @@ impl DebugWorkspace {
                                     || value_finished.as_ref().is_some_and(|v|v.values_changed && &v.role==r));
                                 // Execution/status completion may release a previously invalidated
                                 // read. A completed resource edit never invalidates a ready stack.
-                                let invalidated = this.live.snapshot.panels.get(&p.id)
+                                let missing = |id| this.live.snapshot.panels.get(&id)
                                     .is_none_or(|state| matches!(state.status(), m::PanelStatus::Unavailable(_)));
+                                let invalidated = missing(p.id) || this.live.registers.get(&p.id).is_some_and(|pane|
+                                    this.live.inputs.get(&p.id).is_some_and(|input| this.system_registers_available(input))
+                                    && missing(pane.secondary));
                                 (affected || ((action_finished || became_available) && invalidated)) && matches!(
                                     p.kind,
                                     PanelKind::Source
@@ -481,6 +503,15 @@ impl DebugWorkspace {
                             .collect::<Vec<_>>();
                         for panel in panels {
                             this.refresh_automatic(panel, cx);
+                        }
+                    }
+                    if this.live.snapshot.busy.is_none() && !this.live.snapshot.needs_refresh {
+                        for lane in visible {
+                            if this.live.registers.get(&lane.id).is_some_and(|pane| pane.refresh_core && !pane.core_read_pending)
+                                && this.can_refresh_halted(lane)
+                            {
+                                this.refresh_registers(lane.id, true, cx);
+                            }
                         }
                     }
                     this.finish_memory_edit(value_finished.as_ref(), cx);
@@ -801,12 +832,14 @@ impl DebugWorkspace {
         let Some(input) = self.live.inputs.get(&panel.id) else {
             return;
         };
+        if panel.kind == PanelKind::Registers {
+            self.refresh_registers(panel.id, false, cx);
+            return;
+        }
         let text = input.text.read(cx).value().to_string();
         let query = match panel.kind {
             PanelKind::Source => m::InspectionQuery::Disassembly,
             PanelKind::CallStack => m::InspectionQuery::Stack,
-            PanelKind::Registers if input.core_registers && self.system_registers_available(input) => m::InspectionQuery::SystemRegisters,
-            PanelKind::Registers => m::InspectionQuery::Registers,
             PanelKind::Breakpoints => m::InspectionQuery::Breakpoints,
             PanelKind::Watch => m::InspectionQuery::Expression(text),
             PanelKind::Memory => m::InspectionQuery::MemoryExpression {expression:text,length:128,allow_side_effects:input.allow_side_effects},
@@ -820,11 +853,15 @@ impl DebugWorkspace {
                 .get(&selection.core_role).copied().unwrap_or(0);
             self.live.breakpoint_revisions.insert(selection.core_role.clone(), revision);
         }
-        let generation = self.live.intents.begin(panel.id, selection.clone());
-        self.live.snapshot.panels.remove(&panel.id);
+        self.inspect_at(panel.id, selection, query, cx);
+    }
+
+    pub(crate) fn inspect_at(&mut self, panel: m::PanelId, selection: m::Selection, query: m::InspectionQuery, cx: &mut Context<Self>) {
+        let generation = self.live.intents.begin(panel, selection.clone());
+        self.live.snapshot.panels.remove(&panel);
         self.command(
             Command::InspectAt {
-                panel: panel.id,
+                panel,
                 selection,
                 query,
                 generation,
@@ -894,6 +931,12 @@ impl DebugWorkspace {
         if matches!(panel.kind, PanelKind::Memory | PanelKind::Watch) {
             return;
         }
+        if self.can_refresh_halted(panel) {
+            self.refresh(panel, cx);
+        }
+    }
+
+    fn can_refresh_halted(&self, panel: PanelInstance) -> bool {
         if self.live.inputs.get(&panel.id).is_some_and(|input| {
             self.live
                 .snapshot
@@ -902,10 +945,9 @@ impl DebugWorkspace {
                 .get(&input.selection.core_role)
                 .is_some_and(|core| core.pending.is_some() || core.needs_refresh)
         }) {
-            return;
+            return false;
         }
-        let halted = self
-            .live
+        self.live
             .inputs
             .get(&panel.id)
             .and_then(|i| {
@@ -916,10 +958,7 @@ impl DebugWorkspace {
                     .cores()
                     .get(&i.selection.core_role)
             })
-            .is_some_and(|c| c.state == m::RunState::Halted);
-        if halted {
-            self.refresh(panel, cx);
-        }
+            .is_some_and(|c| c.state == m::RunState::Halted)
     }
     pub(crate) fn select_frame(
         &mut self,
@@ -946,6 +985,9 @@ impl DebugWorkspace {
         for (id, input) in &self.live.inputs {
             if input.selection.core_role == role {
                 self.live.intents.hide(*id);
+                if let Some(pane) = self.live.registers.get(id) {
+                    self.live.intents.hide(pane.secondary);
+                }
             }
         }
         self.live

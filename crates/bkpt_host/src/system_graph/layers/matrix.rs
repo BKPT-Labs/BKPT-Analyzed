@@ -719,6 +719,18 @@ impl Child {
     fn holds_cards(&self) -> bool {
         self.inside.as_ref().is_none_or(|card| card.has_inside)
     }
+
+    /// Direct links open the focused code layer. In a file the editor
+    /// shortcut for a declaration remains available.
+    fn direct_function(&self) -> bool {
+        self.inside.as_ref().is_some_and(|card| {
+            card.has_text && matches!(card.stop, inside::Stop::Symbol { .. })
+                && inside::parse(&self.id).is_some_and(|(_, stops)| {
+                    matches!(stops.first(), Some(inside::Stop::Symbol { .. }))
+                        || matches!(stops.first(), Some(inside::Stop::Part { name }) if name == "functions")
+                })
+        })
+    }
 }
 
 /// The badge of a module: its own when it was added by hand, otherwise the
@@ -1434,14 +1446,17 @@ fn enter(view: &mut SystemGraphView, id: &str, cx: &mut Context<SystemGraphView>
 }
 
 /// Opens the card `id` of the open layer: the layer inside it, or where there
-/// is none, or only text, the one it leads to or its place in the editor.
+/// is none, the one it leads to or its place in the editor. A direct function
+/// link opens its code layer just as it does on the raised card.
 fn open_card(view: &mut SystemGraphView, id: &str, window: &mut Window, cx: &mut Context<SystemGraphView>) {
     let editing = view.edit_mode();
     let card = view.layer_canvas.matrix.card.as_ref();
     if card.is_some_and(|card| card.children.iter().any(|child| child.id == id && child.is_last(editing))) {
         return;
     }
-    let closed = card.and_then(|card| card.children.iter().find(|child| child.id == id && !child.holds_cards()));
+    let closed = card.and_then(|card| card.children.iter().find(|child| {
+        child.id == id && !child.holds_cards() && !child.direct_function()
+    }));
     let Some(closed) = closed.map(|child| child.inside.clone()) else {
         enter(view, id, cx);
         return;
@@ -2140,14 +2155,21 @@ fn deck_text(title: SharedString, line: String, pending: usize, strong: bool, fa
         )
 }
 
+/// Count the destinations a module actually shows.
+fn linked_summary(atlas: &Atlas, module: &str) -> Option<String> {
+    let files = atlas.linked_files(module);
+    let (functions, unresolved) = atlas.symbol_counts(module);
+    let counts = [(files, "file", "files"), (functions, "function", "functions"), (unresolved, "symbol", "symbols")];
+    let labels: Vec<_> = counts.into_iter().filter(|(n, ..)| *n > 0).map(|(n, one, many)| counted(n, one, many)).collect();
+    (!labels.is_empty()).then(|| labels.join(" \u{b7} "))
+}
+
 /// The line under a name in the list of layers: what is most telling of a
 /// layer with so much in it.
 fn row_words(inside: usize, contacts: usize, atlas: &Atlas, layer: &str) -> String {
-    let files = if inside == 0 && contacts == 0 { atlas.linked_files(layer) } else { 0 };
-    match (inside, contacts, files) {
-        (0, 0, 0) => "nothing inside".to_owned(),
-        (0, 0, files) => counted(files, "file", "files"),
-        (0, contacts, _) => Points::of(atlas, layer).counted(contacts),
+    match (inside, contacts) {
+        (0, 0) => linked_summary(atlas, layer).unwrap_or_else(|| "nothing inside".to_owned()),
+        (0, contacts) => Points::of(atlas, layer).counted(contacts),
         (inside, ..) => format!("{inside} inside"),
     }
 }

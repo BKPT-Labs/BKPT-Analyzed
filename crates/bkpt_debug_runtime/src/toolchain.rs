@@ -126,6 +126,29 @@ impl Setup {
         resolve("", environment, &[name], &directories, &self.root)
     }
 
+    // Offline operations use the engine's per-architecture environment. No
+    // read-only Toolkit request can name an executable to run.
+    pub(crate) fn gdb_environment(&self) -> std::collections::BTreeMap<String, String> {
+        [("cortex-m", "BKPT_GDB"), ("riscv", "BKPT_RISCV_GDB")].into_iter().filter_map(|(arch, variable)| {
+            let mut target = self.clone();
+            if (arch == "riscv") != (self.local.hardware.architecture == "riscv") {
+                target.local.hardware.gdb.clear();
+            }
+            target.local.hardware.architecture = arch.into();
+            // Keep an explicit but missing override authoritative. The backend
+            // reports it only when decoding that architecture, just as at launch.
+            let path = match target.resolved_gdb() {
+                Ok(path) => path?,
+                Err(_) => {
+                    let selected = if arch == "riscv" { &target.app_tools.riscv_gdb } else { &target.app_tools.arm_gdb };
+                    if let Some(path) = selected { target.root.join(path) }
+                    else if !target.local.hardware.gdb.is_empty() { target.root.join(&target.local.hardware.gdb) }
+                    else { return None; } // The child inherits the environment override.
+                }
+            };
+            Some((variable.to_owned(), path.to_str()?.to_owned()))
+        }).collect()
+    }
     fn resolved_gdb(&self) -> Result<Option<PathBuf>, String> {
         let hardware = &self.local.hardware;
         let riscv = hardware.architecture == "riscv";

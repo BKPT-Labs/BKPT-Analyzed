@@ -72,7 +72,7 @@ impl Kind {
         }
     }
 
-    fn callable(self) -> bool {
+    pub(super) fn callable(self) -> bool {
         matches!(self, Self::Function | Self::Method)
     }
 
@@ -773,7 +773,7 @@ impl Layering<'_> {
 
     /// The card of a declaration in the layer `layer`, and the layer below
     /// it when it holds others with a card.
-    fn card(&mut self, layer: &str, at: u32) -> SheetCard {
+    pub(super) fn card(&mut self, layer: &str, at: u32) -> SheetCard {
         let code = self.code;
         let Some(declared) = code.get(at) else {
             return SheetCard::named(Stop::Part { name: at.to_string() }, String::new());

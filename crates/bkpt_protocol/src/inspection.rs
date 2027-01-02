@@ -66,6 +66,67 @@ pub struct SymbolsList {
 fn limit() -> u32 {
     128
 }
+/// Half-open, instruction-aligned range in an ELF's linked address space.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ElfRange {
+    #[schemars(regex(pattern = r"^0x[0-9a-fA-F]{1,16}$"))]
+    pub start: String,
+    #[schemars(regex(pattern = r"^0x[0-9a-fA-F]{1,16}$"))]
+    pub end: String,
+}
+
+impl ElfRange {
+    pub fn bounds(&self) -> crate::Result<(u64, u64)> {
+        let address = |s: &str| {
+            s.strip_prefix("0x")
+                .filter(|s| s.len() <= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
+                .ok_or_else(|| crate::Error::new("bad_arguments", "Expected an ELF hex address"))
+        };
+        Ok((address(&self.start)?, address(&self.end)?))
+    }
+}
+
+/// Decode linked bytes without opening a debug session.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ElfDisassemble {
+    #[schemars(length(min = 1, max = 4096))]
+    pub elf: String,
+    #[schemars(length(min = 1, max = 32))]
+    pub ranges: Vec<ElfRange>,
+}
+
+impl ElfDisassemble {
+    pub fn validate(&self) -> crate::Result<()> {
+        let mut remaining = 4096;
+        let mut previous = 0;
+        if self.elf.is_empty()
+            || self.elf.len() > 4096
+            || self.elf.chars().any(char::is_control)
+            || !(1..=32).contains(&self.ranges.len())
+        {
+            return Err(crate::Error::new(
+                "bad_arguments",
+                "Provide an ELF path and 1 to 32 code ranges",
+            ));
+        }
+        for range in &self.ranges {
+            let (start, end) = range.bounds()?;
+            if start < previous || end <= start || end - start > remaining {
+                return Err(crate::Error::new(
+                    "bad_arguments",
+                    "ELF ranges must be sorted, disjoint and total 1 to 4096 bytes per page",
+                ));
+            }
+            remaining -= end - start;
+            previous = end;
+        }
+        Ok(())
+    }
+}
+
 /// One page of symbols read from an ELF file. No session, probe or target is used.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

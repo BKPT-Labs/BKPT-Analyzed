@@ -216,7 +216,7 @@ impl Source {
     /// see.
     pub(super) fn files_of(&self, module: &str) -> Option<String> {
         let cards = self.atlas.cards(module);
-        let alone = cards.iter().all(|card| matches!(card.stop, Stop::Files | Stop::Diagram { .. }));
+        let alone = cards.iter().all(|card| matches!(card.stop, Stop::Files | Stop::Diagram { .. } | Stop::Symbol { .. }));
         if !alone || !cards.iter().any(|card| card.stop == Stop::Files) {
             return None;
         }
@@ -526,8 +526,8 @@ impl SystemGraphView {
 
     /// Opens the layer that shows the file `path` of `module`, or the layer
     /// below the file when there is one, and selects its card.
-    pub(super) fn open_linked_file(&mut self, module: &str, path: &str) {
-        let card = self.atlas().file(path).iter().find(|card| owner(card) == module).cloned();
+    pub(super) fn open_linked_file(&mut self, module: &str, path: &str, symbol: Option<&str>) {
+        let card = self.atlas().linked_card(module, path, symbol).cloned();
         if let Some(card) = card {
             self.open_inside(&card);
         }

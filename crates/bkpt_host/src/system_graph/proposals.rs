@@ -197,6 +197,7 @@ pub(crate) struct LinkedFile {
     /// The path, the file name and the symbol, lowercased.
     terms: Vec<String>,
     pub(crate) path: String,
+    pub(crate) symbol: Option<String>,
     /// The file name, and the symbol when the link names one.
     pub(crate) label: String,
     /// The occurrences it is linked to, every copy of a linked definition
@@ -237,7 +238,7 @@ pub(crate) fn linked_files(file: &LinksFile, assembly: &super::model::Assembly) 
             None => name.to_owned(),
         };
         places.insert((path, symbol), linked.len());
-        linked.push(LinkedFile { terms, path: path.to_owned(), label, occurrences: link.modules.clone() });
+        linked.push(LinkedFile { terms, path: path.to_owned(), symbol: link.symbol.clone(), label, occurrences: link.modules.clone() });
     }
     linked
 }

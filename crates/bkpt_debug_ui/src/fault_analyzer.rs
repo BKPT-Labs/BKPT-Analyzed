@@ -91,11 +91,11 @@ fn breakdown(report: &FaultReport, role: &CoreRole, register: &str, p: &Palette)
     }
     .unwrap_or("Unavailable");
     register_fields(role, register, raw, report.arch.profile.as_deref().unwrap_or(""),
-        report.arch.security == Some(true), report.arch.fpu == Some(true), p)
+        report.arch.security == Some(true), report.arch.fpu == Some(true), None, p)
 }
 
 pub(super) fn register_fields(
-    role: &CoreRole, register: &str, raw: &str, profile: &str, security: bool, fpu: bool, p: &Palette,
+    role: &CoreRole, register: &str, raw: &str, profile: &str, security: bool, fpu: bool, changes: Option<u32>, p: &Palette,
 ) -> Div {
     let value = bkpt_debug_runtime::parse_address(raw).and_then(|v| u32::try_from(v).ok());
     let mut body = card(p).child(
@@ -103,10 +103,13 @@ pub(super) fn register_fields(
             .font_weight(FontWeight::SEMIBOLD)
             .child(format!("{register}   {raw}")),
     );
-    let Some((name, address, fields)) = crate::fault_registers::register(register) else {
-        return body;
+    let fields = if let Some((name, address, fields)) = crate::fault_registers::register(register) {
+        body = body.child(format!("{name}  ·  {address}"));
+        fields
+    } else {
+        &[]
     };
-    body = body.child(format!("{name}  ·  {address}"));
+    let mut unnamed = changes.unwrap_or_default();
     for &(low, high, name, desc, feature) in fields {
         if register == "CFSR" && matches!(low, 0 | 8 | 16) {
             body = body.child(div().mt(sp(4.)).text_color(p.text_dim).child(match low {
@@ -125,6 +128,9 @@ pub(super) fn register_fields(
             _ => true,
         };
         let decoded = value.map(|v| crate::fault_registers::field_value(v, low, high));
+        let mask = crate::fault_registers::field_value(u32::MAX, low, high) << low;
+        let changed = unnamed & mask != 0;
+        unnamed &= !mask;
         let active = decoded.is_some_and(|v| v != 0) && (supported || profile.is_empty());
         let bits = if low == high {
             format!("[{low}]")
@@ -146,11 +152,16 @@ pub(super) fn register_fields(
                 .gap(sp(2.))
                 .p(sp(3.))
                 .when(active, |d| d.bg(p.accent_soft))
+                .when(changed, |d| d.bg(p.warn_soft).text_color(p.warn))
                 .when(!supported && !profile.is_empty(), |d| d.opacity(0.48))
                 .child(
                     div()
                         .font_family(va_gpui_kit::theme::MONO_FONT)
                         .font_weight(FontWeight::SEMIBOLD)
+                        .when(changed, |d| {
+                            let selector = format!("changed-field-{}-{register}-{name}", role.0);
+                            d.debug_selector(move || selector)
+                        })
                         .child(format!("{bits} {name} = {value}")),
                 )
                 .child(
@@ -160,6 +171,14 @@ pub(super) fn register_fields(
                         .when(!feature.is_empty(), |d| d.child(format!("  ·  {feature}"))),
                 ),
         );
+    }
+    if let Some(value) = value {
+        while unnamed != 0 {
+            let bit = unnamed.trailing_zeros();
+            unnamed &= unnamed - 1;
+            body = body.child(div().bg(p.warn_soft).text_color(p.warn)
+                .child(format!("[{bit}] = {}", (value >> bit) & 1)));
+        }
     }
     body
 }

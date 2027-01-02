@@ -58,8 +58,8 @@ impl Cache {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SearchTarget {
     Layer,
-    /// A file linked to the occurrence, by its path.
-    File(String),
+    /// A linked destination, by path and optional symbol.
+    File(String, Option<String>),
     /// Something inside the occurrence, by the key of its card.
     Inside(String),
     Part(String),

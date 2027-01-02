@@ -344,7 +344,7 @@ pub(crate) mod tests {
             workspace.live.snapshot.connection = model.connection().cloned();
             workspace.code_sources.state.observe(model.connection(), &[("left".into(), stop(6)), ("right".into(), stop(14))].into());
             workspace.code_sources.index = Some(SourceIndex { images: ["left", "right"].map(|role| ((role.into(), "app".into()), Ok(ImageSources {
-                identity: "build".into(), files: [source_path(&path.to_string_lossy())].into(), functions: Default::default(), built: None,
+                code: Default::default(), ambiguous_zero: Default::default(), identity: "build".into(), files: [source_path(&path.to_string_lossy())].into(), functions: Default::default(), built: None,
             }))).into() });
             workspace.live.setup = Some(setup);
             workspace.presentations.ensure(PanelKind::Source, &["right".into(), "left".into()]);

@@ -23,6 +23,7 @@ pub mod discovery;
 pub use discovery::{configure_discovered, probe_selected_candidate};
 pub use controls::{ActionAvailability, ControlState, CoreControls, GroupAction};
 mod disassembly;
+pub use disassembly::{CompiledCode, CodeReply};
 mod reads;
 pub mod recordings;
 pub mod replay;
@@ -32,7 +33,7 @@ mod source_breakpoints;
 mod security;
 pub use security::{ExecutionWorld, HaltContext, SecurityContext, SecurityObservation};
 mod fault;
-pub use fault::{FaultState, FaultReport, FaultCommand, FaultCapture, FAULT_CLASSES};
+pub use fault::{FaultPreferences, FaultState, FaultReport, FaultCommand, FaultCapture, FAULT_CLASSES};
 pub use source_breakpoints::*;
 mod state;
 mod symbols;
@@ -197,6 +198,7 @@ pub struct Snapshot {
     pub stopped_images: BTreeMap<CoreRole, String>,
     pub security: BTreeMap<CoreRole, SecurityObservation>,
     pub faults: BTreeMap<CoreRole, FaultState>,
+    pub fault_preferences: Arc<FaultPreferences>,
     pub probes: Vec<ProbeInfo>,
     pub probe_sources_unavailable: Vec<ProbeSourceUnavailable>,
     pub architecture: Option<String>,
@@ -272,6 +274,7 @@ pub enum Command {
     /// None is the explicit human "Release agent" action.
     ReleaseAgent(Option<String>),
     UpdateConfiguration(config::Setup),
+    DisassembleElf(CompiledCode, tokio::sync::mpsc::Sender<CodeReply>),
     MarkEvidence(bkpt_client::protocol::operations::RecordingMark, tokio::sync::oneshot::Sender<Result<bkpt_client::protocol::recording::Marked, String>>),
     SetRecordedMode(bool, tokio::sync::oneshot::Sender<Result<(), String>>),
     ClearEvents,
@@ -360,7 +363,12 @@ pub struct Runtime {
 }
 impl Runtime {
     pub fn new(setup: config::Setup) -> Result<Self, String> {
-        let state = state::State::new(setup)?;
+        Self::with_fault_preferences(setup, Arc::default())
+    }
+
+    pub fn with_fault_preferences(setup: config::Setup, preferences: Arc<FaultPreferences>) -> Result<Self, String> {
+        let mut state = state::State::new(setup)?;
+        state.view.fault_preferences = preferences;
         let (commands, receiver) = mpsc::channel(64);
         let (stop, stop_rx) = watch::channel(false);
         let (revocations, revocation_rx) = watch::channel(ControlRevocation::default());
@@ -440,6 +448,11 @@ impl Runtime {
     pub fn recorded_mode(&self, enabled: bool) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>, String> {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.send(Command::SetRecordedMode(enabled, reply))?;
+        Ok(receiver)
+    }
+    pub fn disassemble_elf(&self, code: CompiledCode) -> Result<tokio::sync::mpsc::Receiver<CodeReply>, String> {
+        let (reply, receiver) = tokio::sync::mpsc::channel(1);
+        self.send(Command::DisassembleElf(code, reply))?;
         Ok(receiver)
     }
     pub fn mark_evidence(&self, arguments: bkpt_client::protocol::operations::RecordingMark) -> Result<tokio::sync::oneshot::Receiver<Result<bkpt_client::protocol::recording::Marked,String>>,String> {

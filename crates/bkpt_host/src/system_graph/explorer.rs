@@ -418,7 +418,9 @@ pub(super) fn found(view: &mut SystemGraphView, topology: &Arc<Topology>, cx: &A
 /// that `declared` has for it, and the ones around them.
 fn found_files(atlas: &Atlas, linked: &[LinkedFile], declared: &Matched) -> HashSet<String> {
     let matching = linked.iter().filter(|entry| !declared.query.is_empty() && entry.rank(&declared.query).is_some());
-    let files = matching.flat_map(|entry| atlas.file(&entry.path));
+    let files = matching.flat_map(|entry| {
+        entry.occurrences.iter().filter_map(move |module| atlas.linked_card(module, &entry.path, entry.symbol.as_deref()))
+    });
     files.chain(declared.cards.iter().map(|(_, _, card)| card)).flat_map(|card| inside::chain(card)).map(str::to_owned).collect()
 }
 
@@ -477,7 +479,7 @@ fn linked_hits(topology: &Topology, linked: &[LinkedFile], query: &str, limit: u
                 instance: first.clone(),
                 additional_instances: rest.to_vec(),
                 label: format!("{} · linked to {module}", entry.label),
-                target: SearchTarget::File(entry.path.clone()),
+                target: SearchTarget::File(entry.path.clone(), entry.symbol.clone()),
                 rank,
             })
         })
@@ -541,7 +543,7 @@ fn open_target(view: &mut SystemGraphView, instance: &str, target: &SearchTarget
         return;
     };
     if !match target {
-        SearchTarget::Layer | SearchTarget::File(_) | SearchTarget::Inside(_) => true,
+        SearchTarget::Layer | SearchTarget::File(..) | SearchTarget::Inside(_) => true,
         SearchTarget::Contact(id) => scene.contacts.iter().any(|contact| &contact.id == id),
         SearchTarget::Part(id) => scene.parts.iter().any(|part| &part.id == id),
     } {
@@ -568,7 +570,7 @@ fn open_target(view: &mut SystemGraphView, instance: &str, target: &SearchTarget
                 view.explorer.selected_part = Some((instance.to_owned(), part.clone()));
             }
         }
-        SearchTarget::File(path) => view.open_linked_file(instance, path),
+        SearchTarget::File(path, symbol) => view.open_linked_file(instance, path, symbol.as_deref()),
         SearchTarget::Inside(card) => view.open_inside(card),
         SearchTarget::Layer => {}
     }
@@ -623,7 +625,7 @@ fn route_stop(
     target: &SearchTarget,
 ) -> Option<(String, Option<String>)> {
     match target {
-        SearchTarget::Layer | SearchTarget::File(_) | SearchTarget::Inside(_) => Some((instance.to_owned(), None)),
+        SearchTarget::Layer | SearchTarget::File(..) | SearchTarget::Inside(_) => Some((instance.to_owned(), None)),
         SearchTarget::Contact(contact) => Some((instance.to_owned(), Some(contact.clone()))),
         SearchTarget::Part(part) => mounted
             .get(&(instance.to_owned(), part.clone()))

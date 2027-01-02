@@ -309,6 +309,7 @@ impl Command {
                 | Self::ReadResources(_)
                 | Self::Fault(_, crate::FaultCommand::Analyze)
                 | Self::ReadSourceBreakpoints(_)
+                | Self::DisassembleElf(..)
                 | Self::Symbols { .. }
                 | Self::Peripherals { .. }
                 | Self::Rtos(crate::RtosCommand::Detect { .. } | crate::RtosCommand::Tasks { .. })

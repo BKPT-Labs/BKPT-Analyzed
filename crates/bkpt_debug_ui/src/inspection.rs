@@ -6,6 +6,8 @@ use gpui::{prelude::*, *};
 use gpui_component::{input::Input, tooltip::Tooltip};
 use va_gpui_kit::theme::{sp, Palette, MONO_FONT};
 
+pub(crate) mod registers;
+
 impl PanelKind {
     /// One lane for each core. The instruction history draws its own and sends no inspections.
     pub(crate) fn has_core_lanes(self) -> bool {
@@ -31,7 +33,7 @@ impl DebugWorkspace {
         &self, panel: PanelInstance, input: &crate::live::PaneInput,
         bank: &bkpt_debug_model::SystemRegisters, stop: u64, p: &Palette, cx: &mut Context<Self>,
     ) -> Div {
-        let mut rows = div().flex().flex_col().flex_shrink_0().gap(sp(2.));
+        let mut rows = div().flex().flex_col().flex_shrink_0().gap(sp(2.)).pr(sp(10.));
         let mut title = format!("{} · stop {stop}", bank.core);
         if let Some(word) = bank.registers.iter().find(|word| word.name == "DSCSR") {
             title.push_str(if word.value & (1 << 16) != 0 { " · Halted in Secure state" } else { " · Halted in Non-secure state" });
@@ -47,23 +49,29 @@ impl DebugWorkspace {
             }
             let raw = format!("0x{:08X}", word.value);
             let name = word.name.clone();
+            let previous = self.live.registers.get(&panel.id)
+                .and_then(|pane| pane.core.changed.get(&name))
+                .filter(|(address, _)| *address == word.address).map(|(_, value)| *value);
+            let changed = previous.is_some();
             let expanded = input.expanded_register.as_ref() == Some(&name);
             let fields = crate::fault_registers::register(&name);
             let id = SharedString::from(format!("core-word-{}-{name}", panel.id.0));
+            let expandable = fields.is_some() || changed;
             let label = fields.map_or(name.as_str(), |(label, _, _)| label);
             let mut detail = format!("{label} · 0x{:08X}", word.address);
             if name == "DFSR" {
                 detail.push_str("\nStop handling may have cleared these flags. Fault Analyzer retains caught status.");
             }
             let row = div().id(id.clone()).debug_selector(move || id.to_string())
+                .when(changed, |d| d.bg(p.warn_soft).text_color(p.warn).font_weight(FontWeight::SEMIBOLD))
                 .flex().items_center().gap(sp(3.)).py(sp(1.)).font_family(MONO_FONT)
                 .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
-                .child(div().w(sp(9.)).child(if fields.is_none() { "" } else if expanded { "▾" } else { "›" }))
+                .child(div().w(sp(9.)).child(if !expandable { "" } else if expanded { "▾" } else { "›" }))
                 .child(div().w(sp(58.)).flex_shrink_0().child(name.clone()))
                 .child(div().flex_shrink_0().child(raw.clone()))
                 .child(div().flex_1().min_w_0().truncate().text_right().text_color(p.text_dim)
                     .child(format!("0x{:08X}", word.address)))
-                .when(fields.is_some(), |row| row.cursor_pointer()
+                .when(expandable, |row| row.cursor_pointer()
                     .hover(|style| style.bg(p.surface_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(input) = this.live.inputs.get_mut(&panel.id) {
@@ -72,9 +80,9 @@ impl DebugWorkspace {
                         }
                     })));
             rows = rows.child(row);
-            if expanded && fields.is_some() {
+            if expanded && expandable {
                 rows = rows.child(crate::fault_analyzer::register_fields(
-                    &input.selection.core_role, &word.name, &raw, &bank.profile, bank.security, bank.fpu, p,
+                    &input.selection.core_role, &word.name, &raw, &bank.profile, bank.security, bank.fpu, Some(previous.unwrap_or(word.value) ^ word.value), p,
                 ));
             }
         }
@@ -122,21 +130,12 @@ impl DebugWorkspace {
                 .into_any_element();
         };
         if panel.kind == PanelKind::Registers && self.system_registers_available(input) {
-            let mut tabs = div().flex().items_center().gap(sp(4.)).p(sp(2.)).flex_shrink_0();
-            for (label, core) in [("General", false), ("Core", true)] {
-                let selected = input.core_registers == core;
-                tabs = tabs.child(button(SharedString::from(format!("registers-{}-{label}", panel.id.0)), label, p)
-                    .when(selected, |tab| tab.bg(p.accent_soft).font_weight(FontWeight::SEMIBOLD))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(input) = this.live.inputs.get_mut(&panel.id) {
-                            if input.core_registers == core { return; }
-                            input.core_registers = core;
-                            this.refresh(panel, cx);
-                            cx.notify();
-                        }
-                    })));
+            body = body.child(self.register_tabs(panel, input, p, cx));
+            if let Some(pane) = self.live.registers.get(&panel.id) {
+                if let Some(fraction) = pane.split {
+                    return body.child(self.split_registers(panel, input, pane.secondary, fraction, p, cx)).into_any_element();
+                }
             }
-            body = body.child(tabs);
         }
         if panel.kind == PanelKind::Memory {
             body = body.child(self.memory_header(panel, p, cx));
@@ -158,8 +157,14 @@ impl DebugWorkspace {
                         }),
                 );
         }
+        body.child(self.inspection_rows(panel, input, panel.id, p, cx)).into_any_element()
+    }
+
+    fn inspection_rows(&self, panel: PanelInstance, input: &crate::live::PaneInput, read: bkpt_debug_model::PanelId, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut rows = div()
-            .id(("inspection-rows", panel.id.0))
+            .id(("inspection-rows", read.0))
+            .min_w_0()
+            .when(panel.kind == PanelKind::Registers, |rows| rows.overflow_x_scroll())
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -271,11 +276,13 @@ impl DebugWorkspace {
                     .text_size(sp(10.)).text_color(p.err).child(failure));
             }
         }
-        let state = self.live.snapshot.panels.get(&panel.id);
+        let state = self.live.snapshot.panels.get(&read);
         let status = state.map(|s| s.status());
         rows = match status {
-            _ if self.live.snapshot.waiting_inspections.contains(&panel.id) =>
-                rows.text_color(p.text_dim).child("Waiting for instruction capture…"),
+            _ if self.live.snapshot.waiting_inspections.contains(&read) =>
+                rows.text_color(p.text_dim).child(if self.live.snapshot.busy.as_deref() == Some("Configuring instruction history") {
+                    "Waiting for instruction capture…"
+                } else { "Waiting for a read slot…" }),
             None if panel.kind == PanelKind::Breakpoints => rows.when(saved.is_empty(), |r| r.child("Breakpoint list has not been read.")),
             // This is about the expression. Without one it reads as if the live watches had no value.
             None if panel.kind == PanelKind::Watch && input.text.read(cx).value().trim().is_empty() => rows,
@@ -397,11 +404,18 @@ impl DebugWorkspace {
                         }
                     }
                     InspectionData::SystemRegisters(bank) => {
+                        // Keep the bank's scroll position off the short Pending view.
+                        if let Some(pane) = self.live.registers.get(&panel.id) {
+                            rows = rows.track_scroll(&pane.core_scroll);
+                        }
                         rows = rows.child(self.system_register_rows(panel, input, bank, context.stop_id, p, cx));
                     }
                     InspectionData::Registers(values) => {
-                        for value in values {
-                            rows = rows.child(register_row(value,p));
+                        if let Some(pane) = self.live.registers.get(&panel.id) {
+                            rows = rows.track_scroll(&pane.general_scroll);
+                        }
+                        for (index, value) in values.iter().enumerate() {
+                            rows = rows.child(self.general_register_row(panel.id, index, value, p, cx));
                         }
                     }
                     InspectionData::Memory(blocks) => {
@@ -479,7 +493,7 @@ impl DebugWorkspace {
                 rows
             }
         };
-        body.child(rows).into_any_element()
+        rows.into_any_element()
     }
 }
 
@@ -709,10 +723,4 @@ mod tests {
             assert_eq!(workspace.breakpoint_row_label(&"worker".into(), &point), format!("{expected} · GPIOA.ODR"));
         }
     }
-}
-
-pub(crate) fn register_row(value: &bkpt_debug_model::Register, p: &Palette) -> Div {
-    div().flex().font_family(MONO_FONT)
-        .child(div().w(sp(70.)).text_color(p.text_dim).child(value.name.clone()))
-        .child(value.value.clone())
 }

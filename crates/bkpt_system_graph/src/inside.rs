@@ -569,6 +569,12 @@ pub struct Known {
     contents: HashMap<String, Contents>,
     /// The ids of the cards that show a file, by its path.
     files: HashMap<String, Vec<String>>,
+    /// Where a path has direct symbols, all its cards, including whole files.
+    by_path: HashMap<String, Vec<String>>,
+    /// Resolved and unresolved symbol counts for the module badges.
+    symbol_counts: HashMap<String, (usize, usize)>,
+    /// The first direct destination of each indexed declaration.
+    destinations: HashMap<String, String>,
     /// The id of each card by its module and what a chat calls it.
     called: HashMap<String, HashMap<String, String>>,
     declared: Vec<Declared>,
@@ -686,6 +692,9 @@ fn is_named(card: &SheetCard) -> bool {
 impl Known {
     fn new(Layers { cards, sheets, contents, indexed, spelling, without, parts, linked }: Layers, code: Option<Arc<Code>>) -> Self {
         let mut files: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_path: HashMap<String, Vec<String>> = HashMap::new();
+        let mut symbol_counts = HashMap::new();
+        let mut copies: HashMap<String, (&SheetCard, Vec<String>)> = HashMap::new();
         let mut called: HashMap<String, HashMap<String, String>> = HashMap::new();
         let (mut declared, mut stale, mut diagrams) = (Vec::new(), Vec::new(), Vec::new());
         let layers = cards.iter().chain(sheets.iter().map(|(id, sheet)| (id, &sheet.cards)));
@@ -694,17 +703,38 @@ impl Known {
             if let Some((module, stops)) = parse(&id) {
                 called.entry(module.to_owned()).or_default().insert(words(&stops), id.clone());
             }
-            if is_named(card) {
+            if is_named(card) && !matches!(card.stop, Stop::Symbol { .. }) {
                 declared.push(Declared::new(card, Arc::new(vec![id.clone()]), String::new()));
             }
             if let Some(path) = card.file() {
                 files.entry(spelling.key(path)).or_default().push(id);
+            } else if let Stop::Symbol { path, id: symbol } = &card.stop {
+                let (resolved, unknown) = symbol_counts.entry(owner(&id).to_owned()).or_insert((0, 0));
+                if card.has_text {
+                    *resolved += 1;
+                } else {
+                    *unknown += 1;
+                }
+                copies.entry(described(path, symbol)).or_insert_with(|| (card, Vec::new())).1.push(id.clone());
+                by_path.entry(spelling.key(path)).or_default().push(id);
             } else if card.diagram().is_some() {
                 if card.state == State::Stale {
                     stale.push(id.clone());
                 }
                 diagrams.push((!card.ghost, card.title.to_lowercase(), id));
             }
+        }
+        let mut destinations = HashMap::new();
+        for (item, (card, mut ids)) in copies {
+            ids.sort();
+            if let Some(first) = ids.first().filter(|_| card.has_text) {
+                destinations.insert(item, first.clone());
+            }
+            declared.push(Declared::new(card, Arc::new(ids), String::new()));
+        }
+        for (path, cards) in &mut by_path {
+            cards.extend(files.get(path).into_iter().flatten().cloned());
+            cards.sort();
         }
         stale.sort();
         diagrams.sort();
@@ -730,6 +760,9 @@ impl Known {
         files.values_mut().for_each(|cards| cards.sort());
         Self {
             files,
+            by_path,
+            destinations,
+            symbol_counts,
             called,
             declared,
             code,
@@ -781,7 +814,7 @@ impl Atlas {
         let mut marks = Marks { trouble: trouble(stage, self.known.code.is_some()), ..Marks::default() };
         let mark = |card: &mut SheetCard| card.mark = UNSAVED.to_owned();
         for path in unsaved.into_iter().map(|path| self.known.spelling.key(path)) {
-            for id in self.known.files.get(&path).into_iter().flatten() {
+            for id in self.linked_at(&path) {
                 let Some((layer, stop)) = parent(id).zip(last(id)) else { continue };
                 if let Some((_, sheet)) = marks.sheets.get(layer).or_else(|| self.known.sheets.get(layer)) {
                     let mut sheet = Sheet::clone(sheet);
@@ -979,8 +1012,9 @@ impl Atlas {
     /// `module`, or else in the first other module that has one.
     fn leads(&self, module: &str, path: &str, id: Option<&str>) -> Option<String> {
         let item = id.map_or_else(|| path.to_owned(), |id| described(path, id));
+        let direct = || id.and_then(|_| self.known.destinations.get(&item).cloned());
         let others = || self.file(path).iter().find_map(|file| self.called(owner(file), &item));
-        self.called(module, &item).or_else(others)
+        self.called(module, &item).or_else(direct).or_else(others)
     }
 
     /// The same with the texts of `texts` in place of those read before,
@@ -1007,12 +1041,36 @@ impl Atlas {
         self.known.files.get(&self.known.spelling.key(path)).map_or(&[], Vec::as_slice)
     }
 
+    /// File and function cards for edit markers, search, and review.
+    pub fn linked_at(&self, path: &str) -> &[String] {
+        let path = self.known.spelling.key(path);
+        self.known.by_path.get(&path).or_else(|| self.known.files.get(&path)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Find a specific link without also selecting other functions in the file.
+    pub fn linked_card(&self, module: &str, path: &str, symbol: Option<&str>) -> Option<&String> {
+        let direct = || {
+            let name = symbol?;
+            self.linked_at(path).iter().find(|id| {
+                owner(id) == module && self.card(id).is_some_and(|card| {
+                    matches!(card.stop, Stop::Symbol { .. }) && (card.title == name
+                        || card.place.as_ref().and_then(|place| place.symbol.as_deref()) == Some(name))
+                })
+            })
+        };
+        direct().or_else(|| self.file(path).iter().find(|card| owner(card) == module))
+    }
+
+    pub fn symbol_counts(&self, module: &str) -> (usize, usize) {
+        self.known.symbol_counts.get(module).copied().unwrap_or_default()
+    }
+
     /// The same for a path as an agent names it: from a folder of the
     /// editor, or absolute, in either separator.
     pub fn file_named(&self, name: &str) -> &[String] {
         let name = self.known.spelling.key(&name.replace('\\', "/"));
         let from_each_folder = std::iter::successors(Some(name.as_str()), |path| Some(path.split_once('/')?.1));
-        from_each_folder.into_iter().find_map(|path| self.known.files.get(path)).map_or(&[], Vec::as_slice)
+        from_each_folder.into_iter().find_map(|path| self.known.by_path.get(path).or_else(|| self.known.files.get(path))).map_or(&[], Vec::as_slice)
     }
 
     /// The declarations a lowercased query matches, the best first, each with
@@ -1029,10 +1087,10 @@ impl Atlas {
         match parse(layer) {
             Some((_, stops)) => match stops.first() {
                 Some(Stop::Files | Stop::File { .. }) => true,
-                Some(Stop::Part { name }) => name == files::NOT_LINKED,
+                Some(Stop::Part { name }) => name == files::NOT_LINKED || name == "functions",
                 _ => false,
             },
-            None => self.cards(layer).iter().any(|card| card.file().is_some()),
+            None => self.cards(layer).iter().any(|card| card.of_file().is_some()),
         }
     }
 
@@ -1046,6 +1104,7 @@ impl Atlas {
                 Stop::Files | Stop::Folder { .. } | Stop::File { .. } => files = true,
                 Stop::Part { .. } => files |= self.is_of_files(&below(layer, &card.stop)),
                 Stop::Module { .. } | Stop::Diagram { .. } => {}
+                Stop::Symbol { .. } if !is_inside(layer) => {}
                 Stop::Symbol { .. } | Stop::Chip { .. } | Stop::Kind { .. } | Stop::Record { .. } | Stop::Node { .. } => return false,
             }
         }

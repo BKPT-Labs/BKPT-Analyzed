@@ -22,6 +22,8 @@ pub struct ImageSources {
     pub identity: String,
     pub files: BTreeSet<String>,
     pub functions: BTreeSet<String>,
+    pub code: BTreeMap<String, std::sync::Arc<Vec<(u64, u64)>>>,
+    pub ambiguous_zero: BTreeSet<String>,
     /// When the ELF was last written: a source saved after it is newer than
     /// the build.
     pub built: Option<std::time::SystemTime>,
@@ -40,10 +42,15 @@ impl SourceIndex {
                 paths.push(((core.role.clone(), image.id.clone()), path.clone()));
                 let result = ImageSources::load(&path, deadline).map(|mut sources| {
                     if let Some(artifacts) = &setup.launch_artifacts {
-                        sources.files = sources.files.into_iter().map(|file| {
-                            artifacts.source().editor_path(Path::new(&file))
-                                .map(|path| source_path(&crate::launch::tool_path(&path))).unwrap_or(file)
-                        }).collect();
+                        let editor_path = |file: String| artifacts.source().editor_path(Path::new(&file))
+                            .map(|path| source_path(&crate::launch::tool_path(&path))).unwrap_or(file);
+                        sources.files = sources.files.into_iter().map(editor_path).collect();
+                        sources.ambiguous_zero = sources.ambiguous_zero.into_iter().map(editor_path).collect();
+                        let mut mapped = BTreeMap::<String, Vec<_>>::new();
+                        for (file, ranges) in sources.code {
+                            mapped.entry(editor_path(file)).or_default().extend(ranges.iter().copied());
+                        }
+                        sources.code = merged_code(mapped);
                     }
                     sources
                 });
@@ -121,6 +128,41 @@ fn join(directory: &str, path: &str) -> String {
         format!("{}/{path}", directory.trim_end_matches(['/', '\\']))
     }
 }
+// Linker garbage collection can leave a discarded sequence at address
+// zero. GDB itself can then name a removed function for the surviving
+// bytes. Keep the other sequences, even in the same translation unit.
+#[derive(Default)]
+struct ZeroSequences {
+    count: usize,
+    ranges: BTreeMap<String, Vec<(u64, u64)>>,
+}
+impl ZeroSequences {
+    fn finish(self, code: &mut BTreeMap<String, Vec<(u64,u64)>>) -> BTreeSet<String> {
+        if self.count > 1 {
+            return self.ranges.into_keys().collect();
+        }
+        for (path, ranges) in self.ranges {
+            code.entry(path).or_default().extend(ranges);
+        }
+        BTreeSet::new()
+    }
+}
+
+fn merged_code(code: BTreeMap<String, Vec<(u64, u64)>>) -> BTreeMap<String, std::sync::Arc<Vec<(u64, u64)>>> {
+    code.into_iter().map(|(file, mut ranges)| {
+        ranges.sort_unstable();
+        let mut merged = Vec::<(u64, u64)>::new();
+        for (start, end) in ranges {
+            if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        (file, std::sync::Arc::new(merged))
+    }).collect()
+}
+
 type Reader<'a> = EndianSlice<'a, RunTimeEndian>;
 fn text(
     dwarf: &gimli::Dwarf<Reader<'_>>,
@@ -230,6 +272,12 @@ impl ImageSources {
         let dwarf = sections.borrow(|data| EndianSlice::new(data, endian));
         let mut units = dwarf.units();
         let mut files = BTreeSet::new();
+        let mut code = BTreeMap::<String, Vec<_>>::new();
+        let mut zero = ZeroSequences::default();
+        // Discard linker tombstones outside executable sections, including zero
+        // only when zero is not actually mapped to code.
+        let executable_sections: BTreeMap<_, _> = file.sections().filter(|s| s.kind() == object::SectionKind::Text)
+            .filter_map(|s| Some((s.address(), s.address().checked_add(s.size())?))).collect();
         let mut path_bytes = 0usize;
         while let Some(header) = units.next().map_err(|e| e.to_string())? {
             check()?;
@@ -243,11 +291,29 @@ impl ImageSources {
                 .unwrap_or("");
             let mut paths = BTreeMap::new();
             let mut rows = program.rows();
+            let mut previous = None::<(u64, u64)>;
+            let mut sequence_start = None;
             while let Some((header, row)) = rows.next_row().map_err(|e| e.to_string())? {
                 check()?;
-                if row.end_sequence() || row.line().is_none() {
+                let end = row.address();
+                if let Some((start, index)) = previous.take() {
+                    if start < end && executable_sections.range(..=start).next_back().is_some_and(|(_, limit)| end <= *limit) {
+                        if let Some(Some(path)) = paths.get(&index) {
+                            let ranges = if sequence_start == Some(0) { &mut zero.ranges } else { &mut code };
+                            ranges.entry(String::clone(path)).or_default().push((start, end));
+                        }
+                    }
+                }
+                if row.end_sequence() {
+                    sequence_start = None;
                     continue;
                 }
+                if sequence_start.is_none() {
+                    sequence_start = Some(end);
+                    if end == 0 { zero.count += 1; }
+                }
+                if row.line().is_none() { continue; }
+                previous = Some((end, row.file_index()));
                 let path = paths.entry(row.file_index()).or_insert_with(|| {
                     let file = row.file(header)?;
                     let name = text(&dwarf, &unit, file.path_name())?;
@@ -271,6 +337,8 @@ impl ImageSources {
             identity,
             files,
             functions,
+            ambiguous_zero: zero.finish(&mut code),
+            code: merged_code(code),
             built: None,
         })
     }
@@ -366,6 +434,25 @@ mod tests {
         assert!(
             ImageSources::parse(b"not an image", Instant::now() + Duration::from_secs(2)).is_err()
         );
+    }
+    #[test]
+    fn competing_zero_sequences_do_not_claim_each_others_instructions() {
+        let mut code = BTreeMap::from([("other.c".to_owned(),vec![(16,30)])]);
+        let zero = ZeroSequences { count:2, ranges:[("boot.c".to_owned(),vec![(0,16)]), ("other.c".to_owned(),vec![(0,26)])].into() };
+        assert_eq!(zero.finish(&mut code), BTreeSet::from(["boot.c".to_owned(),"other.c".to_owned()]));
+        assert_eq!(code["other.c"], [(16,30)]);
+        assert!(!code.contains_key("boot.c"));
+        let unique = ZeroSequences { count:1, ranges:[("boot.c".to_owned(),vec![(0,16)])].into() };
+        assert!(unique.finish(&mut code).is_empty());
+        assert_eq!(code["boot.c"], [(0,16)]);
+    }
+    #[test]
+    fn code_ranges_keep_inline_gaps_and_addresses_above_four_gib() {
+        let base = 0x1_0000_0000;
+        let code = merged_code([("one".into(), vec![(base+8,base+10),(base,base+4),(base+4,base+6)]),
+                               ("two".into(), vec![(base+6,base+8)])].into());
+        assert_eq!(&*code["one"], &[(base,base+6),(base+8,base+10)]);
+        assert_eq!(&*code["two"], &[(base+6,base+8)]);
     }
     #[test]
     fn shared_source_needs_a_matching_hint_and_never_uses_basename() {

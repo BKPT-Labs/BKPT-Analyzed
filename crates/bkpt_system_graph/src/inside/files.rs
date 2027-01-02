@@ -413,27 +413,60 @@ pub fn layers(links: &[FileLink], found: &[Found], assembly: &Assembly, known: O
     roles.push("tests");
     roles.extend(DOCUMENT_ROLES);
 
-    let mut owners: HashMap<String, &str> = HashMap::new();
-    for link in links {
-        if let Some(module) = link.modules.first() {
-            owners.entry(known.spelling.key(&link.path)).or_insert(module);
-        }
-    }
+    // A function is a destination in its own right. Only an explicit file
+    // link puts all its declarations and their calls on this module.
+    let mut functions = BTreeMap::new();
+    let mut whole_files = HashSet::new();
+    let mut targets = HashMap::new();
     let own: BTreeMap<&str, Vec<Linked>> = own
         .into_iter()
         .map(|(module, links)| {
-            let mut files: BTreeMap<&str, Linked> = BTreeMap::new();
+            let mut files: BTreeMap<String, Linked> = BTreeMap::new();
             for (link, found) in links {
-                let file = files.entry(&link.path).or_insert_with(|| Linked { path: &link.path, links: Vec::new() });
+                let file = files.entry(known.spelling.key(&link.path)).or_insert_with(|| Linked { path: &link.path, links: Vec::new() });
                 file.links.push((link, found));
             }
+            let mut direct = BTreeMap::new();
+            for file in files.values_mut() {
+                if (known.indexes)(file.path) && file.links.iter().all(|(link, _)| link.symbol.is_some()) {
+                    let path = file.path;
+                    file.links.retain(|&(link, found)| {
+                        let Some(symbol) = link.symbol.as_deref() else { return true };
+                        let code = known.code.filter(|_| found != Found::Missing);
+                        let at = code.and_then(|code| code.named(path, symbol, link.line));
+                        let declared = at.and_then(|at| code?.get(at));
+                        if declared.is_some_and(|declared| !declared.kind.callable()) {
+                            return true;
+                        }
+                        if let Some(at) = at {
+                            targets.entry(at).or_insert(module);
+                        }
+                        let id = declared.map_or(symbol, |declared| declared.id.as_str());
+                        let group = direct.entry((path, id, at)).or_insert_with(|| Linked { path, links: Vec::new() });
+                        group.links.push((link, found));
+                        false
+                    });
+                }
+            }
+            if !direct.is_empty() {
+                functions.insert(module, direct);
+            }
+            files.retain(|_, file| !file.links.is_empty());
+            whole_files.extend(files.keys().map(|path| (module, path.clone())));
             (module, files.into_values().collect())
         })
         .collect();
+    let mut owners: HashMap<String, &str> = HashMap::new();
+    for link in links {
+        let path = known.spelling.key(&link.path);
+        if let Some(module) = link.modules.iter().map(String::as_str).find(|module| whole_files.contains(&(*module, path.clone()))) {
+            owners.entry(path).or_insert(module);
+        }
+    }
     let direct = |module: &str, files: &[Linked]| !holders.contains(module) && files.len() <= ON_A_LEAF;
     let layer_of: HashMap<&str, String> = own
         .iter()
-        .map(|(module, files)| (*module, if direct(module, files) { (*module).to_owned() } else { below(module, &Stop::Files) }))
+        .map(|(module, files)| (*module, if direct(module, files) || functions.contains_key(module) { (*module).to_owned() } else { below(module, &Stop::Files) }))
         .collect();
 
     let there = links.iter().zip(found).filter(|(link, found)| **found != Found::Missing && (known.indexes)(&link.path));
@@ -443,16 +476,29 @@ pub fn layers(links: &[FileLink], found: &[Found], assembly: &Assembly, known: O
     for (module, files) in &own {
         made.linked.insert((*module).to_owned(), files.len());
         let planned = around(module).any(|module| not_built.contains(module));
-        let mut maker = Maker { planned, known, owners: &owners, layer_of: &layer_of, made: &mut made, already: &mut already };
+        let mut maker = Maker { planned, known, targets: &targets, owners: &owners, layer_of: &layer_of, made: &mut made, already: &mut already };
         let module = *module;
-        if direct(module, files) {
+        let mut cards = if files.is_empty() {
+            Vec::new()
+        } else if direct(module, files) {
             let cards = files.iter().map(|file| maker.file(module, file, true)).collect();
-            let cards = maker.calls_of_a_leaf(module, files, cards);
-            made.cards.insert(module.to_owned(), cards);
+            maker.calls_of_a_leaf(module, files, cards)
         } else {
-            let card = maker.all(module, files, &roles, within.get(module).map_or(0, HashSet::len));
-            made.cards.insert(module.to_owned(), vec![card]);
+            vec![maker.all(module, files, &roles, within.get(module).map_or(0, HashSet::len))]
+        };
+        if let Some(direct) = functions.remove(module) {
+            let group = direct.len() > ON_A_LEAF;
+            let stop = Stop::Part { name: "functions".to_owned() };
+            let layer = if group { below(module, &stop) } else { module.to_owned() };
+            let functions = direct.into_iter().map(|((_, name, at), linked)| maker.function(&layer, &linked, name, at));
+            if group {
+                let functions = functions.collect();
+                cards.push(maker.function_group(module, stop, "Functions".to_owned(), functions));
+            } else {
+                cards.extend(functions);
+            }
         }
+        made.cards.insert(module.to_owned(), cards);
     }
     made
 }
@@ -561,6 +607,8 @@ struct Maker<'a> {
     /// The module does not exist yet, so neither need its files.
     planned: bool,
     known: OfCode<'a>,
+    /// Direct links own only calls to this exact declaration.
+    targets: &'a HashMap<u32, &'a str>,
     /// The first module each file is linked to.
     owners: &'a HashMap<String, &'a str>,
     /// The layer that shows the files of a module.
@@ -588,7 +636,7 @@ impl<'a> Maker<'a> {
                 match slots.get(&target) {
                     Some(to) if *to != slot => joined.links.entry((slot, *to)).or_default().add(relation.call),
                     None if relation.call => {
-                        let owner = self.owners.get(&target).copied();
+                        let owner = self.targets.get(&relation.to).or_else(|| self.owners.get(&target)).copied();
                         let leaving = joined.leaving.entry((slot, owner)).or_default();
                         leaving.calls += 1;
                         *leaving.files.entry(path).or_default() += 1;
@@ -821,6 +869,55 @@ impl<'a> Maker<'a> {
             Arc::new(Below { sheets: sheets.into_iter().map(|(layer, sheet)| (layer.to_owned(), stamped(sheet))).collect(), called })
         });
         Contents { own: own.clone(), shared }
+    }
+
+    /// Keep large sets navigable using the same parts as folders.
+    fn function_group(&mut self, layer: &str, stop: Stop, title: String, cards: Vec<SheetCard>) -> SheetCard {
+        let key = below(layer, &stop);
+        let meta = counted(cards.len(), "symbol");
+        let share = share(cards.len());
+        let cards = if share == 1 {
+            cards
+        } else {
+            cards.chunks(share).enumerate().map(|(index, part)| {
+                let title = ends(part.iter().map(|card| card.title.clone()));
+                let stop = Stop::Part { name: (index + 1).to_string() };
+                self.function_group(&key, stop, title, part.to_vec())
+            }).collect()
+        };
+        self.made.sheets.insert(key, Sheet { title: title.clone(), cards, ..Sheet::default() });
+        SheetCard { meta, has_inside: true, ..SheetCard::named(stop, title) }
+    }
+
+    /// Use the same declaration and text layer as a card inside a file.
+    /// Keep the link visible even while the index is being built.
+    fn function(&mut self, module: &str, linked: &Linked, name: &str, at: Option<u32>) -> SheetCard {
+        let path = linked.path;
+        let state = linked.state(self.planned);
+        let mut card = if let Some((code, at)) = self.known.code.zip(at) {
+            Layering { code, made: &mut self.made.sheets }.card(module, at)
+        } else {
+            let gone = matches!(state, State::Missing | State::Planned);
+            let stop = Stop::Symbol { path: path.to_owned(), id: name.to_owned() };
+            let line = linked.links.first().and_then(|(link, _)| link.line);
+            SheetCard {
+                tag: "symbol".to_owned(),
+                mark: if !gone && matches!(self.known.stage, Stage::Ready) && self.known.code.is_some_and(|code| code.omitted(path).is_none()) { "Not found".to_owned() } else { String::new() },
+                place: (!gone).then(|| Place { path: path.to_owned(), line, symbol: Some(name.to_owned()) }),
+                more: if gone { Arc::default() } else { self.of_index(path) },
+                ..SheetCard::named(stop, name.to_owned())
+            }
+        };
+        card.state = state;
+        card.meta = match card.place.as_ref().and_then(|place| place.line) {
+            Some(line) => format!("{path}:{line}"),
+            None => path.to_owned(),
+        };
+        for (link, found) in &linked.links {
+            card.facts.extend(link_facts(link, *found));
+            card.facts.extend(found.unchecked().map(line));
+        }
+        card
     }
 
     /// The card of one file in `layer`, and the layers below it.
@@ -1298,6 +1395,8 @@ mod tests {
         let mut links: Vec<Value> = (0..=ON_A_LEAF).map(|at| link(&format!("l{at}"), MCU, "implements", &format!("src/f{at:02}.c"))).collect();
         links[0]["target"]["symbol"] = json!("run");
         links[1]["target"]["symbol"] = json!("gone");
+        links.push(link("file0", MCU, "implements", "src/f00.c"));
+        links.push(link("file1", MCU, "implements", "src/f01.c"));
         links.extend([link("b", "root/Service_IO/J6", "implements", "src/pins.c"), link("p", MCU, "tests", "test.py")]);
         let links = files(&links_file(links)?, &assembly);
         let of = |path: &str, name: &str, at: u32| declared(Kind::Function, path, name, (at, at + 5));
@@ -1390,15 +1489,134 @@ mod tests {
     }
 
     #[test]
+    fn symbol_links_show_just_the_function_and_its_neighbors() -> Result<()> {
+        use super::super::{Lines, code::{Kind, tests::{call, declared}}};
+        let assembly = assembly()?;
+        let path = "main.c";
+        let target = |module, name| {
+            let mut value = link(name, module, "implements", path);
+            value["target"]["symbol"] = json!(name);
+            value
+        };
+        let raw = vec![target(IO, "main"), target(MCU, "fault_ready"), target(IO, "poll")];
+        let waiting = atlas(raw.clone(), &assembly, |_| Found::NoDigest)?;
+        assert_eq!(titles(&waiting, MCU), ["fault_ready"]);
+        assert!(!waiting.cards(MCU)[0].has_text);
+        let links = files(&links_file(raw)?, &assembly);
+        let source = "void main() { fault_ready(); }\nint fault_ready() {\n    return poll();\n}\nint poll() { return 1; }\nvoid unrelated() {}";
+        let lines = Lines::new(source.lines().collect(), Arc::default());
+        let all = [("main", (1, 1)), ("fault_ready", (2, 4)), ("poll", (5, 5)), ("unrelated", (6, 6))];
+        let declarations = all.into_iter().map(|(name, range)| {
+            let mut item = declared(Kind::Function, path, name, range);
+            item.block = lines.block(range);
+            item
+        }).collect();
+        let code = Code::new(declarations, vec![call(0, 1), call(1, 2)], HashMap::new(), Spelling::default());
+        let ready = Atlas::of(made_layers(&links, &assembly, &code), Some(Arc::new(code)));
+        assert_eq!(titles(&ready, MCU), ["fault_ready"]);
+        assert_eq!(titles(&ready, IO), ["main", "poll"]);
+        assert!(ready.file(path).is_empty());
+        assert_eq!(ready.linked_at(path).len(), 3);
+        assert_eq!(ready.file_named("folder/main.c"), ready.linked_at(path));
+        assert_eq!(ready.linked_files(MCU), 0);
+        let card = ready.cards(MCU).first().context("function")?;
+        let id = below(MCU, &card.stop);
+        assert!(card.listed().any(|fact| fact.link.as_ref().is_some_and(|link| link.id == "fault_ready")));
+        assert_eq!(ready.declared("fault_ready").len(), 1);
+        assert_eq!(ready.linked_card(MCU, path, Some("fault_ready")), Some(&id));
+        assert_eq!(ready.linked_card(IO, path, Some("fault_ready")), None);
+        assert_ne!(ready.linked_card(IO, path, Some("poll")), ready.linked_card(IO, path, Some("main")));
+        let excerpt = ready.extract(&id).context("function text")?.find(source.as_bytes()).map_err(anyhow::Error::msg)?;
+        assert_eq!(excerpt.text.trim(), "int fault_ready() {\n    return poll();\n}");
+        let sheet = ready.read(&id, Ok((excerpt, Vec::new()))).context("function layer")?.1;
+        assert_eq!(sheet.bands, ["Callers", "Callees"]);
+        assert_eq!(sheet.cards.len(), 2);
+        for (neighbor, linked) in sheet.cards.iter().zip(ready.cards(IO)) {
+            assert_eq!(neighbor.leads, Some(below(IO, &linked.stop)));
+        }
+        let marked = ready.marked(&Stage::Ready, [path]);
+        assert_eq!(marked.card(&id).context("marked")?.mark, super::super::UNSAVED);
+        Ok(())
+    }
+
+    #[test]
+    fn whole_file_calls_follow_only_the_linked_function_across_path_aliases() -> Result<()> {
+        use super::super::code::{Kind, tests::{call, declared}};
+        let assembly = assembly()?;
+        let mut link_a = link("ready", MCU, "implements", "Src/Main.c");
+        link_a["target"]["symbol"] = json!("ready");
+        let mut link_b = link("again", MCU, "tests", "src/main.c");
+        link_b["target"]["symbol"] = json!("ready");
+        let mut raw = vec![link_a, link_b, link("caller", IO, "implements", "input.c")];
+        let declarations = vec![
+            declared(Kind::Function, "input.c", "read", (1, 2)),
+            declared(Kind::Function, "src/main.c", "ready", (4, 5)),
+            declared(Kind::Function, "src/main.c", "other", (7, 8)),
+        ];
+        let code = Code::new(declarations, vec![call(0, 1), call(0, 2)], HashMap::new(), Spelling { case_sensitive: false });
+        let build = |raw| -> Result<Atlas> {
+            let links = files(&links_file(raw)?, &assembly);
+            Ok(Atlas::of(made_layers(&links, &assembly, &code), Some(Arc::new(code.clone()))))
+        };
+        let ready = build(raw.clone())?;
+        let [card] = ready.cards(MCU) else { anyhow::bail!("one function") };
+        assert_eq!(card.title, "ready");
+        assert_eq!(card.facts.iter().filter(|fact| fact.link.is_some()).count(), 2);
+        let sheet = ready.sheet(&all_files(IO)).context("caller")?;
+        assert!(sheet.cards.iter().any(|card| card.leads.as_deref() == Some(MCU) && card.meta == "1 call"));
+        assert!(sheet.cards.iter().any(|card| card.title == "Not in the graph" && card.meta.contains("1 call")));
+        raw.push(link("all", MCU, "implements", "src/MAIN.c"));
+        let whole = build(raw)?;
+        assert_eq!(whole.linked_files(MCU), 1);
+        assert_eq!(whole.symbol_counts(MCU), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn large_sets_of_direct_links_keep_every_function_reachable() -> Result<()> {
+        use super::super::code::{Kind, tests::declared};
+        let assembly = assembly()?;
+        let mut raw = Vec::new();
+        let mut items = Vec::new();
+        for n in 0..=MOST_TOGETHER {
+            let name = format!("f{n}");
+            let mut entry = link(&name, MCU, "implements", "main.c");
+            entry["target"]["symbol"] = json!(name);
+            raw.push(entry);
+            let line = n as u32 + 1;
+            items.push(declared(Kind::Function, "main.c", &name, (line, line)));
+        }
+        let links = files(&links_file(raw)?, &assembly);
+        let code = Code::new(items, Vec::new(), HashMap::new(), Spelling::default());
+        let atlas = Atlas::of(made_layers(&links, &assembly, &code), Some(Arc::new(code)));
+        assert_eq!(titles(&atlas, MCU), ["Functions"]);
+        assert_eq!(atlas.symbol_counts(MCU), (MOST_TOGETHER + 1, 0));
+        assert!(atlas.linked_at("main.c").iter().all(|id| atlas.extract(id).is_some()));
+        Ok(())
+    }
+
+    #[test]
     fn copies_of_a_module_share_what_a_file_declares_and_each_has_its_way_there() -> Result<()> {
         use super::super::code::{Kind, tests::declared};
         let assembly = assembly()?;
         let mut shared = link("fid", MCU, "implements", "src/fid.c");
         shared["subject"] = json!({"definition": {"id": "part.fid"}});
+        let mut whole = shared.clone();
+        whole["id"] = json!("whole");
         shared["target"]["symbol"] = json!("aim");
-        let links = files(&links_file(vec![shared, link("own", MCU, "implements", "src/fid.c")])?, &assembly);
+        let direct = files(&links_file(vec![shared.clone()])?, &assembly);
+        let links = files(&links_file(vec![shared, whole, link("own", MCU, "implements", "src/fid.c")])?, &assembly);
         let all = (0..30).map(|at| declared(Kind::Function, "src/fid.c", &if at == 7 { "aim".to_owned() } else { format!("f{at}") }, (at * 10 + 1, at * 10 + 9)));
         let code = Code::new(all.collect(), Vec::new(), HashMap::new(), Spelling::default());
+        let functions = Atlas::of(made_layers(&direct, &assembly, &code), Some(Arc::new(code.clone())));
+        let hits = functions.declared("aim");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1.cards().len(), 2);
+        for module in ["root/FID1", "root/Service_IO/FID2"] {
+            assert_eq!(titles(&functions, module), ["aim"]);
+            let card = functions.cards(module).first().context("the linked function")?;
+            assert!(functions.extract(&below(module, &card.stop)).is_some());
+        }
         let atlas = Atlas::of(made_layers(&links, &assembly, &code), Some(Arc::new(code)));
         let file = Stop::File { path: "src/fid.c".to_owned() };
         let [first, second, alone] = ["root/FID1", "root/Service_IO/FID2", MCU].map(|module| below(module, &file));

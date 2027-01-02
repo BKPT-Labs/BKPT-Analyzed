@@ -434,7 +434,7 @@ impl DebugWorkspace {
             .unwrap_or_else(|| {
                 div()
                     .p(sp(12.))
-                    .child("Connect and halt a core to inspect its instructions.")
+                    .child("Select a core and open a compiled source file.")
                     .into_any_element()
             }) };
         if self.code_mode == CodeMode::Disassembly {
@@ -501,7 +501,7 @@ mod security_tests {
         let mut index = SourceIndex::default();
         for image in ["s", "ns"] {
             index.images.insert((role.clone(), image.into()), Ok(ImageSources {
-                identity: image.into(), functions: Default::default(), built: None,
+                code: Default::default(), ambiguous_zero: Default::default(), identity: image.into(), functions: Default::default(), built: None,
                 files: [format!("{image}.c"), "shared.c".into()].into_iter()
                     .map(|file| source_path(&setup.root.join(file).to_string_lossy())).collect(),
             }));

@@ -351,6 +351,7 @@ records! {
         #[serde(default, skip_serializing_if = "Option::is_none")] line: Option<u32>
     }
     Disassembly { instructions: Vec<Instruction> }
+    ElfDisassembly { elf_identity: String, instructions: Vec<Instruction> }
     Child {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(length(max = 8))] preview_children: Option<Vec<Child>>,
@@ -785,6 +786,7 @@ pub fn result_schema(name: &str) -> Option<Value> {
         "etm.decode" => schema!(crate::etm::DecodeResult),
         "symbols.list" => schema!(crate::inspection::Symbols),
         "symbol.info" => schema!(crate::inspection::SymbolResult),
+        "elf.disassemble" => schema!(ElfDisassembly),
         "elf.symbols" => schema!(crate::inspection::FileSymbols),
         "elf.memory" => schema!(crate::inspection::MemoryLayout),
         "memory.resolve" => schema!(crate::inspection::Address),

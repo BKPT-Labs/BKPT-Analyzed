@@ -6114,9 +6114,8 @@ pub(super) fn render(
                     None => file_counts
                         .as_ref()
                         .filter(|(links, _)| links.contains_key(block.id.as_ref()))
-                        .map(|(_, atlas)| atlas.linked_files(&block.id))
-                        .filter(|count| *count > 0)
-                        .map(|count| (counted(count, "file", "files").into(), p.accent)),
+                        .and_then(|(_, atlas)| super::linked_summary(atlas, &block.id))
+                        .map(|label| (label.into(), p.accent)),
                 },
                 badge: block.badge.clone(),
                 radius,

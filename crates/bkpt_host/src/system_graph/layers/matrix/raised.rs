@@ -101,6 +101,8 @@ pub(super) struct Name {
 pub(super) enum Goal {
     /// The layer it is in, with this card selected.
     Card(String),
+    /// Enter the text and call relationships directly from the module.
+    Function(String),
     /// The same with this pin.
     Contact(Endpoint),
     /// A file the graph has no layer for, which only the editor shows.
@@ -420,6 +422,10 @@ fn arrive(view: &mut SystemGraphView, module: &str, goal: Option<Goal>, cx: &mut
     // What still comes of the turn of the wheel that opened it is not meant
     // for the layer it is in now.
     state.turn.end();
+    if let Some(Goal::Function(id)) = &goal {
+        enter(view, id, cx);
+        return;
+    }
     if let Some(Goal::Card(id)) = &goal {
         state.carried = Some(vec![id.clone()]);
     }
@@ -476,7 +482,7 @@ fn counts(source: &Source, child: Option<&Child>, module: &str) -> String {
     let of = |kind: fn(&Stop) -> bool| atlas.cards(module).iter().filter(|card| kind(&card.stop)).count();
     let diagrams = of(|stop| matches!(stop, Stop::Diagram { .. }));
     let chips = of(|stop| matches!(stop, Stop::Chip { .. }));
-    let files = atlas.linked_files(module);
+    let linked = super::linked_summary(atlas, module);
     // Without a kind to say, the line under the name goes on saying these.
     let (layers, contacts, hidden) = match child {
         Some(child) if child.kind.is_none() => (0, 0, 0),
@@ -487,7 +493,7 @@ fn counts(source: &Source, child: Option<&Child>, module: &str) -> String {
     };
     let parts = [
         (layers, counted(layers, "layer", "layers")),
-        (files, counted(files, "file", "files")),
+        (usize::from(linked.is_some()), linked.unwrap_or_default()),
         (diagrams, counted(diagrams, "diagram", "diagrams")),
         (chips, counted(chips, "chip catalog", "chip catalogs")),
         (contacts, Points::of(atlas, module).counted(contacts)),
@@ -523,16 +529,34 @@ fn names(card: &Card, overview: &blocks::Overview, at: usize, child: Option<&Chi
             _ => None,
         },
     });
-    let cards = inner.card.children.iter().map(|child| {
-        let only_in_editor = child.inside.as_ref().filter(|card| !child.holds_cards() && card.leads.is_none() && card.file().is_some());
+    let name = |child: &Child| {
+        let only_in_editor = child.inside.as_ref().filter(|card| {
+            !child.holds_cards() && card.leads.is_none()
+                && (card.file().is_some() || (!card.has_text && matches!(card.stop, Stop::Symbol { .. })))
+        });
         let file = only_in_editor.and_then(|card| Some(Goal::File(card.stop.clone(), card.place.clone()?)));
         Name {
             title: child.title.clone().into(),
             note: blocks::block_meta(child).into(),
-            goal: file.or_else(|| Some(Goal::Card(child.id.clone()))),
+            goal: if child.direct_function() {
+                Some(Goal::Function(child.id.clone()))
+            } else {
+                file.or_else(|| Some(Goal::Card(child.id.clone())))
+            },
         }
+    };
+    // A short pane can show only a few rows. Keep direct code links
+    // reachable before the connection list, including during indexing.
+    let children = &inner.card.children;
+    if !inner.overview.is_leaf() || inner.card.contacts.is_empty() {
+        return children.iter().map(name).collect();
+    }
+    let symbol = |child: &Child| child.inside.as_ref().is_some_and(|card| {
+        matches!(card.stop, Stop::Symbol { .. }) || matches!(&card.stop, Stop::Part { name } if name == "functions")
     });
-    pins.chain(cards).collect()
+    let functions = children.iter().filter(|child| symbol(child)).map(name);
+    let other = children.iter().filter(|child| !symbol(child)).map(name);
+    functions.chain(pins).chain(other).collect()
 }
 
 /// Puts the raised cards where this frame draws them, the last on top, and
@@ -772,6 +796,40 @@ mod tests {
         let facts = names(&inner.card, &inner.overview, place, Some(last), None);
         let facts: Vec<_> = facts.iter().map(|name| (name.title.as_ref(), name.note.as_ref(), name.goal.is_none())).collect();
         assert_eq!(facts, [("b.c is called", "2 calls", true)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_function_name_in_a_raised_module_opens_the_function_layer() -> Result<()> {
+        let assembly = Arc::new(assembly()?);
+        let topology = Arc::new(Topology::new(&assembly));
+        let root = assembly.root.clone();
+        let leaf = topology.children(&root).iter().find(|id| {
+            topology.children(id).is_empty() && assembly.scene(id).is_some_and(|scene| !scene.contacts.is_empty())
+        }).context("a leaf with connection rows")?.clone();
+        let stop = Stop::Symbol { path: "main.c".to_owned(), id: "fault_ready".to_owned() };
+        let card = SheetCard { stop: stop.clone(), title: "fault_ready".to_owned(), has_text: true, ..file("main.c", false) };
+        let atlas = Arc::new(Atlas::new(HashMap::from([(leaf.clone(), vec![card])]), HashMap::new()));
+        let source = Source { assembly, topology, atlas };
+        let (outer, inner) = (laid(&source, &root)?, laid(&source, &leaf)?);
+        let slot = outer.card.children.iter().position(|child| child.id == leaf).context("its card")?;
+        let child = outer.card.children.get(slot);
+        let listed = names(&outer.card, &outer.overview, slot, child, Some(&inner));
+        assert!(listed.iter().any(|name| matches!(name.goal, Some(Goal::Contact(_)))));
+        let function = listed.first().context("function above the connection rows")?;
+        assert_eq!(function.title.as_ref(), "fault_ready");
+        assert_eq!(function.goal, Some(Goal::Function(below(&leaf, &stop))));
+        assert!(counts(&source, child, &leaf).contains("1 function"));
+        let id = below(&leaf, &stop);
+        let (_, stops) = source.way(&id).context("function route")?;
+        assert_eq!(stops, [stop]);
+
+        let group = SheetCard { stop: Stop::Part { name: "functions".to_owned() }, ..file("Functions", true) };
+        let atlas = Arc::new(Atlas::new(HashMap::from([(leaf.clone(), vec![group])]), HashMap::new()));
+        let grouped = Source { atlas, ..source };
+        let inner = laid(&grouped, &leaf)?;
+        let rows = names(&outer.card, &outer.overview, slot, child, Some(&inner));
+        assert_eq!(rows.first().context("group")?.title.as_ref(), "Functions");
         Ok(())
     }
 

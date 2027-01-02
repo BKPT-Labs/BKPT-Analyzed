@@ -4,22 +4,22 @@ use crate::{FaultCapture, FaultCommand, HaltContext};
 use std::sync::Arc;
 
 pub(super) enum FaultResult {
-    Configuration(Result<Reply<r::FaultConfiguration>>),
+    Configuration(Result<Reply<r::FaultConfiguration>>, bool),
     Analysis(u64, Result<FaultCapture>),
 }
 
 impl FaultResult {
     pub(super) fn sequence(&self) -> u64 {
         match self {
-            Self::Configuration(Ok(reply)) => reply.event_sequence,
-            Self::Configuration(Err(_)) => 0,
+            Self::Configuration(Ok(reply), _) => reply.event_sequence,
+            Self::Configuration(Err(_), _) => 0,
             Self::Analysis(sequence, _) => *sequence,
         }
     }
 
     pub(super) fn error(&self) -> Option<&bkpt_client::Error> {
         match self {
-            Self::Configuration(result) => result.as_ref().err(),
+            Self::Configuration(result, _) => result.as_ref().err(),
             Self::Analysis(_, result) => result.as_ref().err(),
         }
     }
@@ -40,11 +40,14 @@ impl Worker {
             let command = if caught && !analyzed && state.attempted.as_ref() != Some(&context) {
                 state.attempted = Some(context.clone());
                 FaultCommand::Analyze
-            } else if state.configuration.is_none() && state.configure_attempt.as_ref() != Some(&context)
+            } else if state.configuration.is_none() && !state.catches_initialized
                 && self.state.view.control.driver == crate::DebugActor::Human
                 && self.state.view.control.phase == crate::HandoffPhase::Ready {
-                state.configure_attempt = Some(context.clone());
-                FaultCommand::Configure(vec!["all".into()])
+                // Initialization belongs to the session. A later halt must not
+                // clear user choices after a write with an uncertain outcome.
+                state.catches_initialized = true;
+                let classes = self.state.view.fault_preferences.classes(&self.state.setup, &context.endpoint);
+                FaultCommand::Configure(classes)
             } else {
                 continue;
             };
@@ -55,7 +58,7 @@ impl Worker {
         }
     }
 
-    pub(super) fn request_fault(&mut self, context: HaltContext, command: FaultCommand, fresh: bool) -> std::result::Result<(), String> {
+    pub(super) fn request_fault(&mut self, context: HaltContext, command: FaultCommand, manual: bool) -> std::result::Result<(), String> {
         self.can_read()?;
         self.can_read_core(&context.role)?;
         if !context.current(self.state.model.connection()) {
@@ -74,7 +77,7 @@ impl Worker {
                 let args: a::FaultConfigure = serde_json::from_value(serde_json::json!({"classes":classes})).map_err(|e| e.to_string())?;
                 let request = context.clone();
                 self.tasks.spawn(async move {
-                    Job::Fault(request, FaultResult::Configuration(client.call::<op::FaultConfigure>(args, options).await))
+                    Job::Fault(request, FaultResult::Configuration(client.call::<op::FaultConfigure>(args, options).await, manual))
                 });
             }
             FaultCommand::Analyze => {
@@ -82,7 +85,7 @@ impl Worker {
                 let request = context.clone();
                 self.tasks.spawn(async move {
                     let mut sequence = 0;
-                    let result = analyze(&client, &request, source_revision, options, fresh, &mut sequence).await;
+                    let result = analyze(&client, &request, source_revision, options, manual, &mut sequence).await;
                     Job::Fault(request, FaultResult::Analysis(sequence, result))
                 });
             }
@@ -100,11 +103,16 @@ impl Worker {
         state.pending = None;
         if !context.same_session(connection) { return; }
         match result {
-            FaultResult::Configuration(Ok(reply)) if context.accepts(&reply) => {
+            FaultResult::Configuration(Ok(reply), manual) if context.accepts(&reply) => {
+                // Save the confirmed selection, never a pending or failed request.
+                if manual {
+                    Arc::make_mut(&mut self.state.view.fault_preferences)
+                        .remember(&self.state.setup, &context.endpoint, &reply.result.enabled_classes);
+                }
                 state.configuration = Some(Arc::new(reply.result));
             }
-            FaultResult::Configuration(Ok(_)) => state.error = Some("Toolkit returned fault settings for another stop.".into()),
-            FaultResult::Configuration(Err(error)) => state.error = Some(error.to_string()),
+            FaultResult::Configuration(Ok(_), _) => state.error = Some("Toolkit returned fault settings for another stop.".into()),
+            FaultResult::Configuration(Err(error), _) => state.error = Some(error.to_string()),
             FaultResult::Analysis(_, result) if context.current(connection) => match result {
                 Ok(capture) if connection.and_then(|c| c.cores().get(&context.role)).is_some_and(|c| c.source_revision == capture.source_revision) => {
                     state.capture = Some(Arc::new(capture));

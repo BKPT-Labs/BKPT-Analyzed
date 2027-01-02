@@ -558,6 +558,9 @@ impl DebugWorkspace {
         for (id, input) in &self.live.inputs {
             if roles.contains(&input.selection.core_role) {
                 self.live.intents.hide(*id);
+                if let Some(pane) = self.live.registers.get(id) {
+                    self.live.intents.hide(pane.secondary);
+                }
             }
         }
         self.live

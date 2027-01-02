@@ -420,7 +420,7 @@ impl SystemGraphView {
                 self.changes.report.modules.keys().map(String::as_str).chain(stale.iter().map(|card| inside::owner(card))),
                 |id| topology.parent(id).map(str::to_owned),
             );
-            let cards = self.changes.report.files.keys().flat_map(|path| atlas.file(path)).chain(stale);
+            let cards = self.changes.report.files.keys().flat_map(|path| atlas.linked_at(path)).chain(stale);
             marks.extend(cards.flat_map(|card| inside::chain(card)).map(str::to_owned));
             self.changes.marks = Rc::new(marks);
             self.changes.topology = Arc::downgrade(topology);

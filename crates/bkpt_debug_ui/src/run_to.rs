@@ -225,7 +225,7 @@ mod tests {
             workspace.code_sources.index = Some(SourceIndex {
                 images: setup.session.cores.iter().map(|core| {
                     ((core.role.clone(), "app".into()), Ok(ImageSources {
-                        identity: core.role.0.clone(), files: Default::default(),
+                        code: Default::default(), ambiguous_zero: Default::default(), identity: core.role.0.clone(), files: Default::default(),
                         functions: ["main".into(), "worker_entry".into()].into(), built: None,
                     }))
                 }).collect(),

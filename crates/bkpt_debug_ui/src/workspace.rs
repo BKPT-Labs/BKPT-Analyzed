@@ -83,6 +83,8 @@ pub struct DebugWorkspace {
     pub(crate) code_sources: crate::code_sources::CodeSources,
     pub(crate) code_mode: crate::CodeMode,
     pub(crate) code_ratio: f32,
+    pub(crate) follow_source: bool,
+    pub(crate) fault_preferences: std::sync::Arc<bkpt_debug_runtime::FaultPreferences>,
     pub(crate) tab_strips: va_gpui_kit::tiling::TabStrips<PanelInstance>,
     #[cfg(feature = "automation")]
     pub(crate) tab_geometry: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<PanelKind, Bounds<Pixels>>>>,
@@ -152,6 +154,8 @@ impl Default for DebugWorkspace {
             code_sources: Default::default(),
             code_mode: crate::CodeMode::Source,
             code_ratio: 0.6,
+            follow_source: true,
+            fault_preferences: Default::default(),
             tab_strips: Default::default(),
             #[cfg(feature = "automation")]
             tab_geometry: Default::default(),
@@ -222,6 +226,17 @@ impl DebugWorkspace {
         discard: bool,
         cx: &mut Context<Self>,
     ) {
+        if let Some(pane) = self.live.registers.get(&lane.id) {
+            let secondary = pane.secondary;
+            self.live.intents.hide(secondary);
+            self.live.snapshot.panels.remove(&secondary);
+            if self.live.runtime.is_some() {
+                self.command(bkpt_debug_runtime::Command::ClosePanel(secondary), cx);
+            }
+            if discard {
+                self.live.registers.remove(&lane.id);
+            }
+        }
         if lane.kind == PanelKind::Peripherals && discard {
             self.peripheral_ui.open.retain(|(id, _)| *id != lane.id);
             self.peripheral_ui.scroll.remove(&lane.id);

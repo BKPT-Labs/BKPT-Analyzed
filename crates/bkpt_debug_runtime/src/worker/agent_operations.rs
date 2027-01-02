@@ -622,6 +622,7 @@ impl Worker {
             }) {
                 let state = self.state.view.faults.entry(role.clone()).or_default();
                 if error.outcome != Outcome::NotSent {
+                    state.catches_initialized = true;
                     state.configuration = None;
                 }
                 state.error = Some(error.message.clone());

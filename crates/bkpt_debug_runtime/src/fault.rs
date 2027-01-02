@@ -10,6 +10,58 @@ pub const FAULT_CLASSES: &[(&str, &str)] = &[
     ("usage", "UsageFault"), ("int", "IRQ errors"), ("sf", "SecureFault"),
 ];
 
+/// User choices follow the target endpoint across role renames and reordering.
+/// Empty choices are represented by the absence of an entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FaultPreferences(Vec<FaultChoice>);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FaultChoice {
+    project: std::path::PathBuf,
+    architecture: String,
+    board: String,
+    simulator: String,
+    endpoint: String,
+    classes: Vec<String>,
+}
+
+impl FaultChoice {
+    fn matches(&self, setup: &crate::config::Setup, endpoint: &str) -> bool {
+        let hardware = &setup.local.hardware;
+        self.project == setup.root && self.architecture == hardware.architecture
+            && self.board == hardware.board && self.simulator == hardware.simulator
+            && self.endpoint == endpoint
+    }
+}
+
+impl FaultPreferences {
+    pub(crate) fn classes(&self, setup: &crate::config::Setup, endpoint: &str) -> Vec<String> {
+        self.0.iter().find(|choice| choice.matches(setup, endpoint))
+            .map(|choice| Self::selectable(&choice.classes)).unwrap_or_default()
+    }
+
+    fn selectable(classes: &[String]) -> Vec<String> {
+        FAULT_CLASSES.iter().filter(|(name, _)| classes.iter().any(|class| class == name))
+            .map(|(name, _)| (*name).to_owned()).collect()
+    }
+
+    pub(crate) fn remember(&mut self, setup: &crate::config::Setup, endpoint: &str, enabled: &[String]) {
+        self.0.retain(|choice| !choice.matches(setup, endpoint));
+        let classes = Self::selectable(enabled);
+        if classes.is_empty() { return; }
+        let hardware = &setup.local.hardware;
+        self.0.push(FaultChoice {
+            project: setup.root.clone(),
+            architecture: hardware.architecture.clone(),
+            board: hardware.board.clone(),
+            simulator: hardware.simulator.clone(),
+            endpoint: endpoint.to_owned(),
+            classes,
+        });
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum FaultCommand {
     Configure(Vec<String>),
@@ -153,6 +205,6 @@ pub struct FaultState {
     pub capture: Option<Arc<FaultCapture>>,
     pub error: Option<String>,
     pub pending: Option<HaltContext>,
-    pub(crate) configure_attempt: Option<HaltContext>,
+    pub(crate) catches_initialized: bool,
     pub(crate) attempted: Option<HaltContext>,
 }

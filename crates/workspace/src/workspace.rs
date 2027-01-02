@@ -1971,6 +1971,12 @@ impl Workspace {
         }
 
         cx.on_focus_lost(window, |this, window, cx| {
+            // Another workspace in this window may already have restored focus.
+            if this.center_surface.is_some()
+                && window.focused(cx).is_some_and(|focus| focus.is_rendered(window))
+            {
+                return;
+            }
             let focus_handle = window
                 .focus_lost_restore_target(cx)
                 .unwrap_or_else(|| this.fallback_focus_handle(window, cx));
@@ -4803,8 +4809,7 @@ impl Workspace {
         }
 
         if focus_center {
-            self.active_pane
-                .update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx))
+            self.center_focus_handle(window, cx).focus(window, cx);
         }
 
         cx.notify();
@@ -4941,7 +4946,11 @@ impl Workspace {
     }
 
     pub fn focus_center_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(item) = self.active_item(cx) {
+        if let Some(center) =
+            self.workbench_for_hidden_pane(&self.active_pane.focus_handle(cx), window)
+        {
+            center.focus(window, cx);
+        } else if let Some(item) = self.active_item(cx) {
             item.item_focus_handle(cx).focus(window, cx);
         } else {
             log::error!("Could not find a focus target when switching focus to the center panes",);
@@ -5002,8 +5011,7 @@ impl Workspace {
                 });
 
                 if focus_center {
-                    self.active_pane
-                        .update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx))
+                    self.center_focus_handle(window, cx).focus(window, cx);
                 }
 
                 result_panel = panel;
@@ -5059,6 +5067,21 @@ impl Workspace {
             .find_map(|dock| dock.read(cx).panel::<T>())
     }
 
+    // A workbench can hide the entire editor group. Returning focus to an
+    // unmounted pane would lose the Workspace key context.
+    fn workbench_for_hidden_pane(&self, pane: &FocusHandle, window: &Window) -> Option<&FocusHandle> {
+        let center = &self.region_focus_handles.editor;
+        (self.center_surface.is_some() && !pane.is_rendered(window) && center.is_rendered(window))
+            .then_some(center)
+    }
+
+    fn center_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
+        let pane = self.active_pane.focus_handle(cx);
+        self.workbench_for_hidden_pane(&pane, window)
+            .cloned()
+            .unwrap_or(pane)
+    }
+
     // If a dock panel is zoomed, focus it instead of the center pane.
     // Otherwise, focusing the center pane triggers dismiss_zoomed_items_to_reveal
     // which closes the zoomed dock.
@@ -5077,7 +5100,7 @@ impl Workspace {
                     None
                 }
             })
-            .unwrap_or_else(|| self.active_pane.read(cx).focus_handle(cx))
+            .unwrap_or_else(|| self.center_focus_handle(window, cx))
     }
 
     fn dismiss_zoomed_items_to_reveal(
@@ -5108,8 +5131,7 @@ impl Workspace {
         }
 
         if focus_center {
-            self.active_pane
-                .update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx))
+            self.center_focus_handle(window, cx).focus(window, cx);
         }
 
         if self.zoomed_position != dock_to_reveal {
@@ -9284,12 +9306,12 @@ impl Workspace {
                 }
             }
             PartBehavior::Landmark { content } => {
-                // Only redirect to the (otherwise non-focusable) wrapper when a
-                // screen reader is active, so it is announced as a landmark.
-                // Without a screen reader, focus the interactive content so
-                // sighted keyboard users land somewhere usable, unchanged from
-                // before this feature existed.
-                if window.is_a11y_active() {
+                // A screen reader needs the landmark. The workbench also
+                // provides a focus target when it hides the editor pane.
+                if window.is_a11y_active()
+                    || (part.container == self.region_focus_handles.editor
+                        && self.workbench_for_hidden_pane(content, window).is_some())
+                {
                     window.focus(&part.container, cx);
                 } else {
                     window.focus(content, cx);
@@ -9340,7 +9362,38 @@ impl Workspace {
         cx: &mut App,
     ) -> impl IntoElement {
         if let Some(surface) = &self.center_surface {
-            return div().size_full().child(surface.clone()).into_any_element();
+            let center = &self.region_focus_handles.editor;
+            if !center.is_rendered(window) {
+                // On the first frame there may be no previous focus path for
+                // on_focus_lost to restore. Check the completed layout first.
+                let center = center.clone();
+                let pane = self.active_pane.focus_handle(cx);
+                let item = self.active_item(cx).map(|item| item.item_focus_handle(cx));
+                window.defer(cx, move |window, cx| {
+                    if center.is_rendered(window)
+                        && !pane.is_rendered(window)
+                        && (pane.is_focused(window)
+                            || item.is_some_and(|item| item.is_focused(window) && !item.is_rendered(window)))
+                    {
+                        center.focus(window, cx);
+                    }
+                });
+            }
+            return div()
+                .id("workbench-region")
+                .role(gpui::Role::Main)
+                .aria_label("Workbench")
+                .track_focus(center)
+                // Preserve focus in editors and in-progress field edits on
+                // background clicks. Child controls handle mouse-down first.
+                .on_any_mouse_down(|_, window, cx| {
+                    if window.focused(cx).is_some_and(|focus| focus.is_rendered(window)) {
+                        window.prevent_default();
+                    }
+                })
+                .size_full()
+                .child(surface.clone())
+                .into_any_element();
         }
         div()
             .id("editor-region")
@@ -13408,6 +13461,38 @@ mod tests {
         assert!(!noise.relative_path);
         assert!(!noise.remote);
         assert!(!noise.branch);
+    }
+
+    #[gpui::test]
+    async fn workbench_keeps_focus_when_the_editor_is_hidden(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let surface = cx.new(|cx| TestItem::new(cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.active_pane.focus_handle(cx).focus(window, cx);
+            workspace.set_center_surface(Some(surface.clone().into()), cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(!workspace.active_pane.focus_handle(cx).is_rendered(window));
+            assert!(workspace.region_focus_handles.editor.is_focused(window));
+            assert!(workspace.fallback_focus_handle(window, cx).is_rendered(window));
+            surface.focus_handle(cx).focus(window, cx);
+            workspace.focus_center_pane(window, cx);
+            assert!(workspace.region_focus_handles.editor.is_focused(window));
+            let editor = workspace.editor_surface(cx);
+            workspace.set_center_surface(Some(editor.into()), cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace.active_pane.focus_handle(cx);
+            assert!(pane.is_rendered(window));
+            assert_eq!(workspace.fallback_focus_handle(window, cx), pane);
+            assert!(pane.contains_focused(window, cx));
+        });
     }
 
     #[gpui::test]
@@ -21681,6 +21766,20 @@ impl Render for EditorSurface {
             .upgrade()
             .map(|workspace| {
                 workspace.update(cx, |workspace, cx| {
+                    // Code can reappear inside an independently rendered tab.
+                    // Only hand back focus held by the workbench itself.
+                    let center = &workspace.region_focus_handles.editor;
+                    if center.is_focused(window) && !window.is_a11y_active() {
+                        let pane = workspace.active_pane.focus_handle(cx);
+                        if !pane.is_rendered(window) {
+                            let center = center.clone();
+                            window.defer(cx, move |window, cx| {
+                                if center.is_focused(window) && pane.is_rendered(window) {
+                                    pane.focus(window, cx);
+                                }
+                            });
+                        }
+                    }
                     let render_context = PaneRenderContext {
                         follower_states: &workspace.follower_states,
                         active_call: workspace.active_call(),

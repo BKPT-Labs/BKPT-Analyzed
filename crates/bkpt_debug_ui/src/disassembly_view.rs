@@ -9,7 +9,7 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     tooltip::Tooltip,
 };
-use std::{cell::RefCell, collections::BTreeSet, ops::Range, rc::Rc, time::Instant};
+use std::{collections::BTreeSet, ops::Range, rc::Rc};
 use util::ResultExt;
 use va_gpui_kit::theme::{MONO_FONT, current_palette, sp};
 
@@ -138,42 +138,30 @@ fn exact_source_runs<'a>(band: &FunctionBand, instructions: &'a [Instruction], m
     }
 }
 
-#[derive(Default)]
-struct ElasticBands {
-    positions: Vec<[f32; 4]>,
-    last_frame: Option<Instant>,
-    first_mapping: usize,
+fn band_position(source: Option<[f32; 2]>, top: f32, bottom: f32, height: f32) -> [f32; 4] {
+    let Some([start, end]) = source else { return [0.; 4] };
+    [start, end, top, bottom].map(|y| y.clamp(0., height))
 }
 
-impl ElasticBands {
-    fn advance(&mut self, targets: &[[f32; 4]], now: Instant) -> bool {
-        let elapsed = self
-            .last_frame
-            .map_or(1., |last| now.duration_since(last).as_secs_f32());
-        self.last_frame = Some(now);
-        if self.positions.len() != targets.len() {
-            self.positions = targets.to_vec();
-            return false;
-        }
-        // Time-based easing converges at the same speed on 60 Hz and 144 Hz displays.
-        let amount = 1. - (-elapsed.min(0.1) * 24.).exp();
-        let mut moving = false;
-        for (position, target) in self.positions.iter_mut().zip(targets) {
-            // Zero denotes an unmapped/offscreen row, not a position in the editor.
-            if *position == [0.; 4] || *target == [0.; 4] {
-                *position = *target;
-                continue;
-            }
-            for (value, goal) in position.iter_mut().zip(target) {
-                if (*value - goal).abs() < 0.25 {
-                    *value = *goal;
-                } else {
-                    *value += (goal - *value) * amount;
-                    moving = true;
-                }
-            }
-        }
-        moving
+#[derive(Clone, PartialEq, Eq)]
+struct OfflineSelection {
+    role: bkpt_debug_model::config::CoreRole,
+    image: String,
+    source: std::path::PathBuf,
+    identity: String,
+    generation: u64,
+    built: std::time::SystemTime,
+    ambiguous_zero: bool,
+}
+
+fn check_build(unsaved: bool, saved: Option<std::time::SystemTime>, built: Option<std::time::SystemTime>) -> Result<std::time::SystemTime, String> {
+    if unsaved {
+        return Err("Save this file and rebuild to see its instructions.".into());
+    }
+    match saved.zip(built) {
+        Some((saved, built)) if saved <= built => Ok(built),
+        Some(_) => Err("Source changed since compilation. Rebuild to see its instructions.".into()),
+        None => Err("Cannot verify this file against the build.".into()),
     }
 }
 
@@ -182,17 +170,26 @@ pub(crate) struct DisassemblyView {
     owner: WeakEntity<DebugWorkspace>,
     panel: PanelInstance,
     context: Option<InspectionContext>,
+    offline: Option<OfflineSelection>,
+    loading: Option<Task<()>>,
+    retry: bool,
+    after_session: bool,
     instructions: Vec<Instruction>,
     bands: Vec<FunctionBand>,
     rows: Vec<Row>,
     scroll: UniformListScrollHandle,
-    elastic: Rc<RefCell<ElasticBands>>,
+    #[cfg(feature = "automation")]
+    painted_bands: Rc<std::cell::RefCell<Rc<Vec<[f32; 4]>>>>,
     editor: Option<Entity<Editor>>,
     source_subscription: Option<Subscription>,
+    selection_subscription: Option<Subscription>,
+    follow_source: bool,
+    follow_requested: bool,
+    waiting_for_mapping: bool,
+    more_pages: bool,
     message: String,
     current: bool,
     mixed: bool,
-    animate: bool,
     breakpoints: BTreeSet<u64>,
     step_enabled: bool,
     perf: crate::perf::Profiler,
@@ -203,6 +200,45 @@ pub(crate) struct DisassemblyView {
 }
 
 impl DebugWorkspace {
+    fn offline_selection(&self, panel: PanelInstance, path: Option<&std::path::PathBuf>, cx: &App) -> Result<OfflineSelection, String> {
+        if matches!(self.live.snapshot.phase, bkpt_debug_runtime::Phase::Opening | bkpt_debug_runtime::Phase::Closing)
+            || self.live.runtime.is_none() {
+            return Err("Waiting for Toolkit…".into());
+        }
+        let path = path.ok_or("Open a compiled source file to see instructions.")?;
+        let preferred = self.live.inputs.get(&panel.id).map(|input| &input.selection.core_role)
+            .or_else(|| self.presentations.views.get(&crate::PanelKind::Source)?.selected.as_ref())
+            .ok_or("Select a core in Code.")?;
+        let role = if self.split_source_visible() { preferred } else { self.file_role(preferred, path) };
+        let index = self.code_sources.index.as_ref().ok_or("Reading compiled sources…")?;
+        let image = self.source_image_at(role, path).ok_or_else(|| {
+            if self.source_owners(role, path).is_empty() {
+                format!("No compiled code for this file on {}. Build with debug information.", role.0)
+            } else { format!("Choose an image for {} in Code.", role.0) }
+        })?;
+        let indexed = index.image(role, &image).ok_or("Build the selected image first.")?;
+        let document = self.code_sources.documents.get(path).ok_or("Waiting for the source file…")?.read(cx);
+        let built = check_build(document.unsaved(cx), document.saved_at(cx), indexed.built)?;
+        let normalized = bkpt_debug_runtime::source_index::source_path(&path.to_string_lossy());
+        let ambiguous_zero = indexed.ambiguous_zero.contains(&normalized);
+        if ambiguous_zero && !indexed.code.contains_key(&normalized) {
+            return Err("Multiple line tables claim address zero. Cannot identify this file’s instructions.".into());
+        }
+        Ok(OfflineSelection { role: role.clone(), image, source: path.clone(), identity: indexed.identity.clone(),
+            generation: self.live.generation, built, ambiguous_zero })
+    }
+
+    fn compiled_code(&self, key: &OfflineSelection) -> Result<bkpt_debug_runtime::CompiledCode, String> {
+        let setup = self.source_setup().ok_or("Select a project first.")?;
+        let config = setup.effective_config()?;
+        let image = config.core(&key.role).and_then(|core| core.images.iter().find(|image| image.id.0 == key.image))
+            .ok_or("Select an image for this source file.")?;
+        let path = bkpt_debug_runtime::source_index::source_path(&key.source.to_string_lossy());
+        let ranges = self.code_sources.index.as_ref().and_then(|index| index.image(&key.role, &key.image))
+            .and_then(|indexed| indexed.code.get(&path)).ok_or("This build has no instructions mapped to this file.")?;
+        Ok(bkpt_debug_runtime::CompiledCode { elf: setup.path(&image.elf), identity: key.identity.clone(), ranges: ranges.clone() })
+    }
+
     pub(crate) fn disassembly_view(
         &self,
         panel: PanelInstance,
@@ -217,17 +253,26 @@ impl DebugWorkspace {
             owner: owner.downgrade(),
             panel,
             context: None,
+            offline: None,
+            loading: None,
+            retry: false,
+            after_session: false,
             instructions: Vec::new(),
             bands: Vec::new(),
             rows: Vec::new(),
             scroll: UniformListScrollHandle::new(),
-            elastic: Default::default(),
+            #[cfg(feature = "automation")]
+            painted_bands: Default::default(),
             editor: None,
             source_subscription: None,
+            selection_subscription: None,
+            follow_source: false,
+            follow_requested: false,
+            waiting_for_mapping: false,
+            more_pages: false,
             message: String::new(),
             current: false,
             mixed: true,
-            animate: true,
             breakpoints: BTreeSet::new(),
             step_enabled: false,
             perf: self.perf.clone(),
@@ -251,6 +296,9 @@ impl DisassemblyView {
     #[cfg(feature = "automation")]
     pub(crate) fn diagnostics(&self) -> serde_json::Value {
         serde_json::json!({"panel":self.panel.id.0,"instructions":self.instructions.len(),"rows":self.rows.len(),
+            "followSource":self.follow_source,
+            "viewport":f32::from(self.scroll.0.borrow().base_handle.bounds().size.height),
+            "rowHeight":f32::from(sp(22.)),
             "functions":self.bands.len(),"mappedFunctions":self.source_ranges.iter().map(|mapping| mapping.band).collect::<BTreeSet<_>>().len(),
             "functionHeaders":self.bands.iter().map(|band| serde_json::json!({
                 "raw":band.name.as_ref(),"display":band.rust_name.as_ref().unwrap_or(&band.name).as_ref(),
@@ -261,84 +309,140 @@ impl DisassemblyView {
                 "firstSourceLine":mapping.source.start+1,"lastSourceLine":mapping.source.end,"exact":mapping.exact_line
             })).collect::<Vec<_>>(),
             "current":self.current,"message":self.message,"hasSourceEditor":self.editor.is_some(),"offset":f32::from(self.scroll.0.borrow().base_handle.offset().y),
-            "bands":self.elastic.borrow().positions,"frameIndex":self.instructions.iter().position(|instruction|instruction.frame_address),
+            "bands":self.painted_bands.borrow().as_slice(),"frameIndex":self.instructions.iter().position(|instruction|instruction.frame_address),
             "frameAddress":self.instructions.iter().find(|instruction|instruction.frame_address).map(|instruction|&instruction.address)})
     }
     fn sync(&mut self, cx: &mut Context<Self>) {
         let owner = self.owner.clone();
+        let mut pending = None;
         owner.update(cx, |workspace, workspace_cx| {
             self.mixed = workspace.code_mode == CodeMode::Mixed;
-            let status = workspace.live.snapshot.panels.get(&self.panel.id).map(|panel| panel.status());
-            match status {
-                Some(PanelStatus::Ready { context, data: InspectionData::Disassembly(instructions) }) => {
-                    let changed = self.context.as_ref() != Some(context) || self.instructions != *instructions;
-                    if changed {
-                        let follow_frame = self.context.as_ref().is_none_or(|previous|
-                            previous.session_id != context.session_id || previous.incarnation != context.incarnation
-                                || previous.stop_id != context.stop_id || previous.selection != context.selection);
-                        self.source_map_key = None;
-                        self.context = Some(context.clone());
-                        self.instructions.clone_from(instructions);
-                        let (bands, rows) = group_instructions(instructions);
-                        self.elastic.borrow_mut().positions.clear();
-                        self.bands = bands;
-                        self.rows = rows;
-                        if follow_frame {
-                            let selected = self.rows.iter().position(|row| matches!(row, Row::Instruction(index) if self.instructions[*index].frame_address)).unwrap_or(0);
-                            self.scroll.scroll_to_item(selected, ScrollStrategy::Center);
-                        }
-                    }
-                    self.current = workspace.live.snapshot.connection.as_ref().is_some_and(|connection| {
-                        connection.synchronized() && connection.session_id() == context.session_id
-                            && connection.incarnation() == context.incarnation
-                            && connection.cores().get(&context.selection.core_role).is_some_and(|core|
-                                core.state == RunState::Halted && core.stop_id == context.stop_id && core.state_revision == context.state_revision
-                                    && core.source_revision == context.source_revision && core.artifacts == context.artifacts)
-                    }) && workspace.live.snapshot.busy.is_none() && !workspace.live.snapshot.needs_refresh;
-                    self.message = if self.current { format!("Frame #{} · halt {} · {} instructions", context.selection.frame, context.stop_id, instructions.len()) }
-                        else { "Last halt · instruction actions unavailable while running".into() };
-                    self.breakpoints = workspace.live.snapshot.source_breakpoints.get(&context.selection.core_role)
-                        .into_iter().flat_map(|points| &points.points)
-                        .filter(|point| breakpoint_image(workspace, context, point).as_deref() == selected_image(context))
-                        .filter_map(|point| point.address.as_deref().and_then(address)).collect();
-                    self.step_enabled = self.current && context.selection.frame == 0 && workspace.live.snapshot.controls.cores.get(&context.selection.core_role)
-                        .is_some_and(|controls| controls.step_instruction.enabled);
-                }
-                other => {
-                    let same_selection = self.context.as_ref().is_some_and(|context|
-                        workspace.live.snapshot.connection.as_ref().is_some_and(|connection|
-                            connection.session_id() == context.session_id && connection.incarnation() == context.incarnation)
-                        && workspace.live.inputs.get(&self.panel.id).is_some_and(|input| input.selection == context.selection));
-                    if !same_selection {
-                        self.source_map_key = None;
-                        self.context = None;
-                        self.instructions.clear(); self.bands.clear(); self.rows.clear();
-                    }
-                    self.current = false;
-                    self.step_enabled = false;
-                    self.breakpoints.clear();
-                    self.message = match other {
-                        Some(PanelStatus::Pending) => "Reading instructions…".into(),
-                        Some(PanelStatus::Failed(reason) | PanelStatus::Unavailable(reason)) => reason.clone(),
-                        _ => "Connect and halt a core to inspect its instructions.".into(),
-                    };
-                }
+            let follow = self.mixed && workspace.follow_source;
+            if follow != self.follow_source {
+                self.follow_source = follow;
+                self.follow_requested = follow;
+                self.waiting_for_mapping = false;
             }
             let editor = if workspace.source.is_some() && workspace.presentations.views.get(&crate::PanelKind::Source)
                 .is_none_or(|view| view.mode == crate::CorePresentation::Selected) {
                 workspace.code_sources.active_editor.as_ref().and_then(WeakEntity::upgrade)
             } else {
-                self.context.as_ref().and_then(|context| workspace.code_sources.inputs.get(&context.selection.core_role))
+                workspace.live.inputs.get(&self.panel.id).and_then(|input| workspace.code_sources.inputs.get(&input.selection.core_role))
                     .map(|input| input.read(workspace_cx).editor.clone())
             };
             let buffer = editor.as_ref().and_then(|editor| editor.read(workspace_cx).buffer().read(workspace_cx).as_singleton());
             let path = buffer.as_ref().and_then(|buffer| buffer.read(workspace_cx).file().and_then(|file| file.as_local()).map(|file| file.abs_path(workspace_cx)));
+            if workspace.live.snapshot.connection.is_none() && !workspace.recordings.active() {
+                self.current = false;
+                self.step_enabled = false;
+                self.breakpoints.clear();
+                self.context = None;
+                let selection = workspace.offline_selection(self.panel, path.as_ref(), workspace_cx);
+                if selection.as_ref().ok() != self.offline.as_ref() || selection.is_err() {
+                    self.loading = None;
+                    self.more_pages = false;
+                    self.retry = false;
+                    self.offline = selection.as_ref().ok().cloned();
+                    self.source_map_key = None;
+                    self.instructions.clear();
+                    self.bands.clear();
+                    self.rows.clear();
+                    let request = selection.and_then(|key| {
+                        if self.after_session {
+                            return Err("Session closed. Load instructions from the build.".into());
+                        }
+                        let code = workspace.compiled_code(&key)?;
+                        let runtime = workspace.debug_runtime().ok_or("Waiting for Toolkit…")?;
+                        // Linkers can leave discarded functions at zero even in
+                        // images whose text genuinely starts there. Require GDB
+                        // to corroborate that ambiguous range against the editor.
+                        let zero_end = code.ranges.first().filter(|(start, _)| *start == 0).map(|(_,end)| *end);
+                        Ok((key, zero_end, runtime.disassemble_elf(code)?))
+                    });
+                    match request {
+                        Ok(request) => {
+                            pending = Some(request);
+                            self.more_pages = true;
+                            self.follow_requested = self.follow_source;
+                            self.waiting_for_mapping = false;
+                            self.scroll.0.borrow().base_handle.set_offset(point(px(0.), px(0.)));
+                            self.message = "Reading compiled instructions…".into();
+                        }
+                        Err(reason) => {
+                            self.retry = self.offline.is_some();
+                            self.message = reason;
+                        }
+                    }
+                }
+            } else {
+                self.more_pages = false;
+                self.after_session = true;
+                self.retry = false;
+                self.offline = None;
+                self.loading = None;
+                let status = workspace.live.snapshot.panels.get(&self.panel.id).map(|panel| panel.status());
+                match status {
+                    Some(PanelStatus::Ready { context, data: InspectionData::Disassembly(instructions) }) => {
+                        let changed = self.context.as_ref() != Some(context) || self.instructions != *instructions;
+                        if changed {
+                            let follow_frame = self.context.as_ref().is_none_or(|previous|
+                                previous.session_id != context.session_id || previous.incarnation != context.incarnation
+                                    || previous.stop_id != context.stop_id || previous.selection != context.selection);
+                            self.source_map_key = None;
+                            self.context = Some(context.clone());
+                            self.instructions.clone_from(instructions);
+                            let (bands, rows) = group_instructions(instructions);
+                            self.bands = bands;
+                            self.rows = rows;
+                            if follow_frame {
+                                self.follow_requested = false;
+                                self.waiting_for_mapping = false;
+                                let selected = self.rows.iter().position(|row| matches!(row, Row::Instruction(index) if self.instructions[*index].frame_address)).unwrap_or(0);
+                                self.scroll.scroll_to_item(selected, ScrollStrategy::Center);
+                            }
+                        }
+                        self.current = workspace.live.snapshot.connection.as_ref().is_some_and(|connection| {
+                            connection.synchronized() && connection.session_id() == context.session_id
+                                && connection.incarnation() == context.incarnation
+                                && connection.cores().get(&context.selection.core_role).is_some_and(|core|
+                                    core.state == RunState::Halted && core.stop_id == context.stop_id && core.state_revision == context.state_revision
+                                        && core.source_revision == context.source_revision && core.artifacts == context.artifacts)
+                        }) && workspace.live.snapshot.busy.is_none() && !workspace.live.snapshot.needs_refresh;
+                        self.message = if self.current { format!("Frame #{} · halt {} · {} instructions", context.selection.frame, context.stop_id, instructions.len()) }
+                            else { "Last halt · instruction actions unavailable while running".into() };
+                        self.breakpoints = workspace.live.snapshot.source_breakpoints.get(&context.selection.core_role)
+                            .into_iter().flat_map(|points| &points.points)
+                            .filter(|point| breakpoint_image(workspace, context, point).as_deref() == selected_image(context))
+                            .filter_map(|point| point.address.as_deref().and_then(address)).collect();
+                        self.step_enabled = self.current && context.selection.frame == 0 && workspace.live.snapshot.controls.cores.get(&context.selection.core_role)
+                            .is_some_and(|controls| controls.step_instruction.enabled);
+                    }
+                    other => {
+                        let same_selection = self.context.as_ref().is_some_and(|context|
+                            workspace.live.snapshot.connection.as_ref().is_some_and(|connection|
+                                connection.session_id() == context.session_id && connection.incarnation() == context.incarnation)
+                            && workspace.live.inputs.get(&self.panel.id).is_some_and(|input| input.selection == context.selection));
+                        if !same_selection {
+                            self.source_map_key = None;
+                            self.context = None;
+                            self.instructions.clear(); self.bands.clear(); self.rows.clear();
+                        }
+                        self.current = false;
+                        self.step_enabled = false;
+                        self.breakpoints.clear();
+                        self.message = match other {
+                            Some(PanelStatus::Pending) => "Reading instructions…".into(),
+                            Some(PanelStatus::Failed(reason) | PanelStatus::Unavailable(reason)) => reason.clone(),
+                            _ => "Connect and halt a core to inspect its instructions.".into(),
+                        };
+                    }
+                }
+            }
             let lines = path.as_ref().and_then(|path| workspace.code_sources.documents.get(path))
                 .map(|document| document.read(workspace_cx).lines(workspace_cx));
             let snapshot = buffer.as_ref().map(|buffer| buffer.read(workspace_cx).snapshot());
             let key = buffer.as_ref().zip(snapshot.as_ref()).map(|(buffer, snapshot)| (buffer.entity_id(), snapshot.syntax_update_count(), lines.clone()));
             if key != self.source_map_key || key.is_none() {
-                if self.source_map_key != key { self.elastic.borrow_mut().positions.clear(); }
                 self.source_map_key = key;
                 let outlines = snapshot.as_ref().filter(|_| self.bands.iter().any(|band| !band.exact_lines())).map(|snapshot| snapshot.outline_items_as_points_containing(0..snapshot.len(), false, None)).unwrap_or_default();
                 let mut mappings = Vec::new();
@@ -374,19 +478,133 @@ impl DisassemblyView {
                     }
                 }
                 if self.source_ranges.as_slice() != mappings {
-                    self.elastic.borrow_mut().positions.clear();
                     self.only_exact = mappings.iter().all(|mapping| mapping.exact_line);
                     self.source_ranges = Rc::new(mappings);
+                    self.follow_requested |= self.waiting_for_mapping;
                 }
             }
             editor
         }).map(|editor| {
             if self.editor != editor {
                 self.source_subscription = editor.as_ref().map(|editor| cx.observe(editor, |this, _, cx| { this.dirty = true; cx.notify(); }));
+                self.selection_subscription = editor.as_ref().map(|editor| cx.subscribe(editor, |this, _, event: &editor::EditorEvent, cx| {
+                    if this.follow_source && matches!(event, editor::EditorEvent::SelectionsChanged { local: true }) {
+                        this.follow_requested = true;
+                        this.dirty = true;
+                        cx.notify();
+                    }
+                }));
                 self.editor = editor;
-                self.elastic.borrow_mut().positions.clear();
+                self.follow_requested = self.follow_source && self.offline.is_some();
+                self.waiting_for_mapping = false;
+            }
+            if self.follow_requested && self.follow_source {
+                self.follow_requested = false;
+                self.waiting_for_mapping = false;
+                self.reveal_selection(cx);
             }
         }).log_err();
+        if let Some((key, zero_end, mut receiver)) = pending {
+            self.loading = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    let result = receiver.recv().await.unwrap_or_else(|| Err("Offline disassembly was interrupted.".into()));
+                    let done = !matches!(&result, Ok((_, false)));
+                    let applied = this.update(cx, |this, cx| {
+                        if this.offline.as_ref() != Some(&key) { return false; }
+                        this.more_pages = !done;
+                        this.follow_requested |= this.waiting_for_mapping;
+                        match result {
+                            Ok((mut instructions, done)) => {
+                                if let Some(end) = zero_end {
+                                    let Some(owner) = this.owner.upgrade() else { return false; };
+                                    let workspace = owner.read(cx);
+                                    let mut paths = std::collections::HashMap::new();
+                                    instructions.retain(|row| {
+                                        address(&row.address).is_some_and(|pc| pc >= end)
+                                            || row.source.as_ref().is_some_and(|source| *paths.entry(source.path.clone())
+                                                .or_insert_with(|| workspace.source_matches(&source.path, &key.source)))
+                                    });
+                                }
+                                this.instructions.extend(instructions);
+                                this.message = format!("{} / {} · ELF · {} instructions{}", key.role.0, key.image,
+                                    this.instructions.len(), if done { "" } else { " · loading…" });
+                                if key.ambiguous_zero {
+                                    this.message = format!("Ambiguous address zero omitted · {}", this.message);
+                                }
+                                if done && this.instructions.is_empty() {
+                                    this.message = "No linked instructions match this file.".into();
+                                }
+                                (this.bands, this.rows) = group_instructions(&this.instructions);
+                            }
+                            Err(reason) => {
+                                this.retry = true;
+                                this.instructions.clear();
+                                this.bands.clear();
+                                this.rows.clear();
+                                this.message = format!("{} / {} · {reason}", key.role.0, key.image);
+                            }
+                        }
+                        this.source_map_key = None;
+                        this.dirty = true;
+                        cx.notify();
+                        true
+                    });
+                    if done || !matches!(applied, Ok(true)) { break; }
+                }
+            }));
+        }
+    }
+
+    /// Follow a selection once. Repainting, scrolling either pane, and receiving
+    /// another page of the same ELF must not continually recenter the list.
+    fn reveal_selection(&mut self, cx: &mut Context<Self>) {
+        use language::ToPoint as _;
+        let Some(editor) = &self.editor else { return };
+        let editor = editor.read(cx);
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let Some((anchor, buffer)) = snapshot.anchor_to_buffer_anchor(editor.selections.newest_anchor().head()) else { return };
+        let row = anchor.to_point(buffer).row;
+        let (top, height) = {
+            let handle = self.scroll.0.borrow();
+            let size = f32::from(sp(22.));
+            (-f32::from(handle.base_handle.offset().y) / size, f32::from(handle.base_handle.bounds().size.height) / size)
+        };
+        if height <= 0. {
+            // The list has not been laid out yet. Retry once after this frame.
+            self.waiting_for_mapping = true;
+            return;
+        }
+        let visible = |index: usize| index as f32 >= top && (index + 1) as f32 <= top + height;
+        let saved = self.source_map_key.as_ref().and_then(|(_, _, lines)| lines.as_ref())
+            .map_or(row, |lines| lines.saved_row(row));
+        let Some(mapping) = self.source_ranges.iter().filter(|m| m.source.contains(&row))
+            .min_by_key(|m| (m.source.len(), !visible(m.assembly.start), m.assembly.start)) else {
+            // Only a new mapping or an incoming page can resolve this request.
+            self.waiting_for_mapping = self.more_pages || editor.buffer().read(cx).as_singleton()
+                .is_some_and(|b| *b.read(cx).parse_status().borrow() == language::ParseStatus::Parsing);
+            return;
+        };
+        let Some(band) = self.bands.get(mapping.band) else { return };
+        if self.more_pages && mapping.band + 1 == self.bands.len() {
+            // An outline can cover lines whose instructions are still in transit.
+            self.waiting_for_mapping = true;
+            return;
+        }
+        let focus = if mapping.exact_line {
+            mapping.assembly.start
+        } else if band.rows.len() as f32 > height {
+            self.instructions[band.instructions.clone()].iter().enumerate().filter_map(|(index, instruction)| {
+                let source = instruction.source.as_ref()?;
+                if source.line == 0 || source.path != band.source.as_ref()?.0 { return None; }
+                let index = band.rows.start + 1 + index;
+                Some(((source.line - 1).abs_diff(saved), !visible(index), !instruction.frame_address, index))
+            }).min().map_or(band.rows.start, |(_, _, _, row)| row)
+        } else {
+            band.rows.start
+        };
+        if let Some(target) = reveal_start(band.rows.clone(), focus, top, height) {
+            self.scroll.scroll_to_item_strict(target, ScrollStrategy::Top);
+        }
     }
 
     fn instruction_action(&self, index: usize, breakpoint: bool, cx: &mut Context<Self>) {
@@ -434,10 +652,19 @@ impl DisassemblyView {
 }
 
 impl Render for DisassemblyView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.dirty {
             self.dirty = false;
             self.sync(cx);
+            if self.waiting_for_mapping && self.scroll.0.borrow().base_handle.bounds().size.height <= px(0.) {
+                cx.on_next_frame(window, |this, _, cx| {
+                    if this.waiting_for_mapping && this.scroll.0.borrow().base_handle.bounds().size.height > px(0.) {
+                        this.follow_requested = true;
+                        this.dirty = true;
+                        cx.notify();
+                    }
+                });
+            }
         }
         let palette = current_palette(cx);
         let row_height = sp(22.);
@@ -499,14 +726,16 @@ impl Render for DisassemblyView {
                 }
                 Some(element)
             }).collect::<Vec<_>>()
+        })).on_scroll(cx.listener(|this, _, _, _| {
+            this.follow_requested = false;
+            this.waiting_for_mapping = false;
         })).debug_selector(|| "disassembly-instructions".into()).track_scroll(&self.scroll).h_full().flex_1().min_w_0();
         let ranges = self.source_ranges.clone();
         let only_exact = self.only_exact;
         let editor = self.editor.clone();
         let scroll = self.scroll.clone();
-        let elastic = self.elastic.clone();
-        let animate = self.animate;
-        let view = cx.entity().downgrade();
+        #[cfg(feature = "automation")]
+        let painted_bands = self.painted_bands.clone();
         let perf = self.perf.clone();
         let canvas = canvas(
             move |bounds, window, cx| {
@@ -579,35 +808,13 @@ impl Render for DisassemblyView {
                     .map(|(index, band)| {
                         let top = band.assembly.start as f32 * f32::from(row_height) + offset;
                         let bottom = band.assembly.end as f32 * f32::from(row_height) + offset;
-                        let Some(left) = source.get(index).copied().flatten() else {
-                            return [0.; 4];
-                        };
-                        [
-                            left[0].clamp(0., height),
-                            left[1].clamp(0., height),
-                            top.clamp(0., height),
-                            bottom.clamp(0., height),
-                        ]
+                        band_position(source.get(index).copied().flatten(), top, bottom, height)
                     })
                     .collect::<Vec<_>>();
-                if elastic.borrow().first_mapping != visible.start {
-                    let mut state = elastic.borrow_mut();
-                    state.first_mapping = visible.start;
-                    state.positions.clear();
-                }
-                let moving = if animate {
-                    elastic.borrow_mut().advance(&targets, Instant::now())
-                } else {
-                    elastic.borrow_mut().positions = targets;
-                    false
-                };
-                if moving {
-                    let view = view.clone();
-                    window.on_next_frame(move |_, cx| {
-                        view.update(cx, |_, cx| cx.notify()).log_err();
-                    });
-                }
-                (visible.start, elastic.borrow().positions.clone())
+                let positions = Rc::new(targets);
+                #[cfg(feature = "automation")]
+                painted_bands.replace(positions.clone());
+                (visible.start, positions)
             },
             move |bounds, (first, positions), window, _| {
                 let _timing = perf.scope(crate::perf::Scope::DisassemblyBands);
@@ -684,7 +891,26 @@ impl Render for DisassemblyView {
                             .text_ellipsis()
                             .child(self.message.clone()),
                     )
-                    .child(
+                    .when(self.mixed, |row| row.child(
+                        crate::workspace::checkbox("assembly-follow", "Follow source", self.follow_source, &palette)
+                            .tooltip(|window, cx| Tooltip::new("Show the selected source function in disassembly").build(window, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.owner.update(cx, |workspace, cx| {
+                                    workspace.follow_source = !workspace.follow_source;
+                                    workspace.save_layout();
+                                    cx.notify();
+                                }).log_err();
+                            }))
+                    ))
+                    .when(self.retry, |row| row.child(Button::new("assembly-retry").ghost().xsmall()
+                        .label(if self.after_session { "Load ELF" } else { "Retry" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.after_session = false;
+                            this.offline = None;
+                            this.dirty = true;
+                            cx.notify();
+                        }))))
+                    .when(self.offline.is_none(), |row| row.child(
                         Button::new("assembly-step")
                             .debug_selector(|| "assembly-step".into())
                             .ghost()
@@ -708,19 +934,7 @@ impl Render for DisassemblyView {
                                         .log_err();
                                 }
                             })),
-                    )
-                    .child(
-                        Button::new("assembly-animation")
-                            .debug_selector(|| "assembly-animation".into())
-                            .ghost()
-                            .xsmall()
-                            .label(if self.animate { "Elastic" } else { "Instant" })
-                            .tooltip("Toggle elastic function-band animation")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.animate = !this.animate;
-                                cx.notify();
-                            })),
-                    ),
+                    )),
             )
             .child(
                 div()
@@ -741,6 +955,22 @@ impl Render for DisassemblyView {
                     .child("Loaded range · function edges may continue beyond this snapshot"),
             )
     }
+}
+
+/// Show the whole function when it fits. For a longer one, keep the
+/// corresponding instruction visible with context on both sides.
+fn reveal_start(rows: Range<usize>, focus: usize, top: f32, height: f32) -> Option<usize> {
+    let capacity = (height.floor() as usize).max(1);
+    if rows.len() <= capacity {
+        if rows.start as f32 >= top && rows.end as f32 <= top + height {
+            return None;
+        }
+        return Some(rows.start.saturating_sub((capacity - rows.len()) / 2));
+    }
+    if focus as f32 >= top && (focus + 1) as f32 <= top + height {
+        return None;
+    }
+    Some(focus.saturating_sub(capacity / 2).max(rows.start).min(rows.end - capacity))
 }
 
 fn address(value: &str) -> Option<u64> {
@@ -807,7 +1037,7 @@ fn breakpoint_image(
 
 #[cfg(test)]
 mod tests {
-    use super::{ElasticBands, Instant, Instruction, group_instructions, named_source_range};
+    use super::{band_position, check_build, Instruction, group_instructions, named_source_range};
     fn instruction(function: &str, line: u32) -> Instruction {
         Instruction {
             address: "0x100000000".into(),
@@ -895,33 +1125,42 @@ mod tests {
     }
 
     #[test]
-    fn unmapped_connectors_never_animate_through_other_source_rows() {
-        let mut bands = ElasticBands::default();
-        let now = Instant::now();
-        let visible = [[35., 55., 100., 120.]];
-        assert!(!bands.advance(&visible, now));
-        assert!(!bands.advance(&[[0.; 4]], now + std::time::Duration::from_millis(16)));
-        assert_eq!(bands.positions, [[0.; 4]]);
-        assert!(!bands.advance(&visible, now + std::time::Duration::from_millis(32)));
-        assert_eq!(bands.positions, visible);
+    fn follow_reveals_both_edges_or_the_selected_line_without_moving_a_visible_band() {
+        use super::reveal_start;
+        assert_eq!(reveal_start(20..30, 22, 21., 12.), Some(19));
+        assert_eq!(reveal_start(20..30, 22, 19., 12.), None);
+        assert_eq!(reveal_start(20..30, 22, 19., 10.5), Some(20));
+        assert_eq!(reveal_start(0..8, 3, 40., 20.), Some(0));
+        assert_eq!(reveal_start(50..150, 90, 0., 20.), Some(80));
+        assert_eq!(reveal_start(50..150, 90, 80., 20.), None);
+        assert_eq!(reveal_start(50..150, 149, 80., 20.), Some(130));
     }
 
     #[test]
-    fn elastic_bands_settle_and_do_not_schedule_idle_animation() {
-        let mut bands = ElasticBands::default();
-        let start = Instant::now();
-        assert!(!bands.advance(&[[0., 20., 100., 200.]], start));
-        for frame in 1..120 {
-            bands.advance(
-                &[[90., 120., 0., 30.]],
-                start + std::time::Duration::from_millis(frame * 16),
-            );
-        }
-        assert!(!bands.advance(
-            &[[90., 120., 0., 30.]],
-            start + std::time::Duration::from_secs(2)
-        ));
-        assert_eq!(bands.positions, vec![[90., 120., 0., 30.]]);
+    fn offline_requires_saved_source_no_newer_than_its_own_image() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let before = Some(UNIX_EPOCH);
+        let after = Some(UNIX_EPOCH + Duration::from_secs(1));
+        assert!(check_build(false, before, after).is_ok());
+        assert!(check_build(false, after, after).is_ok());
+        assert!(check_build(true, before, after).is_err());
+        assert!(check_build(false, after, before).is_err());
+        assert!(check_build(false, None, after).is_err());
+        assert!(check_build(false, before, None).is_err());
+    }
+
+    #[test]
+    fn unmapped_connectors_disappear_immediately() {
+        let visible = Some([35., 55.]);
+        assert_eq!(band_position(visible, 100., 120., 200.), [35., 55., 100., 120.]);
+        assert_eq!(band_position(None, 100., 120., 200.), [0.; 4]);
+        assert_eq!(band_position(visible, 100., 120., 200.), [35., 55., 100., 120.]);
+    }
+
+    #[test]
+    fn instant_bands_use_current_rows_without_a_follow_up_frame() {
+        assert_eq!(band_position(Some([-10., 20.]), 100., 210., 200.), [0., 20., 100., 200.]);
+        assert_eq!(band_position(Some([90., 120.]), -5., 30., 200.), [90., 120., 0., 30.]);
     }
 
     #[test]

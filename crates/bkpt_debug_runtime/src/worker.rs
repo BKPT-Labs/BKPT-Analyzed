@@ -45,6 +45,7 @@ enum Job {
     AgentResult(u64, u64, Box<Result<crate::agent_operations::Decoded>>),
     AgentObservation(u64, std::result::Result<crate::AgentObservation, String>),
     LaunchPrepared(Box<Setup>, crate::SessionMode, std::sync::Arc<std::sync::atomic::AtomicBool>, std::result::Result<Box<p::DebugConfig>, String>),
+    CodeListed,
     Marked(tokio::sync::oneshot::Sender<std::result::Result<p::recording::Marked,String>>, Result<Reply<p::recording::Marked>>),
     History(u64, Result<(u64, history::HistoryReply)>),
     Security(crate::SecurityContext, Result<Reply<r::Security>>),
@@ -173,6 +174,8 @@ fn client_options() -> Options {
 }
 
 impl Worker {
+    const MAX_ACTIVE_READS: usize = 12;
+
     fn publish(&self) {
         self.publish_update(false);
     }
@@ -260,7 +263,7 @@ impl Worker {
             let process = ProcessClient::spawn(ProcessOptions {
                 program: self.state.setup.engine()?,
                 working_directory: self.state.setup.root.clone(),
-                environment: BTreeMap::new(),
+                environment: self.state.setup.gdb_environment(),
                 client: client_options(),
                 cleanup_timeout: Duration::from_secs(10),
             })
@@ -318,7 +321,7 @@ impl Worker {
                         self.state.model.fail_read(request.id, reason);
                         continue;
                     }
-                    if self.reads.len() >= 12 {
+                    if self.reads.len() >= Self::MAX_ACTIVE_READS {
                         self.state.model.fail_read(
                             request.id,
                             "Too many reads in flight; refresh this view shortly".into(),
@@ -491,12 +494,18 @@ impl Worker {
         };
         if let Some(panel) = panel {
             self.deferred_inspections.remove(&panel);
-            if self.state.view.busy.as_deref() == Some("Configuring instruction history")
+            // A split view can issue several reads per core in one frame.
+            // Coalesce only automatic, side-effect-free halt inspections here.
+            let wait_for_slot = self.reads.len() >= Self::MAX_ACTIVE_READS && self.state.view.busy.is_none()
+                && matches!(&command, Command::InspectAt { query: m::InspectionQuery::Registers
+                    | m::InspectionQuery::SystemRegisters | m::InspectionQuery::Stack
+                    | m::InspectionQuery::Disassembly | m::InspectionQuery::Breakpoints, .. });
+            if (wait_for_slot || self.state.view.busy.as_deref() == Some("Configuring instruction history"))
                 && matches!(&command, Command::Inspect(..) | Command::InspectAt { .. }
                     | Command::Expand(..) | Command::ExpandAt { .. })
             {
                 if self.deferred_inspections.len() >= 128 {
-                    return Err("Too many views waiting for instruction capture".into());
+                    return Err("Too many views waiting for inspection".into());
                 }
                 let effects = self.state.model.cancel(panel);
                 self.effects(effects);
@@ -560,6 +569,32 @@ impl Worker {
         match command {
             Command::LoadAgentCatalog(_) | Command::AgentAttach(_) | Command::AgentEnd(_) | Command::AgentExecute(_) | Command::Control(_) | Command::ReleaseAgent(_) => unreachable!(),
             Command::SetRecordedMode(..) => unreachable!(),
+            Command::DisassembleElf(code, reply) => {
+                if reply.is_closed() { return Ok(()); }
+                if self.state.model.connection().is_some() || self.launch_pending
+                    || matches!(self.state.view.phase, Phase::Opening | Phase::Closing) {
+                    let _ = reply.try_send(Err("The active debug session changed.".into()));
+                    return Ok(());
+                }
+                let client = if self.client().is_ok() {
+                    self.client()
+                } else {
+                    let result = self.ensure_transport("Starting Toolkit").await;
+                    self.state.view.busy = None;
+                    result
+                };
+                match client {
+                    Ok(client) => {
+                        self.listings.spawn(async move {
+                            if let Err(reason) = crate::disassembly::offline(client, code, &reply).await {
+                                let _ = reply.send(Err(reason)).await;
+                            }
+                            Job::CodeListed
+                        });
+                    }
+                    Err(error) => { let _ = reply.try_send(Err(error)); }
+                }
+            }
             Command::MarkEvidence(arguments,reply) => {
                 let client=self.client()?;
                 self.tasks.spawn(async move {Job::Marked(reply,client.call::<op::RecordingMark>(arguments,CallOptions::default()).await)});
@@ -1009,6 +1044,7 @@ impl Worker {
         let job = match job {
             Job::AgentResult(id, _, result) => { self.finish_agent_result(id, *result); return; }
             Job::AgentObservation(id, result) => { self.finish_agent_observation(id, result); return; }
+            Job::CodeListed => return,
             Job::Marked(sender,result) => {let _ = sender.send(result.map(|reply|reply.result).map_err(|error|error.to_string()));return;}
             job => job,
         };
@@ -1099,7 +1135,7 @@ impl Worker {
                         Ok(reply) => { self.debug_probe = None; self.apply_scan(reply.result) }
                         Err(error) => { self.state.view.phase = Phase::Failed; Err(crate::toolkit::connection_error(error)) }
                     },
-                    Job::LaunchPrepared(..) | Job::Marked(..) | Job::History(..) | Job::Security(..) | Job::Fault(..) | Job::Peripherals(..) | Job::Resources(..) | Job::SymbolPoint(..) | Job::Symbols(..) | Job::Watches(..) | Job::Mutation(..) | Job::BreakpointAdded(..) | Job::Value(..) | Job::Read(_, _) | Job::Run { .. } | Job::Group { .. } | Job::SourceRead(..) | Job::SourceMutation(..) | Job::Rtos(..) => unreachable!(),
+                    Job::LaunchPrepared(..) | Job::CodeListed | Job::Marked(..) | Job::History(..) | Job::Security(..) | Job::Fault(..) | Job::Peripherals(..) | Job::Resources(..) | Job::SymbolPoint(..) | Job::Symbols(..) | Job::Watches(..) | Job::Mutation(..) | Job::BreakpointAdded(..) | Job::Value(..) | Job::Read(_, _) | Job::Run { .. } | Job::Group { .. } | Job::SourceRead(..) | Job::SourceMutation(..) | Job::Rtos(..) => unreachable!(),
                 };
                 if let Err(reason) = result {
                     self.state.view.record_error(reason);

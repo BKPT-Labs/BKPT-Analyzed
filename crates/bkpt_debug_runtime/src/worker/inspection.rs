@@ -4,7 +4,7 @@ use super::*;
 impl Worker {
     pub(super) async fn pump_deferred_inspections(&mut self) {
         if self.state.view.busy.is_some() { return; }
-        while self.reads.len() < 12 {
+        while self.reads.len() < Self::MAX_ACTIVE_READS {
             let Some((_, (epoch, command))) = self.deferred_inspections.pop_first() else { break };
             if let Err(reason) = self.command_at(epoch, command).await {
                 self.state.view.record_error(reason);

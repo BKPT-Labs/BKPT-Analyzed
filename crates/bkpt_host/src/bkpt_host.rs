@@ -87,7 +87,7 @@ actions!(
         StepInstruction,
         /// Disconnects using the configured target cleanup policy.
         Stop,
-        /// Shows source beside disassembly with animated function bands.
+        /// Shows source beside disassembly with matching function bands.
         ToggleDisassembly
     ]
 );
