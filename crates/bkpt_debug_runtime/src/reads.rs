@@ -148,6 +148,40 @@ pub(crate) fn expression_variable(expression: &str, result: &r::Children) -> m::
     }
 }
 
+pub fn register_word(raw: &str) -> Option<u64> {
+    crate::parse_address(raw)
+        .or_else(|| raw.parse::<u64>().ok())
+        .or_else(|| raw.parse::<i64>().ok().map(|v| v as u64))
+}
+
+pub(crate) fn registers(bank: &r::Registers) -> Vec<m::Register> {
+    bank.registers.iter().map(|register| {
+        let word = (!register.fields.is_empty()).then(|| register_word(&register.value)).flatten();
+        let fields = register.fields.iter().filter_map(|f| {
+            // Recorded hints must agree with the original observation.
+            if f.bits == 0 || f.low >= 64 || f.bits > 64 - f.low {
+                return None;
+            }
+            let mask = u64::MAX >> (64 - f.bits);
+            if (word? >> f.low) & mask != f.value {
+                return None;
+            }
+            Some(m::RegisterField {
+                name: f.name.clone(),
+                low: f.low,
+                bits: f.bits,
+                value: f.value,
+                text: f.text.clone(),
+            })
+        }).collect();
+        m::Register {
+            name: register.name.clone().unwrap_or_else(|| register.number.clone()),
+            value: register.value.clone(),
+            fields,
+        }
+    }).collect()
+}
+
 pub(crate) fn system_registers(bank: r::SystemRegisters) -> m::SystemRegisters {
     m::SystemRegisters {
         profile: bank.profile,
@@ -316,17 +350,7 @@ pub(crate) async fn inspect(client: Client, request: &m::InspectionRequest, expr
         }
         Q::Registers => {
             let reply = client.call::<op::Registers>(a::Empty {}, options).await?;
-            let data = D::Registers(
-                reply
-                    .result
-                    .registers
-                    .iter()
-                    .map(|r| m::Register {
-                        name: r.name.clone().unwrap_or_else(|| r.number.clone()),
-                        value: r.value.clone(),
-                    })
-                    .collect(),
-            );
+            let data = D::Registers(registers(&reply.result));
             converted(reply, None, data)
         }
         Q::Memory {
@@ -382,6 +406,24 @@ pub(crate) async fn inspect(client: Client, request: &m::InspectionRequest, expr
 #[cfg(test)]
 mod local_tests {
     use super::*;
+
+    #[test]
+    fn register_hints_are_optional_and_keep_zero_values() {
+        let bank: r::Registers = serde_json::from_value(serde_json::json!({"registers": [
+            {"number":"0", "name":"r0", "value":"0x0"},
+            {"number":"25", "name":"xpsr", "value":"0x69000000", "fields":[
+                {"name":"N", "low":31, "bits":1, "value":0, "text":"Negative flag"},
+                {"name":"Z", "low":30, "bits":1, "value":0, "text":"Inconsistent"},
+                {"name":"invalid", "low":0, "bits":0, "value":0, "text":""}
+            ]}
+        ]})).unwrap();
+        let rows = registers(&bank);
+        assert!(rows[0].fields.is_empty());
+        assert_eq!(rows[1].value, "0x69000000");
+        assert_eq!(rows[1].fields.len(), 1);
+        assert_eq!(rows[1].fields[0].value, 0);
+        assert_eq!(rows[1].fields[0].text, "Negative flag");
+    }
 
     #[test]
     fn breakpoint_retains_resolved_and_pending_locations_under_the_parent() {

@@ -40,6 +40,16 @@ impl StackFrame {
 pub struct Register {
     pub name: String,
     pub value: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<RegisterField>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct RegisterField {
+    pub name: String,
+    pub low: u32,
+    pub bits: u32,
+    pub value: u64,
+    pub text: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct MemoryBlock {

@@ -89,7 +89,8 @@ fn non_arm_endpoints_registers_and_wide_addresses_need_no_ui_model_branch() {
         context: request.context,
         result: Ok(InspectionData::Registers(vec![Register {
             name: "mstatus".into(),
-            value: "0x8000000a00001800".into()
+            value: "0x8000000a00001800".into(),
+            fields: vec![],
         }]))
     }));
     assert!(matches!(

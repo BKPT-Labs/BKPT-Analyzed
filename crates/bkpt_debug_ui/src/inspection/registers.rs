@@ -361,6 +361,22 @@ fn changed_bits<'a>(before: &'a str, after: &'a str) -> impl Iterator<Item = (us
         })
 }
 
+fn field_label(field: &bkpt_debug_model::RegisterField, previous: Option<u64>) -> (String, bool) {
+    let low = field.low;
+    let mask = u64::MAX >> (64 - field.bits);
+    let old = previous.map(|word| (word >> low) & mask).filter(|v| *v != field.value);
+    let range = if field.bits == 1 {
+        format!("[{low}]")
+    } else {
+        format!("[{}:{low}]", low + field.bits - 1)
+    };
+    let display = |value: u64| {
+        if field.bits == 1 { value.to_string() } else { format!("0x{value:X}") }
+    };
+    let transition = old.map(|value| format!("{} → ", display(value))).unwrap_or_default();
+    (format!("{range} {} = {transition}{}", field.name, display(field.value)), old.is_some())
+}
+
 impl DebugWorkspace {
     pub(super) fn general_register_row(
         &self,
@@ -378,8 +394,9 @@ impl DebugWorkspace {
         let changed = bits.map_or(previous.is_some(), |(old, new)| {
             changed_bits(old, new).next().is_some()
         });
+        let expandable = changed || !value.fields.is_empty();
         let expanded =
-            changed && pane.and_then(|p| p.expanded_general.as_ref()) == Some(&value.name);
+            expandable && pane.and_then(|p| p.expanded_general.as_ref()) == Some(&value.name);
         let name = value.name.clone();
         let selector = SharedString::from(format!("general-word-{}-{name}", panel.0));
         let row = div()
@@ -392,7 +409,10 @@ impl DebugWorkspace {
                 row.bg(p.warn_soft)
                     .text_color(p.warn)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
+            })
+            .when(expandable, |row| {
+                row.cursor_pointer()
+                    .hover(|style| style.bg(p.surface_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(pane) = this.live.registers.get_mut(&panel) {
                             pane.expanded_general = (!expanded).then(|| name.clone());
@@ -402,7 +422,7 @@ impl DebugWorkspace {
             })
             .child(div().w(sp(12.)).child(if expanded {
                 "▾"
-            } else if changed {
+            } else if expandable {
                 "›"
             } else {
                 ""
@@ -424,8 +444,26 @@ impl DebugWorkspace {
                         .child(format!("Previous view {old}")),
                 );
             }
+            let old = previous.and_then(|raw| bkpt_debug_runtime::register_word(raw));
+            if !value.fields.is_empty() {
+                let mut details = crate::fault_analyzer::card(p);
+                for field in &value.fields {
+                    let id = format!("general-field-{}-{}-{}", panel.0, value.name, field.low);
+                    let (label, changed) = field_label(field, old);
+                    let changed_id = changed.then(|| format!("changed-{id}"));
+                    details = details.child(
+                        crate::fault_analyzer::register_field(label, changed_id, p)
+                            .debug_selector(move || id)
+                            .child(div().text_color(p.text_dim).child(field.text.clone())),
+                    );
+                }
+                body = body.child(details);
+            }
             if let Some((before, after)) = bits {
                 for (bit, new) in changed_bits(before, after) {
+                    if old.is_some() && value.fields.iter().any(|f| f.bits == 1 && f.low as usize == bit) {
+                        continue;
+                    }
                     let id = format!("general-bit-{}-{}-{bit}", panel.0, value.name);
                     body = body.child(
                         div()
@@ -511,6 +549,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cleared_flags_and_wide_register_transitions_keep_their_meaning() {
+        let mut field = m::RegisterField {
+            name: "V".into(), low: 28, bits: 1, value: 0, text: "Overflow flag".into(),
+        };
+        assert_eq!(super::field_label(&field, Some(0xf9000000)), ("[28] V = 1 → 0".into(), true));
+        assert_eq!(super::field_label(&field, None), ("[28] V = 0".into(), false));
+        field.name = "EXC_RETURN".into();
+        field.low = 0;
+        field.bits = 32;
+        field.value = 0xfffffffd;
+        assert_eq!(super::field_label(&field, Some(0x08000201)),
+            ("[31:0] EXC_RETURN = 0x8000201 → 0xFFFFFFFD".into(), true));
+    }
+
     struct Compare(Entity<DebugWorkspace>);
     impl Render for Compare {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -588,10 +641,23 @@ mod tests {
                         value: 0x400 | if bus && app { 0x100 } else { 0 },
                     }],
                 });
-                let general = InspectionData::Registers(vec![m::Register {
+                let mut general = vec![m::Register {
                     name: "r0".into(),
                     value: if generation > 1 && !app { "0x1" } else { "0x0" }.into(),
-                }]);
+                    fields: vec![],
+                }];
+                let old = app && generation == 1;
+                general.push(m::Register {
+                    name: "xpsr".into(),
+                    value: if old { "0xf9000000" } else { "0x69000000" }.into(),
+                    fields: vec![
+                        m::RegisterField { name: "V".into(), low: 28, bits: 1,
+                            value: u64::from(old), text: "Overflow flag".into() },
+                        m::RegisterField { name: "N".into(), low: 31, bits: 1,
+                            value: u64::from(old), text: "Negative flag".into() },
+                    ],
+                });
+                let general = InspectionData::Registers(general);
                 for (id, data) in [
                     (lane.id, general),
                     (ws.live.registers[&lane.id].secondary, data),
@@ -651,6 +717,19 @@ mod tests {
                     .x
                     > divider.center().x
             );
+        }
+        for lane in &lanes {
+            let id = lane.id.0;
+            click(&mut visual, &format!("general-word-{id}-xpsr"));
+            for bit in [28, 31] {
+                let field = format!("general-field-{id}-xpsr-{bit}");
+                bounds(&mut visual, &field);
+                visual.update(|w, _| {
+                    assert_eq!(w.debug_element_bounds(&format!("changed-{field}")).is_some(),
+                        lane.id == lanes[1].id);
+                    assert!(w.debug_element_bounds(&format!("general-bit-{id}-xpsr-{bit}")).is_none());
+                });
+            }
         }
         click(&mut visual, &format!("general-word-{}-r0", lanes[0].id.0));
         bounds(&mut visual, &format!("general-bit-{}-r0-0", lanes[0].id.0));

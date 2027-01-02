@@ -34,7 +34,7 @@ fn register_name(group: &str) -> &str {
     }
 }
 
-fn card(p: &Palette) -> Div {
+pub(super) fn card(p: &Palette) -> Div {
     div()
         .flex()
         .flex_col()
@@ -94,6 +94,23 @@ fn breakdown(report: &FaultReport, role: &CoreRole, register: &str, p: &Palette)
         report.arch.security == Some(true), report.arch.fpu == Some(true), None, p)
 }
 
+pub(super) fn register_field(label: String, changed_id: Option<String>, p: &Palette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap(sp(2.))
+        .p(sp(3.))
+        .when(changed_id.is_some(), |d| d.bg(p.warn_soft).text_color(p.warn))
+        .child(
+            div()
+                .font_family(va_gpui_kit::theme::MONO_FONT)
+                .font_weight(FontWeight::SEMIBOLD)
+                .when_some(changed_id, |d, id| d.debug_selector(move || id))
+                .child(label),
+        )
+}
+
 pub(super) fn register_fields(
     role: &CoreRole, register: &str, raw: &str, profile: &str, security: bool, fpu: bool, changes: Option<u32>, p: &Palette,
 ) -> Div {
@@ -143,27 +160,12 @@ pub(super) fn register_fields(
             Some(value) => format!("0x{value:X}"),
             None => "?".to_owned(),
         };
+        let changed_id = changed.then(|| format!("changed-field-{}-{register}-{name}", role.0));
         body = body.child(
-            div()
+            register_field(format!("{bits} {name} = {value}"), changed_id, p)
                 .debug_selector(move || field_id.into())
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .gap(sp(2.))
-                .p(sp(3.))
-                .when(active, |d| d.bg(p.accent_soft))
-                .when(changed, |d| d.bg(p.warn_soft).text_color(p.warn))
+                .when(active && !changed, |d| d.bg(p.accent_soft))
                 .when(!supported && !profile.is_empty(), |d| d.opacity(0.48))
-                .child(
-                    div()
-                        .font_family(va_gpui_kit::theme::MONO_FONT)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .when(changed, |d| {
-                            let selector = format!("changed-field-{}-{register}-{name}", role.0);
-                            d.debug_selector(move || selector)
-                        })
-                        .child(format!("{bits} {name} = {value}")),
-                )
                 .child(
                     div()
                         .text_color(p.text_dim)

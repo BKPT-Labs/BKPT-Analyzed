@@ -25,6 +25,7 @@ pub use controls::{ActionAvailability, ControlState, CoreControls, GroupAction};
 mod disassembly;
 pub use disassembly::{CompiledCode, CodeReply};
 mod reads;
+pub use reads::register_word;
 pub mod recordings;
 pub mod replay;
 mod value_actions;

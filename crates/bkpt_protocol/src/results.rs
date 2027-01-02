@@ -165,7 +165,12 @@ records! {
         session_id: String, scope: Scope, state_revision: u64, stop_id: u64, result: RunResult
     }
     GroupResult { session_id: String, action: GroupAction, complete: bool, cores: Vec<GroupCore> }
-    RegisterValue { name: Option<String>, number: String, value: String }
+    RegisterField { name: String, low: u32, bits: u32, value: u64, text: String }
+    RegisterValue {
+        name: Option<String>, number: String, value: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fields: Vec<RegisterField>
+    }
     Registers {
         registers: Vec<RegisterValue>,
         #[serde(default, skip_serializing_if = "Option::is_none")] inspection: Option<InspectionFrame>

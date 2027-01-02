@@ -607,19 +607,7 @@ fn read(
             if !bank.valid() { return Err("Invalid recorded system register bank".into()); }
             D::SystemRegisters(bank)
         }
-        Q::Registers => D::Registers(
-            decode::<r::Registers>(&value)?
-                .registers
-                .iter()
-                .map(|register| m::Register {
-                    name: register
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| register.number.clone()),
-                    value: register.value.clone(),
-                })
-                .collect(),
-        ),
+        Q::Registers => D::Registers(crate::reads::registers(&decode(&value)?)),
         Q::Expression(expression)
             if found.is_some_and(|value| value.op == "variables.children") =>
         {
@@ -1006,6 +994,24 @@ mod tests {
         assert!(read(&playback, &context, &query).is_err());
         playback.observations[0].value["registers"].as_array_mut().unwrap().truncate(1);
         playback.observations[0].core_id = Some("cpu-b".into());
+        assert!(read(&playback, &context, &query).is_err());
+    }
+
+    #[test]
+    fn recorded_fields_belong_to_the_observed_core_frame_and_context() {
+        let (setup, mut playback) = fixture();
+        let mut row = observation("cpu-a", 1, Some("task"), "");
+        row.op = "registers.read".into();
+        row.value = json!({"registers":[{"number":"25","name":"xpsr","value":"0x69000000",
+            "fields":[{"name":"V","low":28,"bits":1,"value":0,"text":"Overflow flag"}]}]});
+        playback.observations.push(row);
+        let snapshot = snapshot(&playback, &setup).unwrap();
+        let context = inspection_context(&snapshot, &selection(1, Some("task"))).unwrap();
+        let query = m::InspectionQuery::Registers;
+        let m::InspectionData::Registers(rows) = read(&playback, &context, &query).unwrap()
+            else { panic!("expected registers") };
+        assert_eq!(rows[0].fields[0].text, "Overflow flag");
+        playback.observations[0].context_id = None;
         assert!(read(&playback, &context, &query).is_err());
     }
 
